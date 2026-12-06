@@ -8,7 +8,7 @@ publish = false
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-egui = { version = "=0.36.1", default-features = false }
+egui = { version = "=0.36.1", default-features = false, features = ["default_fonts"] }
 eframe = { version = "=0.36.1", default-features = false, features = ["glow", "android-native-activity"] }
 winit = { version = "=0.30.13", default-features = false, features = ["android-native-activity", "rwh_06"] }
 log = "0.4"
@@ -19,10 +19,10 @@ android_logger = "0.15"
 [package.metadata.android]
 package = "cool.cnb.farwing"
 label = "Farwing"
-build_targets = ["aarch64-linux-android"]
+build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
 
 [package.metadata.android.sdk]
-min_sdk_version = 29
+min_sdk_version = 28
 target_sdk_version = 35
 
 [workspace]
