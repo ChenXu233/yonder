@@ -10,8 +10,14 @@ use egui::{Align, Color32, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 use super::controls::{self, card, chip, status_dot};
 use super::icons::{self, Icon};
 use super::theme::{
-    self, BG, CONTROL_HEIGHT, LINE, MUTED, ROW_HEIGHT, ROW_RADIUS, SMALL, SURFACE, TILE_SIZE,
+    self, ACCENT, BG, CONTROL_HEIGHT, LINE, MUTED, ROW_HEIGHT, ROW_RADIUS, SECTION, SMALL, SURFACE,
+    TILE_SIZE,
 };
+
+/// The length of a server-issued device id, as the protocol crate defines it.
+/// Restated here so the preview tool can build these rows without the
+/// protocol crate.
+const DEVICE_ID_LEN: usize = 16;
 
 /// One device, as the list shows it.
 #[derive(Clone, Debug, Default)]
@@ -28,6 +34,8 @@ pub struct DeviceRow {
     pub shared: bool,
     /// The version the device runs, when the server reports one.
     pub version: String,
+    /// The owner of a shared device; empty on this account's own devices.
+    pub owner: String,
 }
 
 /// What a list of rows asked for.
@@ -95,7 +103,10 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow) -> bool {
     ui.painter().rect_stroke(
         rect,
         ROW_RADIUS,
-        Stroke::new(1.0, if row.current { theme::BORDER_FOCUS } else { LINE }),
+        Stroke::new(
+            if row.current { 1.5 } else { 1.0 },
+            if row.current { theme::BORDER_FOCUS } else { LINE },
+        ),
         StrokeKind::Inside,
     );
 
@@ -129,6 +140,9 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow) -> bool {
         if row.current {
             chip(ui, "本机", theme::ACCENT);
         }
+        if row.shared && !row.owner.is_empty() {
+            chip(ui, &row.owner, theme::AMBER);
+        }
     });
     let detail = if row.version.is_empty() {
         format!("{} · {}", row.platform, short_id(&row.device_id))
@@ -146,14 +160,24 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow) -> bool {
     response.clicked()
 }
 
-/// A device id shortened for a row: the first and last few characters.
+/// A device id for a row's detail line: the server's 16-character ids read in
+/// groups of four, the way the desktop writes them, so two devices never look
+/// alike at a glance. Longer ids keep their head and tail.
 pub fn short_id(id: &str) -> String {
+    if id.len() == DEVICE_ID_LEN && id.is_ascii() {
+        return id
+            .as_bytes()
+            .chunks(4)
+            .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
     let chars: Vec<char> = id.chars().collect();
-    if chars.len() <= 14 {
+    if chars.len() <= 20 {
         return id.to_owned();
     }
-    let head: String = chars[..6].iter().collect();
-    let tail: String = chars[chars.len() - 6..].iter().collect();
+    let head: String = chars[..10].iter().collect();
+    let tail: String = chars[chars.len() - 8..].iter().collect();
     format!("{head}…{tail}")
 }
 
@@ -237,21 +261,135 @@ pub fn page(
     action
 }
 
-/// The sheet for one device: its facts and the actions that are available.
-pub fn detail_sheet(ui: &mut egui::Ui, device: &DeviceRow) -> bool {
-    let mut close = false;
+/// What the detail page asked for.
+#[derive(Default)]
+pub struct DetailAction {
+    pub back: bool,
+    /// Reload the device list so the facts on this page are current.
+    pub refresh: bool,
+}
+
+/// The page for one device: a back header in the thumb zone, the device's
+/// summary card, its facts, and the note about what is not wired up yet.
+///
+/// It is a page rather than a card inside the list: the list scrolls away
+/// behind it, so a long list never pushes the facts off the top of the screen.
+pub fn detail_page(
+    ui: &mut egui::Ui,
+    device: &DeviceRow,
+    refreshing: bool,
+    list_error: &str,
+) -> DetailAction {
+    let mut action = DetailAction::default();
+
+    // The header: back on the left, where a thumb reaches, then the fact that
+    // this is one device out of the list.
+    ui.horizontal(|ui| {
+        if controls::back_button(ui, "设备").clicked() {
+            action.back = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if refreshing {
+                ui.add_sized(
+                    [CONTROL_HEIGHT, CONTROL_HEIGHT],
+                    egui::Spinner::new().size(18.0).color(MUTED),
+                );
+            } else if controls::icon_button(ui, Icon::Refresh, "刷新设备状态").clicked() {
+                action.refresh = true;
+            }
+        });
+    });
+    ui.add_space(6.0);
+
+    if !list_error.is_empty() {
+        controls::banner(ui, Icon::Alert, list_error, theme::RED);
+        ui.add_space(10.0);
+    }
+
+    hero(ui, device);
+    ui.add_space(14.0);
+    facts(ui, device);
+    ui.add_space(14.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new("远程控制与串流将在后续版本接入；现在可以查看设备状态。")
+                .size(SMALL)
+                .color(MUTED),
+        )
+        .wrap(),
+    );
+    action
+}
+
+/// The card at the top of the detail page: the same tile the row shows, the
+/// name, the status badge and one summary line. It sizes itself to its
+/// contents, so a long alias or a long owner name cannot push the summary
+/// under the card's edge.
+fn hero(ui: &mut egui::Ui, device: &DeviceRow) {
     card().show(ui, |ui| {
         ui.set_width(ui.available_width());
+        // `horizontal` sizes itself to its tallest child and centres the rest,
+        // so the tile sits level with the three lines of text beside it.
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&device.alias).size(theme::SECTION).strong());
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if controls::icon_button(ui, Icon::ArrowLeft, "返回").clicked() {
-                    close = true;
-                }
+            let tile_size = vec2(112.0, 62.0);
+            let (tile, _) = ui.allocate_exact_size(tile_size, Sense::hover());
+            paint_tile(ui, tile, device);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                // Labels only: the default 46 px interact size would space the
+                // three lines a finger apart instead of a line apart.
+                ui.spacing_mut().interact_size.y = 0.0;
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.add(
+                    egui::Label::new(RichText::new(&device.alias).size(SECTION).strong())
+                        .truncate(),
+                )
+                .on_hover_text(&device.alias);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    controls::status_dot(
+                        ui,
+                        if controls::is_online(&device.status) {
+                            "在线"
+                        } else {
+                            "离线"
+                        },
+                        controls::status_color(&device.status),
+                    );
+                    if device.current {
+                        chip(ui, "本机", ACCENT);
+                    }
+                    if device.shared && !device.owner.is_empty() {
+                        chip(ui, &device.owner, theme::AMBER);
+                    }
+                });
+                let summary = if device.version.is_empty() {
+                    device.platform.clone()
+                } else {
+                    format!("{} · {}", device.platform, device.version)
+                };
+                ui.add(egui::Label::new(RichText::new(summary).size(SMALL).color(MUTED)).truncate());
             });
         });
-        ui.add_space(6.0);
-        controls::detail_row(ui, "系统", &device.platform);
+    });
+}
+
+/// The facts, as label/value lines. The device id gets its own row in a
+/// monospace face and wraps: it is the one value someone reads character by
+/// character when comparing two machines.
+fn facts(ui: &mut egui::Ui, device: &DeviceRow) {
+    card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        controls::detail_row(
+            ui,
+            "系统",
+            if device.platform.is_empty() {
+                "未知"
+            } else {
+                &device.platform
+            },
+        );
         controls::detail_row(
             ui,
             "状态",
@@ -264,16 +402,9 @@ pub fn detail_sheet(ui: &mut egui::Ui, device: &DeviceRow) -> bool {
         if !device.version.is_empty() {
             controls::detail_row(ui, "版本", &device.version);
         }
-        controls::detail_row(ui, "设备 ID", &device.device_id);
-        ui.add_space(4.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new("远程控制与串流将在后续版本接入；现在可以查看设备状态。")
-                    .size(SMALL)
-                    .color(MUTED),
-            )
-            .wrap(),
-        );
+        if device.shared && !device.owner.is_empty() {
+            controls::detail_row(ui, "所属账号", &device.owner);
+        }
+        controls::id_row(ui, "设备 ID", &device.device_id);
     });
-    close
 }

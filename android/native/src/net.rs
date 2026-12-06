@@ -270,6 +270,10 @@ fn device_row(device: api::Device, current: bool, shared: bool) -> DeviceRow {
         current,
         shared,
         version: device.version,
+        owner: device
+            .owner
+            .map(|owner| owner.display_name().to_owned())
+            .unwrap_or_default(),
     }
 }
 

@@ -202,3 +202,61 @@ pub fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
         .hline(rect.x_range(), rect.bottom() + 5.0, Stroke::new(0.5, LINE));
     ui.add_space(9.0);
 }
+
+/// The back control at the head of a detail page: an arrow and the name of
+/// the page it returns to, in the same place a thumb rests. It replaces a
+/// chrome-less arrow in the top-right corner, which was both hard to reach and
+/// ambiguous next to the page title.
+pub fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.into(), FontId::proportional(theme::BODY), TEXT);
+    let height = CONTROL_HEIGHT;
+    let width = galley.size().x + height + 8.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    if ui.is_rect_visible(rect) {
+        let lit = response.hovered() || response.is_pointer_button_down_on();
+        if lit {
+            ui.painter().rect_filled(rect, CONTROL_RADIUS, theme::HOVER);
+        }
+        let color = if lit { TEXT } else { MUTED };
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(egui::pos2(rect.left() + height / 2.0, rect.center().y), vec2(22.0, 22.0)),
+            Icon::ArrowLeft,
+            color,
+        );
+        ui.painter().galley(
+            egui::pos2(rect.left() + height, rect.center().y - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+    }
+    response
+}
+
+/// A value line that keeps every character: the device id is copied and read
+/// back character by character, so it gets a monospace face that wraps instead
+/// of an ellipsis that hides which machine this is.
+pub fn id_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal_top(|ui| {
+        ui.label(RichText::new(label).size(SMALL).color(MUTED));
+        ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
+            let mut text = RichText::new(value)
+                .size(SMALL)
+                .monospace()
+                .color(TEXT);
+            if value.is_empty() {
+                text = text.color(MUTED);
+            }
+            ui.add(egui::Label::new(text).wrap());
+        });
+    });
+    let rect = ui.min_rect();
+    ui.painter()
+        .hline(rect.x_range(), rect.bottom() + 5.0, Stroke::new(0.5, LINE));
+    ui.add_space(9.0);
+}
