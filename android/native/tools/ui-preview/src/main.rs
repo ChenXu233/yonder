@@ -225,6 +225,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                                 ui::devices::detail_page(
                                     ui,
                                     &device,
+                                    state.online,
                                     false,
                                     &state.list_error,
                                 );

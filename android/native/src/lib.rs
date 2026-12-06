@@ -229,6 +229,7 @@ impl ControllerApp {
                             let action = ui::devices::detail_page(
                                 ui,
                                 &device,
+                                online,
                                 self.refreshing,
                                 &self.list_error,
                             );

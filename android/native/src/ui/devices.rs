@@ -83,8 +83,10 @@ fn paint_tile(ui: &mut egui::Ui, rect: Rect, row: &DeviceRow) {
     }
 }
 
-/// One device row. Returns whether the row was tapped.
-pub fn row(ui: &mut egui::Ui, row: &DeviceRow) -> bool {
+/// One device row. Returns whether the row was tapped. `stale` marks a list
+/// whose presence link is down: the statuses on screen are the last ones the
+/// server reported, so the row shows them without claiming they are current.
+pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
     response.widget_info(|| {
@@ -135,13 +137,14 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow) -> bool {
         status_dot(
             ui,
             if online { "在线" } else { "离线" },
-            controls::status_color(&row.status),
+            if stale {
+                MUTED
+            } else {
+                controls::status_color(&row.status)
+            },
         );
         if row.current {
             chip(ui, "本机", theme::ACCENT);
-        }
-        if row.shared && !row.owner.is_empty() {
-            chip(ui, &row.owner, theme::AMBER);
         }
     });
     let detail = if row.version.is_empty() {
@@ -235,6 +238,13 @@ pub fn page(
             );
         }
     });
+    if !online && !devices.is_empty() {
+        ui.label(
+            RichText::new("以下为最后一次同步的状态，重连后自动更新。")
+                .size(SMALL)
+                .color(MUTED),
+        );
+    }
     ui.add_space(10.0);
 
     if !error.is_empty() {
@@ -253,7 +263,7 @@ pub fn page(
     }
 
     for device in devices {
-        if row(ui, device) {
+        if row(ui, device, !online) {
             action.open = Some(device.device_id.clone());
         }
         ui.add_space(8.0);
@@ -277,6 +287,7 @@ pub struct DetailAction {
 pub fn detail_page(
     ui: &mut egui::Ui,
     device: &DeviceRow,
+    online: bool,
     refreshing: bool,
     list_error: &str,
 ) -> DetailAction {
@@ -306,9 +317,9 @@ pub fn detail_page(
         ui.add_space(10.0);
     }
 
-    hero(ui, device);
+    hero(ui, device, online);
     ui.add_space(14.0);
-    facts(ui, device);
+    facts(ui, device, online);
     ui.add_space(14.0);
     ui.add(
         egui::Label::new(
@@ -325,7 +336,7 @@ pub fn detail_page(
 /// name, the status badge and one summary line. It sizes itself to its
 /// contents, so a long alias or a long owner name cannot push the summary
 /// under the card's edge.
-fn hero(ui: &mut egui::Ui, device: &DeviceRow) {
+fn hero(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
     card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         // `horizontal` sizes itself to its tallest child and centres the rest,
@@ -354,7 +365,11 @@ fn hero(ui: &mut egui::Ui, device: &DeviceRow) {
                         } else {
                             "离线"
                         },
-                        controls::status_color(&device.status),
+                        if online {
+                            controls::status_color(&device.status)
+                        } else {
+                            MUTED
+                        },
                     );
                     if device.current {
                         chip(ui, "本机", ACCENT);
@@ -377,7 +392,7 @@ fn hero(ui: &mut egui::Ui, device: &DeviceRow) {
 /// The facts, as label/value lines. The device id gets its own row in a
 /// monospace face and wraps: it is the one value someone reads character by
 /// character when comparing two machines.
-fn facts(ui: &mut egui::Ui, device: &DeviceRow) {
+fn facts(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
     card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -393,10 +408,10 @@ fn facts(ui: &mut egui::Ui, device: &DeviceRow) {
         controls::detail_row(
             ui,
             "状态",
-            if controls::is_online(&device.status) {
-                "在线"
-            } else {
-                "离线"
+            match (controls::is_online(&device.status), online) {
+                (true, true) => "在线",
+                (true, false) => "在线（上次同步）",
+                _ => "离线",
             },
         );
         if !device.version.is_empty() {
