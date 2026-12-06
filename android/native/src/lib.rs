@@ -205,6 +205,10 @@ impl ControllerApp {
         if online && self.last_refresh.elapsed() > std::time::Duration::from_secs(5) {
             self.start_refresh();
         }
+        let detail = self
+            .open
+            .clone()
+            .and_then(|id| self.devices.iter().find(|d| d.device_id == id).cloned());
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -216,56 +220,60 @@ impl ControllerApp {
                         bottom: 0,
                     }),
             )
-            .show(ui, |ui| {
-                // The detail page replaces the list rather than sitting inside
-                // it: a long list used to push the facts off the screen.
-                let open = self
-                    .open
-                    .clone()
-                    .and_then(|id| self.devices.iter().find(|d| d.device_id == id).cloned());
-                match open {
-                    Some(device) => {
-                        ui::controls::page_scroll("device-detail").show(ui, |ui| {
-                            let action = ui::devices::detail_page(
-                                ui,
-                                &device,
-                                online,
-                                self.refreshing,
-                                &self.list_error,
-                            );
-                            if action.back {
-                                self.open = None;
-                            }
-                            if action.refresh {
-                                self.start_refresh();
-                            }
+            .show(ui, |ui| match detail {
+                // A device's page replaces the list, and keeps its own header:
+                // a long list used to push the facts, and the back control,
+                // off the top of the screen.
+                Some(device) => {
+                    let mut action = ui::devices::DetailAction::default();
+                    egui::Panel::top("device-detail-header")
+                        .frame(egui::Frame::NONE)
+                        .show_separator_line(false)
+                        .show(ui, |ui| {
+                            action = ui::devices::detail_header(ui, self.refreshing);
                         });
-                    }
-                    None => {
+                    ui::controls::page_scroll("device-detail").show(ui, |ui| {
+                        ui::devices::detail_body(ui, &device, online, &self.list_error);
+                    });
+                    if action.back {
                         self.open = None;
-                        ui::controls::page_scroll("devices").show(ui, |ui| {
-                            let action = ui::devices::page(
+                    }
+                    if action.refresh {
+                        self.start_refresh();
+                    }
+                }
+                None => {
+                    self.open = None;
+                    let mut header = ui::devices::ListAction::default();
+                    egui::Panel::top("devices-header")
+                        .frame(egui::Frame::NONE)
+                        .show_separator_line(false)
+                        .show(ui, |ui| {
+                            header = ui::devices::header(
                                 ui,
-                                &self.devices,
+                                self.devices.len(),
                                 online,
                                 self.refreshing,
                                 &self.status,
-                                &self.list_error,
                             );
-                            if let Some(id) = action.open {
-                                self.open = Some(id);
-                            }
-                            if action.refresh {
-                                self.start_refresh();
-                            }
-                            if action.sign_out {
-                                self.sign_out();
-                            }
                         });
+                    let mut list = ui::devices::ListAction::default();
+                    ui::controls::page_scroll("devices").show(ui, |ui| {
+                        list = ui::devices::list(ui, &self.devices, online, &self.list_error);
+                    });
+                    if let Some(id) = list.open {
+                        self.open = Some(id);
+                    }
+                    if header.sign_out {
+                        self.sign_out();
+                    }
+                    if header.refresh || list.refresh {
+                        self.start_refresh();
                     }
                 }
             });
     }
+
 }
 
 /// NativeActivity can read the platform CJK collection. Load it instead of

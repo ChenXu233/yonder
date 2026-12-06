@@ -184,18 +184,21 @@ pub fn short_id(id: &str) -> String {
     format!("{head}…{tail}")
 }
 
-/// The page: the toolbar with the title and its actions, then the rows.
-pub fn page(
+/// The page's fixed header: the title with its count, the refresh and sign-out
+/// actions, and this installation's link to the server.
+///
+/// It sits above the scroll area so the toolbar stays reachable however far the
+/// list is scrolled: on a phone the title used to leave the screen after two
+/// devices.
+pub fn header(
     ui: &mut egui::Ui,
-    devices: &[DeviceRow],
+    count: usize,
     online: bool,
     refreshing: bool,
     status: &str,
-    error: &str,
 ) -> ListAction {
     let mut action = ListAction::default();
 
-    // The toolbar: the title on the left, refresh and sign-out on the right.
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), CONTROL_HEIGHT + 8.0),
         egui::Layout::right_to_left(Align::Center),
@@ -214,11 +217,7 @@ pub fn page(
             }
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                 ui.label(RichText::new("设备").size(theme::TITLE).strong());
-                ui.label(
-                    RichText::new(devices.len().to_string())
-                        .size(SMALL)
-                        .color(MUTED),
-                );
+                ui.label(RichText::new(count.to_string()).size(SMALL).color(MUTED));
             });
         },
     );
@@ -233,19 +232,24 @@ pub fn page(
         );
         if !status.is_empty() {
             ui.label(RichText::new("·").size(SMALL).color(MUTED));
-            ui.add(
-                egui::Label::new(RichText::new(status).size(SMALL).color(MUTED)).truncate(),
-            );
+            ui.add(egui::Label::new(RichText::new(status).size(SMALL).color(MUTED)).truncate());
         }
     });
-    if !online && !devices.is_empty() {
+    if !online && !status.is_empty() {
         ui.label(
-            RichText::new("以下为最后一次同步的状态，重连后自动更新。")
+            RichText::new("设备状态为最后一次同步的结果，重连后自动更新。")
                 .size(SMALL)
                 .color(MUTED),
         );
     }
     ui.add_space(10.0);
+    action
+}
+
+/// The scrolling part of the list page: the error banner, then one row per
+/// device, or the empty state.
+pub fn list(ui: &mut egui::Ui, devices: &[DeviceRow], online: bool, error: &str) -> ListAction {
+    let mut action = ListAction::default();
 
     if !error.is_empty() {
         controls::banner(ui, Icon::Alert, error, theme::RED);
@@ -279,44 +283,40 @@ pub struct DetailAction {
     pub refresh: bool,
 }
 
-/// The page for one device: a back header in the thumb zone, the device's
-/// summary card, its facts, and the note about what is not wired up yet.
-///
-/// It is a page rather than a card inside the list: the list scrolls away
-/// behind it, so a long list never pushes the facts off the top of the screen.
-pub fn detail_page(
-    ui: &mut egui::Ui,
-    device: &DeviceRow,
-    online: bool,
-    refreshing: bool,
-    list_error: &str,
-) -> DetailAction {
+/// The detail page's fixed header: back on the left, where a thumb rests, and
+/// the refresh action on the right.
+pub fn detail_header(ui: &mut egui::Ui, refreshing: bool) -> DetailAction {
     let mut action = DetailAction::default();
-
-    // The header: back on the left, where a thumb reaches, then the fact that
-    // this is one device out of the list.
-    ui.horizontal(|ui| {
-        if controls::back_button(ui, "设备").clicked() {
-            action.back = true;
-        }
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            if refreshing {
-                ui.add_sized(
-                    [CONTROL_HEIGHT, CONTROL_HEIGHT],
-                    egui::Spinner::new().size(18.0).color(MUTED),
-                );
-            } else if controls::icon_button(ui, Icon::Refresh, "刷新设备状态").clicked() {
-                action.refresh = true;
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), CONTROL_HEIGHT + 8.0),
+        egui::Layout::left_to_right(Align::Center),
+        |ui| {
+            if controls::back_button(ui, "设备").clicked() {
+                action.back = true;
             }
-        });
-    });
-    ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if refreshing {
+                    ui.add_sized(
+                        [CONTROL_HEIGHT, CONTROL_HEIGHT],
+                        egui::Spinner::new().size(18.0).color(MUTED),
+                    );
+                } else if controls::icon_button(ui, Icon::Refresh, "刷新设备状态").clicked() {
+                    action.refresh = true;
+                }
+            });
+        },
+    );
+    ui.add_space(4.0);
+    action
+}
 
+/// The detail page's scrolling body: the summary card, the facts, and the note
+/// about what is not wired up yet.
+pub fn detail_body(ui: &mut egui::Ui, device: &DeviceRow, online: bool, list_error: &str) {
     if !list_error.is_empty() {
         controls::banner(ui, Icon::Alert, list_error, theme::RED);
         ui.add_space(10.0);
     }
-
     hero(ui, device, online);
     ui.add_space(14.0);
     facts(ui, device, online);
@@ -329,7 +329,6 @@ pub fn detail_page(
         )
         .wrap(),
     );
-    action
 }
 
 /// The card at the top of the detail page: the same tile the row shows, the

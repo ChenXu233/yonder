@@ -221,24 +221,39 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                         .and_then(|id| devices.iter().find(|d| &d.device_id == id).cloned());
                     match open {
                         Some(device) => {
+                            egui::Panel::top("device-detail-header")
+                                .frame(egui::Frame::NONE)
+                                .show_separator_line(false)
+                                .show(ui, |ui| {
+                                    ui::devices::detail_header(ui, false);
+                                });
                             ui::controls::page_scroll("device-detail").show(ui, |ui| {
-                                ui::devices::detail_page(
+                                ui::devices::detail_body(
                                     ui,
                                     &device,
                                     state.online,
-                                    false,
                                     &state.list_error,
                                 );
                             });
                         }
                         None => {
+                            egui::Panel::top("devices-header")
+                                .frame(egui::Frame::NONE)
+                                .show_separator_line(false)
+                                .show(ui, |ui| {
+                                    ui::devices::header(
+                                        ui,
+                                        devices.len(),
+                                        state.online,
+                                        false,
+                                        &state.status,
+                                    );
+                                });
                             ui::controls::page_scroll("devices").show(ui, |ui| {
-                                ui::devices::page(
+                                ui::devices::list(
                                     ui,
                                     &devices,
                                     state.online,
-                                    false,
-                                    &state.status,
                                     &state.list_error,
                                 );
                             });
