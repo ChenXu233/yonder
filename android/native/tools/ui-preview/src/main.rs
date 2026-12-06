@@ -28,7 +28,7 @@ fn main() {
     install_cjk_font(&ctx);
     ui::theme::configure(&ctx);
 
-    let mut state = State::default();
+    let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
     let shots: [(&str, fn(&mut State)); 6] = [
         ("1-sign-in", |s| s.form.server = "farwing.example.com:8443".into()),
         ("2-sign-in-busy", |s| {
@@ -63,9 +63,9 @@ fn main() {
     ];
 
     for (name, setup) in shots {
-        state = State::default();
+        let mut state = State::default();
         setup(&mut state);
-        let image = render(&ctx, &mut state);
+        let image = render(&ctx, &mut state, &mut textures);
         let path = out.join(format!("{name}.png"));
         image
             .save(&path)
@@ -120,7 +120,13 @@ fn sample_devices() -> Vec<ui::devices::DeviceRow> {
 }
 
 /// Lays the screen out in a headless context and rasterises the meshes.
-fn render(ctx: &egui::Context, state: &mut State) -> image::RgbaImage {
+/// `textures` is kept across screens: an artwork uploaded for one screen is
+/// reused by the next, and its delta is only sent once.
+fn render(
+    ctx: &egui::Context,
+    state: &mut State,
+    textures: &mut HashMap<TextureId, ColorImage>,
+) -> image::RgbaImage {
     let size = (SCREEN * SCALE).round();
     let mut input = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
@@ -136,16 +142,13 @@ fn render(ctx: &egui::Context, state: &mut State) -> image::RgbaImage {
     );
 
     // Two passes: the first measures the content, the second lays it out.
-    // The font atlas grows between passes, so it is kept per texture id and
-    // each frame's deltas are applied on top of what is already there.
-    let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
     let mut output = None;
     for _ in 0..2 {
         let mut frame = ctx.run_ui(input.clone(), |ui| draw(ui, state));
         for (id, deltas) in &frame.textures_delta.set {
             for delta in deltas {
                 let ImageData::Color(patch) = &delta.image;
-                apply_delta(&mut textures, *id, patch, delta.pos);
+                apply_delta(textures, *id, patch, delta.pos);
             }
         }
         frame.textures_delta.clear();
@@ -158,7 +161,7 @@ fn render(ctx: &egui::Context, state: &mut State) -> image::RgbaImage {
     textures.insert(TextureId::default(), ctx.fonts(|fonts| fonts.image()));
 
     let primitives = ctx.tessellate(output.shapes, SCALE);
-    rasterize(&primitives, &textures, size.x as usize, size.y as usize, SCALE)
+    rasterize(&primitives, textures, size.x as usize, size.y as usize, SCALE)
 }
 
 /// Applies one texture delta: a whole image, or a patch at `pos`.
