@@ -11,14 +11,8 @@ pub enum Icon {
     Refresh,
     Logout,
     Server,
-    /// A phone: this Android controller.
-    Phone,
-    /// A check mark: signed in.
-    Check,
     /// An exclamation in a circle: something needs attention.
     Alert,
-    /// A magnifier.
-    Search,
     /// An eye: show what is hidden.
     Eye,
     /// An eye with a slash: hide it again.
@@ -27,8 +21,6 @@ pub enum Icon {
     User,
     /// A key.
     Key,
-    /// An arrow to the right.
-    ArrowRight,
     /// An arrow to the left.
     ArrowLeft,
 }
@@ -83,26 +75,10 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 );
             }
         }
-        Icon::Phone => {
-            p.rect_stroke(
-                Rect::from_center_size(c, vec2(12.0, 20.0) * k),
-                2.5 * k,
-                s,
-                StrokeKind::Inside,
-            );
-            p.line_segment([q(-2.5, 6.5), q(2.5, 6.5)], s);
-        }
-        Icon::Check => {
-            p.add(Shape::line(vec![q(-6.0, 0.5), q(-2.0, 4.5), q(6.5, -4.5)], s));
-        }
         Icon::Alert => {
             p.circle_stroke(c, 8.5 * k, s);
             p.line_segment([q(0.0, -4.5), q(0.0, 1.5)], s);
             p.circle_filled(q(0.0, 4.8), 1.1 * k, color);
-        }
-        Icon::Search => {
-            p.circle_stroke(q(-2.0, -2.0), 6.0 * k, s);
-            p.line_segment([q(2.5, 2.5), q(8.0, 8.0)], s);
         }
         Icon::Eye | Icon::EyeOff => {
             let points = [
@@ -136,22 +112,11 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             p.line_segment([q(5.0, 0.0), q(5.0, 4.0)], s);
             p.line_segment([q(8.5, 0.0), q(8.5, 3.5)], s);
         }
-        Icon::ArrowRight => {
-            p.line_segment([q(-8.0, 0.0), q(8.0, 0.0)], s);
-            p.add(Shape::line(vec![q(3.0, -5.0), q(8.0, 0.0), q(3.0, 5.0)], s));
-        }
         Icon::ArrowLeft => {
             p.line_segment([q(8.0, 0.0), q(-8.0, 0.0)], s);
             p.add(Shape::line(vec![q(-3.0, -5.0), q(-8.0, 0.0), q(-3.0, 5.0)], s));
         }
     }
-}
-
-/// An icon in a square of `size` at the cursor; returns its response.
-pub fn icon(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
-    paint_icon(ui.painter(), rect, icon, color);
-    response
 }
 
 /// The device's system mark, as the desktop's device lists show it.

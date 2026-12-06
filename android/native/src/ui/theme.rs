@@ -21,7 +21,6 @@ pub const AMBER: Color32 = Color32::from_rgb(238, 190, 111);
 pub const RED: Color32 = Color32::from_rgb(241, 125, 132);
 pub const HOVER: Color32 = Color32::from_rgb(44, 54, 69);
 pub const BORDER_FOCUS: Color32 = Color32::from_rgb(81, 107, 142);
-pub const SELECTED: Color32 = Color32::from_rgb(33, 51, 77);
 pub const SELECTION: Color32 = Color32::from_rgb(40, 70, 112);
 pub const ACTIVE: Color32 = Color32::from_rgb(36, 60, 92);
 pub const DISABLED: Color32 = Color32::from_gray(90);
@@ -45,14 +44,10 @@ pub const ICON_STROKE: f32 = 1.6;
 /// Horizontal page margin.
 pub const PAGE_MARGIN: f32 = 18.0;
 pub const LOGO_HEIGHT: f32 = 34.0;
-pub const LOGO_LOADING: f32 = 46.0;
-pub const STATUS_BAR_HEIGHT: f32 = 30.0;
 
 /// The sign-in card: the desktop's 460 px column, capped by the screen.
 pub const LOGIN_CARD_WIDTH: f32 = 460.0;
 pub const LOGIN_CARD_MARGIN: f32 = 22.0;
-/// The gap between the logo and the first step title.
-pub const LOGIN_HEADER: f32 = 96.0;
 
 /// A device row, and the picture at its start.
 pub const ROW_HEIGHT: f32 = 84.0;

@@ -9,7 +9,7 @@ use super::branding;
 use super::controls::{self, field, password_field};
 use super::icons::{Icon, paint_icon};
 use super::theme::{
-    self, ACCENT, CONTROL_HEIGHT, CONTROL_RADIUS, LINE, LOGIN_CARD_MARGIN, LOGIN_CARD_WIDTH,
+    self, CONTROL_HEIGHT, CONTROL_RADIUS, LINE, LOGIN_CARD_MARGIN, LOGIN_CARD_WIDTH,
     LOGO_HEIGHT, MUTED, PANEL_RADIUS, RED, SMALL, SURFACE, TEXT,
 };
 
@@ -208,14 +208,4 @@ pub fn form(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, error: &str) ->
         .wrap(),
     );
     action
-}
-
-/// The accent focus ring around the field being edited.
-pub fn focus_ring(ui: &mut egui::Ui, rect: Rect) {
-    ui.painter().rect_stroke(
-        rect.expand(1.0),
-        CONTROL_RADIUS,
-        Stroke::new(1.5, ACCENT),
-        StrokeKind::Outside,
-    );
 }

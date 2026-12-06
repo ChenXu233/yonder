@@ -5,13 +5,12 @@
 //! status dot, and one detail line. The row itself is the tap target; the
 //! desktop's action buttons arrive with the transport phase.
 
-use egui::{Align, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
+use egui::{Align, Color32, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 
 use super::controls::{self, card, chip, status_dot};
 use super::icons::{self, Icon};
 use super::theme::{
-    self, BG, BODY, CONTROL_HEIGHT, CONTROL_RADIUS, LINE, MUTED, ROW_HEIGHT, ROW_RADIUS, SMALL,
-    SURFACE, TEXT, TILE_SIZE, TINY,
+    self, BG, CONTROL_HEIGHT, LINE, MUTED, ROW_HEIGHT, ROW_RADIUS, SMALL, SURFACE, TILE_SIZE,
 };
 
 /// One device, as the list shows it.
@@ -277,44 +276,4 @@ pub fn detail_sheet(ui: &mut egui::Ui, device: &DeviceRow) -> bool {
         );
     });
     close
-}
-
-/// A row of the "about" strip at the bottom of the list.
-pub fn about_line(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(TINY).color(MUTED));
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(value).size(TINY).color(MUTED));
-        });
-    });
-}
-
-/// Text in the body size, for the harness and small labels.
-pub fn body_text(text: &str) -> RichText {
-    RichText::new(text).size(BODY)
-}
-
-/// A filled circle of `radius`, used for the status dots in custom places.
-pub fn dot(ui: &mut egui::Ui, center: egui::Pos2, radius: f32, color: Color32) {
-    ui.painter().circle_filled(center, radius, color);
-}
-
-/// The stroke used for a field's border.
-pub fn field_stroke(focused: bool) -> Stroke {
-    Stroke::new(1.0, if focused { theme::ACCENT } else { LINE })
-}
-
-/// The corner radius of a control, for callers that draw their own frames.
-pub fn control_radius() -> f32 {
-    CONTROL_RADIUS as f32
-}
-
-/// A label in the muted small style.
-pub fn muted(text: &str) -> RichText {
-    RichText::new(text).size(SMALL).color(MUTED)
-}
-
-/// The font of a row title.
-pub fn title_font() -> FontId {
-    FontId::proportional(BODY)
 }
