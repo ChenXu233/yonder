@@ -10,8 +10,14 @@ use egui::{Align, Color32, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 use super::controls::{self, card, chip, status_dot};
 use super::icons::{self, Icon};
 use super::theme::{
-    self, BG, CONTROL_HEIGHT, LINE, MUTED, ROW_HEIGHT, ROW_RADIUS, SMALL, SURFACE, TILE_SIZE,
+    self, ACCENT, BG, CONTROL_HEIGHT, LINE, MUTED, ROW_HEIGHT, ROW_RADIUS, SECTION, SMALL, SURFACE,
+    TILE_SIZE,
 };
+
+/// The length of a server-issued device id, as the protocol crate defines it.
+/// Restated here so the preview tool can build these rows without the
+/// protocol crate.
+const DEVICE_ID_LEN: usize = 16;
 
 /// One device, as the list shows it.
 #[derive(Clone, Debug, Default)]
@@ -28,6 +34,8 @@ pub struct DeviceRow {
     pub shared: bool,
     /// The version the device runs, when the server reports one.
     pub version: String,
+    /// The owner of a shared device; empty on this account's own devices.
+    pub owner: String,
 }
 
 /// What a list of rows asked for.
@@ -75,8 +83,10 @@ fn paint_tile(ui: &mut egui::Ui, rect: Rect, row: &DeviceRow) {
     }
 }
 
-/// One device row. Returns whether the row was tapped.
-pub fn row(ui: &mut egui::Ui, row: &DeviceRow) -> bool {
+/// One device row. Returns whether the row was tapped. `stale` marks a list
+/// whose presence link is down: the statuses on screen are the last ones the
+/// server reported, so the row shows them without claiming they are current.
+pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
     response.widget_info(|| {
@@ -95,7 +105,10 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow) -> bool {
     ui.painter().rect_stroke(
         rect,
         ROW_RADIUS,
-        Stroke::new(1.0, if row.current { theme::BORDER_FOCUS } else { LINE }),
+        Stroke::new(
+            if row.current { 1.5 } else { 1.0 },
+            if row.current { theme::BORDER_FOCUS } else { LINE },
+        ),
         StrokeKind::Inside,
     );
 
@@ -124,7 +137,11 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow) -> bool {
         status_dot(
             ui,
             if online { "在线" } else { "离线" },
-            controls::status_color(&row.status),
+            if stale {
+                MUTED
+            } else {
+                controls::status_color(&row.status)
+            },
         );
         if row.current {
             chip(ui, "本机", theme::ACCENT);
@@ -146,29 +163,42 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow) -> bool {
     response.clicked()
 }
 
-/// A device id shortened for a row: the first and last few characters.
+/// A device id for a row's detail line: the server's 16-character ids read in
+/// groups of four, the way the desktop writes them, so two devices never look
+/// alike at a glance. Longer ids keep their head and tail.
 pub fn short_id(id: &str) -> String {
+    if id.len() == DEVICE_ID_LEN && id.is_ascii() {
+        return id
+            .as_bytes()
+            .chunks(4)
+            .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
     let chars: Vec<char> = id.chars().collect();
-    if chars.len() <= 14 {
+    if chars.len() <= 20 {
         return id.to_owned();
     }
-    let head: String = chars[..6].iter().collect();
-    let tail: String = chars[chars.len() - 6..].iter().collect();
+    let head: String = chars[..10].iter().collect();
+    let tail: String = chars[chars.len() - 8..].iter().collect();
     format!("{head}…{tail}")
 }
 
-/// The page: the toolbar with the title and its actions, then the rows.
-pub fn page(
+/// The page's fixed header: the title with its count, the refresh and sign-out
+/// actions, and this installation's link to the server.
+///
+/// It sits above the scroll area so the toolbar stays reachable however far the
+/// list is scrolled: on a phone the title used to leave the screen after two
+/// devices.
+pub fn header(
     ui: &mut egui::Ui,
-    devices: &[DeviceRow],
+    count: usize,
     online: bool,
     refreshing: bool,
     status: &str,
-    error: &str,
 ) -> ListAction {
     let mut action = ListAction::default();
 
-    // The toolbar: the title on the left, refresh and sign-out on the right.
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), CONTROL_HEIGHT + 8.0),
         egui::Layout::right_to_left(Align::Center),
@@ -187,11 +217,7 @@ pub fn page(
             }
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                 ui.label(RichText::new("设备").size(theme::TITLE).strong());
-                ui.label(
-                    RichText::new(devices.len().to_string())
-                        .size(SMALL)
-                        .color(MUTED),
-                );
+                ui.label(RichText::new(count.to_string()).size(SMALL).color(MUTED));
             });
         },
     );
@@ -206,12 +232,24 @@ pub fn page(
         );
         if !status.is_empty() {
             ui.label(RichText::new("·").size(SMALL).color(MUTED));
-            ui.add(
-                egui::Label::new(RichText::new(status).size(SMALL).color(MUTED)).truncate(),
-            );
+            ui.add(egui::Label::new(RichText::new(status).size(SMALL).color(MUTED)).truncate());
         }
     });
+    if !online && !status.is_empty() {
+        ui.label(
+            RichText::new("设备状态为最后一次同步的结果，重连后自动更新。")
+                .size(SMALL)
+                .color(MUTED),
+        );
+    }
     ui.add_space(10.0);
+    action
+}
+
+/// The scrolling part of the list page: the error banner, then one row per
+/// device, or the empty state.
+pub fn list(ui: &mut egui::Ui, devices: &[DeviceRow], online: bool, error: &str) -> ListAction {
+    let mut action = ListAction::default();
 
     if !error.is_empty() {
         controls::banner(ui, Icon::Alert, error, theme::RED);
@@ -229,7 +267,7 @@ pub fn page(
     }
 
     for device in devices {
-        if row(ui, device) {
+        if row(ui, device, !online) {
             action.open = Some(device.device_id.clone());
         }
         ui.add_space(8.0);
@@ -237,43 +275,150 @@ pub fn page(
     action
 }
 
-/// The sheet for one device: its facts and the actions that are available.
-pub fn detail_sheet(ui: &mut egui::Ui, device: &DeviceRow) -> bool {
-    let mut close = false;
-    card().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&device.alias).size(theme::SECTION).strong());
+/// What the detail page asked for.
+#[derive(Default)]
+pub struct DetailAction {
+    pub back: bool,
+    /// Reload the device list so the facts on this page are current.
+    pub refresh: bool,
+}
+
+/// The detail page's fixed header: back on the left, where a thumb rests, and
+/// the refresh action on the right.
+pub fn detail_header(ui: &mut egui::Ui, refreshing: bool) -> DetailAction {
+    let mut action = DetailAction::default();
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), CONTROL_HEIGHT + 8.0),
+        egui::Layout::left_to_right(Align::Center),
+        |ui| {
+            if controls::back_button(ui, "设备").clicked() {
+                action.back = true;
+            }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if controls::icon_button(ui, Icon::ArrowLeft, "返回").clicked() {
-                    close = true;
+                if refreshing {
+                    ui.add_sized(
+                        [CONTROL_HEIGHT, CONTROL_HEIGHT],
+                        egui::Spinner::new().size(18.0).color(MUTED),
+                    );
+                } else if controls::icon_button(ui, Icon::Refresh, "刷新设备状态").clicked() {
+                    action.refresh = true;
                 }
             });
+        },
+    );
+    ui.add_space(4.0);
+    action
+}
+
+/// The detail page's scrolling body: the summary card, the facts, and the note
+/// about what is not wired up yet.
+pub fn detail_body(ui: &mut egui::Ui, device: &DeviceRow, online: bool, list_error: &str) {
+    if !list_error.is_empty() {
+        controls::banner(ui, Icon::Alert, list_error, theme::RED);
+        ui.add_space(10.0);
+    }
+    hero(ui, device, online);
+    ui.add_space(14.0);
+    facts(ui, device, online);
+    ui.add_space(14.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new("远程控制与串流将在后续版本接入；现在可以查看设备状态。")
+                .size(SMALL)
+                .color(MUTED),
+        )
+        .wrap(),
+    );
+}
+
+/// The card at the top of the detail page: the same tile the row shows, the
+/// name, the status badge and one summary line. It sizes itself to its
+/// contents, so a long alias or a long owner name cannot push the summary
+/// under the card's edge.
+fn hero(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
+    card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        // `horizontal` sizes itself to its tallest child and centres the rest,
+        // so the tile sits level with the three lines of text beside it.
+        ui.horizontal(|ui| {
+            let tile_size = vec2(112.0, 62.0);
+            let (tile, _) = ui.allocate_exact_size(tile_size, Sense::hover());
+            paint_tile(ui, tile, device);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                // Labels only: the default 46 px interact size would space the
+                // three lines a finger apart instead of a line apart.
+                ui.spacing_mut().interact_size.y = 0.0;
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.add(
+                    egui::Label::new(RichText::new(&device.alias).size(SECTION).strong())
+                        .truncate(),
+                )
+                .on_hover_text(&device.alias);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    controls::status_dot(
+                        ui,
+                        if controls::is_online(&device.status) {
+                            "在线"
+                        } else {
+                            "离线"
+                        },
+                        if online {
+                            controls::status_color(&device.status)
+                        } else {
+                            MUTED
+                        },
+                    );
+                    if device.current {
+                        chip(ui, "本机", ACCENT);
+                    }
+                    if device.shared && !device.owner.is_empty() {
+                        chip(ui, &device.owner, theme::AMBER);
+                    }
+                });
+                let summary = if device.version.is_empty() {
+                    device.platform.clone()
+                } else {
+                    format!("{} · {}", device.platform, device.version)
+                };
+                ui.add(egui::Label::new(RichText::new(summary).size(SMALL).color(MUTED)).truncate());
+            });
         });
-        ui.add_space(6.0);
-        controls::detail_row(ui, "系统", &device.platform);
+    });
+}
+
+/// The facts, as label/value lines. The device id gets its own row in a
+/// monospace face and wraps: it is the one value someone reads character by
+/// character when comparing two machines.
+fn facts(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
+    card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        controls::detail_row(
+            ui,
+            "系统",
+            if device.platform.is_empty() {
+                "未知"
+            } else {
+                &device.platform
+            },
+        );
         controls::detail_row(
             ui,
             "状态",
-            if controls::is_online(&device.status) {
-                "在线"
-            } else {
-                "离线"
+            match (controls::is_online(&device.status), online) {
+                (true, true) => "在线",
+                (true, false) => "在线（上次同步）",
+                _ => "离线",
             },
         );
         if !device.version.is_empty() {
             controls::detail_row(ui, "版本", &device.version);
         }
-        controls::detail_row(ui, "设备 ID", &device.device_id);
-        ui.add_space(4.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new("远程控制与串流将在后续版本接入；现在可以查看设备状态。")
-                    .size(SMALL)
-                    .color(MUTED),
-            )
-            .wrap(),
-        );
+        if device.shared && !device.owner.is_empty() {
+            controls::detail_row(ui, "所属账号", &device.owner);
+        }
+        controls::id_row(ui, "设备 ID", &device.device_id);
     });
-    close
 }

@@ -205,6 +205,10 @@ impl ControllerApp {
         if online && self.last_refresh.elapsed() > std::time::Duration::from_secs(5) {
             self.start_refresh();
         }
+        let detail = self
+            .open
+            .clone()
+            .and_then(|id| self.devices.iter().find(|d| d.device_id == id).cloned());
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -216,38 +220,60 @@ impl ControllerApp {
                         bottom: 0,
                     }),
             )
-            .show(ui, |ui| {
-                ui::controls::page_scroll("devices").show(ui, |ui| {
-                    if let Some(id) = self.open.clone() {
-                        let device = self.devices.iter().find(|d| d.device_id == id).cloned();
-                        if let Some(device) = device {
-                            if ui::devices::detail_sheet(ui, &device) {
-                                self.open = None;
-                            }
-                            return;
-                        }
+            .show(ui, |ui| match detail {
+                // A device's page replaces the list, and keeps its own header:
+                // a long list used to push the facts, and the back control,
+                // off the top of the screen.
+                Some(device) => {
+                    let mut action = ui::devices::DetailAction::default();
+                    egui::Panel::top("device-detail-header")
+                        .frame(egui::Frame::NONE)
+                        .show_separator_line(false)
+                        .show(ui, |ui| {
+                            action = ui::devices::detail_header(ui, self.refreshing);
+                        });
+                    ui::controls::page_scroll("device-detail").show(ui, |ui| {
+                        ui::devices::detail_body(ui, &device, online, &self.list_error);
+                    });
+                    if action.back {
                         self.open = None;
-                    }
-                    let action = ui::devices::page(
-                        ui,
-                        &self.devices,
-                        online,
-                        self.refreshing,
-                        &self.status,
-                        &self.list_error,
-                    );
-                    if let Some(id) = action.open {
-                        self.open = Some(id);
                     }
                     if action.refresh {
                         self.start_refresh();
                     }
-                    if action.sign_out {
+                }
+                None => {
+                    self.open = None;
+                    let mut header = ui::devices::ListAction::default();
+                    egui::Panel::top("devices-header")
+                        .frame(egui::Frame::NONE)
+                        .show_separator_line(false)
+                        .show(ui, |ui| {
+                            header = ui::devices::header(
+                                ui,
+                                self.devices.len(),
+                                online,
+                                self.refreshing,
+                                &self.status,
+                            );
+                        });
+                    let mut list = ui::devices::ListAction::default();
+                    ui::controls::page_scroll("devices").show(ui, |ui| {
+                        list = ui::devices::list(ui, &self.devices, online, &self.list_error);
+                    });
+                    if let Some(id) = list.open {
+                        self.open = Some(id);
+                    }
+                    if header.sign_out {
                         self.sign_out();
                     }
-                });
+                    if header.refresh || list.refresh {
+                        self.start_refresh();
+                    }
+                }
             });
     }
+
 }
 
 /// NativeActivity can read the platform CJK collection. Load it instead of
@@ -277,9 +303,29 @@ fn install_cjk_font(ctx: &egui::Context) {
 #[cfg(not(target_os = "android"))]
 fn install_cjk_font(_ctx: &egui::Context) {}
 
+impl ControllerApp {
+    /// The system back gesture, and Escape on a desktop host. winit maps
+    /// Android's KEYCODE_BACK to `Key::BrowserBack`. It closes the page that is
+    /// on top; with nothing open it does nothing, so the platform decides
+    /// whether the gesture leaves the app.
+    fn handle_back(&mut self, ctx: &egui::Context) {
+        let pressed = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+        });
+        if !pressed {
+            return;
+        }
+        // A device's page closes; anywhere else the platform may take the
+        // gesture as "leave the app".
+        self.open = None;
+    }
+}
+
 impl eframe::App for ControllerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
+        self.handle_back(ui.ctx());
         match self.screen {
             Screen::SignIn => self.sign_in_screen(ui),
             Screen::Devices => self.devices_screen(ui),

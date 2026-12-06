@@ -6,10 +6,10 @@
 use egui::{Align, Color32, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 
 use super::branding;
-use super::controls::{self, field, password_field};
+use super::controls::{self, field};
 use super::icons::{Icon, paint_icon};
 use super::theme::{
-    self, CONTROL_HEIGHT, CONTROL_RADIUS, LINE, LOGIN_CARD_MARGIN, LOGIN_CARD_WIDTH,
+    self, CONTROL_HEIGHT, LINE, LOGIN_CARD_MARGIN, LOGIN_CARD_WIDTH,
     LOGO_HEIGHT, MUTED, PANEL_RADIUS, RED, SMALL, SURFACE, TEXT,
 };
 
@@ -158,36 +158,15 @@ pub fn form(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, error: &str) ->
         ui.add_sized([width, CONTROL_HEIGHT], field(&mut form.username, "用户名"));
         ui.add_space(4.0);
         field_label(ui, Icon::Key, "密码");
-        ui.horizontal(|ui| {
-            let field_width = width - CONTROL_HEIGHT - ui.spacing().item_spacing.x;
-            let response = ui.add_sized(
-                [field_width, CONTROL_HEIGHT],
-                password_field(&mut form.password, "密码"),
-            );
-            let toggle = ui.add_sized(
-                [CONTROL_HEIGHT, CONTROL_HEIGHT],
-                egui::Button::new("")
-                    .fill(SURFACE)
-                    .stroke(Stroke::new(1.0, LINE))
-                    .corner_radius(CONTROL_RADIUS),
-            );
-            paint_icon(
-                ui.painter(),
-                Rect::from_center_size(toggle.rect.center(), vec2(22.0, 22.0)),
-                if form.show_password {
-                    Icon::EyeOff
-                } else {
-                    Icon::Eye
-                },
-                if toggle.hovered() { TEXT } else { MUTED },
-            );
-            if toggle.clicked() {
-                form.show_password = !form.show_password;
-            }
-            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                action.submit = form.can_submit();
-            }
-        });
+        if controls::password_row(
+            ui,
+            &mut form.password,
+            "密码",
+            &mut form.show_password,
+            width,
+        ) {
+            action.submit = form.can_submit();
+        }
     });
 
     ui.add_space(6.0);

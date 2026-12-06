@@ -22,8 +22,66 @@ pub fn field<'a>(value: &'a mut String, hint: &'a str) -> egui::TextEdit<'a> {
         .margin(theme::INPUT_MARGIN)
 }
 
-pub fn password_field<'a>(value: &'a mut String, hint: &'a str) -> egui::TextEdit<'a> {
-    field(value, hint).password(true)
+pub fn password_field<'a>(
+    value: &'a mut String,
+    hint: &'a str,
+    reveal: bool,
+) -> egui::TextEdit<'a> {
+    field(value, hint).password(!reveal)
+}
+
+/// The field/eye pair of the password row: the eye is a real button that
+/// switches the field between masked and clear, drawn inside its own frame.
+/// Returns whether the row asked to sign in (Enter in the field).
+pub fn password_row(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    reveal: &mut bool,
+    width: f32,
+) -> bool {
+    let mut submitted = false;
+    ui.horizontal(|ui| {
+        let field_width = width - CONTROL_HEIGHT - ui.spacing().item_spacing.x;
+        let response = ui.add_sized(
+            [field_width, CONTROL_HEIGHT],
+            password_field(value, hint, *reveal),
+        );
+        let (rect, toggle) =
+            ui.allocate_exact_size(vec2(CONTROL_HEIGHT, CONTROL_HEIGHT), Sense::click());
+        toggle.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                if *reveal { "隐藏密码" } else { "显示密码" },
+            )
+        });
+        if ui.is_rect_visible(rect) {
+            let fill = if toggle.is_pointer_button_down_on() {
+                theme::ACTIVE
+            } else if toggle.hovered() {
+                theme::HOVER
+            } else {
+                SURFACE
+            };
+            ui.painter().rect_filled(rect, CONTROL_RADIUS, fill);
+            ui.painter()
+                .rect_stroke(rect, CONTROL_RADIUS, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(rect.center(), vec2(22.0, 22.0)),
+                if *reveal { Icon::EyeOff } else { Icon::Eye },
+                if toggle.hovered() { TEXT } else { MUTED },
+            );
+        }
+        if toggle.clicked() {
+            *reveal = !*reveal;
+        }
+        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            submitted = true;
+        }
+    });
+    submitted
 }
 
 /// The primary action: the accent fill with white text, filling the row.
@@ -195,6 +253,64 @@ pub fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             ui.add(egui::Label::new(RichText::new(value).size(SMALL)).truncate())
                 .on_hover_text(value);
+        });
+    });
+    let rect = ui.min_rect();
+    ui.painter()
+        .hline(rect.x_range(), rect.bottom() + 5.0, Stroke::new(0.5, LINE));
+    ui.add_space(9.0);
+}
+
+/// The back control at the head of a detail page: an arrow and the name of
+/// the page it returns to, in the same place a thumb rests. It replaces a
+/// chrome-less arrow in the top-right corner, which was both hard to reach and
+/// ambiguous next to the page title.
+pub fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.into(), FontId::proportional(theme::BODY), TEXT);
+    let height = CONTROL_HEIGHT;
+    let width = galley.size().x + height + 8.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    if ui.is_rect_visible(rect) {
+        let lit = response.hovered() || response.is_pointer_button_down_on();
+        if lit {
+            ui.painter().rect_filled(rect, CONTROL_RADIUS, theme::HOVER);
+        }
+        let color = if lit { TEXT } else { MUTED };
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(egui::pos2(rect.left() + height / 2.0, rect.center().y), vec2(22.0, 22.0)),
+            Icon::ArrowLeft,
+            color,
+        );
+        ui.painter().galley(
+            egui::pos2(rect.left() + height, rect.center().y - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+    }
+    response
+}
+
+/// A value line that keeps every character: the device id is copied and read
+/// back character by character, so it gets a monospace face that wraps instead
+/// of an ellipsis that hides which machine this is.
+pub fn id_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal_top(|ui| {
+        ui.label(RichText::new(label).size(SMALL).color(MUTED));
+        ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
+            let mut text = RichText::new(value)
+                .size(SMALL)
+                .monospace()
+                .color(TEXT);
+            if value.is_empty() {
+                text = text.color(MUTED);
+            }
+            ui.add(egui::Label::new(text).wrap());
         });
     });
     let rect = ui.min_rect();

@@ -52,7 +52,7 @@ fn main() {
             s.screen = Screen::Devices;
             s.online = true;
             s.status = "已同步 5 台设备".into();
-            s.open = Some("dev-workstation".into());
+            s.open = Some("1c4d6b80a92e73f5".into());
         }),
         ("6-devices-offline", |s| {
             s.screen = Screen::Devices;
@@ -99,23 +99,24 @@ impl Default for Screen {
 }
 
 fn sample_devices() -> Vec<ui::devices::DeviceRow> {
-    let row = |alias: &str, platform: &str, status: &str, id: &str, current: bool, shared: bool, version: &str| {
+    let row = |alias: &str, platform: &str, status: &str, id: &str, current: bool, owner: &str, version: &str| {
         ui::devices::DeviceRow {
             alias: alias.to_owned(),
             platform: platform.to_owned(),
             status: status.to_owned(),
             device_id: id.to_owned(),
             current,
-            shared,
+            shared: !owner.is_empty(),
             version: version.to_owned(),
+            owner: owner.to_owned(),
         }
     };
     vec![
-        row("Pixel 8", "Android", "online", "dev-android-pixel8", true, false, "0.1.0"),
-        row("Workstation", "Windows", "online", "dev-workstation", false, false, "0.1.0"),
-        row("MacBook Pro", "macOS", "online", "dev-macbook-pro", false, false, "0.1.0"),
-        row("Living room", "Linux", "offline", "dev-living-room", false, false, "0.1.0"),
-        row("ChenXu 的电脑", "Windows", "online", "dev-shared-box", false, true, "0.1.0"),
+        row("Pixel 8", "Android", "online", "7a3f9c2e14b8d05f", true, "", "0.1.0"),
+        row("Workstation", "Windows", "online", "1c4d6b80a92e73f5", false, "", "0.1.0"),
+        row("MacBook Pro", "macOS", "online", "5e09ab3c7d1f6482", false, "", "0.1.0"),
+        row("Living room", "Linux", "offline", "9b2e4f70c81d5a36", false, "", "0.1.0"),
+        row("ChenXu 的电脑", "Windows", "online", "3d7c10a5e6b9248f", false, "ChenXu", "0.1.0"),
     ]
 }
 
@@ -213,24 +214,51 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                     }),
                 )
                 .show(ui, |ui| {
-                    ui::controls::page_scroll("devices").show(ui, |ui| {
-                        let devices = sample_devices();
-                        if let Some(id) = &state.open {
-                            let device = devices.iter().find(|d| &d.device_id == id).cloned();
-                            if let Some(device) = device {
-                                ui::devices::detail_sheet(ui, &device);
-                                return;
-                            }
+                    let devices = sample_devices();
+                    let open = state
+                        .open
+                        .as_ref()
+                        .and_then(|id| devices.iter().find(|d| &d.device_id == id).cloned());
+                    match open {
+                        Some(device) => {
+                            egui::Panel::top("device-detail-header")
+                                .frame(egui::Frame::NONE)
+                                .show_separator_line(false)
+                                .show(ui, |ui| {
+                                    ui::devices::detail_header(ui, false);
+                                });
+                            ui::controls::page_scroll("device-detail").show(ui, |ui| {
+                                ui::devices::detail_body(
+                                    ui,
+                                    &device,
+                                    state.online,
+                                    &state.list_error,
+                                );
+                            });
                         }
-                        ui::devices::page(
-                            ui,
-                            &devices,
-                            state.online,
-                            false,
-                            &state.status,
-                            &state.list_error,
-                        );
-                    });
+                        None => {
+                            egui::Panel::top("devices-header")
+                                .frame(egui::Frame::NONE)
+                                .show_separator_line(false)
+                                .show(ui, |ui| {
+                                    ui::devices::header(
+                                        ui,
+                                        devices.len(),
+                                        state.online,
+                                        false,
+                                        &state.status,
+                                    );
+                                });
+                            ui::controls::page_scroll("devices").show(ui, |ui| {
+                                ui::devices::list(
+                                    ui,
+                                    &devices,
+                                    state.online,
+                                    &state.list_error,
+                                );
+                            });
+                        }
+                    }
                 });
         }
     }
