@@ -316,9 +316,9 @@ impl ControllerApp {
         if !pressed {
             return;
         }
-        if self.open.take().is_none() {
-            self.list_error.clear();
-        }
+        // A device's page closes; anywhere else the platform may take the
+        // gesture as "leave the app".
+        self.open = None;
     }
 }
 
