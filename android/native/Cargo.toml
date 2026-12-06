@@ -16,6 +16,8 @@ egui = { version = "=0.36.1", default-features = false, features = ["default_fon
 eframe = { version = "=0.36.1", default-features = false, features = ["glow", "android-native-activity"] }
 winit = { version = "=0.30.13", default-features = false, features = ["android-native-activity", "rwh_06"] }
 log = "0.4"
+# The shared brand artwork (mark and wordmark) is resampled at runtime.
+image = { version = "0.25", default-features = false, features = ["png"] }
 anyhow = "1"
 farwing-protocol = { path = "../../crates/protocol", features = ["crypto"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
