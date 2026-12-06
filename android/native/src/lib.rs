@@ -218,6 +218,13 @@ impl eframe::App for ControllerApp {
 }
 
 #[cfg(target_os = "android")]
+fn init_keyring() {
+    if let Err(error) = android_keyring::set_android_keyring_credential_builder() {
+        log::warn!("Android Keystore initialization failed: {error:?}");
+    }
+}
+
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let data_dir = app.internal_data_path();
@@ -227,6 +234,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
             .with_tag("Farwing"),
     );
     log::info!("Farwing Android Phase 1 starting");
+    init_keyring();
 
     let options = eframe::NativeOptions {
         android_app: Some(app),

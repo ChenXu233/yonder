@@ -33,7 +33,12 @@ pub struct LoginResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SavedIdentity {
     client_id: String,
+    /// Legacy plaintext seed. Emptied after a successful Keystore migration.
+    #[serde(default)]
     key: String,
+    /// The seed lives in Android Keystore under this app's entry.
+    #[serde(default)]
+    keyring: bool,
     #[serde(default)]
     device_id: String,
     #[serde(default)]
@@ -47,13 +52,26 @@ impl SavedIdentity {
             && path.is_file()
         {
             let bytes = std::fs::read(path).context("read Android identity")?;
-            return serde_json::from_slice(&bytes).context("parse Android identity");
+            let mut identity: Self =
+                serde_json::from_slice(&bytes).context("parse Android identity")?;
+            identity.migrate_to_keyring(path)?;
+            return Ok(identity);
         }
 
         let key = DeviceKey::generate();
+        let seed = key.seed();
+        let stored = store_keyring(&seed).is_ok();
+        if !stored {
+            log::warn!("Android Keystore unavailable; keeping the seed in private app files");
+        }
         let identity = Self {
             client_id: uuid::Uuid::new_v4().to_string(),
-            key: crypto::b64(&key.seed()),
+            key: if stored {
+                String::new()
+            } else {
+                crypto::b64(&seed)
+            },
+            keyring: stored,
             device_id: String::new(),
             server: String::new(),
         };
@@ -64,12 +82,67 @@ impl SavedIdentity {
     }
 
     fn key(&self) -> Result<DeviceKey> {
-        let seed: [u8; 32] = crypto::unb64(&self.key)
+        let encoded = if self.keyring {
+            load_keyring()?.context("Android Keystore has no device key")?
+        } else {
+            self.key.clone()
+        };
+        let seed: [u8; 32] = crypto::unb64(&encoded)
             .ok()
             .and_then(|bytes| bytes.try_into().ok())
             .context("saved Android device key is invalid")?;
         Ok(DeviceKey::from_seed(&seed))
     }
+
+    fn migrate_to_keyring(&mut self, path: &Path) -> Result<()> {
+        if self.keyring || self.key.is_empty() {
+            return Ok(());
+        }
+        let seed: [u8; 32] = crypto::unb64(&self.key)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .context("legacy Android device key is invalid")?;
+        if let Err(error) = store_keyring(&seed) {
+            log::warn!("Android Keystore migration failed: {error:#}");
+            return Ok(());
+        }
+        self.key.clear();
+        self.keyring = true;
+        save_identity(path, self)?;
+        log::info!("Android device key migrated to Keystore");
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "android")]
+fn keyring_entry() -> Result<keyring::Entry> {
+    keyring::Entry::new("cool.cnb.farwing", "device-key").context("open Android Keystore entry")
+}
+
+#[cfg(target_os = "android")]
+fn store_keyring(seed: &[u8; 32]) -> Result<()> {
+    keyring_entry()?
+        .set_password(&crypto::b64(seed))
+        .context("store Android Keystore secret")
+}
+
+#[cfg(target_os = "android")]
+fn load_keyring() -> Result<Option<String>> {
+    match keyring_entry()?.get_password() {
+        Ok(secret) => Ok(Some(secret)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error).context("read Android Keystore secret"),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn store_keyring(_seed: &[u8; 32]) -> Result<()> {
+    bail!("Android Keystore unavailable")
+}
+
+#[cfg(not(target_os = "android"))]
+fn load_keyring() -> Result<Option<String>> {
+    Ok(None)
 }
 
 fn save_identity(path: &Path, identity: &SavedIdentity) -> Result<()> {

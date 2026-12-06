@@ -31,6 +31,8 @@ webpki-roots = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"
+android-keyring = "0.2"
+keyring = "3"
 
 [package.metadata.android]
 package = "cool.cnb.farwing"

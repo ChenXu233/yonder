@@ -1,6 +1,6 @@
 # Farwing Android
 
-Phase 1：Rust + eframe/glow 的 Android 控制器。已接签到设备注册、登录和设备列表；传输、视频和远程输入在后续阶段。
+Phase 1：Rust + eframe/glow 的 Android 控制器。已接签到设备注册、登录、设备在线状态和设备列表；传输、视频和远程输入在后续阶段。
 
 ## 工具链
 
@@ -25,6 +25,8 @@ cargo apk run --lib --target x86_64-linux-android
 ```
 
 APK 在 `target/debug/apk/`。
+
+设备种子由 Android Keystore 加密保存；`identity.json` 只保留 `keyring: true` 和设备元数据。Keystore 不可用时才回退到应用私有文件，并在 logcat 里告警。
 
 ## 本地 server 联调
 
