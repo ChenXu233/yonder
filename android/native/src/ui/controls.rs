@@ -22,8 +22,66 @@ pub fn field<'a>(value: &'a mut String, hint: &'a str) -> egui::TextEdit<'a> {
         .margin(theme::INPUT_MARGIN)
 }
 
-pub fn password_field<'a>(value: &'a mut String, hint: &'a str) -> egui::TextEdit<'a> {
-    field(value, hint).password(true)
+pub fn password_field<'a>(
+    value: &'a mut String,
+    hint: &'a str,
+    reveal: bool,
+) -> egui::TextEdit<'a> {
+    field(value, hint).password(!reveal)
+}
+
+/// The field/eye pair of the password row: the eye is a real button that
+/// switches the field between masked and clear, drawn inside its own frame.
+/// Returns whether the row asked to sign in (Enter in the field).
+pub fn password_row(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    reveal: &mut bool,
+    width: f32,
+) -> bool {
+    let mut submitted = false;
+    ui.horizontal(|ui| {
+        let field_width = width - CONTROL_HEIGHT - ui.spacing().item_spacing.x;
+        let response = ui.add_sized(
+            [field_width, CONTROL_HEIGHT],
+            password_field(value, hint, *reveal),
+        );
+        let (rect, toggle) =
+            ui.allocate_exact_size(vec2(CONTROL_HEIGHT, CONTROL_HEIGHT), Sense::click());
+        toggle.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                if *reveal { "隐藏密码" } else { "显示密码" },
+            )
+        });
+        if ui.is_rect_visible(rect) {
+            let fill = if toggle.is_pointer_button_down_on() {
+                theme::ACTIVE
+            } else if toggle.hovered() {
+                theme::HOVER
+            } else {
+                SURFACE
+            };
+            ui.painter().rect_filled(rect, CONTROL_RADIUS, fill);
+            ui.painter()
+                .rect_stroke(rect, CONTROL_RADIUS, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(rect.center(), vec2(22.0, 22.0)),
+                if *reveal { Icon::EyeOff } else { Icon::Eye },
+                if toggle.hovered() { TEXT } else { MUTED },
+            );
+        }
+        if toggle.clicked() {
+            *reveal = !*reveal;
+        }
+        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            submitted = true;
+        }
+    });
+    submitted
 }
 
 /// The primary action: the accent fill with white text, filling the row.
