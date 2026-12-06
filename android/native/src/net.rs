@@ -5,6 +5,7 @@
 //! the app's private files directory; Keystore wrapping comes with the Phase 1
 //! secure-storage follow-up.
 
+use crate::ui::devices::DeviceRow;
 use anyhow::{Context, Result, bail};
 use farwing_protocol::crypto::{self, DeviceKey};
 use farwing_protocol::{Platform, api};
@@ -15,20 +16,6 @@ use reqwest::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-/// One device as the list shows it; mirrors `ui::devices::DeviceRow`.
-#[derive(Clone, Debug)]
-pub struct DeviceRow {
-    pub alias: String,
-    pub platform: String,
-    pub status: String,
-    pub device_id: String,
-    /// This installation, or one of this account's other devices.
-    pub current: bool,
-    /// A friend's device shared with this account.
-    pub shared: bool,
-    pub version: String,
-}
 
 pub struct LoginResult {
     pub devices: Vec<DeviceRow>,
