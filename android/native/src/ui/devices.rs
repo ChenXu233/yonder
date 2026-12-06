@@ -57,22 +57,22 @@ fn paint_tile(ui: &mut egui::Ui, rect: Rect, row: &DeviceRow) {
             Color32::from_rgb(41, 80, 113),
         ],
     };
-    let painter = ui.painter();
+    // The stand-in wallpaper is clipped to the tile, like the desktop's.
+    let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 8.0, colors[0]);
-    // The desktop's stand-in wallpaper: a few arcs in the corner.
     for i in 0..3 {
         painter.circle_stroke(
-            rect.right_center() - vec2(rect.width() * 0.16, rect.height() * 0.2),
-            rect.height() * (0.42 + i as f32 * 0.3),
-            Stroke::new(rect.height() * 0.1, colors[1].gamma_multiply(0.55)),
+            rect.right_center() - vec2(rect.width() * 0.18, rect.height() * 0.2),
+            rect.height() * (0.38 + i as f32 * 0.26),
+            Stroke::new(rect.height() * 0.08, colors[1].gamma_multiply(0.6)),
         );
     }
     let icon = Rect::from_center_size(rect.center(), vec2(30.0, 30.0));
-    icons::system_icon(painter, icon, &row.platform);
+    icons::system_icon(&painter, icon, &row.platform);
     if row.shared {
         let badge = Rect::from_min_size(rect.right_bottom() - vec2(24.0, 24.0), vec2(20.0, 20.0));
         painter.rect_filled(badge, 6.0, BG);
-        icons::paint_icon(painter, badge.shrink(3.0), Icon::User, MUTED);
+        icons::paint_icon(&painter, badge.shrink(3.0), Icon::User, MUTED);
     }
 }
 

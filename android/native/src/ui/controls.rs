@@ -12,7 +12,7 @@ use super::theme::{
 
 /// A single-line field with the shared colors and a fixed height. An empty
 /// field keeps its height, so a form does not jump while it is filled in.
-pub fn field(value: &mut String, hint: &str) -> egui::TextEdit<'_> {
+pub fn field<'a>(value: &'a mut String, hint: &'a str) -> egui::TextEdit<'a> {
     egui::TextEdit::singleline(value)
         .font(FontId::proportional(theme::BODY))
         .background_color(SIDEBAR)
@@ -22,7 +22,7 @@ pub fn field(value: &mut String, hint: &str) -> egui::TextEdit<'_> {
         .margin(theme::INPUT_MARGIN)
 }
 
-pub fn password_field(value: &mut String, hint: &str) -> egui::TextEdit<'_> {
+pub fn password_field<'a>(value: &'a mut String, hint: &'a str) -> egui::TextEdit<'a> {
     field(value, hint).password(true)
 }
 
@@ -56,19 +56,39 @@ pub fn secondary(label: &str) -> egui::Button<'_> {
         .min_size(vec2(96.0, CONTROL_HEIGHT))
 }
 
-/// A primary button that fills the row and shows a spinner while `busy`.
+/// A primary button that fills the row. While `busy` it shows a spinner on
+/// the accent fill and does not react; otherwise it is the enabled state that
+/// decides whether it can be pressed.
 pub fn submit_row(ui: &mut egui::Ui, label: &str, busy: bool, enabled: bool) -> egui::Response {
     let width = ui.available_width();
-    ui.add_enabled_ui(enabled && !busy, |ui| {
+    let height = CONTROL_HEIGHT;
+    if busy {
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, CONTROL_RADIUS, ACCENT.gamma_multiply(0.55));
+        ui.painter().circle_stroke(
+            rect.center(),
+            9.0,
+            Stroke::new(2.0, Color32::from_white_alpha(90)),
+        );
+        // A quarter arc: the spinner `egui::Spinner` draws, in white.
+        let points = (0..=12)
+            .map(|i| {
+                let angle = std::f32::consts::TAU * (i as f32 / 12.0) * 0.35;
+                rect.center() + vec2(angle.cos(), angle.sin()) * 9.0
+            })
+            .collect::<Vec<_>>();
+        ui.painter()
+            .add(egui::Shape::line(points, Stroke::new(2.0, Color32::WHITE)));
+        return response;
+    }
+    ui.add_enabled_ui(enabled, |ui| {
         ui.add_sized(
-            [width, CONTROL_HEIGHT],
+            [width, height],
             egui::Button::new((
                 egui::Atom::grow(),
-                if busy {
-                    egui::Atom::from(egui::Spinner::new().size(18.0).color(Color32::WHITE))
-                } else {
-                    egui::Atom::from(RichText::new(label).color(Color32::WHITE).strong())
-                },
+                RichText::new(label).color(Color32::WHITE).strong(),
                 egui::Atom::grow(),
             ))
             .gap(0.0)

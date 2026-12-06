@@ -16,12 +16,18 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// One device as the list shows it; mirrors `ui::devices::DeviceRow`.
 #[derive(Clone, Debug)]
 pub struct DeviceRow {
     pub alias: String,
     pub platform: String,
     pub status: String,
     pub device_id: String,
+    /// This installation, or one of this account's other devices.
+    pub current: bool,
+    /// A friend's device shared with this account.
+    pub shared: bool,
+    pub version: String,
 }
 
 pub struct LoginResult {
@@ -247,37 +253,55 @@ async fn send<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).context("decode server response")
 }
 
-fn device_rows(list: api::DeviceList) -> Vec<DeviceRow> {
-    let mut rows = Vec::new();
-    for device in std::iter::once(list.current_device)
-        .chain(list.own)
-        .chain(list.shared)
-    {
-        rows.push(DeviceRow {
-            alias: if device.alias.is_empty() {
-                device.device_id.clone()
-            } else {
-                device.alias
-            },
-            platform: match device.platform {
-                Platform::Windows => "Windows",
-                Platform::Linux => "Linux",
-                Platform::Macos => "macOS",
-                Platform::Android => "Android",
-                Platform::Ios => "iOS",
-                Platform::Web => "Web",
-                Platform::Unknown => "未知",
-            }
-            .to_owned(),
-            status: if device.status == api::STATUS_ONLINE {
-                "在线"
-            } else {
-                "离线"
-            }
-            .to_owned(),
-            device_id: device.device_id,
-        });
+fn platform_name(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Windows => "Windows",
+        Platform::Linux => "Linux",
+        Platform::Macos => "macOS",
+        Platform::Android => "Android",
+        Platform::Ios => "iOS",
+        Platform::Web => "Web",
+        Platform::Unknown => "未知",
     }
+}
+
+fn device_row(device: api::Device, current: bool, shared: bool) -> DeviceRow {
+    DeviceRow {
+        alias: if device.alias.is_empty() {
+            device.device_id.clone()
+        } else {
+            device.alias
+        },
+        platform: platform_name(device.platform).to_owned(),
+        // The raw status (`online` / `offline`); the UI maps it to a word.
+        status: if device.status == api::STATUS_ONLINE {
+            "online".to_owned()
+        } else {
+            "offline".to_owned()
+        },
+        device_id: device.device_id,
+        current,
+        shared,
+        version: device.version,
+    }
+}
+
+fn device_rows(list: api::DeviceList) -> Vec<DeviceRow> {
+    let mut rows = vec![device_row(list.current_device, true, false)];
+    rows.extend(list.own.into_iter().map(|d| device_row(d, false, false)));
+    rows.extend(
+        list.shared
+            .into_iter()
+            .map(|d| device_row(d, false, true)),
+    );
+    // This installation first, then online devices, then by name: the same
+    // order the desktop's "online first" list uses.
+    rows.sort_by(|a, b| {
+        b.current
+            .cmp(&a.current)
+            .then_with(|| (b.status == "online").cmp(&(a.status == "online")))
+            .then_with(|| a.alias.to_lowercase().cmp(&b.alias.to_lowercase()))
+    });
     rows
 }
 
