@@ -1,0 +1,18 @@
+# Renders the Android controller's screens off-device, so the UI can be
+# reviewed without an emulator. It compiles the same src/ui modules the APK
+# uses and rasterises the resulting egui meshes to PNG.
+[package]
+name = "farwing-android-ui-preview"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ui-preview"
+path = "src/main.rs"
+
+[dependencies]
+egui = { version = "=0.36.1", default-features = false, features = ["default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[workspace]

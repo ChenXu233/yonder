@@ -1,0 +1,437 @@
+//! Renders the Android controller's screens to PNG without a device.
+//!
+//! The APK's screens are plain egui, so the same modules can be laid out in a
+//! headless `egui::Context` and the resulting meshes rasterised in software.
+//! Usage: `ui-preview <output-directory>`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use egui::epaint::{ClippedPrimitive, ImageData, Mesh, Primitive, TextureId, Vertex};
+use egui::{Color32, ColorImage, Pos2, Rect, Vec2};
+
+#[path = "../../../src/ui/mod.rs"]
+mod ui;
+
+/// A phone-sized viewport in points, and its device pixel ratio.
+const SCREEN: Vec2 = Vec2::new(411.0, 891.0);
+const SCALE: f32 = 2.0;
+
+fn main() {
+    let out = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("preview"));
+    std::fs::create_dir_all(&out).expect("create output directory");
+
+    let ctx = egui::Context::default();
+    install_cjk_font(&ctx);
+    ui::theme::configure(&ctx);
+
+    let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
+    let shots: [(&str, fn(&mut State)); 6] = [
+        ("1-sign-in", |s| s.form.server = "farwing.example.com:8443".into()),
+        ("2-sign-in-busy", |s| {
+            s.form.server = "farwing.example.com:8443".into();
+            s.form.username = "alice".into();
+            s.form.password = "hunter2".into();
+            s.busy = true;
+        }),
+        ("3-sign-in-error", |s| {
+            s.form.server = "farwing.example.com:8443".into();
+            s.form.username = "alice".into();
+            s.form.password = "wrong".into();
+            s.error = "登录失败：HTTP 401: invalid credentials".into();
+        }),
+        ("4-devices", |s| {
+            s.screen = Screen::Devices;
+            s.online = true;
+            s.status = "已同步 5 台设备".into();
+        }),
+        ("5-device-detail", |s| {
+            s.screen = Screen::Devices;
+            s.online = true;
+            s.status = "已同步 5 台设备".into();
+            s.open = Some("dev-workstation".into());
+        }),
+        ("6-devices-offline", |s| {
+            s.screen = Screen::Devices;
+            s.online = false;
+            s.status = "正在连接服务器…".into();
+            s.list_error = "刷新设备列表失败：connection refused".into();
+        }),
+    ];
+
+    for (name, setup) in shots {
+        let mut state = State::default();
+        setup(&mut state);
+        let image = render(&ctx, &mut state, &mut textures);
+        let path = out.join(format!("{name}.png"));
+        image
+            .save(&path)
+            .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
+        println!("wrote {}", path.display());
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    SignIn,
+    Devices,
+}
+
+#[derive(Default)]
+struct State {
+    screen: Screen,
+    form: ui::login::LoginForm,
+    busy: bool,
+    error: String,
+    online: bool,
+    status: String,
+    list_error: String,
+    open: Option<String>,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Screen::SignIn
+    }
+}
+
+fn sample_devices() -> Vec<ui::devices::DeviceRow> {
+    let row = |alias: &str, platform: &str, status: &str, id: &str, current: bool, shared: bool, version: &str| {
+        ui::devices::DeviceRow {
+            alias: alias.to_owned(),
+            platform: platform.to_owned(),
+            status: status.to_owned(),
+            device_id: id.to_owned(),
+            current,
+            shared,
+            version: version.to_owned(),
+        }
+    };
+    vec![
+        row("Pixel 8", "Android", "online", "dev-android-pixel8", true, false, "0.1.0"),
+        row("Workstation", "Windows", "online", "dev-workstation", false, false, "0.1.0"),
+        row("MacBook Pro", "macOS", "online", "dev-macbook-pro", false, false, "0.1.0"),
+        row("Living room", "Linux", "offline", "dev-living-room", false, false, "0.1.0"),
+        row("ChenXu 的电脑", "Windows", "online", "dev-shared-box", false, true, "0.1.0"),
+    ]
+}
+
+/// Lays the screen out in a headless context and rasterises the meshes.
+/// `textures` is kept across screens: an artwork uploaded for one screen is
+/// reused by the next, and its delta is only sent once.
+fn render(
+    ctx: &egui::Context,
+    state: &mut State,
+    textures: &mut HashMap<TextureId, ColorImage>,
+) -> image::RgbaImage {
+    let size = (SCREEN * SCALE).round();
+    let mut input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+        ..Default::default()
+    };
+    input.viewports.insert(
+        egui::ViewportId::ROOT,
+        egui::ViewportInfo {
+            inner_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            native_pixels_per_point: Some(SCALE),
+            ..Default::default()
+        },
+    );
+
+    // Two passes: the first measures the content, the second lays it out.
+    let mut output = None;
+    for _ in 0..2 {
+        let mut frame = ctx.run_ui(input.clone(), |ui| draw(ui, state));
+        for (id, deltas) in &frame.textures_delta.set {
+            for delta in deltas {
+                let ImageData::Color(patch) = &delta.image;
+                apply_delta(textures, *id, patch, delta.pos);
+            }
+        }
+        frame.textures_delta.clear();
+        output = Some(frame);
+    }
+    let output = output.expect("a frame");
+
+    // The context's own atlas has every glyph laid out so far; a delta may be
+    // only a patch of it.
+    textures.insert(TextureId::default(), ctx.fonts(|fonts| fonts.image()));
+
+    let primitives = ctx.tessellate(output.shapes, SCALE);
+    rasterize(&primitives, textures, size.x as usize, size.y as usize, SCALE)
+}
+
+/// Applies one texture delta: a whole image, or a patch at `pos`.
+fn apply_delta(
+    textures: &mut HashMap<TextureId, ColorImage>,
+    id: TextureId,
+    patch: &ColorImage,
+    pos: Option<[usize; 2]>,
+) {
+    let Some(pos) = pos else {
+        textures.insert(id, patch.clone());
+        return;
+    };
+    let target = textures.entry(id).or_insert_with(|| {
+        ColorImage::filled(
+            [pos[0] + patch.width(), pos[1] + patch.height()],
+            Color32::TRANSPARENT,
+        )
+    });
+    let width = target.width();
+    let height = target.height();
+    for y in 0..patch.height() {
+        for x in 0..patch.width() {
+            let (tx, ty) = (pos[0] + x, pos[1] + y);
+            if tx < width && ty < height {
+                target.pixels[ty * width + x] = patch.pixels[y * patch.width() + x];
+            }
+        }
+    }
+}
+
+fn draw(ui: &mut egui::Ui, state: &mut State) {
+    let bounds = ui.available_rect_before_wrap();
+    ui.painter().rect_filled(bounds, 0.0, ui::theme::BG);
+    match state.screen {
+        Screen::SignIn => {
+            ui::login::card(ui, |ui| {
+                ui::login::form(ui, &mut state.form, state.busy, &state.error);
+            });
+        }
+        Screen::Devices => {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new().fill(ui::theme::BG).inner_margin(egui::Margin {
+                        left: ui::theme::PAGE_MARGIN as i8,
+                        right: ui::theme::PAGE_MARGIN as i8,
+                        top: 20,
+                        bottom: 0,
+                    }),
+                )
+                .show(ui, |ui| {
+                    ui::controls::page_scroll("devices").show(ui, |ui| {
+                        let devices = sample_devices();
+                        if let Some(id) = &state.open {
+                            let device = devices.iter().find(|d| &d.device_id == id).cloned();
+                            if let Some(device) = device {
+                                ui::devices::detail_sheet(ui, &device);
+                                return;
+                            }
+                        }
+                        ui::devices::page(
+                            ui,
+                            &devices,
+                            state.online,
+                            false,
+                            &state.status,
+                            &state.list_error,
+                        );
+                    });
+                });
+        }
+    }
+}
+
+/// A minimal software rasteriser for egui's triangle meshes. The meshes are in
+/// points; `scale` is the device pixel ratio they are drawn at.
+fn rasterize(
+    primitives: &[ClippedPrimitive],
+    textures: &HashMap<TextureId, ColorImage>,
+    width: usize,
+    height: usize,
+    scale: f32,
+) -> image::RgbaImage {
+    let mut target = image::RgbaImage::from_pixel(
+        width as u32,
+        height as u32,
+        image::Rgba([ui::theme::BG.r(), ui::theme::BG.g(), ui::theme::BG.b(), 255]),
+    );
+    let debug = std::env::var_os("FARWING_PREVIEW_DEBUG").is_some();
+    for ClippedPrimitive { clip_rect, primitive } in primitives {
+        let Primitive::Mesh(mesh) = primitive else {
+            continue;
+        };
+        if debug {
+            let bad = mesh
+                .vertices
+                .iter()
+                .filter(|v| !v.pos.x.is_finite() || !v.pos.y.is_finite())
+                .count();
+            let (mut min, mut max) = (Pos2::new(f32::MAX, f32::MAX), Pos2::new(f32::MIN, f32::MIN));
+            for v in &mesh.vertices {
+                min = Pos2::new(min.x.min(v.pos.x), min.y.min(v.pos.y));
+                max = Pos2::new(max.x.max(v.pos.x), max.y.max(v.pos.y));
+            }
+            println!(
+                "mesh verts={} idx={} tex={:?} bad={} bbox=({:.1},{:.1})..({:.1},{:.1}) clip=({:.1},{:.1})..({:.1},{:.1})",
+                mesh.vertices.len(),
+                mesh.indices.len(),
+                mesh.texture_id,
+                bad,
+                min.x, min.y, max.x, max.y,
+                clip_rect.min.x, clip_rect.min.y, clip_rect.max.x, clip_rect.max.y,
+            );
+        }
+        draw_mesh(&mut target, mesh, textures, *clip_rect, scale);
+    }
+    target
+}
+
+fn draw_mesh(
+    target: &mut image::RgbaImage,
+    mesh: &Mesh,
+    textures: &HashMap<TextureId, ColorImage>,
+    clip: Rect,
+    scale: f32,
+) {
+    let texture = textures.get(&mesh.texture_id);
+    let clip_min = clip.min * scale;
+    let clip_max = clip.max * scale;
+    let debug = std::env::var_os("FARWING_PREVIEW_DEBUG").is_some();
+    let (mut drawn, mut degenerate, mut clipped, mut pixels) = (0usize, 0usize, 0usize, 0usize);
+    let mut notes: Vec<String> = Vec::new();
+    for triangle in mesh.indices.chunks_exact(3) {
+        // Work in device pixels: the meshes are in points.
+        let vertex = |index: u32| {
+            let v = mesh.vertices[index as usize];
+            Vertex {
+                pos: v.pos * scale,
+                ..v
+            }
+        };
+        let [a, b, c] = [vertex(triangle[0]), vertex(triangle[1]), vertex(triangle[2])];
+        let min = Pos2::new(
+            a.pos.x.min(b.pos.x).min(c.pos.x),
+            a.pos.y.min(b.pos.y).min(c.pos.y),
+        );
+        let max = Pos2::new(
+            a.pos.x.max(b.pos.x).max(c.pos.x),
+            a.pos.y.max(b.pos.y).max(c.pos.y),
+        );
+        let x0 = min.x.max(clip_min.x).floor().max(0.0) as u32;
+        let y0 = min.y.max(clip_min.y).floor().max(0.0) as u32;
+        let x1 = (max.x.min(clip_max.x).ceil() as u32).min(target.width());
+        let y1 = (max.y.min(clip_max.y).ceil() as u32).min(target.height());
+        if x0 >= x1 || y0 >= y1 {
+            clipped += 1;
+            continue;
+        }
+        let area = edge(a.pos, b.pos, c.pos);
+        if area.abs() < f32::EPSILON {
+            degenerate += 1;
+            continue;
+        }
+        if debug && notes.len() < 4 && (max.x - min.x) > 200.0 {
+            notes.push(format!(
+                "tri ({:.1},{:.1})({:.1},{:.1})({:.1},{:.1}) area={:.1} col={:?} uv=({:.2},{:.2})",
+                a.pos.x, a.pos.y, b.pos.x, b.pos.y, c.pos.x, c.pos.y, area, a.color, a.uv.x, a.uv.y
+            ));
+        }
+        drawn += 1;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
+                let w0 = edge(b.pos, c.pos, p) / area;
+                let w1 = edge(c.pos, a.pos, p) / area;
+                let w2 = edge(a.pos, b.pos, p) / area;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let uv = a.uv.to_vec2() * w0 + b.uv.to_vec2() * w1 + c.uv.to_vec2() * w2;
+                let color = lerp_color(a.color, b.color, c.color, w0, w1, w2);
+                let source = match texture {
+                    Some(image) => sample(image, uv),
+                    None => Color32::WHITE,
+                };
+                blend(target, x, y, multiply(source, color));
+                pixels += 1;
+            }
+        }
+    }
+    if debug {
+        println!(
+            "  draw: tris={} degenerate={} clipped={} pixels={}",
+            drawn, degenerate, clipped, pixels
+        );
+        for line in notes {
+            println!("  {line}");
+        }
+    }
+}
+
+fn edge(a: Pos2, b: Pos2, p: Pos2) -> f32 {
+    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+}
+
+/// Barycentric blend of three premultiplied colors.
+fn lerp_color(a: Color32, b: Color32, c: Color32, w0: f32, w1: f32, w2: f32) -> Color32 {
+    let channel = |x: u8, y: u8, z: u8| {
+        (f32::from(x) * w0 + f32::from(y) * w1 + f32::from(z) * w2)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_premultiplied(
+        channel(a.r(), b.r(), c.r()),
+        channel(a.g(), b.g(), c.g()),
+        channel(a.b(), b.b(), c.b()),
+        channel(a.a(), b.a(), c.a()),
+    )
+}
+
+fn sample(image: &ColorImage, uv: Vec2) -> Color32 {
+    let x = ((uv.x * image.width() as f32).floor() as i64).clamp(0, image.width() as i64 - 1);
+    let y = ((uv.y * image.height() as f32).floor() as i64).clamp(0, image.height() as i64 - 1);
+    image.pixels[(y * image.width() as i64 + x) as usize]
+}
+
+fn multiply(a: Color32, b: Color32) -> Color32 {
+    let channel = |x: u8, y: u8| ((u16::from(x) * u16::from(y) + 127) / 255) as u8;
+    Color32::from_rgba_premultiplied(
+        channel(a.r(), b.r()),
+        channel(a.g(), b.g()),
+        channel(a.b(), b.b()),
+        channel(a.a(), b.a()),
+    )
+}
+
+/// Source-over of a premultiplied color onto the target pixel.
+fn blend(target: &mut image::RgbaImage, x: u32, y: u32, color: Color32) {
+    let dst = target.get_pixel_mut(x, y);
+    let alpha = u16::from(color.a());
+    let inv = 255 - alpha;
+    let mix = |s: u8, d: u8| (u16::from(s) + (u16::from(d) * inv + 127) / 255).min(255) as u8;
+    dst[0] = mix(color.r(), dst[0]);
+    dst[1] = mix(color.g(), dst[1]);
+    dst[2] = mix(color.b(), dst[2]);
+    dst[3] = 255;
+}
+
+/// The same CJK font the APK loads from the platform, when the host has one.
+fn install_cjk_font(ctx: &egui::Context) {
+    let path = std::env::var("FARWING_PREVIEW_FONT")
+        .unwrap_or_else(|_| "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc".to_owned());
+    let Ok(bytes) = std::fs::read(&path) else {
+        eprintln!("no CJK font at {path}; Chinese text will render as boxes");
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    let mut data = egui::FontData::from_owned(bytes);
+    data.index = 0;
+    fonts
+        .font_data
+        .insert("preview-cjk".to_owned(), data.into());
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        if let Some(families) = fonts.families.get_mut(&family) {
+            families.insert(0, "preview-cjk".to_owned());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// Keeps the vertex type in scope for readers of the rasteriser.
+#[allow(dead_code)]
+fn _vertex_type(_: &Vertex) {}

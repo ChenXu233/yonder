@@ -827,6 +827,7 @@ dependencies = [
  "egui",
  "farwing-protocol",
  "futures-util",
+ "image",
  "keyring",
  "log",
  "reqwest",
