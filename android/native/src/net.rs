@@ -286,28 +286,50 @@ pub async fn login(
     .await
     .context("sign in")?;
 
+    let access_token = login.access_token;
+    let devices = fetch_devices(&client, &base, &identity, &key, &access_token).await?;
+
+    Ok(LoginResult {
+        devices,
+        server: base,
+        access_token,
+    })
+}
+
+async fn fetch_devices(
+    client: &Client,
+    base: &str,
+    identity: &SavedIdentity,
+    key: &DeviceKey,
+    token: &str,
+) -> Result<Vec<DeviceRow>> {
     let list: api::DeviceList = send(
-        &client,
+        client,
         Method::GET,
-        &url(&base, api::path::DEVICES),
-        signed_headers(
-            &identity,
-            &key,
-            "GET",
-            api::path::DEVICES,
-            &[],
-            Some(&login.access_token),
-        )?,
+        &url(base, api::path::DEVICES),
+        signed_headers(identity, key, "GET", api::path::DEVICES, &[], Some(token))?,
         None,
     )
     .await
     .context("list devices")?;
+    Ok(device_rows(list))
+}
 
-    Ok(LoginResult {
-        devices: device_rows(list),
-        server: base,
-        access_token: login.access_token,
-    })
+/// Refresh the device list with the login token. Used while presence keeps the
+/// current device online so its row does not stay at the login-time snapshot.
+pub async fn list_devices(
+    server: &str,
+    token: &str,
+    data_dir: Option<PathBuf>,
+) -> Result<Vec<DeviceRow>> {
+    let base = normalize_server(server)?;
+    let identity = SavedIdentity::load_or_create(data_dir.as_deref())?;
+    if identity.device_id.is_empty() {
+        bail!("设备尚未注册");
+    }
+    let key = identity.key()?;
+    let client = local_client()?;
+    fetch_devices(&client, &base, &identity, &key, token).await
 }
 
 // ------------------------------------------------------------------ presence

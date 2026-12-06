@@ -24,7 +24,6 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 /// Phase 1 controller screen: device registration, sign-in and the device list.
-#[derive(Default)]
 struct ControllerApp {
     data_dir: Option<PathBuf>,
     server: String,
@@ -34,7 +33,11 @@ struct ControllerApp {
     devices: Vec<net::DeviceRow>,
     busy: bool,
     online: Arc<AtomicBool>,
+    token: String,
     presence_task: Option<tokio::task::JoinHandle<()>>,
+    last_refresh: std::time::Instant,
+    refreshing: bool,
+    refresh_result: Option<std::sync::mpsc::Receiver<Result<Vec<net::DeviceRow>, String>>>,
     result: Option<std::sync::mpsc::Receiver<Result<net::LoginResult, String>>>,
 }
 
@@ -50,9 +53,31 @@ impl ControllerApp {
             devices: Vec::new(),
             busy: false,
             online: Arc::new(AtomicBool::new(false)),
+            token: String::new(),
             presence_task: None,
+            last_refresh: std::time::Instant::now(),
+            refreshing: false,
+            refresh_result: None,
             result: None,
         }
+    }
+
+    fn start_refresh(&mut self) {
+        if self.refreshing || self.token.is_empty() {
+            return;
+        }
+        self.refreshing = true;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.refresh_result = Some(receiver);
+        let server = self.server.clone();
+        let token = self.token.clone();
+        let data_dir = self.data_dir.clone();
+        runtime().spawn(async move {
+            let result = net::list_devices(&server, &token, data_dir)
+                .await
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+        });
     }
 
     fn start_login(&mut self) {
@@ -112,6 +137,9 @@ impl eframe::App for ControllerApp {
             match result {
                 Ok(login) => {
                     self.devices = login.devices;
+                    self.token = login.access_token.clone();
+                    self.server = login.server.clone();
+                    self.last_refresh = std::time::Instant::now();
                     if let Some(task) = self.presence_task.take() {
                         task.abort();
                     }
@@ -125,6 +153,19 @@ impl eframe::App for ControllerApp {
                     self.status = format!("登录成功，发现 {} 台设备", self.devices.len());
                 }
                 Err(error) => self.status = format!("登录失败：{error}"),
+            }
+        }
+        if let Some(result) = self
+            .refresh_result
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.refresh_result = None;
+            self.refreshing = false;
+            self.last_refresh = std::time::Instant::now();
+            match result {
+                Ok(devices) => self.devices = devices,
+                Err(error) => self.status = format!("刷新设备列表失败：{error}"),
             }
         }
 
@@ -157,6 +198,11 @@ impl eframe::App for ControllerApp {
             "离线"
         };
         ui.label(format!("Presence：{presence}"));
+        if self.online.load(Ordering::Relaxed)
+            && self.last_refresh.elapsed() > std::time::Duration::from_secs(5)
+        {
+            self.start_refresh();
+        }
         ui.label(&self.status);
         for device in &self.devices {
             ui.label(format!(
