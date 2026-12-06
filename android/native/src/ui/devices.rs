@@ -1,0 +1,320 @@
+//! The device list: the toolbar, the rows and the empty state, as the
+//! desktop's `src/ui/device_list.rs` draws them, sized for a phone.
+//!
+//! A row shows the device's system mark on a tinted tile, its name with a
+//! status dot, and one detail line. The row itself is the tap target; the
+//! desktop's action buttons arrive with the transport phase.
+
+use egui::{Align, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
+
+use super::controls::{self, card, chip, status_dot};
+use super::icons::{self, Icon};
+use super::theme::{
+    self, BG, BODY, CONTROL_HEIGHT, CONTROL_RADIUS, LINE, MUTED, ROW_HEIGHT, ROW_RADIUS, SMALL,
+    SURFACE, TEXT, TILE_SIZE, TINY,
+};
+
+/// One device, as the list shows it.
+#[derive(Clone, Debug, Default)]
+pub struct DeviceRow {
+    pub alias: String,
+    /// `Windows`, `macOS`, `Linux`, `Android`, `iOS`, `Web` or `未知`.
+    pub platform: String,
+    /// `online` or `offline`.
+    pub status: String,
+    pub device_id: String,
+    /// This installation: the row the account is signed in from.
+    pub current: bool,
+    /// A friend's device shared with this account.
+    pub shared: bool,
+    /// The version the device runs, when the server reports one.
+    pub version: String,
+}
+
+/// What a list of rows asked for.
+#[derive(Default)]
+pub struct ListAction {
+    /// The device tapped, by its id.
+    pub open: Option<String>,
+    pub refresh: bool,
+    pub sign_out: bool,
+}
+
+/// The wallpaper-like tile at the start of a row: a tinted panel with the
+/// system's mark, and a small corner badge for a shared device.
+fn paint_tile(ui: &mut egui::Ui, rect: Rect, row: &DeviceRow) {
+    let colors = match row.platform.as_str() {
+        "Android" => [
+            Color32::from_rgb(22, 61, 58),
+            Color32::from_rgb(35, 82, 75),
+        ],
+        "macOS" | "iOS" => [
+            Color32::from_rgb(48, 42, 76),
+            Color32::from_rgb(81, 72, 115),
+        ],
+        _ => [
+            Color32::from_rgb(25, 45, 74),
+            Color32::from_rgb(41, 80, 113),
+        ],
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8.0, colors[0]);
+    // The desktop's stand-in wallpaper: a few arcs in the corner.
+    for i in 0..3 {
+        painter.circle_stroke(
+            rect.right_center() - vec2(rect.width() * 0.16, rect.height() * 0.2),
+            rect.height() * (0.42 + i as f32 * 0.3),
+            Stroke::new(rect.height() * 0.1, colors[1].gamma_multiply(0.55)),
+        );
+    }
+    let icon = Rect::from_center_size(rect.center(), vec2(30.0, 30.0));
+    icons::system_icon(painter, icon, &row.platform);
+    if row.shared {
+        let badge = Rect::from_min_size(rect.right_bottom() - vec2(24.0, 24.0), vec2(20.0, 20.0));
+        painter.rect_filled(badge, 6.0, BG);
+        icons::paint_icon(painter, badge.shrink(3.0), Icon::User, MUTED);
+    }
+}
+
+/// One device row. Returns whether the row was tapped.
+pub fn row(ui: &mut egui::Ui, row: &DeviceRow) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &row.alias)
+    });
+    if !ui.is_rect_visible(rect) {
+        return response.clicked();
+    }
+    let pressed = response.is_pointer_button_down_on();
+    let fill = if pressed {
+        theme::HOVER
+    } else {
+        SURFACE
+    };
+    ui.painter().rect_filled(rect, ROW_RADIUS, fill);
+    ui.painter().rect_stroke(
+        rect,
+        ROW_RADIUS,
+        Stroke::new(1.0, if row.current { theme::BORDER_FOCUS } else { LINE }),
+        StrokeKind::Inside,
+    );
+
+    let tile = Rect::from_min_size(
+        egui::pos2(rect.left() + 14.0, rect.center().y - TILE_SIZE.y / 2.0),
+        TILE_SIZE,
+    );
+    paint_tile(ui, tile, row);
+
+    let text_left = tile.right() + 14.0;
+    let text_right = rect.right() - 14.0;
+    let mut text = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                egui::pos2(text_left, rect.top() + 16.0),
+                egui::pos2(text_right, rect.bottom() - 14.0),
+            ))
+            .layout(egui::Layout::top_down(Align::Min)),
+    );
+    text.spacing_mut().item_spacing.y = 7.0;
+    text.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.add(egui::Label::new(RichText::new(&row.alias).strong()).truncate())
+            .on_hover_text(&row.alias);
+        let online = controls::is_online(&row.status);
+        status_dot(
+            ui,
+            if online { "在线" } else { "离线" },
+            controls::status_color(&row.status),
+        );
+        if row.current {
+            chip(ui, "本机", theme::ACCENT);
+        }
+    });
+    let detail = if row.version.is_empty() {
+        format!("{} · {}", row.platform, short_id(&row.device_id))
+    } else {
+        format!(
+            "{} · {} · {}",
+            row.platform,
+            row.version,
+            short_id(&row.device_id)
+        )
+    };
+    text.add(
+        egui::Label::new(RichText::new(detail).size(SMALL).color(MUTED)).truncate(),
+    );
+    response.clicked()
+}
+
+/// A device id shortened for a row: the first and last few characters.
+pub fn short_id(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    if chars.len() <= 14 {
+        return id.to_owned();
+    }
+    let head: String = chars[..6].iter().collect();
+    let tail: String = chars[chars.len() - 6..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// The page: the toolbar with the title and its actions, then the rows.
+pub fn page(
+    ui: &mut egui::Ui,
+    devices: &[DeviceRow],
+    online: bool,
+    refreshing: bool,
+    status: &str,
+    error: &str,
+) -> ListAction {
+    let mut action = ListAction::default();
+
+    // The toolbar: the title on the left, refresh and sign-out on the right.
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), CONTROL_HEIGHT + 8.0),
+        egui::Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if refreshing {
+                ui.add_sized(
+                    [CONTROL_HEIGHT, CONTROL_HEIGHT],
+                    egui::Spinner::new().size(18.0).color(MUTED),
+                );
+            } else if controls::icon_button(ui, Icon::Refresh, "刷新设备列表").clicked() {
+                action.refresh = true;
+            }
+            if controls::icon_button(ui, Icon::Logout, "退出登录").clicked() {
+                action.sign_out = true;
+            }
+            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                ui.label(RichText::new("设备").size(theme::TITLE).strong());
+                ui.label(
+                    RichText::new(devices.len().to_string())
+                        .size(SMALL)
+                        .color(MUTED),
+                );
+            });
+        },
+    );
+    ui.add_space(4.0);
+
+    // The presence line: this installation's link to the server.
+    ui.horizontal(|ui| {
+        status_dot(
+            ui,
+            if online { "已连接服务器" } else { "未连接服务器" },
+            if online { theme::GREEN } else { MUTED },
+        );
+        if !status.is_empty() {
+            ui.label(RichText::new("·").size(SMALL).color(MUTED));
+            ui.add(
+                egui::Label::new(RichText::new(status).size(SMALL).color(MUTED)).truncate(),
+            );
+        }
+    });
+    ui.add_space(10.0);
+
+    if !error.is_empty() {
+        controls::banner(ui, Icon::Alert, error, theme::RED);
+        ui.add_space(10.0);
+    }
+
+    if devices.is_empty() {
+        controls::empty_state(
+            ui,
+            Icon::Monitor,
+            "还没有设备",
+            "登录后，这台账号下的设备会出现在这里。",
+        );
+        return action;
+    }
+
+    for device in devices {
+        if row(ui, device) {
+            action.open = Some(device.device_id.clone());
+        }
+        ui.add_space(8.0);
+    }
+    action
+}
+
+/// The sheet for one device: its facts and the actions that are available.
+pub fn detail_sheet(ui: &mut egui::Ui, device: &DeviceRow) -> bool {
+    let mut close = false;
+    card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&device.alias).size(theme::SECTION).strong());
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if controls::icon_button(ui, Icon::ArrowLeft, "返回").clicked() {
+                    close = true;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        controls::detail_row(ui, "系统", &device.platform);
+        controls::detail_row(
+            ui,
+            "状态",
+            if controls::is_online(&device.status) {
+                "在线"
+            } else {
+                "离线"
+            },
+        );
+        if !device.version.is_empty() {
+            controls::detail_row(ui, "版本", &device.version);
+        }
+        controls::detail_row(ui, "设备 ID", &device.device_id);
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new("远程控制与串流将在后续版本接入；现在可以查看设备状态。")
+                    .size(SMALL)
+                    .color(MUTED),
+            )
+            .wrap(),
+        );
+    });
+    close
+}
+
+/// A row of the "about" strip at the bottom of the list.
+pub fn about_line(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(TINY).color(MUTED));
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(value).size(TINY).color(MUTED));
+        });
+    });
+}
+
+/// Text in the body size, for the harness and small labels.
+pub fn body_text(text: &str) -> RichText {
+    RichText::new(text).size(BODY)
+}
+
+/// A filled circle of `radius`, used for the status dots in custom places.
+pub fn dot(ui: &mut egui::Ui, center: egui::Pos2, radius: f32, color: Color32) {
+    ui.painter().circle_filled(center, radius, color);
+}
+
+/// The stroke used for a field's border.
+pub fn field_stroke(focused: bool) -> Stroke {
+    Stroke::new(1.0, if focused { theme::ACCENT } else { LINE })
+}
+
+/// The corner radius of a control, for callers that draw their own frames.
+pub fn control_radius() -> f32 {
+    CONTROL_RADIUS as f32
+}
+
+/// A label in the muted small style.
+pub fn muted(text: &str) -> RichText {
+    RichText::new(text).size(SMALL).color(MUTED)
+}
+
+/// The font of a row title.
+pub fn title_font() -> FontId {
+    FontId::proportional(BODY)
+}
