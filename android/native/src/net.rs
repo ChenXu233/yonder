@@ -24,6 +24,12 @@ pub struct DeviceRow {
     pub device_id: String,
 }
 
+pub struct LoginResult {
+    pub devices: Vec<DeviceRow>,
+    pub server: String,
+    pub access_token: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SavedIdentity {
     client_id: String,
@@ -208,7 +214,7 @@ pub async fn login(
     username: &str,
     password: &str,
     data_dir: Option<PathBuf>,
-) -> Result<Vec<DeviceRow>> {
+) -> Result<LoginResult> {
     let base = normalize_server(server)?;
     if username.trim().is_empty() {
         bail!("用户名为空");
@@ -297,5 +303,277 @@ pub async fn login(
     .await
     .context("list devices")?;
 
-    Ok(device_rows(list))
+    Ok(LoginResult {
+        devices: device_rows(list),
+        server: base,
+        access_token: login.access_token,
+    })
+}
+
+// ------------------------------------------------------------------ presence
+
+use futures_util::{SinkExt, StreamExt};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::net::TcpStream;
+
+async fn presence_ticket(
+    server: &str,
+    token: &str,
+    data_dir: Option<&Path>,
+) -> Result<api::PresenceTicket> {
+    let identity = SavedIdentity::load_or_create(data_dir)?;
+    if identity.device_id.is_empty() {
+        bail!("设备尚未注册");
+    }
+    let key = identity.key()?;
+    let client = local_client()?;
+    send(
+        &client,
+        Method::POST,
+        &url(server, api::path::PRESENCE_TICKET),
+        signed_headers(
+            &identity,
+            &key,
+            "POST",
+            api::path::PRESENCE_TICKET,
+            &[],
+            Some(token),
+        )?,
+        None,
+    )
+    .await
+    .context("request presence ticket")
+}
+
+fn local_client() -> Result<Client> {
+    let builder = Client::builder().user_agent(concat!(
+        "Farwing/",
+        env!("CARGO_PKG_VERSION"),
+        " (android; controller)"
+    ));
+    #[cfg(feature = "local-test-tls")]
+    let builder = builder.danger_accept_invalid_certs(true);
+    builder.build().context("build HTTPS client")
+}
+
+#[allow(deprecated)]
+fn tls_config() -> Result<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+
+    #[cfg(feature = "local-test-tls")]
+    {
+        return Ok(rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify(
+                rustls::crypto::ring::default_provider().into(),
+            )))
+            .with_no_client_auth());
+    }
+
+    #[cfg(not(feature = "local-test-tls"))]
+    {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Ok(rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth())
+    }
+}
+
+#[cfg(feature = "local-test-tls")]
+#[derive(Debug)]
+struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
+
+#[cfg(feature = "local-test-tls")]
+impl rustls::client::danger::ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _leaf: &rustls::pki_types::CertificateDer<'_>,
+        _chain: &[rustls::pki_types::CertificateDer<'_>],
+        _name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        signed: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            signed,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        signed: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            signed,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+async fn connect_presence(endpoint: &str, ticket: &str, online: &AtomicBool) -> Result<()> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let mut request = endpoint
+        .into_client_request()
+        .context("build presence WebSocket request")?;
+    let headers = request.headers_mut();
+    headers.insert(
+        tokio_tungstenite::tungstenite::http::HeaderName::from_static(
+            farwing_protocol::headers::PROTOCOL,
+        ),
+        tokio_tungstenite::tungstenite::http::HeaderValue::from(farwing_protocol::PROTOCOL_VERSION),
+    );
+    headers.insert(
+        tokio_tungstenite::tungstenite::http::HeaderName::from_static(
+            farwing_protocol::headers::TICKET,
+        ),
+        tokio_tungstenite::tungstenite::http::HeaderValue::from_str(ticket)
+            .context("invalid presence ticket")?,
+    );
+
+    let uri = request.uri().clone();
+    let host = uri.host().context("presence URL has no host")?.to_owned();
+    let port = uri.port_u16().unwrap_or(443);
+    let tcp = TcpStream::connect((host.as_str(), port))
+        .await
+        .context("connect presence TCP")?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config()?));
+    let name = rustls::pki_types::ServerName::try_from(host).context("presence TLS server name")?;
+    let tls = connector
+        .connect(name, tcp)
+        .await
+        .context("presence TLS handshake")?;
+    let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(farwing_protocol::limits::MAX_WS_FRAME * 2))
+        .max_frame_size(Some(farwing_protocol::limits::MAX_WS_FRAME * 2));
+    let (socket, _) = tokio_tungstenite::client_async_with_config(request, tls, Some(config))
+        .await
+        .context("presence WebSocket handshake")?;
+
+    let (mut sink, mut reader) = socket.split();
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(20));
+    let mut opened = false;
+    online.store(false, Ordering::Relaxed);
+
+    loop {
+        tokio::select! {
+            message = reader.next() => {
+                let Some(message) = message else {
+                    return Ok(());
+                };
+                let message = message.context("read presence frame")?;
+                match message {
+                    tokio_tungstenite::tungstenite::Message::Close(_) => return Ok(()),
+                    tokio_tungstenite::tungstenite::Message::Ping(payload) => {
+                        sink.send(tokio_tungstenite::tungstenite::Message::Pong(payload)).await?;
+                    }
+                    tokio_tungstenite::tungstenite::Message::Text(text) => {
+                        let Ok(envelope) = farwing_protocol::realtime::Envelope::decode(&text) else {
+                            continue;
+                        };
+                        if envelope.v != farwing_protocol::PROTOCOL_VERSION {
+                            continue;
+                        }
+                        match envelope.kind.as_str() {
+                            farwing_protocol::realtime::types::HELLO => {
+                                if let Ok(hello) = envelope.body::<farwing_protocol::realtime::Hello>() {
+                                    opened = true;
+                                    online.store(true, Ordering::Relaxed);
+                                    heartbeat = tokio::time::interval(
+                                        std::time::Duration::from_millis(u64::from(hello.heartbeat_ms).max(5_000)),
+                                    );
+                                }
+                            }
+                            farwing_protocol::realtime::types::PING => {
+                                let pong = farwing_protocol::realtime::Envelope {
+                                    kind: farwing_protocol::realtime::types::PONG.to_owned(),
+                                    ..envelope
+                                };
+                                sink.send(tokio_tungstenite::tungstenite::Message::Text(pong.encode().into())).await?;
+                            }
+                            farwing_protocol::realtime::types::PONG => {}
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ = heartbeat.tick(), if opened => {
+                let ping = farwing_protocol::realtime::Envelope::new(
+                    farwing_protocol::realtime::types::PING,
+                    farwing_protocol::realtime::Ping { t: now_ms() },
+                );
+                sink.send(tokio_tungstenite::tungstenite::Message::Text(ping.encode().into())).await
+                    .context("send presence heartbeat")?;
+            }
+        }
+    }
+}
+
+/// Keep the device's presence link alive. The UI reads `online` and the
+/// server marks the device online while this task is connected.
+pub async fn presence_loop(
+    server: String,
+    token: String,
+    data_dir: Option<PathBuf>,
+    online: Arc<AtomicBool>,
+) {
+    loop {
+        online.store(false, Ordering::Relaxed);
+        let ticket = match presence_ticket(&server, &token, data_dir.as_deref()).await {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                log::warn!("presence ticket failed: {error:#}");
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        let retry = std::time::Duration::from_millis(u64::from(ticket.retry_delay_ms).max(1_000));
+        let mut connected = false;
+        for endpoint in ticket
+            .endpoints
+            .iter()
+            .filter(|endpoint| !endpoint.is_empty())
+        {
+            match connect_presence(endpoint, &ticket.ticket, &online).await {
+                Ok(()) => {
+                    connected = true;
+                }
+                Err(error) => log::warn!("presence connect {endpoint} failed: {error:#}"),
+            }
+            if connected {
+                break;
+            }
+        }
+        online.store(false, Ordering::Relaxed);
+        tokio::time::sleep(retry).await;
+    }
 }

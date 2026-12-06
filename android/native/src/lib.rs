@@ -7,7 +7,8 @@
 
 use eframe::egui;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 mod net;
 
@@ -32,7 +33,9 @@ struct ControllerApp {
     status: String,
     devices: Vec<net::DeviceRow>,
     busy: bool,
-    result: Option<std::sync::mpsc::Receiver<Result<Vec<net::DeviceRow>, String>>>,
+    online: Arc<AtomicBool>,
+    presence_task: Option<tokio::task::JoinHandle<()>>,
+    result: Option<std::sync::mpsc::Receiver<Result<net::LoginResult, String>>>,
 }
 
 impl ControllerApp {
@@ -46,6 +49,8 @@ impl ControllerApp {
             status: "Phase 1：登录并读取设备列表".to_owned(),
             devices: Vec::new(),
             busy: false,
+            online: Arc::new(AtomicBool::new(false)),
+            presence_task: None,
             result: None,
         }
     }
@@ -105,8 +110,18 @@ impl eframe::App for ControllerApp {
             self.result = None;
             self.busy = false;
             match result {
-                Ok(devices) => {
-                    self.devices = devices;
+                Ok(login) => {
+                    self.devices = login.devices;
+                    if let Some(task) = self.presence_task.take() {
+                        task.abort();
+                    }
+                    let online = self.online.clone();
+                    self.presence_task = Some(runtime().spawn(net::presence_loop(
+                        login.server,
+                        login.access_token,
+                        self.data_dir.clone(),
+                        online,
+                    )));
                     self.status = format!("登录成功，发现 {} 台设备", self.devices.len());
                 }
                 Err(error) => self.status = format!("登录失败：{error}"),
@@ -136,6 +151,12 @@ impl eframe::App for ControllerApp {
         }
 
         ui.separator();
+        let presence = if self.online.load(Ordering::Relaxed) {
+            "在线"
+        } else {
+            "离线"
+        };
+        ui.label(format!("Presence：{presence}"));
         ui.label(&self.status);
         for device in &self.devices {
             ui.label(format!(
@@ -143,6 +164,10 @@ impl eframe::App for ControllerApp {
                 device.alias, device.platform, device.status, device.device_id
             ));
         }
+        // Presence connects on a background task; keep the status line fresh
+        // without waiting for the next pointer event.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(500));
     }
 }
 
