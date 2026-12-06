@@ -219,14 +219,16 @@ pub async fn login(
 
     let mut identity = SavedIdentity::load_or_create(data_dir.as_deref())?;
     let key = identity.key()?;
-    let client = Client::builder()
-        .user_agent(concat!(
-            "Farwing/",
-            env!("CARGO_PKG_VERSION"),
-            " (android; controller)"
-        ))
-        .build()
-        .context("build HTTPS client")?;
+    let builder = Client::builder().user_agent(concat!(
+        "Farwing/",
+        env!("CARGO_PKG_VERSION"),
+        " (android; controller)"
+    ));
+    #[cfg(feature = "local-test-tls")]
+    // Only for the loopback emulator server with its generated self-signed
+    // certificate. Never enable this feature for a release APK.
+    let builder = builder.danger_accept_invalid_certs(true);
+    let client = builder.build().context("build HTTPS client")?;
 
     let registration_stale = identity.device_id.is_empty() || identity.server != base;
     if registration_stale {

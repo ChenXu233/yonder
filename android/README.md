@@ -1,6 +1,6 @@
 # Farwing Android
 
-Phase 0：Rust + eframe/glow 的原生 Android 壳，验证 NativeActivity、GL 和 egui 输入。
+Phase 1：Rust + eframe/glow 的 Android 控制器。已接签到设备注册、登录和设备列表；传输、视频和远程输入在后续阶段。
 
 ## 工具链
 
@@ -15,13 +15,24 @@ Phase 0：Rust + eframe/glow 的原生 Android 壳，验证 NativeActivity、GL 
 $env:ANDROID_HOME = 'D:\programming\androidSDK'
 $env:ANDROID_NDK_HOME = 'D:\programming\androidSDK\ndk\27.0.12077973'
 cd android/native
-cargo apk build --lib
+cargo apk build --lib --target x86_64-linux-android
 ```
 
-真机运行：
+真机/模拟器运行：
 
 ```powershell
-cargo apk run --lib
+cargo apk run --lib --target x86_64-linux-android
 ```
 
-APK 在 `target/debug/apk/`。Phase 0 只验证页面和输入；账号、传输、MediaCodec 在后续阶段接入。
+APK 在 `target/debug/apk/`。
+
+## 本地 server 联调
+
+本地 server 默认使用自签证书。仅联调时启用 `local-test-tls`，并反代设备的 8443 到本机：
+
+```powershell
+adb reverse tcp:8443 tcp:8443
+cargo apk build --lib --target x86_64-linux-android --features local-test-tls
+```
+
+服务器地址填 `https://127.0.0.1:8443`。`local-test-tls` 会跳过证书校验，发布 APK 不得启用。
