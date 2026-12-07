@@ -882,6 +882,23 @@ fn setting_engine() -> webrtc::api::setting_engine::SettingEngine {
     settings
 }
 
+/// What this controller can do, as the peer `HELLO` declares it. The host
+/// decides how it sends video from these: `video.recovery` makes it offer
+/// long-term references instead of keyframes for every loss, and a controller
+/// that declares nothing is treated as one that cannot recover at all.
+fn controller_features() -> std::collections::BTreeMap<String, u32> {
+    use farwing_protocol::peer::feature;
+    [
+        // Recovery frames rather than full keyframes on every loss.
+        (feature::VIDEO_RECOVERY, 1),
+        // The cursor is drawn into the picture (`stream.cursor` above).
+        (feature::CURSOR_PARTICIPANTS, 1),
+    ]
+    .into_iter()
+    .map(|(name, level)| (name.to_owned(), level))
+    .collect()
+}
+
 /// Connect the controller WebSocket, complete `session.start`, and send
 /// the first signed WebRTC offer.
 async fn controller_session(
@@ -1027,7 +1044,7 @@ async fn controller_session(
                     return;
                 };
                 if header.frame_type() != Some(farwing_protocol::peer::FrameType::Hello) {
-                    log::info!("data channel frame kind={:?}", header.frame_type());
+                    log::debug!("data channel frame kind={:?}", header.frame_type());
                     return;
                 }
                 let Ok(hello) = farwing_protocol::peer::Hello::decode(body) else {
@@ -1045,7 +1062,7 @@ async fn controller_session(
                 }
                 let our = farwing_protocol::peer::Hello::new(
                     env!("CARGO_PKG_VERSION"),
-                    std::collections::BTreeMap::new(),
+                    controller_features(),
                 );
                 let frame = farwing_protocol::peer::encode(
                     farwing_protocol::peer::FrameType::Hello,
@@ -1071,7 +1088,7 @@ async fn controller_session(
                 use prost::Message as _;
                 let hello = farwing_protocol::peer::Hello::new(
                     env!("CARGO_PKG_VERSION"),
-                    std::collections::BTreeMap::new(),
+                    controller_features(),
                 );
                 let frame = farwing_protocol::peer::encode(
                     farwing_protocol::peer::FrameType::Hello,
