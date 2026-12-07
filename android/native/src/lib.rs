@@ -63,6 +63,9 @@ struct ControllerApp {
     session_status: String,
     session_result: Option<std::sync::mpsc::Receiver<Result<net::ControllerSessionInfo, String>>>,
     session_task: Option<tokio::task::JoinHandle<()>>,
+    video: Option<std::sync::mpsc::Receiver<net::VideoFrame>>,
+    video_texture: Option<egui::TextureHandle>,
+    video_size: egui::Vec2,
 }
 
 impl ControllerApp {
@@ -91,6 +94,9 @@ impl ControllerApp {
             session_status: String::new(),
             session_result: None,
             session_task: None,
+            video: None,
+            video_texture: None,
+            video_size: egui::Vec2::ZERO,
         }
     }
 
@@ -174,6 +180,9 @@ impl ControllerApp {
         if let Some(task) = self.session_task.take() {
             task.abort();
         }
+        self.video = None;
+        self.video_texture = None;
+        self.video_size = egui::Vec2::ZERO;
         self.connecting = false;
         self.session_status.clear();
     }
@@ -213,11 +222,13 @@ impl ControllerApp {
             self.session_result = None;
             self.connecting = false;
             match result {
-                Ok(session) => {
+                Ok(mut session) => {
                     self.session_status = format!(
                         "会话已建立：{}，目标 {}（主机 {}）",
                         session.session_id, session.target_alias, session.host_device_id
                     );
+                    self.video = session.video.take();
+                    self.video_texture = None;
                     if !session.grants.is_empty() {
                         self.session_status
                             .push_str(&format!("，授权 {} 项", session.grants.len()));
@@ -298,6 +309,21 @@ impl ControllerApp {
                         );
                         if connect {
                             self.start_connect(&device.device_id);
+                        }
+                        if let (Some(texture), size) = (&self.video_texture, self.video_size) {
+                            if size.x > 0.0 {
+                                ui.add_space(12.0);
+                                ui.label("远端画面");
+                                let width = ui.available_width().max(1.0);
+                                let scale = (width / size.x).min(1.0);
+                                ui.add(
+                                    egui::Image::new(egui::load::SizedTexture::new(
+                                        texture.id(),
+                                        size * scale,
+                                    ))
+                                    .max_width(width),
+                                );
+                            }
                         }
                     });
                     if action.back {
@@ -386,9 +412,42 @@ impl ControllerApp {
     }
 }
 
+impl ControllerApp {
+    fn pump_video(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.video.as_ref() else {
+            return;
+        };
+        let mut latest = None;
+        loop {
+            match receiver.try_recv() {
+                Ok(frame) => latest = Some(frame),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.video = None;
+                    break;
+                }
+            }
+        }
+        let Some(frame) = latest else {
+            return;
+        };
+        let image =
+            egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+        self.video_size = egui::vec2(frame.width as f32, frame.height as f32);
+        if let Some(texture) = &mut self.video_texture {
+            texture.set(image, egui::TextureOptions::LINEAR);
+        } else {
+            self.video_texture =
+                Some(ctx.load_texture("remote-video", image, egui::TextureOptions::LINEAR));
+        }
+        ctx.request_repaint();
+    }
+}
+
 impl eframe::App for ControllerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
+        self.pump_video(ui.ctx());
         self.handle_back(ui.ctx());
         match self.screen {
             Screen::SignIn => self.sign_in_screen(ui),

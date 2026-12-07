@@ -351,7 +351,7 @@ pub fn detail_body(
     }
     ui.add(
         egui::Label::new(
-            RichText::new("WebRTC 媒体通道已连接；视频解码与画面尚未接入。")
+            RichText::new("WebRTC 已连接；远端画面已显示。")
                 .size(SMALL)
                 .color(MUTED),
         )
@@ -453,7 +453,6 @@ fn facts(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
         controls::id_row(ui, "设备 ID", &device.device_id);
     });
 }
-
 
 #[cfg(test)]
 mod tests {

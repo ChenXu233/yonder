@@ -743,6 +743,12 @@ pub async fn presence_loop(
 // ------------------------------------------------------- controller session
 
 #[derive(Clone, Debug)]
+pub struct VideoFrame {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
 pub struct ControllerSessionInfo {
     pub session_id: String,
     pub host_device_id: String,
@@ -750,6 +756,7 @@ pub struct ControllerSessionInfo {
     pub target_alias: String,
     pub grants: Vec<String>,
     pub attempt_id: String,
+    pub video: Option<std::sync::mpsc::Receiver<VideoFrame>>,
 }
 
 /// Connect the controller WebSocket, complete `session.start`, and send
@@ -766,6 +773,7 @@ async fn controller_session(
     tokio::sync::mpsc::UnboundedReceiver<webrtc::ice_transport::ice_candidate::RTCIceCandidateInit>,
     Vec<std::sync::Arc<webrtc::data_channel::RTCDataChannel>>,
     std::sync::mpsc::Sender<DecodeCommand>,
+    std::sync::mpsc::Receiver<VideoFrame>,
 )> {
     use farwing_protocol::realtime::{Envelope, SessionStart, types};
     use futures_util::{SinkExt, StreamExt};
@@ -969,13 +977,44 @@ async fn controller_session(
         }));
     }
 
-    let video_sender = spawn_h264_decoder();
+    let (video_sender, video_frames) = spawn_h264_decoder();
     let track_sender = video_sender.clone();
+    let keyframe_pc = std::sync::Arc::clone(&pc);
     pc.on_track(Box::new(move |track, _, _| {
         if track.kind() != RTPCodecType::Video {
             return Box::pin(async move {});
         }
         let video_sender = track_sender.clone();
+        let ssrc = track.ssrc();
+        log::info!(
+            "video track id={} stream={} ssrc={ssrc}",
+            track.id(),
+            track.stream_id()
+        );
+        if track.id() != "video_0" {
+            return Box::pin(async move {});
+        }
+        let keyframe_pc = std::sync::Arc::clone(&keyframe_pc);
+        tokio::spawn(async move {
+            for round in 0..10 {
+                if round > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                use webrtc::rtcp::packet::Packet as RtcpPacket;
+                let pli: Box<dyn RtcpPacket + Send + Sync> = Box::new(
+                    webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication {
+                        sender_ssrc: 1,
+                        media_ssrc: ssrc,
+                    },
+                );
+                if keyframe_pc.write_rtcp(&[pli]).await.is_err() {
+                    break;
+                }
+                if round == 0 {
+                    log::info!("requested video keyframe ssrc={ssrc}");
+                }
+            }
+        });
         Box::pin(async move {
             let mut depacketizer = H264Depacketizer::new();
             while let Ok((packet, _)) = track.read_rtp().await {
@@ -1031,11 +1070,13 @@ async fn controller_session(
             target_alias: created.target_alias,
             grants: started.grants,
             attempt_id,
+            video: None,
         },
         pc,
         candidate_rx,
         data_channels,
         video_sender,
+        video_frames,
     ))
 }
 
@@ -1166,7 +1207,7 @@ pub async fn controller_connect(
     use tokio_tungstenite::tungstenite::Message;
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
-    let (socket, info, pc, mut candidates, _data_channels, decoder_sender) =
+    let (socket, mut info, pc, mut candidates, _data_channels, decoder_sender, video_frames) =
         match controller_session(&server, &token, data_dir, &target_device_id).await {
             Ok(value) => value,
             Err(error) => {
@@ -1177,6 +1218,7 @@ pub async fn controller_connect(
     let session_id = info.session_id.clone();
     let attempt_id = info.attempt_id.clone();
     let host_key = info.host_public_key.clone();
+    info.video = Some(video_frames);
     let _ = sender.send(Ok(info));
     log::info!("controller session started: {session_id}");
 
@@ -1411,14 +1453,20 @@ enum DecodeCommand {
     AccessUnit(Vec<u8>),
 }
 
-fn spawn_h264_decoder() -> std::sync::mpsc::Sender<DecodeCommand> {
+fn spawn_h264_decoder() -> (
+    std::sync::mpsc::Sender<DecodeCommand>,
+    std::sync::mpsc::Receiver<VideoFrame>,
+) {
     let (sender, receiver) = std::sync::mpsc::channel::<DecodeCommand>();
+    let (frame_sender, frame_receiver) = std::sync::mpsc::sync_channel::<VideoFrame>(2);
     let _ = std::thread::Builder::new()
         .name("farwing-h264".to_owned())
         .spawn(move || {
             let mut decoder = farwing_h264::stream::Decoder::new();
             let mut token = 0_u64;
             let mut decoded = 0_u64;
+            let mut started = false;
+            let mut skipped = 0_u64;
             while let Ok(command) = receiver.recv() {
                 match command {
                     DecodeCommand::Seed(extra) => match decoder.seed(&extra) {
@@ -1426,6 +1474,26 @@ fn spawn_h264_decoder() -> std::sync::mpsc::Sender<DecodeCommand> {
                         Err(error) => log::warn!("H.264 decoder seed failed: {error:?}"),
                     },
                     DecodeCommand::AccessUnit(au) => {
+                        let types = h264_nal_types(&au);
+                        if !types.is_empty() && types.iter().all(|kind| matches!(kind, 7 | 8)) {
+                            match decoder.seed(&au) {
+                                Ok(()) => log::info!("H.264 decoder seeded from in-band SPS/PPS"),
+                                Err(error) => log::warn!("H.264 in-band seed failed: {error:?}"),
+                            }
+                            continue;
+                        }
+                        if !started {
+                            if types.contains(&5) {
+                                started = true;
+                                log::info!("H.264 IDR received; starting decode");
+                            } else {
+                                skipped += 1;
+                                if skipped == 1 || skipped % 120 == 0 {
+                                    log::info!("H.264 waiting for IDR; skipped {skipped} access units");
+                                }
+                                continue;
+                            }
+                        }
                         token += 1;
                         match decoder.submit(&au, token) {
                             Ok(outputs) => {
@@ -1447,6 +1515,12 @@ fn spawn_h264_decoder() -> std::sync::mpsc::Sender<DecodeCommand> {
                                                 crop.width,
                                                 crop.height
                                             );
+                                            let rgba = nv12_to_rgba(&packed, crop.width, crop.height);
+                                            let _ = frame_sender.try_send(VideoFrame {
+                                                width: crop.width,
+                                                height: crop.height,
+                                                rgba,
+                                            });
                                         } else {
                                             log::info!(
                                                 "decoded H.264 frame {decoded} {}x{} chroma={:?}",
@@ -1468,7 +1542,46 @@ fn spawn_h264_decoder() -> std::sync::mpsc::Sender<DecodeCommand> {
                 }
             }
         });
-    sender
+    (sender, frame_receiver)
+}
+
+fn nv12_to_rgba(data: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let y_size = width * height;
+    if data.len() < y_size + y_size / 2 {
+        return vec![0; width * height * 4];
+    }
+    let mut out = vec![0_u8; width * height * 4];
+    for row in 0..height {
+        for col in 0..width {
+            let y = i32::from(data[row * width + col]) - 16;
+            let uv = y_size + (row / 2) * width + (col / 2) * 2;
+            let u = i32::from(data[uv]) - 128;
+            let v = i32::from(data[uv + 1]) - 128;
+            let r = ((298 * y + 409 * v + 128) >> 8).clamp(0, 255);
+            let g = ((298 * y - 100 * u - 208 * v + 128) >> 8).clamp(0, 255);
+            let b = ((298 * y + 516 * u + 128) >> 8).clamp(0, 255);
+            let at = (row * width + col) * 4;
+            out[at] = r as u8;
+            out[at + 1] = g as u8;
+            out[at + 2] = b as u8;
+            out[at + 3] = 255;
+        }
+    }
+    out
+}
+
+fn h264_nal_types(au: &[u8]) -> Vec<u8> {
+    let mut types = Vec::new();
+    let mut at = 0;
+    while at + 4 <= au.len() {
+        if au[at..at + 4] == [0, 0, 0, 1] && at + 5 <= au.len() {
+            types.push(au[at + 4] & 0x1f);
+            at += 5;
+        } else {
+            at += 1;
+        }
+    }
+    types
 }
 
 fn sdp_h264_seed(sdp: &str) -> Option<Vec<u8>> {
