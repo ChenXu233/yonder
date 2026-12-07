@@ -118,17 +118,32 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
     );
     paint_tile(ui, tile, row);
 
+    // Two lines, centred on the row. Their height comes from the fonts the
+    // device actually loads (the platform's CJK face on Android, another one
+    // off device), so the block stays centred either way.
+    let line_gap = 7.0;
+    let lines = ui.fonts_mut(|fonts| {
+        fonts.row_height(&egui::FontId::proportional(theme::BODY))
+            + line_gap
+            + fonts.row_height(&egui::FontId::proportional(SMALL))
+    });
+    let text_top = rect.center().y - lines / 2.0;
     let text_left = tile.right() + 14.0;
     let text_right = rect.right() - 14.0;
     let mut text = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(
-                egui::pos2(text_left, rect.top() + 16.0),
-                egui::pos2(text_right, rect.bottom() - 14.0),
+                egui::pos2(text_left, text_top),
+                egui::pos2(text_right, text_top + lines),
             ))
             .layout(egui::Layout::top_down(Align::Min)),
     );
-    text.spacing_mut().item_spacing.y = 7.0;
+    // Labels only: the theme reserves 46 px of interact size for the controls
+    // a finger has to hit, and `horizontal` hands that height to a run of text
+    // as well. Measured that way the two lines grew past the row, and the
+    // detail line was painted outside the card's bottom edge.
+    text.spacing_mut().interact_size.y = 0.0;
+    text.spacing_mut().item_spacing.y = line_gap;
     text.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.add(egui::Label::new(RichText::new(&row.alias).strong()).truncate())
@@ -421,4 +436,76 @@ fn facts(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
         }
         controls::id_row(ui, "设备 ID", &device.device_id);
     });
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::epaint::Shape;
+
+    /// The row's detail line has to end inside the row.
+    ///
+    /// The theme keeps 46 px of interact size for the controls a finger has to
+    /// hit, and a run of text laid out with `horizontal` inherits that height.
+    /// Measured so, a row's two lines came out taller than the row, and the
+    /// detail line was painted across the card's bottom edge. This lays a row
+    /// out and asks the text shapes where they ended up.
+    #[test]
+    fn the_detail_line_stays_inside_the_row() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let device = DeviceRow {
+            alias: "Pixel 8".to_owned(),
+            platform: "Android".to_owned(),
+            status: "online".to_owned(),
+            device_id: "7a3f9c2e14b8d05f".to_owned(),
+            current: true,
+            ..DeviceRow::default()
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(411.0, 891.0))),
+            ..Default::default()
+        };
+        let mut row_top = f32::NAN;
+        let mut output = None;
+        // Two passes: the fonts are laid out on the first, the shapes come back
+        // on the second.
+        for _ in 0..2 {
+            let mut top = f32::NAN;
+            let frame = ctx.run_ui(input.clone(), |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 20)))
+                    .show(ui, |ui| {
+                        top = ui.cursor().top();
+                        row(ui, &device, false);
+                    });
+            });
+            row_top = top;
+            output = Some(frame);
+        }
+        let output = output.expect("a frame");
+
+        fn text_bottom(shape: &Shape, wanted: &str) -> Option<f32> {
+            match shape {
+                Shape::Text(text) if text.galley.job.text.starts_with(wanted) => {
+                    Some(text.pos.y + text.galley.size().y)
+                }
+                Shape::Vec(shapes) => shapes.iter().find_map(|s| text_bottom(s, wanted)),
+                _ => None,
+            }
+        }
+        let detail_bottom = output
+            .shapes
+            .iter()
+            .find_map(|clipped| text_bottom(&clipped.shape, "Android ·"));
+        let detail_bottom = detail_bottom.expect("the detail line was drawn");
+        let row_bottom = row_top + ROW_HEIGHT;
+        assert!(
+            detail_bottom <= row_bottom - 8.0,
+            "the detail line ends at {detail_bottom}, within {:.1} px of the row \
+             that ends at {row_bottom}: a row keeps a margin under its last line",
+            row_bottom - detail_bottom,
+        );
+    }
 }
