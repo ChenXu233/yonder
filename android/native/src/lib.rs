@@ -17,6 +17,7 @@ use std::sync::{Arc, OnceLock};
 mod media_codec;
 mod net;
 mod ui;
+mod yuv;
 
 use ui::devices::DeviceRow;
 use ui::login::LoginForm;

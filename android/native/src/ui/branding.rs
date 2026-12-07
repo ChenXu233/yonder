@@ -110,7 +110,10 @@ pub fn paint_logo(
     paint(painter, mark, Art::Mark, super::theme::ACCENT);
     let height = mark_height * WORDMARK_HEIGHT;
     let word = Rect::from_min_size(
-        pos2(mark.right() + mark_height * LOGO_GAP, top + mark_height * WORDMARK_TOP),
+        pos2(
+            mark.right() + mark_height * LOGO_GAP,
+            top + mark_height * WORDMARK_TOP,
+        ),
         vec2(height * Art::Wordmark.aspect(), height),
     );
     paint(painter, word, Art::Wordmark, wordmark);

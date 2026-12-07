@@ -9,8 +9,8 @@ use super::branding;
 use super::controls::{self, field};
 use super::icons::{Icon, paint_icon};
 use super::theme::{
-    self, CONTROL_HEIGHT, LINE, LOGIN_CARD_MARGIN, LOGIN_CARD_WIDTH,
-    LOGO_HEIGHT, MUTED, PANEL_RADIUS, RED, SMALL, SURFACE, TEXT,
+    self, CONTROL_HEIGHT, LINE, LOGIN_CARD_MARGIN, LOGIN_CARD_WIDTH, LOGO_HEIGHT, MUTED,
+    PANEL_RADIUS, RED, SMALL, SURFACE, TEXT,
 };
 
 /// What the sign-in form asks for.
@@ -95,8 +95,14 @@ pub fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     );
 
     let column = Rect::from_min_max(
-        egui::pos2(card.left() + LOGIN_CARD_MARGIN, card.top() + LOGO_BAND + TITLE_GAP),
-        egui::pos2(card.right() - LOGIN_CARD_MARGIN, card.bottom() - LOGIN_CARD_MARGIN),
+        egui::pos2(
+            card.left() + LOGIN_CARD_MARGIN,
+            card.top() + LOGO_BAND + TITLE_GAP,
+        ),
+        egui::pos2(
+            card.right() - LOGIN_CARD_MARGIN,
+            card.bottom() - LOGIN_CARD_MARGIN,
+        ),
     );
     let used = ui
         .scope_builder(
@@ -117,7 +123,8 @@ pub fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
         )
         .inner;
     if measured.is_none_or(|height| (height - used).abs() > 0.5) {
-        ui.ctx().data_mut(|data| data.insert_temp(measured_id(), used));
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(measured_id(), used));
         ui.ctx().request_repaint();
     }
 }

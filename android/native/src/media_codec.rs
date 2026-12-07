@@ -1,5 +1,6 @@
 //! Android MediaCodec H.264 decoder (ByteBuffer output).
 use crate::net::{DecodeCommand, VideoFrame};
+use crate::yuv::{i420_to_rgba, nv12_to_rgba};
 use ndk::media::media_codec::{
     DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
 };
@@ -7,9 +8,10 @@ use ndk::media::media_format::MediaFormat;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::time::Duration;
 
+/// `OMX_COLOR_FormatYUV420Planar`: I420.
 const COLOR_FORMAT_YUV420_PLANAR: i32 = 19;
-const COLOR_FORMAT_YUV420_SEMI_PLANAR: i32 = 21;
-const COLOR_FORMAT_YUV420_FLEXIBLE: i32 = 0x7F42_0888;
+/// `OMX_COLOR_FormatYUV420SemiPlanar` and its vendor aliases: NV12.
+const COLOR_FORMAT_YUV420_SEMI_PLANAR: [i32; 4] = [21, 0x7FA3_0A08, 0x7F00_0001, 0x7F42_0888];
 const BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
 const BUFFER_FLAG_KEY_FRAME: u32 = 1;
 
@@ -77,10 +79,18 @@ fn run(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
                     let slice_data = output.buffer();
                     if offset + size <= slice_data.len() && width > 0 && height > 0 {
                         let data = &slice_data[offset..offset + size];
+                        // Every semi-planar and flexible layout a decoder
+                        // reports here is NV12; planar I420 is the only other
+                        // one, so an unknown code is treated as NV12 rather
+                        // than dropped.
                         let rgba = if color == COLOR_FORMAT_YUV420_PLANAR {
                             i420_to_rgba(data, width, height, stride, slice)
                         } else {
-                            // Flexible and semi-planar outputs are NV12 in practice.
+                            if !COLOR_FORMAT_YUV420_SEMI_PLANAR.contains(&color) {
+                                log::warn!(
+                                    "unexpected MediaCodec color format {color}; reading NV12"
+                                );
+                            }
                             nv12_to_rgba(data, width, height, stride, slice)
                         };
                         let _ = frames.try_send(VideoFrame {
@@ -221,50 +231,4 @@ fn nal_types(au: &[u8]) -> Vec<u8> {
         }
     }
     types
-}
-
-fn nv12_to_rgba(data: &[u8], width: usize, height: usize, stride: usize, slice: usize) -> Vec<u8> {
-    let y_size = stride * slice;
-    let mut out = vec![0_u8; width * height * 4];
-    if data.len() < y_size + y_size / 2 {
-        return out;
-    }
-    for row in 0..height {
-        for col in 0..width {
-            let y = i32::from(data[row * stride + col]) - 16;
-            let uv = y_size + (row / 2) * stride + (col / 2) * 2;
-            let u = i32::from(data[uv]) - 128;
-            let v = i32::from(data[uv + 1]) - 128;
-            let at = (row * width + col) * 4;
-            out[at] = ((298 * y + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-            out[at + 1] = ((298 * y - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-            out[at + 2] = ((298 * y + 516 * u + 128) >> 8).clamp(0, 255) as u8;
-            out[at + 3] = 255;
-        }
-    }
-    out
-}
-
-fn i420_to_rgba(data: &[u8], width: usize, height: usize, stride: usize, slice: usize) -> Vec<u8> {
-    let y_size = stride * slice;
-    let chroma_stride = stride / 2;
-    let chroma_height = slice / 2;
-    let u_size = chroma_stride * chroma_height;
-    let mut out = vec![0_u8; width * height * 4];
-    if data.len() < y_size + u_size * 2 {
-        return out;
-    }
-    for row in 0..height {
-        for col in 0..width {
-            let y = i32::from(data[row * stride + col]) - 16;
-            let u = i32::from(data[y_size + (row / 2) * chroma_stride + col / 2]) - 128;
-            let v = i32::from(data[y_size + u_size + (row / 2) * chroma_stride + col / 2]) - 128;
-            let at = (row * width + col) * 4;
-            out[at] = ((298 * y + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-            out[at + 1] = ((298 * y - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-            out[at + 2] = ((298 * y + 516 * u + 128) >> 8).clamp(0, 255) as u8;
-            out[at + 3] = 255;
-        }
-    }
-    out
 }

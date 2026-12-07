@@ -53,7 +53,11 @@ pub fn password_row(
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
                 ui.is_enabled(),
-                if *reveal { "隐藏密码" } else { "显示密码" },
+                if *reveal {
+                    "隐藏密码"
+                } else {
+                    "显示密码"
+                },
             )
         });
         if ui.is_rect_visible(rect) {
@@ -65,8 +69,12 @@ pub fn password_row(
                 SURFACE
             };
             ui.painter().rect_filled(rect, CONTROL_RADIUS, fill);
-            ui.painter()
-                .rect_stroke(rect, CONTROL_RADIUS, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(
+                rect,
+                CONTROL_RADIUS,
+                Stroke::new(1.0, LINE),
+                egui::StrokeKind::Inside,
+            );
             paint_icon(
                 ui.painter(),
                 Rect::from_center_size(rect.center(), vec2(22.0, 22.0)),
@@ -135,8 +143,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> egui::Respon
     });
     if ui.is_rect_visible(rect) {
         if response.hovered() || response.is_pointer_button_down_on() {
-            ui.painter()
-                .rect_filled(rect, CONTROL_RADIUS, theme::HOVER);
+            ui.painter().rect_filled(rect, CONTROL_RADIUS, theme::HOVER);
         }
         let color = if !ui.is_enabled() {
             DISABLED
@@ -266,9 +273,9 @@ pub fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
 /// chrome-less arrow in the top-right corner, which was both hard to reach and
 /// ambiguous next to the page title.
 pub fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.into(), FontId::proportional(theme::BODY), TEXT);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::proportional(theme::BODY), TEXT);
     let height = CONTROL_HEIGHT;
     let width = galley.size().x + height + 8.0;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
@@ -283,12 +290,18 @@ pub fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         let color = if lit { TEXT } else { MUTED };
         paint_icon(
             ui.painter(),
-            Rect::from_center_size(egui::pos2(rect.left() + height / 2.0, rect.center().y), vec2(22.0, 22.0)),
+            Rect::from_center_size(
+                egui::pos2(rect.left() + height / 2.0, rect.center().y),
+                vec2(22.0, 22.0),
+            ),
             Icon::ArrowLeft,
             color,
         );
         ui.painter().galley(
-            egui::pos2(rect.left() + height, rect.center().y - galley.size().y / 2.0),
+            egui::pos2(
+                rect.left() + height,
+                rect.center().y - galley.size().y / 2.0,
+            ),
             galley,
             color,
         );
@@ -303,10 +316,7 @@ pub fn id_row(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.horizontal_top(|ui| {
         ui.label(RichText::new(label).size(SMALL).color(MUTED));
         ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
-            let mut text = RichText::new(value)
-                .size(SMALL)
-                .monospace()
-                .color(TEXT);
+            let mut text = RichText::new(value).size(SMALL).monospace().color(TEXT);
             if value.is_empty() {
                 text = text.color(MUTED);
             }
