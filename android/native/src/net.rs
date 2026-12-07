@@ -822,11 +822,20 @@ async fn controller_session(
                 codec: farwing_protocol::session::Codec::H264,
                 chroma444: false,
                 bit10: false,
-                width: 1280,
-                height: 720,
+                width: 640,
+                height: 360,
                 hardware: true,
                 av1_visible_size: false,
             }],
+            stream: Some(farwing_protocol::session::StreamSettings {
+                quality: farwing_protocol::session::Quality::Custom,
+                bitrate_kbps: 1500,
+                fps: 30,
+                codec: Some(farwing_protocol::session::Codec::H264),
+                cursor: true,
+                weak_network: farwing_protocol::session::WeakNetwork::Bitrate,
+                ..Default::default()
+            }),
             ..Default::default()
         },
         purpose: None,
@@ -996,37 +1005,6 @@ async fn controller_session(
         }));
     }
 
-    if let Some(session_channel) = data_channels
-        .iter()
-        .find(|channel| channel.label() == farwing_protocol::peer::channel::SESSION)
-        .cloned()
-    {
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            use prost::Message as _;
-            let request = WireSessionMessage {
-                body: Some(WireSessionBody::StreamRequest(WireStreamRequest {
-                    fps: Some(60),
-                    bitrate_kbps: Some(600),
-                })),
-            };
-            let frame = farwing_protocol::peer::encode(
-                farwing_protocol::peer::FrameType::Session,
-                0,
-                1,
-                &request.encode_to_vec(),
-            );
-            if session_channel
-                .send(&bytes::Bytes::from(frame))
-                .await
-                .is_err()
-            {
-                log::warn!("send stream reconfigure request failed");
-            } else {
-                log::info!("requested a stream reconfigure to force an IDR");
-            }
-        });
-    }
     let (video_sender, video_frames) = spawn_h264_decoder();
     let track_sender = video_sender.clone();
     let keyframe_pc = std::sync::Arc::clone(&pc);
@@ -1048,7 +1026,7 @@ async fn controller_session(
         tokio::spawn(async move {
             for round in 0_u32.. {
                 if round > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
                 use webrtc::rtcp::packet::Packet as RtcpPacket;
                 let pli: Box<dyn RtcpPacket + Send + Sync> = Box::new(
@@ -1060,7 +1038,7 @@ async fn controller_session(
                 if pli_pc.write_rtcp(&[pli]).await.is_err() {
                     break;
                 }
-                if round % 40 == 0 {
+                if round % 15 == 0 {
                     log::info!("requested video keyframe ssrc={ssrc} round={round}");
                 }
             }

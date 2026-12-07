@@ -315,7 +315,7 @@ impl ControllerApp {
                                 ui.add_space(12.0);
                                 ui.label("远端画面");
                                 let width = ui.available_width().max(1.0);
-                                let scale = (width / size.x).min(1.0);
+                                let scale = (width / size.x).min(2.0);
                                 ui.add(
                                     egui::Image::new(egui::load::SizedTexture::new(
                                         texture.id(),
@@ -455,8 +455,12 @@ impl eframe::App for ControllerApp {
         }
         // Presence connects on a background task; keep the status line fresh
         // without waiting for the next pointer event.
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(500));
+        let interval = if self.video.is_some() {
+            std::time::Duration::from_millis(16)
+        } else {
+            std::time::Duration::from_millis(500)
+        };
+        ui.ctx().request_repaint_after(interval);
     }
 }
 
