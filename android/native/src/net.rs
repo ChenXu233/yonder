@@ -1173,10 +1173,19 @@ async fn controller_session(
                             }
                             last_nack = std::time::Instant::now();
                         }
+                        // Jitter, not loss, rarely holds a packet this long:
+                        // giving up on `want` has to drop everything queued
+                        // behind it too, or the buffer stays full of packets
+                        // the new `expected` has already passed and stalls
+                        // again on the next arrival.
                         if pending.len() > 128 {
                             log::warn!("video reorder buffer overflow; skipping to {sequence}");
                             expected = Some(sequence.wrapping_add(1));
                             ready.push(pending.remove(&sequence).unwrap());
+                            // Every other queued packet is older than the
+                            // one we jump to; keeping them would only make
+                            // the next arrival overflow again.
+                            pending.clear();
                         } else {
                             continue;
                         }
