@@ -351,7 +351,7 @@ pub fn detail_body(
     }
     ui.add(
         egui::Label::new(
-            RichText::new("连接会创建 controller session；WebRTC 媒体通道仍在接入。")
+            RichText::new("WebRTC 媒体通道已连接；视频解码与画面尚未接入。")
                 .size(SMALL)
                 .color(MUTED),
         )

@@ -746,14 +746,14 @@ pub async fn presence_loop(
 pub struct ControllerSessionInfo {
     pub session_id: String,
     pub host_device_id: String,
+    pub host_public_key: String,
     pub target_alias: String,
     pub grants: Vec<String>,
+    pub attempt_id: String,
 }
 
-/// Connect the controller WebSocket and complete `session.start`.
-///
-/// The returned socket is kept open by [`controller_connect`] so the session
-/// does not expire. WebRTC offer/answer is the next layer.
+/// Connect the controller WebSocket, complete `session.start`, and send
+/// the first signed WebRTC offer.
 async fn controller_session(
     server: &str,
     token: &str,
@@ -762,12 +762,22 @@ async fn controller_session(
 ) -> Result<(
     tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
     ControllerSessionInfo,
+    std::sync::Arc<webrtc::peer_connection::RTCPeerConnection>,
+    tokio::sync::mpsc::UnboundedReceiver<webrtc::ice_transport::ice_candidate::RTCIceCandidateInit>,
+    Vec<std::sync::Arc<webrtc::data_channel::RTCDataChannel>>,
 )> {
     use farwing_protocol::realtime::{Envelope, SessionStart, types};
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
+    use webrtc::api::APIBuilder;
+    use webrtc::api::media_engine::MediaEngine;
+    use webrtc::ice_transport::ice_server::RTCIceServer;
+    use webrtc::peer_connection::configuration::RTCConfiguration;
+    use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
+    use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+    use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 
-    let created = create_session(server, token, data_dir, target_device_id).await?;
+    let created = create_session(server, token, data_dir.clone(), target_device_id).await?;
     let endpoint = created
         .endpoints
         .iter()
@@ -778,8 +788,19 @@ async fn controller_session(
     let attempt_id = uuid::Uuid::new_v4().to_string();
     let request_id = format!("c-{}", uuid::Uuid::new_v4());
     let start = SessionStart {
-        attempt_id,
-        options: farwing_protocol::session::ConnectOptions::default(),
+        attempt_id: attempt_id.clone(),
+        options: farwing_protocol::session::ConnectOptions {
+            decoders: vec![farwing_protocol::session::Decoder {
+                codec: farwing_protocol::session::Codec::H264,
+                chroma444: false,
+                bit10: false,
+                width: 1280,
+                height: 720,
+                hardware: true,
+                av1_visible_size: false,
+            }],
+            ..Default::default()
+        },
         purpose: None,
         visit: String::new(),
     };
@@ -789,7 +810,7 @@ async fn controller_session(
         .await
         .context("send session.start")?;
 
-    loop {
+    let started = loop {
         let message = socket
             .next()
             .await
@@ -806,18 +827,176 @@ async fn controller_session(
                 envelope.body().context("decode session.start error")?;
             bail!("创建会话失败：{}", error.message);
         }
-        let started: farwing_protocol::realtime::SessionStarted =
-            envelope.body().context("decode session.started")?;
-        return Ok((
-            socket,
-            ControllerSessionInfo {
-                session_id: started.session_id,
-                host_device_id: started.host.device_id,
-                target_alias: created.target_alias,
-                grants: started.grants,
-            },
-        ));
+        break envelope
+            .body::<farwing_protocol::realtime::SessionStarted>()
+            .context("decode session.started")?;
+    };
+
+    let identity = SavedIdentity::load_or_create(data_dir.as_deref())?;
+    let key = identity.key()?;
+
+    let mut media = MediaEngine::default();
+    media.register_default_codecs()?;
+    let api = APIBuilder::new().with_media_engine(media).build();
+    let pc = std::sync::Arc::new(
+        api.new_peer_connection(RTCConfiguration {
+            ice_servers: started
+                .ice_servers
+                .iter()
+                .map(|server| RTCIceServer {
+                    urls: server.urls.clone(),
+                    username: server.username.clone(),
+                    credential: server.credential.clone(),
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .await
+        .context("create WebRTC peer connection")?,
+    );
+
+    let transceiver = || RTCRtpTransceiverInit {
+        direction: RTCRtpTransceiverDirection::Recvonly,
+        send_encodings: Vec::new(),
+    };
+    for index in 0..5 {
+        pc.add_transceiver_from_kind(RTPCodecType::Video, Some(transceiver()))
+            .await
+            .with_context(|| format!("add receive video transceiver {index}"))?;
     }
+    pc.add_transceiver_from_kind(RTPCodecType::Audio, Some(transceiver()))
+        .await
+        .context("add receive audio transceiver")?;
+
+    let mut data_channels = Vec::new();
+    for label in farwing_protocol::peer::channel::ALL {
+        let init = if label == farwing_protocol::peer::channel::DGRAM {
+            webrtc::data_channel::data_channel_init::RTCDataChannelInit {
+                ordered: Some(false),
+                max_retransmits: Some(0),
+                ..Default::default()
+            }
+        } else {
+            webrtc::data_channel::data_channel_init::RTCDataChannelInit {
+                ordered: Some(true),
+                ..Default::default()
+            }
+        };
+        data_channels.push(
+            pc.create_data_channel(label, Some(init))
+                .await
+                .with_context(|| format!("create data channel {label}"))?,
+        );
+    }
+
+    let (candidate_tx, candidate_rx) = tokio::sync::mpsc::unbounded_channel();
+    pc.on_ice_candidate(Box::new(move |candidate| {
+        let candidate_tx = candidate_tx.clone();
+        Box::pin(async move {
+            if let Some(candidate) = candidate {
+                if let Ok(json) = candidate.to_json() {
+                    let _ = candidate_tx.send(json);
+                }
+            }
+        })
+    }));
+
+    let offer = pc.create_offer(None).await.context("create SDP offer")?;
+    let wire = sign_controller_sdp(&key, &started.session_id, &attempt_id, &offer.sdp)?;
+    pc.set_local_description(offer)
+        .await
+        .context("install local SDP")?;
+    let description = farwing_protocol::realtime::RtcDescription {
+        attempt_id: attempt_id.clone(),
+        restart: false,
+        network: farwing_protocol::realtime::network::ALL,
+        sdp: wire,
+    };
+    let envelope = Envelope::new(farwing_protocol::realtime::types::RTC_OFFER, description)
+        .with_sid(&started.session_id);
+    socket
+        .send(Message::Text(envelope.encode().into()))
+        .await
+        .context("send rtc.offer")?;
+
+    Ok((
+        socket,
+        ControllerSessionInfo {
+            session_id: started.session_id,
+            host_device_id: started.host.device_id,
+            host_public_key: started.host.public_key,
+            target_alias: created.target_alias,
+            grants: started.grants,
+            attempt_id,
+        },
+        pc,
+        candidate_rx,
+        data_channels,
+    ))
+}
+
+fn sdp_fingerprints(sdp: &str) -> Vec<String> {
+    let mut values: Vec<String> = sdp
+        .lines()
+        .filter_map(|line| line.trim_end().strip_prefix("a=fingerprint:"))
+        .map(|value| value.trim().to_ascii_lowercase())
+        .collect();
+    values.sort();
+    values.dedup();
+    values
+}
+
+fn insert_sdp_attribute(sdp: &str, attribute: &str) -> String {
+    let newline = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let line = format!("{attribute}{newline}");
+    match sdp.find(&format!("{newline}m=")) {
+        Some(index) => {
+            let at = index + newline.len();
+            format!("{}{}{}", &sdp[..at], line, &sdp[at..])
+        }
+        None => format!("{sdp}{line}"),
+    }
+}
+
+fn sign_controller_sdp(
+    key: &DeviceKey,
+    session_id: &str,
+    attempt_id: &str,
+    sdp: &str,
+) -> Result<String> {
+    let fingerprints = sdp_fingerprints(sdp);
+    if fingerprints.is_empty() {
+        bail!("local SDP has no DTLS fingerprint");
+    }
+    let signature = key.sign(&crypto::dtls_identity_message(
+        session_id,
+        attempt_id,
+        "controller",
+        &fingerprints,
+    ));
+    Ok(insert_sdp_attribute(
+        sdp,
+        &format!("a=x-farwing-identity:{signature}"),
+    ))
+}
+
+fn verify_host_sdp(host_key: &str, session_id: &str, attempt_id: &str, sdp: &str) -> Result<()> {
+    let fingerprints = sdp_fingerprints(sdp);
+    if fingerprints.is_empty() {
+        bail!("host SDP has no DTLS fingerprint");
+    }
+    let signature = sdp
+        .lines()
+        .find_map(|line| line.trim_end().strip_prefix("a=x-farwing-identity:"))
+        .context("host SDP is not identity-signed")?
+        .trim();
+    crypto::verify(
+        host_key,
+        &crypto::dtls_identity_message(session_id, attempt_id, "host", &fingerprints),
+        signature,
+    )
+    .context("host SDP identity signature is invalid")?;
+    Ok(())
 }
 
 async fn open_controller_socket(
@@ -878,11 +1057,12 @@ pub async fn controller_connect(
     target_device_id: String,
     sender: std::sync::mpsc::Sender<Result<ControllerSessionInfo, String>>,
 ) {
-    use farwing_protocol::realtime::{Envelope, Ping, types};
+    use farwing_protocol::realtime::{Envelope, Ping, RtcCandidate, RtcDescription, types};
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
+    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
-    let (socket, info) =
+    let (socket, info, pc, mut candidates, _data_channels) =
         match controller_session(&server, &token, data_dir, &target_device_id).await {
             Ok(value) => value,
             Err(error) => {
@@ -891,6 +1071,8 @@ pub async fn controller_connect(
             }
         };
     let session_id = info.session_id.clone();
+    let attempt_id = info.attempt_id.clone();
+    let host_key = info.host_public_key.clone();
     let _ = sender.send(Ok(info));
     log::info!("controller session started: {session_id}");
 
@@ -898,6 +1080,22 @@ pub async fn controller_connect(
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(20));
     loop {
         tokio::select! {
+            candidate = candidates.recv() => {
+                let Some(candidate) = candidate else { continue };
+                let candidate = farwing_protocol::realtime::Candidate {
+                    candidate: candidate.candidate,
+                    sdp_mid: candidate.sdp_mid,
+                    sdp_mline_index: candidate.sdp_mline_index,
+                    username_fragment: candidate.username_fragment,
+                };
+                let envelope = Envelope::new(
+                    types::RTC_CANDIDATE,
+                    RtcCandidate { attempt_id: attempt_id.clone(), candidate },
+                ).with_sid(&session_id);
+                if sink.send(Message::Text(envelope.encode().into())).await.is_err() {
+                    return;
+                }
+            }
             message = reader.next() => {
                 let Some(message) = message else {
                     log::info!("controller session socket closed: {session_id}");
@@ -922,12 +1120,75 @@ pub async fn controller_connect(
                         let Ok(envelope) = Envelope::decode(&text) else {
                             continue;
                         };
-                        if envelope.kind == types::PING {
-                            let pong = Envelope {
-                                kind: types::PONG.to_owned(),
-                                ..envelope
-                            };
-                            let _ = sink.send(Message::Text(pong.encode().into())).await;
+                        match envelope.kind.as_str() {
+                            types::PING => {
+                                let pong = Envelope {
+                                    kind: types::PONG.to_owned(),
+                                    ..envelope
+                                };
+                                let _ = sink.send(Message::Text(pong.encode().into())).await;
+                            }
+                            types::RTC_ANSWER => {
+                                let answer: RtcDescription = match envelope.body() {
+                                    Ok(answer) => answer,
+                                    Err(error) => {
+                                        log::warn!("decode rtc.answer failed: {error}");
+                                        continue;
+                                    }
+                                };
+                                if answer.attempt_id != attempt_id {
+                                    continue;
+                                }
+                                if let Err(error) = verify_host_sdp(
+                                    &host_key,
+                                    &session_id,
+                                    &attempt_id,
+                                    &answer.sdp,
+                                ) {
+                                    log::warn!("host SDP rejected: {error:#}");
+                                    continue;
+                                }
+                                match RTCSessionDescription::answer(answer.sdp) {
+                                    Ok(answer) => {
+                                        if let Err(error) = pc.set_remote_description(answer).await {
+                                            log::warn!("install answer failed: {error}");
+                                        } else {
+                                            log::info!("controller installed WebRTC answer");
+                                        }
+                                    }
+                                    Err(error) => log::warn!("parse answer failed: {error}"),
+                                }
+                            }
+                            types::RTC_CANDIDATE => {
+                                let candidate: RtcCandidate = match envelope.body() {
+                                    Ok(candidate) => candidate,
+                                    Err(error) => {
+                                        log::warn!("decode rtc.candidate failed: {error}");
+                                        continue;
+                                    }
+                                };
+                                if candidate.attempt_id != attempt_id {
+                                    continue;
+                                }
+                                let candidate = webrtc::ice_transport::ice_candidate::RTCIceCandidateInit {
+                                    candidate: candidate.candidate.candidate,
+                                    sdp_mid: candidate.candidate.sdp_mid,
+                                    sdp_mline_index: candidate.candidate.sdp_mline_index,
+                                    username_fragment: candidate.candidate.username_fragment,
+                                };
+                                if let Err(error) = pc.add_ice_candidate(candidate).await {
+                                    log::warn!("add host candidate failed: {error}");
+                                }
+                            }
+                            types::SESSION_ENDED => {
+                                let reason = envelope
+                                    .body::<farwing_protocol::realtime::SessionEnd>()
+                                    .map(|end| end.reason)
+                                    .unwrap_or_default();
+                                log::warn!("controller session ended: {session_id} reason={reason}");
+                                return;
+                            }
+                            _ => {}
                         }
                     }
                     _ => {}
