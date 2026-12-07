@@ -1197,6 +1197,7 @@ dependencies = [
  "image",
  "keyring",
  "log",
+ "ndk",
  "prost",
  "reqwest",
  "rustls",

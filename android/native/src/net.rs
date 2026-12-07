@@ -829,7 +829,7 @@ async fn controller_session(
             }],
             stream: Some(farwing_protocol::session::StreamSettings {
                 quality: farwing_protocol::session::Quality::Custom,
-                bitrate_kbps: 1500,
+                bitrate_kbps: 500,
                 fps: 30,
                 codec: Some(farwing_protocol::session::Codec::H264),
                 cursor: true,
@@ -1533,7 +1533,7 @@ impl H264Depacketizer {
     }
 }
 
-enum DecodeCommand {
+pub(crate) enum DecodeCommand {
     Seed(Vec<u8>),
     AccessUnit(Vec<u8>),
 }
@@ -1544,6 +1544,12 @@ fn spawn_h264_decoder() -> (
 ) {
     let (sender, receiver) = std::sync::mpsc::channel::<DecodeCommand>();
     let (frame_sender, frame_receiver) = std::sync::mpsc::sync_channel::<VideoFrame>(2);
+    #[cfg(target_os = "android")]
+    {
+        crate::media_codec::spawn(receiver, frame_sender);
+        return (sender, frame_receiver);
+    }
+    #[cfg(not(target_os = "android"))]
     let _ = std::thread::Builder::new()
         .name("farwing-h264".to_owned())
         .spawn(move || {
