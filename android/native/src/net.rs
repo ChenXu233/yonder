@@ -742,7 +742,26 @@ pub async fn presence_loop(
 
 // ------------------------------------------------------- controller session
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireSessionMessage {
+    #[prost(oneof = "WireSessionBody", tags = "10")]
+    body: Option<WireSessionBody>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+enum WireSessionBody {
+    #[prost(message, tag = "10")]
+    StreamRequest(WireStreamRequest),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireStreamRequest {
+    #[prost(uint32, optional, tag = "3")]
+    fps: Option<u32>,
+    #[prost(uint32, optional, tag = "2")]
+    bitrate_kbps: Option<u32>,
+}
+
 pub struct VideoFrame {
     pub width: usize,
     pub height: usize,
@@ -977,6 +996,37 @@ async fn controller_session(
         }));
     }
 
+    if let Some(session_channel) = data_channels
+        .iter()
+        .find(|channel| channel.label() == farwing_protocol::peer::channel::SESSION)
+        .cloned()
+    {
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            use prost::Message as _;
+            let request = WireSessionMessage {
+                body: Some(WireSessionBody::StreamRequest(WireStreamRequest {
+                    fps: Some(60),
+                    bitrate_kbps: Some(600),
+                })),
+            };
+            let frame = farwing_protocol::peer::encode(
+                farwing_protocol::peer::FrameType::Session,
+                0,
+                1,
+                &request.encode_to_vec(),
+            );
+            if session_channel
+                .send(&bytes::Bytes::from(frame))
+                .await
+                .is_err()
+            {
+                log::warn!("send stream reconfigure request failed");
+            } else {
+                log::info!("requested a stream reconfigure to force an IDR");
+            }
+        });
+    }
     let (video_sender, video_frames) = spawn_h264_decoder();
     let track_sender = video_sender.clone();
     let keyframe_pc = std::sync::Arc::clone(&pc);
@@ -994,11 +1044,11 @@ async fn controller_session(
         if track.id() != "video_0" {
             return Box::pin(async move {});
         }
-        let keyframe_pc = std::sync::Arc::clone(&keyframe_pc);
+        let pli_pc = std::sync::Arc::clone(&keyframe_pc);
         tokio::spawn(async move {
-            for round in 0..10 {
+            for round in 0_u32.. {
                 if round > 0 {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
                 use webrtc::rtcp::packet::Packet as RtcpPacket;
                 let pli: Box<dyn RtcpPacket + Send + Sync> = Box::new(
@@ -1007,22 +1057,79 @@ async fn controller_session(
                         media_ssrc: ssrc,
                     },
                 );
-                if keyframe_pc.write_rtcp(&[pli]).await.is_err() {
+                if pli_pc.write_rtcp(&[pli]).await.is_err() {
                     break;
                 }
-                if round == 0 {
-                    log::info!("requested video keyframe ssrc={ssrc}");
+                if round % 40 == 0 {
+                    log::info!("requested video keyframe ssrc={ssrc} round={round}");
                 }
             }
         });
+        let nack_pc = std::sync::Arc::clone(&keyframe_pc);
         Box::pin(async move {
+            use webrtc::rtcp::packet::Packet as RtcpPacket;
+            use webrtc::rtcp::transport_feedbacks::transport_layer_nack::{
+                TransportLayerNack, nack_pairs_from_sequence_numbers,
+            };
             let mut depacketizer = H264Depacketizer::new();
+            let mut expected: Option<u16> = None;
+            let mut pending = std::collections::BTreeMap::new();
+            let mut last_nack = std::time::Instant::now();
             while let Ok((packet, _)) = track.read_rtp().await {
-                if let Some(access_unit) = depacketizer.push(&packet.payload, packet.header.marker)
-                {
-                    if video_sender
-                        .send(DecodeCommand::AccessUnit(access_unit))
-                        .is_err()
+                let sequence = packet.header.sequence_number;
+                let mut ready = Vec::new();
+                match expected {
+                    None => {
+                        expected = Some(sequence.wrapping_add(1));
+                        ready.push(packet);
+                    }
+                    Some(want) if sequence == want => {
+                        expected = Some(sequence.wrapping_add(1));
+                        ready.push(packet);
+                    }
+                    Some(want) => {
+                        let ahead = sequence.wrapping_sub(want);
+                        if ahead >= 0x8000 {
+                            continue;
+                        }
+                        pending.insert(sequence, packet);
+                        if last_nack.elapsed() >= std::time::Duration::from_millis(50) {
+                            let missing: Vec<u16> = (0..ahead.min(64))
+                                .map(|offset| want.wrapping_add(offset))
+                                .collect();
+                            let nack: Box<dyn RtcpPacket + Send + Sync> =
+                                Box::new(TransportLayerNack {
+                                    sender_ssrc: 1,
+                                    media_ssrc: ssrc,
+                                    nacks: nack_pairs_from_sequence_numbers(&missing),
+                                });
+                            if nack_pc.write_rtcp(&[nack]).await.is_err() {
+                                return;
+                            }
+                            last_nack = std::time::Instant::now();
+                        }
+                        if pending.len() > 128 {
+                            log::warn!("video reorder buffer overflow; skipping to {sequence}");
+                            expected = Some(sequence.wrapping_add(1));
+                            ready.push(pending.remove(&sequence).unwrap());
+                        } else {
+                            continue;
+                        }
+                    }
+                }
+                while let Some(want) = expected {
+                    let Some(next) = pending.remove(&want) else {
+                        break;
+                    };
+                    expected = Some(want.wrapping_add(1));
+                    ready.push(next);
+                }
+                for packet in ready {
+                    if let Some(access_unit) =
+                        depacketizer.push(&packet.payload, packet.header.marker)
+                        && video_sender
+                            .send(DecodeCommand::AccessUnit(access_unit))
+                            .is_err()
                     {
                         return;
                     }
@@ -1533,7 +1640,10 @@ fn spawn_h264_decoder() -> (
                                 }
                             }
                             Err(error) => {
-                                if decoded == 0 || token % 60 == 0 {
+                                if started {
+                                    started = false;
+                                    log::warn!("H.264 decode failed; waiting for the next IDR: {error:?}");
+                                } else if decoded == 0 || token % 60 == 0 {
                                     log::warn!("H.264 decode waiting for keyframe: {error:?}");
                                 }
                             }
