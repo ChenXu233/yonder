@@ -2112,3 +2112,108 @@ fn sdp_h264_seed(sdp: &str) -> Option<Vec<u8>> {
     }
     (!seed.is_empty()).then_some(seed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The offer decides everything the host sends: a pinned 640x360 at a
+    /// fixed bitrate is what kept this controller at the smallest tier.
+    #[test]
+    fn the_offer_asks_for_automatic_quality_at_the_real_screen() {
+        let offer = offer_options((1080, 2400));
+        let stream = offer.stream.expect("the offer states its stream");
+        assert_eq!(
+            stream.quality,
+            farwing_protocol::session::Quality::Auto,
+            "a custom bitrate pins the session regardless of the link"
+        );
+        assert_eq!(
+            stream.bitrate_kbps, 0,
+            "automatic quality carries no fixed rate"
+        );
+        let display = offer.display.expect("the offer states its display");
+        assert_eq!((display.width, display.height), (1080, 2400));
+        let decoder = offer.decoders.first().expect("a decoder is offered");
+        assert!(
+            decoder.width >= 1920 && decoder.height >= 1080,
+            "a 720p ceiling would cap every session at 720p: {decoder:?}"
+        );
+    }
+
+    /// The host caps its own encoder by this, so it must not ask for more than
+    /// the decoder opens for.
+    #[test]
+    fn the_offered_decoder_matches_the_decoder_ceiling() {
+        let offer = offer_options((1920, 1080));
+        let decoder = offer.decoders.first().expect("a decoder is offered");
+        assert!(decoder.hardware, "MediaCodec is the hardware path");
+        assert!(!decoder.chroma444 && !decoder.bit10);
+        assert_eq!((decoder.width, decoder.height), (3840, 2160));
+    }
+
+    /// A `SESSION` push of `ReceiverStats`: the host reads the five fields
+    /// back and the frame is the one it expects.
+    #[test]
+    fn receiver_stats_encode_as_the_session_message_the_host_reads() {
+        let frame = receiver_stats_frame(&ReceiverStats {
+            receive_fps: 30.0,
+            decode_fps: 28.0,
+            render_fps: 28.0,
+            decode_delay_ms: 12.5,
+            dropped_frames: 3,
+        });
+        let (header, body) = farwing_protocol::peer::decode(&frame).expect("a peer frame");
+        assert_eq!(
+            header.frame_type(),
+            Some(farwing_protocol::peer::FrameType::Session)
+        );
+        assert_eq!(header.request_id, 0, "a push carries no request id");
+        assert!(!header.is_response());
+
+        // Field 7 is `ReceiverStats`; walk the protobuf by hand, as the host's
+        // prost decoder would.
+        let mut at = 0;
+        let (field, _) = varint(&body, &mut at);
+        assert_eq!(field >> 3, 7, "the oneof tag is ReceiverStats");
+        let (length, _) = varint(&body, &mut at);
+        let stats = &body[at..at + length as usize];
+        let mut at = 0;
+        let mut floats = Vec::new();
+        let mut dropped = 0;
+        while at < stats.len() {
+            let (key, _) = varint(stats, &mut at);
+            match (key >> 3, key & 7) {
+                (field @ 1..=4, 5) => {
+                    let bytes: [u8; 4] = stats[at..at + 4].try_into().unwrap();
+                    at += 4;
+                    floats.push((field, f32::from_bits(u32::from_le_bytes(bytes))));
+                }
+                (5, 0) => {
+                    let (value, _) = varint(stats, &mut at);
+                    dropped = value;
+                }
+                (field, wire) => panic!("unexpected field {field} of wire type {wire}"),
+            }
+        }
+        assert_eq!(floats, [(1, 30.0), (2, 28.0), (3, 28.0), (4, 12.5),]);
+        assert_eq!(dropped, 3);
+    }
+
+    /// A protobuf varint, positioned at `at`.
+    fn varint(bytes: &[u8], at: &mut usize) -> (u64, usize) {
+        let mut value = 0u64;
+        let mut shift = 0;
+        let start = *at;
+        loop {
+            let byte = bytes[*at];
+            *at += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        (value, *at - start)
+    }
+}
