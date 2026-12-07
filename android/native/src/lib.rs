@@ -61,7 +61,8 @@ struct ControllerApp {
     result: Option<std::sync::mpsc::Receiver<Result<net::LoginResult, String>>>,
     connecting: bool,
     session_status: String,
-    session_result: Option<std::sync::mpsc::Receiver<Result<net::CreatedSession, String>>>,
+    session_result: Option<std::sync::mpsc::Receiver<Result<net::ControllerSessionInfo, String>>>,
+    session_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ControllerApp {
@@ -89,6 +90,7 @@ impl ControllerApp {
             connecting: false,
             session_status: String::new(),
             session_result: None,
+            session_task: None,
         }
     }
 
@@ -115,19 +117,19 @@ impl ControllerApp {
             return;
         }
         self.connecting = true;
-        self.session_status = "正在请求 controller session…".to_owned();
+        self.session_status = "正在连接 controller 会话…".to_owned();
+        if let Some(task) = self.session_task.take() {
+            task.abort();
+        }
         let (sender, receiver) = std::sync::mpsc::channel();
         self.session_result = Some(receiver);
         let server = self.server.clone();
         let token = self.token.clone();
         let data_dir = self.data_dir.clone();
         let device_id = device_id.to_owned();
-        runtime().spawn(async move {
-            let result = net::create_session(&server, &token, data_dir, &device_id)
-                .await
-                .map_err(|error| format!("{error:#}"));
-            let _ = sender.send(result);
-        });
+        self.session_task = Some(runtime().spawn(net::controller_connect(
+            server, token, data_dir, device_id, sender,
+        )));
     }
 
     fn start_login(&mut self) {
@@ -169,6 +171,9 @@ impl ControllerApp {
         self.refresh_result = None;
         self.refreshing = false;
         self.session_result = None;
+        if let Some(task) = self.session_task.take() {
+            task.abort();
+        }
         self.connecting = false;
         self.session_status.clear();
     }
@@ -209,16 +214,13 @@ impl ControllerApp {
             self.connecting = false;
             match result {
                 Ok(session) => {
-                    self.session_status = if session.target_alias.is_empty() {
-                        format!("已创建会话 {}", session.session_id)
-                    } else {
-                        format!(
-                            "已创建会话 {}，目标 {}",
-                            session.session_id, session.target_alias
-                        )
-                    };
-                    if let Some(endpoint) = session.endpoints.first() {
-                        self.session_status.push_str(&format!("，入口 {endpoint}"));
+                    self.session_status = format!(
+                        "会话已建立：{}，目标 {}（主机 {}）",
+                        session.session_id, session.target_alias, session.host_device_id
+                    );
+                    if !session.grants.is_empty() {
+                        self.session_status
+                            .push_str(&format!("，授权 {} 项", session.grants.len()));
                     }
                 }
                 Err(error) => self.session_status = format!("连接失败：{error}"),

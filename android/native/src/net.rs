@@ -404,6 +404,7 @@ pub struct CreatedSession {
     pub session_id: String,
     pub target_alias: String,
     pub endpoints: Vec<String>,
+    ticket: String,
 }
 
 /// Ask the server to open a controller session to `target_device_id`.
@@ -450,6 +451,7 @@ pub async fn create_session(
         session_id: ticket.session_id,
         target_alias: ticket.target.alias,
         endpoints: ticket.endpoints,
+        ticket: ticket.ticket,
     })
 }
 
@@ -735,5 +737,208 @@ pub async fn presence_loop(
         }
         online.store(false, Ordering::Relaxed);
         tokio::time::sleep(retry).await;
+    }
+}
+
+// ------------------------------------------------------- controller session
+
+#[derive(Clone, Debug)]
+pub struct ControllerSessionInfo {
+    pub session_id: String,
+    pub host_device_id: String,
+    pub target_alias: String,
+    pub grants: Vec<String>,
+}
+
+/// Connect the controller WebSocket and complete `session.start`.
+///
+/// The returned socket is kept open by [`controller_connect`] so the session
+/// does not expire. WebRTC offer/answer is the next layer.
+async fn controller_session(
+    server: &str,
+    token: &str,
+    data_dir: Option<PathBuf>,
+    target_device_id: &str,
+) -> Result<(
+    tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    ControllerSessionInfo,
+)> {
+    use farwing_protocol::realtime::{Envelope, SessionStart, types};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let created = create_session(server, token, data_dir, target_device_id).await?;
+    let endpoint = created
+        .endpoints
+        .iter()
+        .find(|endpoint| !endpoint.is_empty())
+        .context("session ticket has no realtime endpoint")?;
+    let mut socket = open_controller_socket(endpoint, &created.ticket).await?;
+
+    let attempt_id = uuid::Uuid::new_v4().to_string();
+    let request_id = format!("c-{}", uuid::Uuid::new_v4());
+    let start = SessionStart {
+        attempt_id,
+        options: farwing_protocol::session::ConnectOptions::default(),
+        purpose: None,
+        visit: String::new(),
+    };
+    let envelope = Envelope::new(types::SESSION_START, start).with_id(request_id.clone());
+    socket
+        .send(Message::Text(envelope.encode().into()))
+        .await
+        .context("send session.start")?;
+
+    loop {
+        let message = socket
+            .next()
+            .await
+            .context("controller WebSocket ended before session.start ack")??;
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let envelope = Envelope::decode(&text).context("decode controller realtime frame")?;
+        if envelope.re.as_deref() != Some(request_id.as_str()) {
+            continue;
+        }
+        if envelope.kind == types::ERROR {
+            let error: farwing_protocol::ErrorBody =
+                envelope.body().context("decode session.start error")?;
+            bail!("创建会话失败：{}", error.message);
+        }
+        let started: farwing_protocol::realtime::SessionStarted =
+            envelope.body().context("decode session.started")?;
+        return Ok((
+            socket,
+            ControllerSessionInfo {
+                session_id: started.session_id,
+                host_device_id: started.host.device_id,
+                target_alias: created.target_alias,
+                grants: started.grants,
+            },
+        ));
+    }
+}
+
+async fn open_controller_socket(
+    endpoint: &str,
+    ticket: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let mut request = endpoint
+        .into_client_request()
+        .context("build controller WebSocket request")?;
+    let headers = request.headers_mut();
+    headers.insert(
+        tokio_tungstenite::tungstenite::http::HeaderName::from_static(
+            farwing_protocol::headers::PROTOCOL,
+        ),
+        tokio_tungstenite::tungstenite::http::HeaderValue::from(farwing_protocol::PROTOCOL_VERSION),
+    );
+    headers.insert(
+        tokio_tungstenite::tungstenite::http::HeaderName::from_static(
+            farwing_protocol::headers::TICKET,
+        ),
+        tokio_tungstenite::tungstenite::http::HeaderValue::from_str(ticket)
+            .context("invalid controller ticket")?,
+    );
+
+    let uri = request.uri().clone();
+    let host = uri.host().context("controller URL has no host")?.to_owned();
+    let port = uri.port_u16().unwrap_or(443);
+    let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+        .await
+        .context("connect controller TCP")?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config()?));
+    let name =
+        rustls::pki_types::ServerName::try_from(host).context("controller TLS server name")?;
+    let tls = connector
+        .connect(name, tcp)
+        .await
+        .context("controller TLS handshake")?;
+    let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(farwing_protocol::limits::MAX_WS_FRAME * 2))
+        .max_frame_size(Some(farwing_protocol::limits::MAX_WS_FRAME * 2));
+    let (socket, _) = tokio_tungstenite::client_async_with_config(request, tls, Some(config))
+        .await
+        .context("controller WebSocket handshake")?;
+    Ok(socket)
+}
+
+/// Create, start and hold a controller session. The first message reports
+/// whether `session.start` was acknowledged; the task then keeps the realtime
+/// link alive until the session ends or the task is aborted.
+pub async fn controller_connect(
+    server: String,
+    token: String,
+    data_dir: Option<PathBuf>,
+    target_device_id: String,
+    sender: std::sync::mpsc::Sender<Result<ControllerSessionInfo, String>>,
+) {
+    use farwing_protocol::realtime::{Envelope, Ping, types};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (socket, info) =
+        match controller_session(&server, &token, data_dir, &target_device_id).await {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = sender.send(Err(format!("{error:#}")));
+                return;
+            }
+        };
+    let session_id = info.session_id.clone();
+    let _ = sender.send(Ok(info));
+    log::info!("controller session started: {session_id}");
+
+    let (mut sink, mut reader) = socket.split();
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(20));
+    loop {
+        tokio::select! {
+            message = reader.next() => {
+                let Some(message) = message else {
+                    log::info!("controller session socket closed: {session_id}");
+                    return;
+                };
+                let message = match message {
+                    Ok(message) => message,
+                    Err(error) => {
+                        log::warn!("controller session read failed: {error:#}");
+                        return;
+                    }
+                };
+                match message {
+                    Message::Close(_) => {
+                        log::info!("controller session closed: {session_id}");
+                        return;
+                    }
+                    Message::Ping(payload) => {
+                        let _ = sink.send(Message::Pong(payload)).await;
+                    }
+                    Message::Text(text) => {
+                        let Ok(envelope) = Envelope::decode(&text) else {
+                            continue;
+                        };
+                        if envelope.kind == types::PING {
+                            let pong = Envelope {
+                                kind: types::PONG.to_owned(),
+                                ..envelope
+                            };
+                            let _ = sink.send(Message::Text(pong.encode().into())).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ = heartbeat.tick() => {
+                let ping = Envelope::new(types::PING, Ping { t: now_ms() });
+                if sink.send(Message::Text(ping.encode().into())).await.is_err() {
+                    return;
+                }
+            }
+        }
     }
 }
