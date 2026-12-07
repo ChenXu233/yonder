@@ -778,6 +778,110 @@ pub struct ControllerSessionInfo {
     pub video: Option<std::sync::mpsc::Receiver<VideoFrame>>,
 }
 
+/// What this controller offers at `session.start`.
+///
+/// The host intersects these with its own encoders, so the picture a phone
+/// gets is the largest both sides take. Asking for 640x360 (as this used to)
+/// pinned every session to the smallest tier whatever the host could send,
+/// because the host only encodes what it was asked for.
+fn offer_options(display: (u32, u32)) -> farwing_protocol::session::ConnectOptions {
+    use farwing_protocol::session::{
+        Codec, ConnectOptions, Decoder, LocalDisplay, Quality, StreamSettings, WeakNetwork,
+    };
+    // MediaCodec decodes H.264 High in 4:2:0 8-bit at whatever the phone's
+    // hardware takes; 4K is the ceiling the host clamps to its own encoder.
+    let decoders = vec![Decoder {
+        codec: Codec::H264,
+        chroma444: false,
+        bit10: false,
+        width: 3840,
+        height: 2160,
+        hardware: true,
+        av1_visible_size: false,
+    }];
+    ConnectOptions {
+        decoders,
+        display: Some(LocalDisplay {
+            width: display.0,
+            height: display.1,
+            scale: 0,
+        }),
+        stream: Some(StreamSettings {
+            // Automatic: the host picks the tier the link supports and
+            // re-decides as its estimate moves. A fixed custom bitrate is
+            // what pinned this controller at 500 kbps before.
+            quality: Quality::Auto,
+            bitrate_kbps: 0,
+            fps: 60,
+            codec: Some(Codec::H264),
+            cursor: true,
+            // Shed frames before pixels when the link cannot keep up: a
+            // sharper picture at a lower rate reads better on a phone than a
+            // stuttering one.
+            weak_network: WeakNetwork::FrameRate,
+            ..Default::default()
+        }),
+        e2ee_only: false,
+    }
+}
+
+/// The media description both ends agree on: the shared RTP wire tables, so
+/// payload types, RTX/RS-FEC streams and header extension IDs match the host's.
+fn media_engine() -> Result<(
+    webrtc::api::media_engine::MediaEngine,
+    webrtc::interceptor::registry::Registry,
+)> {
+    use webrtc::api::media_engine::MediaEngine;
+    use webrtc::interceptor::registry::Registry;
+    use webrtc::interceptor::report::receiver::ReceiverReport;
+    use webrtc::interceptor::twcc::receiver::Receiver as TransportFeedbackReceiver;
+
+    let mut media = MediaEngine::default();
+    farwing_rtc_wire::register_codecs(&mut media).context("register codecs")?;
+    farwing_rtc_wire::register_header_extensions(&mut media, &[]).context("register extensions")?;
+
+    let mut registry = Registry::new();
+    registry.add(Box::new(
+        ReceiverReport::builder().with_jittered_media_intervals(
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
+        ),
+    ));
+    // The host's sender-side congestion controller needs a transport-wide
+    // feedback stream that is dense enough to steer it: at 25 ms it can react
+    // within one interval, which is what keeps a 1080p stream from backing up.
+    let registry = webrtc::api::interceptor_registry::configure_twcc_receiver_with_builder(
+        registry,
+        &mut media,
+        TransportFeedbackReceiver::builder().with_interval(std::time::Duration::from_millis(25)),
+    )
+    .context("register transport feedback")?;
+    Ok((media, registry))
+}
+
+/// The transport settings the desktop client uses.
+fn setting_engine() -> webrtc::api::setting_engine::SettingEngine {
+    use webrtc::api::setting_engine::{SctpMaxMessageSize, SettingEngine};
+    let mut settings = SettingEngine::default();
+    settings.set_sctp_max_message_size_can_send(SctpMaxMessageSize::Bounded(
+        farwing_rtc_wire::MAX_DATA_CHANNEL_MESSAGE_SIZE,
+    ));
+    settings
+        .set_data_channel_receive_limit(farwing_rtc_wire::MAX_DATA_CHANNEL_MESSAGE_SIZE as usize);
+    // webrtc-rs reads each datagram into a 1460-byte buffer by default and
+    // silently drops longer ones; a 1500-byte path carries up to 1472 bytes of
+    // UDP payload, so every full-size host packet would be discarded. This is
+    // what broke sessions above 360p: the higher the bitrate, the more of the
+    // stream is full-size packets.
+    settings.set_receive_mtu(2048);
+    // Loss recovery reorders: a repair arrives after later packets, and a
+    // 64-packet replay window rejects it as a replay.
+    settings.set_srtp_replay_protection_window(1024);
+    settings.set_srtcp_replay_protection_window(128);
+    settings.set_continual_gathering(true);
+    settings
+}
+
 /// Connect the controller WebSocket, complete `session.start`, and send
 /// the first signed WebRTC offer.
 async fn controller_session(
@@ -785,6 +889,7 @@ async fn controller_session(
     token: &str,
     data_dir: Option<PathBuf>,
     target_device_id: &str,
+    display: (u32, u32),
 ) -> Result<(
     tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
     ControllerSessionInfo,
@@ -798,7 +903,6 @@ async fn controller_session(
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
     use webrtc::api::APIBuilder;
-    use webrtc::api::media_engine::MediaEngine;
     use webrtc::ice_transport::ice_server::RTCIceServer;
     use webrtc::peer_connection::configuration::RTCConfiguration;
     use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
@@ -817,27 +921,7 @@ async fn controller_session(
     let request_id = format!("c-{}", uuid::Uuid::new_v4());
     let start = SessionStart {
         attempt_id: attempt_id.clone(),
-        options: farwing_protocol::session::ConnectOptions {
-            decoders: vec![farwing_protocol::session::Decoder {
-                codec: farwing_protocol::session::Codec::H264,
-                chroma444: false,
-                bit10: false,
-                width: 640,
-                height: 360,
-                hardware: true,
-                av1_visible_size: false,
-            }],
-            stream: Some(farwing_protocol::session::StreamSettings {
-                quality: farwing_protocol::session::Quality::Custom,
-                bitrate_kbps: 500,
-                fps: 30,
-                codec: Some(farwing_protocol::session::Codec::H264),
-                cursor: true,
-                weak_network: farwing_protocol::session::WeakNetwork::Bitrate,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        options: offer_options(display),
         purpose: None,
         visit: String::new(),
     };
@@ -872,9 +956,12 @@ async fn controller_session(
     let identity = SavedIdentity::load_or_create(data_dir.as_deref())?;
     let key = identity.key()?;
 
-    let mut media = MediaEngine::default();
-    media.register_default_codecs()?;
-    let api = APIBuilder::new().with_media_engine(media).build();
+    let (media, registry) = media_engine()?;
+    let api = APIBuilder::new()
+        .with_media_engine(media)
+        .with_interceptor_registry(registry)
+        .with_setting_engine(setting_engine())
+        .build();
     let pc = std::sync::Arc::new(
         api.new_peer_connection(RTCConfiguration {
             ice_servers: started
@@ -1285,6 +1372,7 @@ pub async fn controller_connect(
     token: String,
     data_dir: Option<PathBuf>,
     target_device_id: String,
+    display: (u32, u32),
     sender: std::sync::mpsc::Sender<Result<ControllerSessionInfo, String>>,
 ) {
     use farwing_protocol::realtime::{Envelope, Ping, RtcCandidate, RtcDescription, types};
@@ -1293,7 +1381,7 @@ pub async fn controller_connect(
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
     let (socket, mut info, pc, mut candidates, _data_channels, decoder_sender, video_frames) =
-        match controller_session(&server, &token, data_dir, &target_device_id).await {
+        match controller_session(&server, &token, data_dir, &target_device_id, display).await {
             Ok(value) => value,
             Err(error) => {
                 let _ = sender.send(Err(format!("{error:#}")));
