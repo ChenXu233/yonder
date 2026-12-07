@@ -1126,12 +1126,17 @@ async fn controller_session(
         if track.id() != "video_0" {
             return Box::pin(async move {});
         }
+        // Keyframes are asked for, not sprayed: an IDR at 1080p is tens of
+        // times a predicted frame, so asking every two seconds forever spends
+        // the link on keyframes and starves the frames in between. The
+        // depacketizer asks when it needs one (a lost slice, a decode error,
+        // a stream that has not started); `keyframe_requests` rate-limits
+        // those asks so a broken link cannot turn into a keyframe storm.
+        let keyframe_requests = std::sync::Arc::new(KeyframeRequests::new());
+        let request_keyframe = std::sync::Arc::clone(&keyframe_requests);
         let pli_pc = std::sync::Arc::clone(&keyframe_pc);
         tokio::spawn(async move {
-            for round in 0_u32.. {
-                if round > 0 {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                }
+            while let Some(()) = request_keyframe.next_request().await {
                 use webrtc::rtcp::packet::Packet as RtcpPacket;
                 let pli: Box<dyn RtcpPacket + Send + Sync> = Box::new(
                     webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication {
@@ -1142,11 +1147,10 @@ async fn controller_session(
                 if pli_pc.write_rtcp(&[pli]).await.is_err() {
                     break;
                 }
-                if round % 15 == 0 {
-                    log::info!("requested video keyframe ssrc={ssrc} round={round}");
-                }
+                log::debug!("requested video keyframe ssrc={ssrc}");
             }
         });
+        let keyframe_requests = std::sync::Arc::clone(&keyframe_requests);
         let nack_pc = std::sync::Arc::clone(&keyframe_pc);
         Box::pin(async move {
             use webrtc::rtcp::packet::Packet as RtcpPacket;
@@ -1157,6 +1161,11 @@ async fn controller_session(
             let mut expected: Option<u16> = None;
             let mut pending = std::collections::BTreeMap::new();
             let mut last_nack = std::time::Instant::now();
+            // Nothing decodable has arrived yet: ask once so the stream can
+            // start even if the host's first IDR predates the answer.
+            if depacketizer.awaiting_keyframe() {
+                keyframe_requests.request();
+            }
             while let Ok((packet, _)) = track.read_rtp().await {
                 let sequence = packet.header.sequence_number;
                 let mut ready = Vec::new();
@@ -1197,6 +1206,9 @@ async fn controller_session(
                         // again on the next arrival.
                         if pending.len() > 128 {
                             log::warn!("video reorder buffer overflow; skipping to {sequence}");
+                            // The skipped packets are gone: the decoder needs
+                            // a fresh IDR to resynchronise.
+                            keyframe_requests.request();
                             expected = Some(sequence.wrapping_add(1));
                             ready.push(pending.remove(&sequence).unwrap());
                             // Every other queued packet is older than the
@@ -1224,6 +1236,9 @@ async fn controller_session(
                     {
                         return;
                     }
+                }
+                if depacketizer.take_keyframe_request() {
+                    keyframe_requests.request();
                 }
             }
         })
@@ -1556,12 +1571,76 @@ pub async fn controller_connect(
 
 // -------------------------------------------------------- H.264 video path
 
+/// Asks for keyframes, throttled. A lossy link must not turn every lost packet
+/// into a PLI: at 1080p one IDR costs far more than the frame it repairs.
+pub(crate) struct KeyframeRequests {
+    notify: tokio::sync::Notify,
+    last: std::sync::Mutex<Option<std::time::Instant>>,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+/// The shortest gap between two keyframe requests. One IDR per second is
+/// already an expensive stream; more is a keyframe storm.
+const KEYFRAME_REQUEST_MIN_GAP: std::time::Duration = std::time::Duration::from_millis(750);
+
+impl KeyframeRequests {
+    pub(crate) fn new() -> Self {
+        Self {
+            notify: tokio::sync::Notify::new(),
+            last: std::sync::Mutex::new(None),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Ask for a keyframe. A request inside the minimum gap is dropped, not
+    /// queued: a burst of losses must produce one PLI.
+    pub(crate) fn request(&self) {
+        self.notify.notify_one();
+    }
+
+    async fn next_request(&self) -> Option<()> {
+        use std::sync::atomic::Ordering;
+        loop {
+            self.notify.notified().await;
+            if self.stopped.load(Ordering::Acquire) {
+                return None;
+            }
+            let wait = {
+                let last = self.last.lock().unwrap_or_else(|error| error.into_inner());
+                last.map(|at| KEYFRAME_REQUEST_MIN_GAP.saturating_sub(at.elapsed()))
+            };
+            if let Some(wait) = wait.filter(|wait| !wait.is_zero()) {
+                tokio::time::sleep(wait).await;
+                if self.stopped.load(Ordering::Acquire) {
+                    return None;
+                }
+            }
+            let mut last = self.last.lock().unwrap_or_else(|error| error.into_inner());
+            *last = Some(std::time::Instant::now());
+            return Some(());
+        }
+    }
+
+    fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
 /// Minimal RFC 6184 depacketizer: single NAL, STAP-A and FU-A, emitted as one
 /// Annex-B access unit per RTP marker.
 struct H264Depacketizer {
     au: Vec<u8>,
     fragment: Option<Vec<u8>>,
     frames: usize,
+    /// An access unit without an IDR cannot be decoded by the caller, and
+    /// neither can anything predicted from it.
+    awaiting_keyframe: bool,
+    /// Set for the frame loop to turn into one keyframe request.
+    request_keyframe: bool,
+    /// A fragment went missing inside the access unit being assembled.
+    incomplete: bool,
 }
 
 impl H264Depacketizer {
@@ -1570,7 +1649,40 @@ impl H264Depacketizer {
             au: Vec::new(),
             fragment: None,
             frames: 0,
+            awaiting_keyframe: true,
+            request_keyframe: false,
+            incomplete: false,
         }
+    }
+
+    /// Whether a decodable picture has not arrived yet.
+    fn awaiting_keyframe(&self) -> bool {
+        self.awaiting_keyframe
+    }
+
+    /// Whether this access unit holds an IDR slice (type 5).
+    fn au_has_idr(&self) -> bool {
+        self.au_nal_types().contains(&5)
+    }
+
+    /// The NAL unit types of the access unit being assembled.
+    fn au_nal_types(&self) -> Vec<u8> {
+        let mut types = Vec::new();
+        let mut at = 0;
+        while at + 4 <= self.au.len() {
+            if self.au[at..at + 4] == [0, 0, 0, 1] && at + 5 <= self.au.len() {
+                types.push(self.au[at + 4] & 0x1f);
+                at += 5;
+            } else {
+                at += 1;
+            }
+        }
+        types
+    }
+
+    /// Whether the last access unit asked for a keyframe.
+    fn take_keyframe_request(&mut self) -> bool {
+        std::mem::take(&mut self.request_keyframe)
     }
 
     fn append_nal(&mut self, nal: &[u8]) {
@@ -1591,6 +1703,8 @@ impl H264Depacketizer {
                     let len = u16::from_be_bytes([payload[at], payload[at + 1]]) as usize;
                     at += 2;
                     if at + len > payload.len() {
+                        // The aggregate names a NAL the packet does not hold.
+                        self.incomplete = true;
                         break;
                     }
                     self.append_nal(&payload[at..at + len]);
@@ -1611,10 +1725,15 @@ impl H264Depacketizer {
                     self.fragment = Some(nal);
                 } else if let Some(nal) = &mut self.fragment {
                     nal.extend_from_slice(&payload[2..]);
+                } else {
+                    // A continuation whose head was lost: the NAL is gone.
+                    self.incomplete = true;
                 }
                 if end {
                     if let Some(nal) = self.fragment.take() {
                         self.append_nal(&nal);
+                    } else {
+                        self.incomplete = true;
                     }
                 }
             }
@@ -1623,17 +1742,39 @@ impl H264Depacketizer {
         }
         if marker && !self.au.is_empty() {
             self.frames += 1;
-            if self.frames <= 5 {
-                let mut types = Vec::new();
-                let mut at = 0;
-                while at + 4 <= self.au.len() {
-                    if self.au[at..at + 4] == [0, 0, 0, 1] && at + 5 <= self.au.len() {
-                        types.push(self.au[at + 4] & 0x1f);
-                        at += 5;
-                    } else {
-                        at += 1;
-                    }
+            let idr = self.au_has_idr();
+            if self.awaiting_keyframe && idr {
+                self.awaiting_keyframe = false;
+                log::info!("H.264 stream started at access unit {}", self.frames);
+            } else if self.awaiting_keyframe {
+                // Predicted pictures before the first IDR are undecodable;
+                // dropping them here keeps the decoder's queue shallow.
+                self.au.clear();
+                self.fragment = None;
+                if self.frames == 1 || self.frames % 60 == 0 {
+                    self.request_keyframe = true;
+                    log::info!(
+                        "H.264 waiting for the first IDR; skipped {} access units",
+                        self.frames
+                    );
                 }
+                return None;
+            } else if !idr && self.incomplete {
+                // A fragmented NAL never completed: the picture is missing
+                // part of itself and every picture after it predicts from it.
+                self.awaiting_keyframe = true;
+                self.request_keyframe = true;
+                self.au.clear();
+                self.fragment = None;
+                self.incomplete = false;
+                log::warn!("H.264 lost a fragment; waiting for the next IDR");
+                return None;
+            } else if idr {
+                // An IDR repairs whatever came before it.
+                self.incomplete = false;
+            }
+            if self.frames <= 5 {
+                let types = self.au_nal_types();
                 log::info!(
                     "H.264 AU {} nals={types:?} bytes={}",
                     self.frames,
