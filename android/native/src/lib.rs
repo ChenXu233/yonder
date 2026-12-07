@@ -59,6 +59,9 @@ struct ControllerApp {
     refreshing: bool,
     refresh_result: Option<std::sync::mpsc::Receiver<Result<Vec<DeviceRow>, String>>>,
     result: Option<std::sync::mpsc::Receiver<Result<net::LoginResult, String>>>,
+    connecting: bool,
+    session_status: String,
+    session_result: Option<std::sync::mpsc::Receiver<Result<net::CreatedSession, String>>>,
 }
 
 impl ControllerApp {
@@ -83,6 +86,9 @@ impl ControllerApp {
             refreshing: false,
             refresh_result: None,
             result: None,
+            connecting: false,
+            session_status: String::new(),
+            session_result: None,
         }
     }
 
@@ -98,6 +104,26 @@ impl ControllerApp {
         let data_dir = self.data_dir.clone();
         runtime().spawn(async move {
             let result = net::list_devices(&server, &token, data_dir)
+                .await
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+        });
+    }
+
+    fn start_connect(&mut self, device_id: &str) {
+        if self.connecting || self.token.is_empty() {
+            return;
+        }
+        self.connecting = true;
+        self.session_status = "正在请求 controller session…".to_owned();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.session_result = Some(receiver);
+        let server = self.server.clone();
+        let token = self.token.clone();
+        let data_dir = self.data_dir.clone();
+        let device_id = device_id.to_owned();
+        runtime().spawn(async move {
+            let result = net::create_session(&server, &token, data_dir, &device_id)
                 .await
                 .map_err(|error| format!("{error:#}"));
             let _ = sender.send(result);
@@ -142,6 +168,9 @@ impl ControllerApp {
         self.form.password.clear();
         self.refresh_result = None;
         self.refreshing = false;
+        self.session_result = None;
+        self.connecting = false;
+        self.session_status.clear();
     }
 
     /// Collect the results of the background work started earlier.
@@ -169,6 +198,30 @@ impl ControllerApp {
                     self.screen = Screen::Devices;
                 }
                 Err(error) => self.login_error = format!("登录失败：{error}"),
+            }
+        }
+        if let Some(result) = self
+            .session_result
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.session_result = None;
+            self.connecting = false;
+            match result {
+                Ok(session) => {
+                    self.session_status = if session.target_alias.is_empty() {
+                        format!("已创建会话 {}", session.session_id)
+                    } else {
+                        format!(
+                            "已创建会话 {}，目标 {}",
+                            session.session_id, session.target_alias
+                        )
+                    };
+                    if let Some(endpoint) = session.endpoints.first() {
+                        self.session_status.push_str(&format!("，入口 {endpoint}"));
+                    }
+                }
+                Err(error) => self.session_status = format!("连接失败：{error}"),
             }
         }
         if let Some(result) = self
@@ -233,7 +286,17 @@ impl ControllerApp {
                             action = ui::devices::detail_header(ui, self.refreshing);
                         });
                     ui::controls::page_scroll("device-detail").show(ui, |ui| {
-                        ui::devices::detail_body(ui, &device, online, &self.list_error);
+                        let connect = ui::devices::detail_body(
+                            ui,
+                            &device,
+                            online,
+                            &self.list_error,
+                            &self.session_status,
+                            self.connecting,
+                        );
+                        if connect {
+                            self.start_connect(&device.device_id);
+                        }
                     });
                     if action.back {
                         self.open = None;
@@ -273,7 +336,6 @@ impl ControllerApp {
                 }
             });
     }
-
 }
 
 /// NativeActivity can read the platform CJK collection. Load it instead of

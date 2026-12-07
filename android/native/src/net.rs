@@ -280,11 +280,7 @@ fn device_row(device: api::Device, current: bool, shared: bool) -> DeviceRow {
 fn device_rows(list: api::DeviceList) -> Vec<DeviceRow> {
     let mut rows = vec![device_row(list.current_device, true, false)];
     rows.extend(list.own.into_iter().map(|d| device_row(d, false, false)));
-    rows.extend(
-        list.shared
-            .into_iter()
-            .map(|d| device_row(d, false, true)),
-    );
+    rows.extend(list.shared.into_iter().map(|d| device_row(d, false, true)));
     // This installation first, then online devices, then by name: the same
     // order the desktop's "online first" list uses.
     rows.sort_by(|a, b| {
@@ -401,6 +397,60 @@ async fn fetch_devices(
     .await
     .context("list devices")?;
     Ok(device_rows(list))
+}
+
+#[derive(Clone, Debug)]
+pub struct CreatedSession {
+    pub session_id: String,
+    pub target_alias: String,
+    pub endpoints: Vec<String>,
+}
+
+/// Ask the server to open a controller session to `target_device_id`.
+///
+/// The returned endpoints are the realtime admission endpoints for the
+/// controller connection. Media is not started here yet.
+pub async fn create_session(
+    server: &str,
+    token: &str,
+    data_dir: Option<PathBuf>,
+    target_device_id: &str,
+) -> Result<CreatedSession> {
+    let base = normalize_server(server)?;
+    let identity = SavedIdentity::load_or_create(data_dir.as_deref())?;
+    if identity.device_id.is_empty() {
+        bail!("设备尚未注册");
+    }
+    let key = identity.key()?;
+    let client = local_client()?;
+    let request = api::CreateSessionRequest {
+        target_device_id: target_device_id.to_owned(),
+        purpose: api::Purpose::Desktop,
+        presence: false,
+        visit: String::new(),
+    };
+    let body = serde_json::to_vec(&request).context("encode session request")?;
+    let ticket: api::SessionTicket = send(
+        &client,
+        Method::POST,
+        &url(&base, api::path::SESSIONS),
+        signed_headers(
+            &identity,
+            &key,
+            "POST",
+            api::path::SESSIONS,
+            &body,
+            Some(token),
+        )?,
+        Some(body),
+    )
+    .await
+    .context("create controller session")?;
+    Ok(CreatedSession {
+        session_id: ticket.session_id,
+        target_alias: ticket.target.alias,
+        endpoints: ticket.endpoints,
+    })
 }
 
 /// Refresh the device list with the login token. Used while presence keeps the

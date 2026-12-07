@@ -51,10 +51,7 @@ pub struct ListAction {
 /// system's mark, and a small corner badge for a shared device.
 fn paint_tile(ui: &mut egui::Ui, rect: Rect, row: &DeviceRow) {
     let colors = match row.platform.as_str() {
-        "Android" => [
-            Color32::from_rgb(22, 61, 58),
-            Color32::from_rgb(35, 82, 75),
-        ],
+        "Android" => [Color32::from_rgb(22, 61, 58), Color32::from_rgb(35, 82, 75)],
         "macOS" | "iOS" => [
             Color32::from_rgb(48, 42, 76),
             Color32::from_rgb(81, 72, 115),
@@ -89,25 +86,23 @@ fn paint_tile(ui: &mut egui::Ui, rect: Rect, row: &DeviceRow) {
 pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &row.alias)
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &row.alias));
     if !ui.is_rect_visible(rect) {
         return response.clicked();
     }
     let pressed = response.is_pointer_button_down_on();
-    let fill = if pressed {
-        theme::HOVER
-    } else {
-        SURFACE
-    };
+    let fill = if pressed { theme::HOVER } else { SURFACE };
     ui.painter().rect_filled(rect, ROW_RADIUS, fill);
     ui.painter().rect_stroke(
         rect,
         ROW_RADIUS,
         Stroke::new(
             if row.current { 1.5 } else { 1.0 },
-            if row.current { theme::BORDER_FOCUS } else { LINE },
+            if row.current {
+                theme::BORDER_FOCUS
+            } else {
+                LINE
+            },
         ),
         StrokeKind::Inside,
     );
@@ -157,9 +152,7 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
             short_id(&row.device_id)
         )
     };
-    text.add(
-        egui::Label::new(RichText::new(detail).size(SMALL).color(MUTED)).truncate(),
-    );
+    text.add(egui::Label::new(RichText::new(detail).size(SMALL).color(MUTED)).truncate());
     response.clicked()
 }
 
@@ -227,7 +220,11 @@ pub fn header(
     ui.horizontal(|ui| {
         status_dot(
             ui,
-            if online { "已连接服务器" } else { "未连接服务器" },
+            if online {
+                "已连接服务器"
+            } else {
+                "未连接服务器"
+            },
             if online { theme::GREEN } else { MUTED },
         );
         if !status.is_empty() {
@@ -312,7 +309,15 @@ pub fn detail_header(ui: &mut egui::Ui, refreshing: bool) -> DetailAction {
 
 /// The detail page's scrolling body: the summary card, the facts, and the note
 /// about what is not wired up yet.
-pub fn detail_body(ui: &mut egui::Ui, device: &DeviceRow, online: bool, list_error: &str) {
+pub fn detail_body(
+    ui: &mut egui::Ui,
+    device: &DeviceRow,
+    online: bool,
+    list_error: &str,
+    session_status: &str,
+    connecting: bool,
+) -> bool {
+    let mut connect = false;
     if !list_error.is_empty() {
         controls::banner(ui, Icon::Alert, list_error, theme::RED);
         ui.add_space(10.0);
@@ -321,14 +326,23 @@ pub fn detail_body(ui: &mut egui::Ui, device: &DeviceRow, online: bool, list_err
     ui.add_space(14.0);
     facts(ui, device, online);
     ui.add_space(14.0);
+    if !device.current {
+        connect = controls::submit_row(ui, "连接", connecting, online).clicked();
+        ui.add_space(10.0);
+    }
+    if !session_status.is_empty() {
+        ui.add(egui::Label::new(RichText::new(session_status).size(SMALL).color(MUTED)).wrap());
+        ui.add_space(10.0);
+    }
     ui.add(
         egui::Label::new(
-            RichText::new("远程控制与串流将在后续版本接入；现在可以查看设备状态。")
+            RichText::new("连接会创建 controller session；WebRTC 媒体通道仍在接入。")
                 .size(SMALL)
                 .color(MUTED),
         )
         .wrap(),
     );
+    connect
 }
 
 /// The card at the top of the detail page: the same tile the row shows, the
@@ -382,7 +396,9 @@ fn hero(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
                 } else {
                     format!("{} · {}", device.platform, device.version)
                 };
-                ui.add(egui::Label::new(RichText::new(summary).size(SMALL).color(MUTED)).truncate());
+                ui.add(
+                    egui::Label::new(RichText::new(summary).size(SMALL).color(MUTED)).truncate(),
+                );
             });
         });
     });
