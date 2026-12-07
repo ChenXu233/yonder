@@ -762,6 +762,52 @@ struct WireStreamRequest {
     bitrate_kbps: Option<u32>,
 }
 
+/// What this controller's receive path is doing, once a second, to the host
+/// (`SESSION` `ReceiverStats`). The host caps the frame rate of every stream
+/// while this controller's decoder falls behind, so a phone that cannot keep up
+/// gets fewer frames instead of a growing backlog.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReceiverStats {
+    pub receive_fps: f32,
+    pub decode_fps: f32,
+    pub render_fps: f32,
+    pub decode_delay_ms: f32,
+    pub dropped_frames: u32,
+}
+
+/// Counters the receiving side updates; the reporter reads them.
+#[derive(Default)]
+pub struct ReceiverCounters {
+    received: std::sync::atomic::AtomicU32,
+    decoded: std::sync::atomic::AtomicU32,
+    rendered: std::sync::atomic::AtomicU32,
+    dropped: std::sync::atomic::AtomicU32,
+    decode_micros: std::sync::atomic::AtomicU64,
+}
+
+impl ReceiverCounters {
+    pub(crate) fn received(&self) {
+        self.received
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub(crate) fn dropped(&self) {
+        self.dropped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub(crate) fn decoded(&self, took: std::time::Duration) {
+        self.decoded
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.decode_micros.fetch_add(
+            took.as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    pub(crate) fn rendered(&self) {
+        self.rendered
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub struct VideoFrame {
     pub width: usize,
     pub height: usize,
@@ -1109,7 +1155,18 @@ async fn controller_session(
         }));
     }
 
-    let (video_sender, video_frames) = spawn_h264_decoder();
+    let counters = std::sync::Arc::new(ReceiverCounters::default());
+    let (video_sender, video_frames) = spawn_h264_decoder(std::sync::Arc::clone(&counters));
+    // The receiver reports on the session channel, the one the host reads
+    // `SESSION` frames from.
+    if let Some(session_channel) = data_channels
+        .iter()
+        .find(|channel| channel.label() == farwing_protocol::peer::channel::SESSION)
+        .cloned()
+    {
+        spawn_stats_reporter(session_channel, std::sync::Arc::clone(&counters));
+    }
+    let receive_counters = std::sync::Arc::clone(&counters);
     let track_sender = video_sender.clone();
     let keyframe_pc = std::sync::Arc::clone(&pc);
     pc.on_track(Box::new(move |track, _, _| {
@@ -1151,6 +1208,7 @@ async fn controller_session(
             }
         });
         let keyframe_requests = std::sync::Arc::clone(&keyframe_requests);
+        let receive_counters = std::sync::Arc::clone(&receive_counters);
         let nack_pc = std::sync::Arc::clone(&keyframe_pc);
         Box::pin(async move {
             use webrtc::rtcp::packet::Packet as RtcpPacket;
@@ -1167,6 +1225,7 @@ async fn controller_session(
                 keyframe_requests.request();
             }
             while let Ok((packet, _)) = track.read_rtp().await {
+                receive_counters.received();
                 let sequence = packet.header.sequence_number;
                 let mut ready = Vec::new();
                 match expected {
@@ -1214,6 +1273,9 @@ async fn controller_session(
                             // Every other queued packet is older than the
                             // one we jump to; keeping them would only make
                             // the next arrival overflow again.
+                            for _ in 0..pending.len() {
+                                receive_counters.dropped();
+                            }
                             pending.clear();
                         } else {
                             continue;
@@ -1571,6 +1633,96 @@ pub async fn controller_connect(
 
 // -------------------------------------------------------- H.264 video path
 
+/// Report receive health to the host once a second, as the desktop controller
+/// does. Without it the host has no idea a phone is falling behind and keeps
+/// encoding frames the receiver cannot show.
+fn spawn_stats_reporter(
+    channel: std::sync::Arc<webrtc::data_channel::RTCDataChannel>,
+    counters: std::sync::Arc<ReceiverCounters>,
+) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if channel.ready_state()
+                == webrtc::data_channel::data_channel_state::RTCDataChannelState::Closed
+            {
+                break;
+            }
+            let Some(stats) = counters.snapshot() else {
+                continue;
+            };
+            let frame = receiver_stats_frame(&stats);
+            if channel.send(&bytes::Bytes::from(frame)).await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+impl ReceiverCounters {
+    /// One second's rates, or `None` when nothing arrived (the host ignores a
+    /// zero receive rate, so a stalled stream reports nothing rather than a
+    /// fake one).
+    pub(crate) fn snapshot(&self) -> Option<ReceiverStats> {
+        use std::sync::atomic::Ordering;
+        let received = self.received.swap(0, Ordering::Relaxed);
+        let decoded = self.decoded.swap(0, Ordering::Relaxed);
+        let rendered = self.rendered.swap(0, Ordering::Relaxed);
+        let micros = self.decode_micros.swap(0, Ordering::Relaxed);
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        if received == 0 {
+            return None;
+        }
+        Some(ReceiverStats {
+            receive_fps: received as f32,
+            decode_fps: decoded as f32,
+            render_fps: rendered as f32,
+            decode_delay_ms: if decoded == 0 {
+                0.0
+            } else {
+                micros as f32 / decoded as f32 / 1000.0
+            },
+            dropped_frames: dropped,
+        })
+    }
+}
+
+/// `SESSION` `ReceiverStats`, verbatim the wire shape the desktop sends.
+fn receiver_stats_frame(stats: &ReceiverStats) -> Vec<u8> {
+    fn varint(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push((value as u8 & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    fn tag(out: &mut Vec<u8>, field: u32, wire: u8) {
+        varint(out, u64::from((field << 3) | u32::from(wire)));
+    }
+    fn float(out: &mut Vec<u8>, field: u32, value: f32) {
+        tag(out, field, 5);
+        out.extend_from_slice(&value.to_bits().to_le_bytes());
+    }
+    // `SessionMessage` (tag 7 = ReceiverStats), then its five fields.
+    let mut stats_body = Vec::new();
+    float(&mut stats_body, 1, stats.receive_fps);
+    float(&mut stats_body, 2, stats.decode_fps);
+    float(&mut stats_body, 3, stats.render_fps);
+    float(&mut stats_body, 4, stats.decode_delay_ms);
+    if stats.dropped_frames > 0 {
+        tag(&mut stats_body, 5, 0);
+        varint(&mut stats_body, u64::from(stats.dropped_frames));
+    }
+    let mut message = Vec::new();
+    tag(&mut message, 7, 2);
+    varint(&mut message, stats_body.len() as u64);
+    message.extend_from_slice(&stats_body);
+    // A push: request ID 0, no flags.
+    farwing_protocol::peer::encode(farwing_protocol::peer::FrameType::Session, 0, 0, &message)
+}
+
 /// Asks for keyframes, throttled. A lossy link must not turn every lost packet
 /// into a PLI: at 1080p one IDR costs far more than the frame it repairs.
 pub(crate) struct KeyframeRequests {
@@ -1793,7 +1945,9 @@ pub(crate) enum DecodeCommand {
     AccessUnit(Vec<u8>),
 }
 
-fn spawn_h264_decoder() -> (
+fn spawn_h264_decoder(
+    counters: std::sync::Arc<ReceiverCounters>,
+) -> (
     std::sync::mpsc::Sender<DecodeCommand>,
     std::sync::mpsc::Receiver<VideoFrame>,
 ) {
@@ -1801,13 +1955,14 @@ fn spawn_h264_decoder() -> (
     let (frame_sender, frame_receiver) = std::sync::mpsc::sync_channel::<VideoFrame>(2);
     #[cfg(target_os = "android")]
     {
-        crate::media_codec::spawn(receiver, frame_sender);
+        crate::media_codec::spawn(receiver, frame_sender, counters);
         return (sender, frame_receiver);
     }
     #[cfg(not(target_os = "android"))]
     let _ = std::thread::Builder::new()
         .name("farwing-h264".to_owned())
         .spawn(move || {
+            let counters = counters;
             let mut decoder = farwing_h264::stream::Decoder::new();
             let mut token = 0_u64;
             let mut decoded = 0_u64;
@@ -1845,7 +2000,9 @@ fn spawn_h264_decoder() -> (
                             Ok(outputs) => {
                                 for output in outputs {
                                     decoded += 1;
-                                    if decoded == 1 || decoded % 120 == 0 {
+                                    counters.decoded(std::time::Duration::ZERO);
+                                    let log_this = decoded == 1 || decoded % 120 == 0;
+                                    if log_this {
                                         let picture = &output.picture;
                                         let crop = picture.crop;
                                         let mut packed = Vec::new();
@@ -1862,11 +2019,16 @@ fn spawn_h264_decoder() -> (
                                                 crop.height
                                             );
                                             let rgba = nv12_to_rgba(&packed, crop.width, crop.height);
-                                            let _ = frame_sender.try_send(VideoFrame {
-                                                width: crop.width,
-                                                height: crop.height,
-                                                rgba,
-                                            });
+                                            if frame_sender
+                                                .try_send(VideoFrame {
+                                                    width: crop.width,
+                                                    height: crop.height,
+                                                    rgba,
+                                                })
+                                                .is_err()
+                                            {
+                                                counters.dropped();
+                                            }
                                         } else {
                                             log::info!(
                                                 "decoded H.264 frame {decoded} {}x{} chroma={:?}",

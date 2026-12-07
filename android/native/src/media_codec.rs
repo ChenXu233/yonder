@@ -22,13 +22,21 @@ const DECODE_CEILING: (i32, i32) = (3840, 2160);
 /// A 4K intra frame at a high bitrate stays well inside this.
 const MAX_INPUT_SIZE: i32 = 8 << 20;
 
-pub(crate) fn spawn(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
+pub(crate) fn spawn(
+    commands: Receiver<DecodeCommand>,
+    frames: SyncSender<VideoFrame>,
+    counters: std::sync::Arc<crate::net::ReceiverCounters>,
+) {
     let _ = std::thread::Builder::new()
         .name("farwing-mediacodec".to_owned())
-        .spawn(move || run(commands, frames));
+        .spawn(move || run(commands, frames, counters));
 }
 
-fn run(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
+fn run(
+    commands: Receiver<DecodeCommand>,
+    frames: SyncSender<VideoFrame>,
+    counters: std::sync::Arc<crate::net::ReceiverCounters>,
+) {
     let Some(codec) = MediaCodec::from_decoder_type("video/avc") else {
         log::error!("MediaCodec has no H.264 decoder");
         return;
@@ -60,6 +68,10 @@ fn run(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
     let mut pending: Option<DecodeCommand> = None;
     let mut color_logged = false;
     let mut awaiting_keyframe = false;
+    // When each queued input went in, so an output's age is its decode
+    // latency. Keyed by the `pts` this thread assigns.
+    let mut queued: std::collections::VecDeque<(u64, std::time::Instant)> =
+        std::collections::VecDeque::new();
     loop {
         // Drain every decoded frame before feeding more input.
         loop {
@@ -93,11 +105,21 @@ fn run(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
                             }
                             nv12_to_rgba(data, width, height, stride, slice)
                         };
-                        let _ = frames.try_send(VideoFrame {
-                            width,
-                            height,
-                            rgba,
-                        });
+                        counters.decoded(std::time::Duration::from_micros(decode_latency_micros(
+                            &mut queued,
+                        )));
+                        if frames
+                            .try_send(VideoFrame {
+                                width,
+                                height,
+                                rgba,
+                            })
+                            .is_err()
+                        {
+                            // The UI could not take this frame; count it as
+                            // dropped instead of pretending it was shown.
+                            counters.dropped();
+                        }
                     }
                     let _ = codec.release_output_buffer(output, false);
                 }
@@ -163,6 +185,10 @@ fn run(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
                 if let Err(error) = codec.queue_input_buffer(input, 0, data.len(), pts, flags) {
                     log::warn!("MediaCodec queue failed: {error:?}");
                     return;
+                }
+                queued.push_back((pts, std::time::Instant::now()));
+                while queued.len() > 32 {
+                    queued.pop_front();
                 }
                 pts += 33_333;
             }
