@@ -1187,13 +1187,17 @@ dependencies = [
  "android-keyring",
  "android_logger",
  "anyhow",
+ "base64 0.22.1",
+ "bytes",
  "eframe",
  "egui",
+ "farwing-h264",
  "farwing-protocol",
  "futures-util",
  "image",
  "keyring",
  "log",
+ "prost",
  "reqwest",
  "rustls",
  "serde",
@@ -1205,6 +1209,13 @@ dependencies = [
  "webpki-roots",
  "webrtc",
  "winit",
+]
+
+[[package]]
+name = "farwing-h264"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]

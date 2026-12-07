@@ -765,6 +765,7 @@ async fn controller_session(
     std::sync::Arc<webrtc::peer_connection::RTCPeerConnection>,
     tokio::sync::mpsc::UnboundedReceiver<webrtc::ice_transport::ice_candidate::RTCIceCandidateInit>,
     Vec<std::sync::Arc<webrtc::data_channel::RTCDataChannel>>,
+    std::sync::mpsc::Sender<DecodeCommand>,
 )> {
     use farwing_protocol::realtime::{Envelope, SessionStart, types};
     use futures_util::{SinkExt, StreamExt};
@@ -889,6 +890,108 @@ async fn controller_session(
         );
     }
 
+    for channel in &data_channels {
+        let reply_channel = std::sync::Arc::clone(channel);
+        channel.on_message(Box::new(move |message| {
+            let reply_channel = std::sync::Arc::clone(&reply_channel);
+            Box::pin(async move {
+                use prost::Message as _;
+                let Ok((header, body)) = farwing_protocol::peer::decode(&message.data) else {
+                    log::info!(
+                        "data channel message is not a Farwing frame: {} bytes",
+                        message.data.len()
+                    );
+                    return;
+                };
+                if header.frame_type() != Some(farwing_protocol::peer::FrameType::Hello) {
+                    log::info!("data channel frame kind={:?}", header.frame_type());
+                    return;
+                }
+                let Ok(hello) = farwing_protocol::peer::Hello::decode(body) else {
+                    log::warn!("decode peer HELLO failed");
+                    return;
+                };
+                log::info!(
+                    "peer HELLO response={} protocol={} features={:?}",
+                    header.is_response(),
+                    hello.protocol_version,
+                    hello.features.len()
+                );
+                if header.is_response() {
+                    return;
+                }
+                let our = farwing_protocol::peer::Hello::new(
+                    env!("CARGO_PKG_VERSION"),
+                    std::collections::BTreeMap::new(),
+                );
+                let frame = farwing_protocol::peer::encode(
+                    farwing_protocol::peer::FrameType::Hello,
+                    farwing_protocol::peer::flags::RESPONSE,
+                    header.request_id,
+                    &our.encode_to_vec(),
+                );
+                if reply_channel
+                    .send(&bytes::Bytes::from(frame))
+                    .await
+                    .is_err()
+                {
+                    log::warn!("send peer HELLO response failed");
+                } else {
+                    log::info!("answered peer HELLO request");
+                }
+            })
+        }));
+        let hello_channel = std::sync::Arc::clone(channel);
+        channel.on_open(Box::new(move || {
+            let hello_channel = std::sync::Arc::clone(&hello_channel);
+            Box::pin(async move {
+                use prost::Message as _;
+                let hello = farwing_protocol::peer::Hello::new(
+                    env!("CARGO_PKG_VERSION"),
+                    std::collections::BTreeMap::new(),
+                );
+                let frame = farwing_protocol::peer::encode(
+                    farwing_protocol::peer::FrameType::Hello,
+                    0,
+                    1,
+                    &hello.encode_to_vec(),
+                );
+                if hello_channel
+                    .send(&bytes::Bytes::from(frame))
+                    .await
+                    .is_err()
+                {
+                    log::warn!("send controller HELLO failed");
+                } else {
+                    log::info!("sent controller HELLO");
+                }
+            })
+        }));
+    }
+
+    let video_sender = spawn_h264_decoder();
+    let track_sender = video_sender.clone();
+    pc.on_track(Box::new(move |track, _, _| {
+        if track.kind() != RTPCodecType::Video {
+            return Box::pin(async move {});
+        }
+        let video_sender = track_sender.clone();
+        Box::pin(async move {
+            let mut depacketizer = H264Depacketizer::new();
+            while let Ok((packet, _)) = track.read_rtp().await {
+                if let Some(access_unit) = depacketizer.push(&packet.payload, packet.header.marker)
+                {
+                    if video_sender
+                        .send(DecodeCommand::AccessUnit(access_unit))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        })
+    }));
+
     let (candidate_tx, candidate_rx) = tokio::sync::mpsc::unbounded_channel();
     pc.on_ice_candidate(Box::new(move |candidate| {
         let candidate_tx = candidate_tx.clone();
@@ -932,6 +1035,7 @@ async fn controller_session(
         pc,
         candidate_rx,
         data_channels,
+        video_sender,
     ))
 }
 
@@ -1062,7 +1166,7 @@ pub async fn controller_connect(
     use tokio_tungstenite::tungstenite::Message;
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
-    let (socket, info, pc, mut candidates, _data_channels) =
+    let (socket, info, pc, mut candidates, _data_channels, decoder_sender) =
         match controller_session(&server, &token, data_dir, &target_device_id).await {
             Ok(value) => value,
             Err(error) => {
@@ -1139,6 +1243,11 @@ pub async fn controller_connect(
                                 if answer.attempt_id != attempt_id {
                                     continue;
                                 }
+                                let seed = sdp_h264_seed(&answer.sdp);
+                                log::info!("host SDP h264 seed present={}", seed.is_some());
+                                if let Some(seed) = seed {
+                                    let _ = decoder_sender.send(DecodeCommand::Seed(seed));
+                                }
                                 if let Err(error) = verify_host_sdp(
                                     &host_key,
                                     &session_id,
@@ -1202,4 +1311,180 @@ pub async fn controller_connect(
             }
         }
     }
+}
+
+// -------------------------------------------------------- H.264 video path
+
+/// Minimal RFC 6184 depacketizer: single NAL, STAP-A and FU-A, emitted as one
+/// Annex-B access unit per RTP marker.
+struct H264Depacketizer {
+    au: Vec<u8>,
+    fragment: Option<Vec<u8>>,
+    frames: usize,
+}
+
+impl H264Depacketizer {
+    fn new() -> Self {
+        Self {
+            au: Vec::new(),
+            fragment: None,
+            frames: 0,
+        }
+    }
+
+    fn append_nal(&mut self, nal: &[u8]) {
+        if nal.is_empty() {
+            return;
+        }
+        self.au.extend_from_slice(&[0, 0, 0, 1]);
+        self.au.extend_from_slice(nal);
+    }
+
+    fn push(&mut self, payload: &[u8], marker: bool) -> Option<Vec<u8>> {
+        let first = *payload.first()?;
+        let kind = first & 0x1f;
+        match kind {
+            24 => {
+                let mut at = 1;
+                while at + 2 <= payload.len() {
+                    let len = u16::from_be_bytes([payload[at], payload[at + 1]]) as usize;
+                    at += 2;
+                    if at + len > payload.len() {
+                        break;
+                    }
+                    self.append_nal(&payload[at..at + len]);
+                    at += len;
+                }
+            }
+            28 => {
+                if payload.len() < 2 {
+                    return None;
+                }
+                let header = payload[1];
+                let start = header & 0x80 != 0;
+                let end = header & 0x40 != 0;
+                if start {
+                    let mut nal = Vec::with_capacity(payload.len());
+                    nal.push((first & 0xe0) | (header & 0x1f));
+                    nal.extend_from_slice(&payload[2..]);
+                    self.fragment = Some(nal);
+                } else if let Some(nal) = &mut self.fragment {
+                    nal.extend_from_slice(&payload[2..]);
+                }
+                if end {
+                    if let Some(nal) = self.fragment.take() {
+                        self.append_nal(&nal);
+                    }
+                }
+            }
+            1..=23 => self.append_nal(payload),
+            _ => {}
+        }
+        if marker && !self.au.is_empty() {
+            self.frames += 1;
+            if self.frames <= 5 {
+                let mut types = Vec::new();
+                let mut at = 0;
+                while at + 4 <= self.au.len() {
+                    if self.au[at..at + 4] == [0, 0, 0, 1] && at + 5 <= self.au.len() {
+                        types.push(self.au[at + 4] & 0x1f);
+                        at += 5;
+                    } else {
+                        at += 1;
+                    }
+                }
+                log::info!(
+                    "H.264 AU {} nals={types:?} bytes={}",
+                    self.frames,
+                    self.au.len()
+                );
+            }
+            Some(std::mem::take(&mut self.au))
+        } else {
+            None
+        }
+    }
+}
+
+enum DecodeCommand {
+    Seed(Vec<u8>),
+    AccessUnit(Vec<u8>),
+}
+
+fn spawn_h264_decoder() -> std::sync::mpsc::Sender<DecodeCommand> {
+    let (sender, receiver) = std::sync::mpsc::channel::<DecodeCommand>();
+    let _ = std::thread::Builder::new()
+        .name("farwing-h264".to_owned())
+        .spawn(move || {
+            let mut decoder = farwing_h264::stream::Decoder::new();
+            let mut token = 0_u64;
+            let mut decoded = 0_u64;
+            while let Ok(command) = receiver.recv() {
+                match command {
+                    DecodeCommand::Seed(extra) => match decoder.seed(&extra) {
+                        Ok(()) => log::info!("H.264 decoder seeded with {} bytes", extra.len()),
+                        Err(error) => log::warn!("H.264 decoder seed failed: {error:?}"),
+                    },
+                    DecodeCommand::AccessUnit(au) => {
+                        token += 1;
+                        match decoder.submit(&au, token) {
+                            Ok(outputs) => {
+                                for output in outputs {
+                                    decoded += 1;
+                                    if decoded == 1 || decoded % 120 == 0 {
+                                        let picture = &output.picture;
+                                        let crop = picture.crop;
+                                        let mut packed = Vec::new();
+                                        let nv12 = picture.chroma
+                                            == farwing_h264::picture::Chroma::Yuv420;
+                                        if nv12 && picture.pack_into(&mut packed).is_ok() {
+                                            let sample = packed
+                                                .iter()
+                                                .step_by((packed.len() / 16).max(1))
+                                                .fold(0_u64, |sum, byte| sum + u64::from(*byte));
+                                            log::info!(
+                                                "decoded H.264 frame {decoded} {}x{} checksum={sample}",
+                                                crop.width,
+                                                crop.height
+                                            );
+                                        } else {
+                                            log::info!(
+                                                "decoded H.264 frame {decoded} {}x{} chroma={:?}",
+                                                crop.width,
+                                                crop.height,
+                                                picture.chroma
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                if decoded == 0 || token % 60 == 0 {
+                                    log::warn!("H.264 decode waiting for keyframe: {error:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    sender
+}
+
+fn sdp_h264_seed(sdp: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let value = sdp
+        .lines()
+        .find_map(|line| line.split("sprop-parameter-sets=").nth(1))?
+        .split(';')
+        .next()?
+        .trim();
+    let mut seed = Vec::new();
+    for part in value.split(',') {
+        if let Ok(nal) = base64::engine::general_purpose::STANDARD.decode(part.trim()) {
+            seed.extend_from_slice(&[0, 0, 0, 1]);
+            seed.extend_from_slice(&nal);
+        }
+    }
+    (!seed.is_empty()).then_some(seed)
 }
