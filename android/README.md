@@ -48,4 +48,6 @@ cargo apk build --lib --target x86_64-linux-android --features local-test-tls
   而 1500 字节的路径能装 1472 字节 UDP 载荷。码率越高，满长包越多。
 - 会话按屏幕真实像素申请自动画质；固定 640x360 + 固定码率会把主控锁在最低档。
 - `SESSION` `ReceiverStats` 每秒上报一次，主控据此裁剪帧率。
-- MediaCodec 按 3840x2160 上限打开，丢帧后等下一个 IDR。
+- MediaCodec 按屏幕尺寸打开，丢帧后等下一个 IDR。按 4K 上限打开时，模拟器的软件
+  解码器接受配置、吃下每个访问单元，却一帧都不输出，所以配置的那个尺寸必须就是
+  将要到达的尺寸。

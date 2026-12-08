@@ -742,26 +742,6 @@ pub async fn presence_loop(
 
 // ------------------------------------------------------- controller session
 
-#[derive(Clone, PartialEq, prost::Message)]
-struct WireSessionMessage {
-    #[prost(oneof = "WireSessionBody", tags = "10")]
-    body: Option<WireSessionBody>,
-}
-
-#[derive(Clone, PartialEq, prost::Oneof)]
-enum WireSessionBody {
-    #[prost(message, tag = "10")]
-    StreamRequest(WireStreamRequest),
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct WireStreamRequest {
-    #[prost(uint32, optional, tag = "3")]
-    fps: Option<u32>,
-    #[prost(uint32, optional, tag = "2")]
-    bitrate_kbps: Option<u32>,
-}
-
 /// What this controller's receive path is doing, once a second, to the host
 /// (`SESSION` `ReceiverStats`). The host caps the frame rate of every stream
 /// while this controller's decoder falls behind, so a phone that cannot keep up
@@ -822,6 +802,9 @@ pub struct ControllerSessionInfo {
     pub grants: Vec<String>,
     pub attempt_id: String,
     pub video: Option<std::sync::mpsc::Receiver<VideoFrame>>,
+    /// This controller's receive counters, so the UI can report the frames it
+    /// actually shows.
+    pub counters: std::sync::Arc<ReceiverCounters>,
 }
 
 /// What this controller offers at `session.start`.
@@ -834,14 +817,14 @@ fn offer_options(display: (u32, u32)) -> farwing_protocol::session::ConnectOptio
     use farwing_protocol::session::{
         Codec, ConnectOptions, Decoder, LocalDisplay, Quality, StreamSettings, WeakNetwork,
     };
-    // MediaCodec decodes H.264 High in 4:2:0 8-bit at whatever the phone's
-    // hardware takes; 4K is the ceiling the host clamps to its own encoder.
+    // MediaCodec decodes H.264 High in 4:2:0 8-bit, and it is opened for the
+    // screen: claiming more than that invites a tier this decoder cannot take.
     let decoders = vec![Decoder {
         codec: Codec::H264,
         chroma444: false,
         bit10: false,
-        width: 3840,
-        height: 2160,
+        width: display.0.max(1),
+        height: display.1.max(1),
         hardware: true,
         av1_visible_size: false,
     }];
@@ -1156,7 +1139,8 @@ async fn controller_session(
     }
 
     let counters = std::sync::Arc::new(ReceiverCounters::default());
-    let (video_sender, video_frames) = spawn_h264_decoder(std::sync::Arc::clone(&counters));
+    let (video_sender, video_frames) =
+        spawn_h264_decoder(display, std::sync::Arc::clone(&counters));
     // The receiver reports on the session channel, the one the host reads
     // `SESSION` frames from.
     if let Some(session_channel) = data_channels
@@ -1346,6 +1330,7 @@ async fn controller_session(
             grants: started.grants,
             attempt_id,
             video: None,
+            counters: std::sync::Arc::clone(&counters),
         },
         pc,
         candidate_rx,
@@ -1945,7 +1930,11 @@ pub(crate) enum DecodeCommand {
     AccessUnit(Vec<u8>),
 }
 
+/// The decoder opens for the picture the host may send — the phone's own
+/// screen, because the host never encodes above what the controller reports —
+/// and renders at that size.
 fn spawn_h264_decoder(
+    display: (u32, u32),
     counters: std::sync::Arc<ReceiverCounters>,
 ) -> (
     std::sync::mpsc::Sender<DecodeCommand>,
@@ -1955,11 +1944,14 @@ fn spawn_h264_decoder(
     let (frame_sender, frame_receiver) = std::sync::mpsc::sync_channel::<VideoFrame>(2);
     #[cfg(target_os = "android")]
     {
-        crate::media_codec::spawn(receiver, frame_sender, counters);
-        return (sender, frame_receiver);
+        crate::media_codec::spawn(receiver, frame_sender, counters, display);
+        (sender, frame_receiver)
     }
     #[cfg(not(target_os = "android"))]
-    let _ = std::thread::Builder::new()
+    {
+        // The fallback decodes in-process and does not need the panel size.
+        let _ = display;
+        let _ = std::thread::Builder::new()
         .name("farwing-h264".to_owned())
         .spawn(move || {
             let counters = counters;
@@ -2053,9 +2045,11 @@ fn spawn_h264_decoder(
                 }
             }
         });
-    (sender, frame_receiver)
+        (sender, frame_receiver)
+    }
 }
 
+#[cfg(not(target_os = "android"))]
 fn nv12_to_rgba(data: &[u8], width: usize, height: usize) -> Vec<u8> {
     let y_size = width * height;
     if data.len() < y_size + y_size / 2 {
@@ -2081,6 +2075,7 @@ fn nv12_to_rgba(data: &[u8], width: usize, height: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(not(target_os = "android"))]
 fn h264_nal_types(au: &[u8]) -> Vec<u8> {
     let mut types = Vec::new();
     let mut at = 0;

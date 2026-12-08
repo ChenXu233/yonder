@@ -15,40 +15,51 @@ const COLOR_FORMAT_YUV420_SEMI_PLANAR: [i32; 4] = [21, 0x7FA3_0A08, 0x7F00_0001,
 const BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
 const BUFFER_FLAG_KEY_FRAME: u32 = 1;
 
-/// The largest picture this decoder opens for, matching the `session.start`
-/// offer. A phone that cannot take it falls back through MediaCodec's own
-/// resolution reporting.
-const DECODE_CEILING: (i32, i32) = (3840, 2160);
 /// A 4K intra frame at a high bitrate stays well inside this.
 const MAX_INPUT_SIZE: i32 = 8 << 20;
+
+/// The picture to open the decoder for: the phone's screen, which is the
+/// largest thing the host will encode for it (`display` in the offer).
+///
+/// Opening for a *ceiling* the stream never reaches is not free: the emulator's
+/// software decoder accepts 3840x2160 at `configure`, reports success, decodes
+/// every access unit — and never emits a frame. The configured size has to be
+/// the size that will actually arrive.
+fn decode_geometry(display: (u32, u32)) -> (i32, i32) {
+    let width = display.0.clamp(320, 3840) as i32;
+    let height = display.1.clamp(240, 2160) as i32;
+    (width, height)
+}
 
 pub(crate) fn spawn(
     commands: Receiver<DecodeCommand>,
     frames: SyncSender<VideoFrame>,
     counters: std::sync::Arc<crate::net::ReceiverCounters>,
+    display: (u32, u32),
 ) {
     let _ = std::thread::Builder::new()
         .name("farwing-mediacodec".to_owned())
-        .spawn(move || run(commands, frames, counters));
+        .spawn(move || run(commands, frames, counters, display));
 }
 
 fn run(
     commands: Receiver<DecodeCommand>,
     frames: SyncSender<VideoFrame>,
     counters: std::sync::Arc<crate::net::ReceiverCounters>,
+    display: (u32, u32),
 ) {
+    let geometry = decode_geometry(display);
     let Some(codec) = MediaCodec::from_decoder_type("video/avc") else {
         log::error!("MediaCodec has no H.264 decoder");
         return;
     };
     let mut format = MediaFormat::new();
     format.set_str("mime", "video/avc");
-    // Announced in the SDP as 3840x2160: a hardware decoder allocates for
-    // what the format says, and the stream's own SPS is applied through the
-    // codec-config buffer and the `csd-*` peeks below. Declaring 640x360 here
-    // made every larger picture fail to configure on device.
-    format.set_i32("width", DECODE_CEILING.0);
-    format.set_i32("height", DECODE_CEILING.1);
+    // The host encodes for the display this controller reported, so this is
+    // the size that arrives. Declaring a larger ceiling here (4K) makes the
+    // emulator's software decoder allocate for it and then decode nothing.
+    format.set_i32("width", geometry.0);
+    format.set_i32("height", geometry.1);
     format.set_i32("max-input-size", MAX_INPUT_SIZE);
     if let Err(error) = codec.configure(&format, None, MediaCodecDirection::Decoder) {
         log::error!("MediaCodec configure failed: {error:?}");
@@ -59,9 +70,9 @@ fn run(
         return;
     }
     log::info!(
-        "MediaCodec H.264 decoder started ({}x{} ceiling)",
-        DECODE_CEILING.0,
-        DECODE_CEILING.1
+        "MediaCodec H.264 decoder started ({}x{})",
+        geometry.0,
+        geometry.1
     );
 
     let mut pts = 0_u64;
@@ -161,7 +172,10 @@ fn run(
         }
         let (data, flags) = match command {
             DecodeCommand::Seed(seed) => (seed, BUFFER_FLAG_CODEC_CONFIG),
-            DecodeCommand::AccessUnit(au) => (au, keyframe_flags(&au)),
+            DecodeCommand::AccessUnit(au) => {
+                let flags = keyframe_flags(&au);
+                (au, flags)
+            }
         };
         match codec.dequeue_input_buffer(Duration::ZERO) {
             Ok(DequeuedInputBufferResult::Buffer(mut input)) => {
@@ -225,6 +239,18 @@ fn output_geometry(format: &MediaFormat) -> (usize, usize, usize, usize, i32) {
     let slice = format.i32("slice-height").unwrap_or(height as i32).max(0) as usize;
     let color = format.i32("color-format").unwrap_or(0);
     (width, height, stride, slice, color)
+}
+
+/// The decode latency of the oldest queued input, in microseconds. MediaCodec
+/// releases outputs in the order their inputs went in, so the head of the
+/// queue is the frame being handed back now.
+fn decode_latency_micros(
+    queued: &mut std::collections::VecDeque<(u64, std::time::Instant)>,
+) -> u64 {
+    let Some((_, queued_at)) = queued.pop_front() else {
+        return 0;
+    };
+    u64::try_from(queued_at.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// Whether an access unit carries an IDR slice (type 5).

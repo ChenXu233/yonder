@@ -69,6 +69,7 @@ struct ControllerApp {
     /// The screen in physical pixels, as the offer reports it.
     display: (u32, u32),
     video: Option<std::sync::mpsc::Receiver<net::VideoFrame>>,
+    counters: Option<std::sync::Arc<net::ReceiverCounters>>,
     video_texture: Option<egui::TextureHandle>,
     video_size: egui::Vec2,
 }
@@ -99,8 +100,11 @@ impl ControllerApp {
             session_status: String::new(),
             session_result: None,
             session_task: None,
-            display: display_pixels(&cc.egui_ctx),
+            // Filled in from the first frame: the context still reports a
+            // placeholder rect here, before the window exists.
+            display: (0, 0),
             video: None,
+            counters: None,
             video_texture: None,
             video_size: egui::Vec2::ZERO,
         }
@@ -235,6 +239,7 @@ impl ControllerApp {
                         session.session_id, session.target_alias, session.host_device_id
                     );
                     self.video = session.video.take();
+                    self.counters = Some(std::sync::Arc::clone(&session.counters));
                     self.video_texture = None;
                     if !session.grants.is_empty() {
                         self.session_status
@@ -462,12 +467,19 @@ impl ControllerApp {
             self.video_texture =
                 Some(ctx.load_texture("remote-video", image, egui::TextureOptions::LINEAR));
         }
+        if let Some(counters) = self.counters.as_ref() {
+            counters.rendered();
+        }
         ctx.request_repaint();
     }
 }
 
 impl eframe::App for ControllerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Before the first frame the context still reports a placeholder rect on
+        // Android, so the panel size is read here rather than at construction:
+        // the offer must state the screen the session will actually draw on.
+        self.display = display_pixels(ui.ctx());
         self.poll();
         self.pump_video(ui.ctx());
         self.handle_back(ui.ctx());
