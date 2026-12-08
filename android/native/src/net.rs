@@ -807,6 +807,13 @@ pub struct ControllerSessionInfo {
     pub counters: std::sync::Arc<ReceiverCounters>,
 }
 
+/// The picture this controller can actually take: its own screen, clamped to
+/// what the decoder is opened for. The offer and the MediaCodec format both
+/// use this, so the host never sends a size the decoder does not expect.
+pub(crate) fn decode_geometry(display: (u32, u32)) -> (u32, u32) {
+    (display.0.clamp(320, 3840), display.1.clamp(240, 2160))
+}
+
 /// What this controller offers at `session.start`.
 ///
 /// The host intersects these with its own encoders, so the picture a phone
@@ -818,13 +825,15 @@ fn offer_options(display: (u32, u32)) -> farwing_protocol::session::ConnectOptio
         Codec, ConnectOptions, Decoder, LocalDisplay, Quality, StreamSettings, WeakNetwork,
     };
     // MediaCodec decodes H.264 High in 4:2:0 8-bit, and it is opened for the
-    // screen: claiming more than that invites a tier this decoder cannot take.
+    // screen: claiming more than that invites a tier this decoder cannot take,
+    // and a 4K *format* on this emulator decodes nothing at all.
+    let (width, height) = decode_geometry(display);
     let decoders = vec![Decoder {
         codec: Codec::H264,
         chroma444: false,
         bit10: false,
-        width: display.0.max(1),
-        height: display.1.max(1),
+        width,
+        height,
         hardware: true,
         av1_visible_size: false,
     }];
@@ -2138,10 +2147,12 @@ mod tests {
     use super::*;
 
     /// The offer decides everything the host sends: a pinned 640x360 at a
-    /// fixed bitrate is what kept this controller at the smallest tier.
+    /// fixed bitrate is what kept this controller at the smallest tier, and a
+    /// decoder claim larger than the panel invites a tier that will not decode.
     #[test]
     fn the_offer_asks_for_automatic_quality_at_the_real_screen() {
-        let offer = offer_options((1080, 2400));
+        let display = (1080, 2400);
+        let offer = offer_options(display);
         let stream = offer.stream.expect("the offer states its stream");
         assert_eq!(
             stream.quality,
@@ -2152,24 +2163,40 @@ mod tests {
             stream.bitrate_kbps, 0,
             "automatic quality carries no fixed rate"
         );
-        let display = offer.display.expect("the offer states its display");
-        assert_eq!((display.width, display.height), (1080, 2400));
+        let stated = offer.display.expect("the offer states its display");
+        assert_eq!((stated.width, stated.height), display);
         let decoder = offer.decoders.first().expect("a decoder is offered");
-        assert!(
-            decoder.width >= 1920 && decoder.height >= 1080,
-            "a 720p ceiling would cap every session at 720p: {decoder:?}"
+        assert_eq!(
+            (decoder.width, decoder.height),
+            decode_geometry(display),
+            "the host encodes what the decoder is opened for, no more"
+        );
+        assert_eq!(
+            (decoder.width, decoder.height),
+            (1080, 2160),
+            "a tall phone is clamped to the tallest picture the decoder takes"
         );
     }
 
-    /// The host caps its own encoder by this, so it must not ask for more than
-    /// the decoder opens for.
+    /// The host caps its own encoder by the offer, so the claim has to be the
+    /// picture MediaCodec is opened for: the panel, clamped to the largest
+    /// size the decoder is given.
     #[test]
-    fn the_offered_decoder_matches_the_decoder_ceiling() {
-        let offer = offer_options((1920, 1080));
-        let decoder = offer.decoders.first().expect("a decoder is offered");
-        assert!(decoder.hardware, "MediaCodec is the hardware path");
-        assert!(!decoder.chroma444 && !decoder.bit10);
-        assert_eq!((decoder.width, decoder.height), (3840, 2160));
+    fn the_offered_decoder_is_the_picture_the_decoder_opens() {
+        for display in [(1920, 1080), (1280, 720), (3840, 2160), (7680, 4320)] {
+            let offer = offer_options(display);
+            let decoder = offer.decoders.first().expect("a decoder is offered");
+            assert!(decoder.hardware, "MediaCodec is the hardware path");
+            assert!(!decoder.chroma444 && !decoder.bit10);
+            assert_eq!(
+                (decoder.width, decoder.height),
+                decode_geometry(display),
+                "the host must not be told a size the decoder will not open"
+            );
+            assert!(decoder.width <= 3840 && decoder.height <= 2160);
+        }
+        assert_eq!(decode_geometry((7680, 4320)), (3840, 2160));
+        assert_eq!(decode_geometry((100, 100)), (320, 240));
     }
 
     /// A `SESSION` push of `ReceiverStats`: the host reads the five fields

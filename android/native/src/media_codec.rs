@@ -18,19 +18,6 @@ const BUFFER_FLAG_KEY_FRAME: u32 = 1;
 /// A 4K intra frame at a high bitrate stays well inside this.
 const MAX_INPUT_SIZE: i32 = 8 << 20;
 
-/// The picture to open the decoder for: the phone's screen, which is the
-/// largest thing the host will encode for it (`display` in the offer).
-///
-/// Opening for a *ceiling* the stream never reaches is not free: the emulator's
-/// software decoder accepts 3840x2160 at `configure`, reports success, decodes
-/// every access unit — and never emits a frame. The configured size has to be
-/// the size that will actually arrive.
-fn decode_geometry(display: (u32, u32)) -> (i32, i32) {
-    let width = display.0.clamp(320, 3840) as i32;
-    let height = display.1.clamp(240, 2160) as i32;
-    (width, height)
-}
-
 pub(crate) fn spawn(
     commands: Receiver<DecodeCommand>,
     frames: SyncSender<VideoFrame>,
@@ -48,7 +35,13 @@ fn run(
     counters: std::sync::Arc<crate::net::ReceiverCounters>,
     display: (u32, u32),
 ) {
-    let geometry = decode_geometry(display);
+    // Opening for a *ceiling* the stream never reaches is not free: the
+    // emulator's software decoder accepts 3840x2160 at configure, reports
+    // success, decodes every access unit — and never emits a frame. The
+    // configured size has to be the size that will actually arrive, which is
+    // the same rule the offer uses.
+    let (width, height) = crate::net::decode_geometry(display);
+    let geometry = (width as i32, height as i32);
     let Some(codec) = MediaCodec::from_decoder_type("video/avc") else {
         log::error!("MediaCodec has no H.264 decoder");
         return;
