@@ -1034,9 +1034,11 @@ async fn controller_session(
             .await
             .with_context(|| format!("add receive video transceiver {index}"))?;
     }
-    pc.add_transceiver_from_kind(RTPCodecType::Audio, Some(transceiver()))
-        .await
-        .context("add receive audio transceiver")?;
+    // No audio transceiver: nothing plays audio yet, and the host sends every
+    // negotiated stream. Audio packets whose SSRC owns no track never reach an
+    // interceptor, so the transport feedback counts half the link as lost and
+    // goog_cc pins the session to its minimum bitrate. Negotiate audio when
+    // something can play it.
 
     let mut data_channels = Vec::new();
     for label in farwing_protocol::peer::channel::ALL {
@@ -1155,7 +1157,17 @@ async fn controller_session(
     let keyframe_pc = std::sync::Arc::clone(&pc);
     pc.on_track(Box::new(move |track, _, _| {
         if track.kind() != RTPCodecType::Video {
-            return Box::pin(async move {});
+            // The host's offer negotiates audio too, and it sends it. Nothing
+            // plays it yet, but the packets have to be *read*: the transport
+            // feedback is produced per stream, so an unread track is a stream
+            // of transport-wide sequence numbers the host never hears about —
+            // goog_cc then reads half its own packets as lost and pins the
+            // session to the minimum bitrate. Reading and dropping keeps the
+            // feedback dense until audio playback exists.
+            log::info!("draining remote {} track id={}", track.kind(), track.id());
+            return Box::pin(async move {
+                while track.read_rtp().await.is_ok() {}
+            });
         }
         let video_sender = track_sender.clone();
         let ssrc = track.ssrc();
@@ -1560,6 +1572,19 @@ pub async fn controller_connect(
                                     log::warn!("host SDP rejected: {error:#}");
                                     continue;
                                 }
+                                log::debug!(
+                                    "host answer m-lines: {:?}",
+                                    answer
+                                        .sdp
+                                        .lines()
+                                        .filter(|line| line.starts_with("m=")
+                                            || line.starts_with("a=mid:")
+                                            || line.starts_with("a=sendonly")
+                                            || line.starts_with("a=recvonly")
+                                            || line.starts_with("a=sendrecv")
+                                            || line.starts_with("a=inactive"))
+                                        .collect::<Vec<_>>()
+                                );
                                 match RTCSessionDescription::answer(answer.sdp) {
                                     Ok(answer) => {
                                         if let Err(error) = pc.set_remote_description(answer).await {
