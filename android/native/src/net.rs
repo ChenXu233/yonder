@@ -1230,7 +1230,6 @@ async fn controller_session(
                 keyframe_requests.request();
             }
             while let Ok((packet, _)) = track.read_rtp().await {
-                receive_counters.received();
                 let sequence = packet.header.sequence_number;
                 let mut ready = Vec::new();
                 match expected {
@@ -1297,11 +1296,18 @@ async fn controller_session(
                 for packet in ready {
                     if let Some(access_unit) =
                         depacketizer.push(&packet.payload, packet.header.marker)
-                        && video_sender
+                    {
+                        // `ReceiverStats::receive_fps` is frames per second: the
+                        // host divides it by `decode_fps` to cap the stream, and
+                        // counting RTP packets here made a healthy 30 fps stream
+                        // look ten times behind its own decoder.
+                        receive_counters.received();
+                        if video_sender
                             .send(DecodeCommand::AccessUnit(access_unit))
                             .is_err()
-                    {
-                        return;
+                        {
+                            return;
+                        }
                     }
                 }
                 if depacketizer.take_keyframe_request() {
