@@ -70,6 +70,9 @@ struct ControllerApp {
     display: (u32, u32),
     video: Option<std::sync::mpsc::Receiver<net::VideoFrame>>,
     counters: Option<std::sync::Arc<net::ReceiverCounters>>,
+    /// The picture is drawn under the device facts; scroll it into view once,
+    /// when the session starts, instead of leaving it below the fold.
+    scroll_to_video: bool,
     video_texture: Option<egui::TextureHandle>,
     video_size: egui::Vec2,
 }
@@ -105,6 +108,7 @@ impl ControllerApp {
             display: (0, 0),
             video: None,
             counters: None,
+            scroll_to_video: false,
             video_texture: None,
             video_size: egui::Vec2::ZERO,
         }
@@ -240,6 +244,7 @@ impl ControllerApp {
                     );
                     self.video = session.video.take();
                     self.counters = Some(std::sync::Arc::clone(&session.counters));
+                    self.scroll_to_video = true;
                     self.video_texture = None;
                     if !session.grants.is_empty() {
                         self.session_status
@@ -328,13 +333,17 @@ impl ControllerApp {
                                 ui.label("远端画面");
                                 let width = ui.available_width().max(1.0);
                                 let scale = (width / size.x).min(2.0);
-                                ui.add(
+                                let picture = ui.add(
                                     egui::Image::new(egui::load::SizedTexture::new(
                                         texture.id(),
                                         size * scale,
                                     ))
                                     .max_width(width),
                                 );
+                                if self.scroll_to_video {
+                                    self.scroll_to_video = false;
+                                    picture.scroll_to_me(Some(egui::Align::Center));
+                                }
                             }
                         }
                     });
