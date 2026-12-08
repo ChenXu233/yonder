@@ -38,3 +38,14 @@ cargo apk build --lib --target x86_64-linux-android --features local-test-tls
 ```
 
 服务器地址填 `https://127.0.0.1:8443`。`local-test-tls` 会跳过证书校验，发布 APK 不得启用。
+## 传输与解码
+
+控制器与桌面端共用 `crates/rtc-wire` 的 RTP 线格式（载荷类型、RTX/RS-FEC 流、
+头部扩展 ID）和同一套 `webrtc` 分支。改动其中任何一侧都要同步另一侧，否则主控
+发来的流会被静默丢弃——这正是 360p / 300 kbps 以上会断的原因，见 Issue #8。
+
+- 接收 MTU 是 2048：webrtc-rs 默认按 1460 字节读一个数据报，超长的直接丢，
+  而 1500 字节的路径能装 1472 字节 UDP 载荷。码率越高，满长包越多。
+- 会话按屏幕真实像素申请自动画质；固定 640x360 + 固定码率会把主控锁在最低档。
+- `SESSION` `ReceiverStats` 每秒上报一次，主控据此裁剪帧率。
+- MediaCodec 按 3840x2160 上限打开，丢帧后等下一个 IDR。

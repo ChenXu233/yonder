@@ -102,7 +102,13 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::User => {
             p.circle_stroke(q(0.0, -4.0), 4.0 * k, s);
             p.add(Shape::line(
-                vec![q(-8.0, 8.5), q(-6.0, 3.0), q(0.0, 1.5), q(6.0, 3.0), q(8.0, 8.5)],
+                vec![
+                    q(-8.0, 8.5),
+                    q(-6.0, 3.0),
+                    q(0.0, 1.5),
+                    q(6.0, 3.0),
+                    q(8.0, 8.5),
+                ],
                 s,
             ));
         }
@@ -114,7 +120,10 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::ArrowLeft => {
             p.line_segment([q(8.0, 0.0), q(-8.0, 0.0)], s);
-            p.add(Shape::line(vec![q(-3.0, -5.0), q(-8.0, 0.0), q(-3.0, 5.0)], s));
+            p.add(Shape::line(
+                vec![q(-3.0, -5.0), q(-8.0, 0.0), q(-3.0, 5.0)],
+                s,
+            ));
         }
     }
 }
@@ -129,10 +138,11 @@ pub fn system_icon(p: &Painter, rect: Rect, platform: &str) {
                 for x in 0..2 {
                     p.rect_filled(
                         Rect::from_min_size(
-                            r.min + vec2(
-                                x as f32 * (side + r.width() * 0.1),
-                                y as f32 * (side + r.width() * 0.1),
-                            ),
+                            r.min
+                                + vec2(
+                                    x as f32 * (side + r.width() * 0.1),
+                                    y as f32 * (side + r.width() * 0.1),
+                                ),
                             vec2(side, side),
                         ),
                         1.0,

@@ -17,6 +17,7 @@ use std::sync::{Arc, OnceLock};
 mod media_codec;
 mod net;
 mod ui;
+mod yuv;
 
 use ui::devices::DeviceRow;
 use ui::login::LoginForm;
@@ -65,6 +66,8 @@ struct ControllerApp {
     session_status: String,
     session_result: Option<std::sync::mpsc::Receiver<Result<net::ControllerSessionInfo, String>>>,
     session_task: Option<tokio::task::JoinHandle<()>>,
+    /// The screen in physical pixels, as the offer reports it.
+    display: (u32, u32),
     video: Option<std::sync::mpsc::Receiver<net::VideoFrame>>,
     video_texture: Option<egui::TextureHandle>,
     video_size: egui::Vec2,
@@ -96,6 +99,7 @@ impl ControllerApp {
             session_status: String::new(),
             session_result: None,
             session_task: None,
+            display: display_pixels(&cc.egui_ctx),
             video: None,
             video_texture: None,
             video_size: egui::Vec2::ZERO,
@@ -135,8 +139,9 @@ impl ControllerApp {
         let token = self.token.clone();
         let data_dir = self.data_dir.clone();
         let device_id = device_id.to_owned();
+        let display = self.display;
         self.session_task = Some(runtime().spawn(net::controller_connect(
-            server, token, data_dir, device_id, sender,
+            server, token, data_dir, device_id, display, sender,
         )));
     }
 
@@ -366,6 +371,21 @@ impl ControllerApp {
                 }
             });
     }
+}
+
+/// The screen in physical pixels: the host scores its tiers against this, so
+/// a phone asks for the size it actually shows instead of a fixed 720p.
+fn display_pixels(ctx: &egui::Context) -> (u32, u32) {
+    // The viewport rect is in points; `pixels_per_point` carries the density,
+    // so the product is the panel's pixel grid.
+    let scale = ctx.pixels_per_point();
+    let rect = ctx.content_rect();
+    let width = (rect.width() * scale).round().max(1.0);
+    let height = (rect.height() * scale).round().max(1.0);
+    (
+        width.clamp(320.0, 7680.0) as u32,
+        height.clamp(240.0, 4320.0) as u32,
+    )
 }
 
 /// NativeActivity can read the platform CJK collection. Load it instead of

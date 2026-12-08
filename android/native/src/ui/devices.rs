@@ -488,7 +488,7 @@ mod tests {
         // on the second.
         for _ in 0..2 {
             let mut top = f32::NAN;
-            let frame = ctx.run_ui(input.clone(), |ui| {
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 20)))
                     .show(ui, |ui| {
@@ -497,6 +497,9 @@ mod tests {
                     });
             });
             row_top = top;
+            // A test never uploads textures, and epaint panics on a delta
+            // that is dropped unapplied. There is nothing to show here.
+            frame.textures_delta.clear();
             output = Some(frame);
         }
         let output = output.expect("a frame");

@@ -762,6 +762,52 @@ struct WireStreamRequest {
     bitrate_kbps: Option<u32>,
 }
 
+/// What this controller's receive path is doing, once a second, to the host
+/// (`SESSION` `ReceiverStats`). The host caps the frame rate of every stream
+/// while this controller's decoder falls behind, so a phone that cannot keep up
+/// gets fewer frames instead of a growing backlog.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReceiverStats {
+    pub receive_fps: f32,
+    pub decode_fps: f32,
+    pub render_fps: f32,
+    pub decode_delay_ms: f32,
+    pub dropped_frames: u32,
+}
+
+/// Counters the receiving side updates; the reporter reads them.
+#[derive(Default)]
+pub struct ReceiverCounters {
+    received: std::sync::atomic::AtomicU32,
+    decoded: std::sync::atomic::AtomicU32,
+    rendered: std::sync::atomic::AtomicU32,
+    dropped: std::sync::atomic::AtomicU32,
+    decode_micros: std::sync::atomic::AtomicU64,
+}
+
+impl ReceiverCounters {
+    pub(crate) fn received(&self) {
+        self.received
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub(crate) fn dropped(&self) {
+        self.dropped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub(crate) fn decoded(&self, took: std::time::Duration) {
+        self.decoded
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.decode_micros.fetch_add(
+            took.as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    pub(crate) fn rendered(&self) {
+        self.rendered
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub struct VideoFrame {
     pub width: usize,
     pub height: usize,
@@ -778,6 +824,127 @@ pub struct ControllerSessionInfo {
     pub video: Option<std::sync::mpsc::Receiver<VideoFrame>>,
 }
 
+/// What this controller offers at `session.start`.
+///
+/// The host intersects these with its own encoders, so the picture a phone
+/// gets is the largest both sides take. Asking for 640x360 (as this used to)
+/// pinned every session to the smallest tier whatever the host could send,
+/// because the host only encodes what it was asked for.
+fn offer_options(display: (u32, u32)) -> farwing_protocol::session::ConnectOptions {
+    use farwing_protocol::session::{
+        Codec, ConnectOptions, Decoder, LocalDisplay, Quality, StreamSettings, WeakNetwork,
+    };
+    // MediaCodec decodes H.264 High in 4:2:0 8-bit at whatever the phone's
+    // hardware takes; 4K is the ceiling the host clamps to its own encoder.
+    let decoders = vec![Decoder {
+        codec: Codec::H264,
+        chroma444: false,
+        bit10: false,
+        width: 3840,
+        height: 2160,
+        hardware: true,
+        av1_visible_size: false,
+    }];
+    ConnectOptions {
+        decoders,
+        display: Some(LocalDisplay {
+            width: display.0,
+            height: display.1,
+            scale: 0,
+        }),
+        stream: Some(StreamSettings {
+            // Automatic: the host picks the tier the link supports and
+            // re-decides as its estimate moves. A fixed custom bitrate is
+            // what pinned this controller at 500 kbps before.
+            quality: Quality::Auto,
+            bitrate_kbps: 0,
+            fps: 60,
+            codec: Some(Codec::H264),
+            cursor: true,
+            // Shed frames before pixels when the link cannot keep up: a
+            // sharper picture at a lower rate reads better on a phone than a
+            // stuttering one.
+            weak_network: WeakNetwork::FrameRate,
+            ..Default::default()
+        }),
+        e2ee_only: false,
+    }
+}
+
+/// The media description both ends agree on: the shared RTP wire tables, so
+/// payload types, RTX/RS-FEC streams and header extension IDs match the host's.
+fn media_engine() -> Result<(
+    webrtc::api::media_engine::MediaEngine,
+    webrtc::interceptor::registry::Registry,
+)> {
+    use webrtc::api::media_engine::MediaEngine;
+    use webrtc::interceptor::registry::Registry;
+    use webrtc::interceptor::report::receiver::ReceiverReport;
+    use webrtc::interceptor::twcc::receiver::Receiver as TransportFeedbackReceiver;
+
+    let mut media = MediaEngine::default();
+    farwing_rtc_wire::register_codecs(&mut media).context("register codecs")?;
+    farwing_rtc_wire::register_header_extensions(&mut media, &[]).context("register extensions")?;
+
+    let mut registry = Registry::new();
+    registry.add(Box::new(
+        ReceiverReport::builder().with_jittered_media_intervals(
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
+        ),
+    ));
+    // The host's sender-side congestion controller needs a transport-wide
+    // feedback stream that is dense enough to steer it: at 25 ms it can react
+    // within one interval, which is what keeps a 1080p stream from backing up.
+    let registry = webrtc::api::interceptor_registry::configure_twcc_receiver_with_builder(
+        registry,
+        &mut media,
+        TransportFeedbackReceiver::builder().with_interval(std::time::Duration::from_millis(25)),
+    )
+    .context("register transport feedback")?;
+    Ok((media, registry))
+}
+
+/// The transport settings the desktop client uses.
+fn setting_engine() -> webrtc::api::setting_engine::SettingEngine {
+    use webrtc::api::setting_engine::{SctpMaxMessageSize, SettingEngine};
+    let mut settings = SettingEngine::default();
+    settings.set_sctp_max_message_size_can_send(SctpMaxMessageSize::Bounded(
+        farwing_rtc_wire::MAX_DATA_CHANNEL_MESSAGE_SIZE,
+    ));
+    settings
+        .set_data_channel_receive_limit(farwing_rtc_wire::MAX_DATA_CHANNEL_MESSAGE_SIZE as usize);
+    // webrtc-rs reads each datagram into a 1460-byte buffer by default and
+    // silently drops longer ones; a 1500-byte path carries up to 1472 bytes of
+    // UDP payload, so every full-size host packet would be discarded. This is
+    // what broke sessions above 360p: the higher the bitrate, the more of the
+    // stream is full-size packets.
+    settings.set_receive_mtu(2048);
+    // Loss recovery reorders: a repair arrives after later packets, and a
+    // 64-packet replay window rejects it as a replay.
+    settings.set_srtp_replay_protection_window(1024);
+    settings.set_srtcp_replay_protection_window(128);
+    settings.set_continual_gathering(true);
+    settings
+}
+
+/// What this controller can do, as the peer `HELLO` declares it. The host
+/// decides how it sends video from these: `video.recovery` makes it offer
+/// long-term references instead of keyframes for every loss, and a controller
+/// that declares nothing is treated as one that cannot recover at all.
+fn controller_features() -> std::collections::BTreeMap<String, u32> {
+    use farwing_protocol::peer::feature;
+    [
+        // Recovery frames rather than full keyframes on every loss.
+        (feature::VIDEO_RECOVERY, 1),
+        // The cursor is drawn into the picture (`stream.cursor` above).
+        (feature::CURSOR_PARTICIPANTS, 1),
+    ]
+    .into_iter()
+    .map(|(name, level)| (name.to_owned(), level))
+    .collect()
+}
+
 /// Connect the controller WebSocket, complete `session.start`, and send
 /// the first signed WebRTC offer.
 async fn controller_session(
@@ -785,6 +952,7 @@ async fn controller_session(
     token: &str,
     data_dir: Option<PathBuf>,
     target_device_id: &str,
+    display: (u32, u32),
 ) -> Result<(
     tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
     ControllerSessionInfo,
@@ -798,7 +966,6 @@ async fn controller_session(
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
     use webrtc::api::APIBuilder;
-    use webrtc::api::media_engine::MediaEngine;
     use webrtc::ice_transport::ice_server::RTCIceServer;
     use webrtc::peer_connection::configuration::RTCConfiguration;
     use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
@@ -817,27 +984,7 @@ async fn controller_session(
     let request_id = format!("c-{}", uuid::Uuid::new_v4());
     let start = SessionStart {
         attempt_id: attempt_id.clone(),
-        options: farwing_protocol::session::ConnectOptions {
-            decoders: vec![farwing_protocol::session::Decoder {
-                codec: farwing_protocol::session::Codec::H264,
-                chroma444: false,
-                bit10: false,
-                width: 640,
-                height: 360,
-                hardware: true,
-                av1_visible_size: false,
-            }],
-            stream: Some(farwing_protocol::session::StreamSettings {
-                quality: farwing_protocol::session::Quality::Custom,
-                bitrate_kbps: 500,
-                fps: 30,
-                codec: Some(farwing_protocol::session::Codec::H264),
-                cursor: true,
-                weak_network: farwing_protocol::session::WeakNetwork::Bitrate,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        options: offer_options(display),
         purpose: None,
         visit: String::new(),
     };
@@ -872,9 +1019,12 @@ async fn controller_session(
     let identity = SavedIdentity::load_or_create(data_dir.as_deref())?;
     let key = identity.key()?;
 
-    let mut media = MediaEngine::default();
-    media.register_default_codecs()?;
-    let api = APIBuilder::new().with_media_engine(media).build();
+    let (media, registry) = media_engine()?;
+    let api = APIBuilder::new()
+        .with_media_engine(media)
+        .with_interceptor_registry(registry)
+        .with_setting_engine(setting_engine())
+        .build();
     let pc = std::sync::Arc::new(
         api.new_peer_connection(RTCConfiguration {
             ice_servers: started
@@ -940,7 +1090,7 @@ async fn controller_session(
                     return;
                 };
                 if header.frame_type() != Some(farwing_protocol::peer::FrameType::Hello) {
-                    log::info!("data channel frame kind={:?}", header.frame_type());
+                    log::debug!("data channel frame kind={:?}", header.frame_type());
                     return;
                 }
                 let Ok(hello) = farwing_protocol::peer::Hello::decode(body) else {
@@ -958,7 +1108,7 @@ async fn controller_session(
                 }
                 let our = farwing_protocol::peer::Hello::new(
                     env!("CARGO_PKG_VERSION"),
-                    std::collections::BTreeMap::new(),
+                    controller_features(),
                 );
                 let frame = farwing_protocol::peer::encode(
                     farwing_protocol::peer::FrameType::Hello,
@@ -984,7 +1134,7 @@ async fn controller_session(
                 use prost::Message as _;
                 let hello = farwing_protocol::peer::Hello::new(
                     env!("CARGO_PKG_VERSION"),
-                    std::collections::BTreeMap::new(),
+                    controller_features(),
                 );
                 let frame = farwing_protocol::peer::encode(
                     farwing_protocol::peer::FrameType::Hello,
@@ -1005,7 +1155,18 @@ async fn controller_session(
         }));
     }
 
-    let (video_sender, video_frames) = spawn_h264_decoder();
+    let counters = std::sync::Arc::new(ReceiverCounters::default());
+    let (video_sender, video_frames) = spawn_h264_decoder(std::sync::Arc::clone(&counters));
+    // The receiver reports on the session channel, the one the host reads
+    // `SESSION` frames from.
+    if let Some(session_channel) = data_channels
+        .iter()
+        .find(|channel| channel.label() == farwing_protocol::peer::channel::SESSION)
+        .cloned()
+    {
+        spawn_stats_reporter(session_channel, std::sync::Arc::clone(&counters));
+    }
+    let receive_counters = std::sync::Arc::clone(&counters);
     let track_sender = video_sender.clone();
     let keyframe_pc = std::sync::Arc::clone(&pc);
     pc.on_track(Box::new(move |track, _, _| {
@@ -1022,12 +1183,17 @@ async fn controller_session(
         if track.id() != "video_0" {
             return Box::pin(async move {});
         }
+        // Keyframes are asked for, not sprayed: an IDR at 1080p is tens of
+        // times a predicted frame, so asking every two seconds forever spends
+        // the link on keyframes and starves the frames in between. The
+        // depacketizer asks when it needs one (a lost slice, a decode error,
+        // a stream that has not started); `keyframe_requests` rate-limits
+        // those asks so a broken link cannot turn into a keyframe storm.
+        let keyframe_requests = std::sync::Arc::new(KeyframeRequests::new());
+        let request_keyframe = std::sync::Arc::clone(&keyframe_requests);
         let pli_pc = std::sync::Arc::clone(&keyframe_pc);
         tokio::spawn(async move {
-            for round in 0_u32.. {
-                if round > 0 {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                }
+            while let Some(()) = request_keyframe.next_request().await {
                 use webrtc::rtcp::packet::Packet as RtcpPacket;
                 let pli: Box<dyn RtcpPacket + Send + Sync> = Box::new(
                     webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication {
@@ -1038,11 +1204,11 @@ async fn controller_session(
                 if pli_pc.write_rtcp(&[pli]).await.is_err() {
                     break;
                 }
-                if round % 15 == 0 {
-                    log::info!("requested video keyframe ssrc={ssrc} round={round}");
-                }
+                log::debug!("requested video keyframe ssrc={ssrc}");
             }
         });
+        let keyframe_requests = std::sync::Arc::clone(&keyframe_requests);
+        let receive_counters = std::sync::Arc::clone(&receive_counters);
         let nack_pc = std::sync::Arc::clone(&keyframe_pc);
         Box::pin(async move {
             use webrtc::rtcp::packet::Packet as RtcpPacket;
@@ -1053,7 +1219,13 @@ async fn controller_session(
             let mut expected: Option<u16> = None;
             let mut pending = std::collections::BTreeMap::new();
             let mut last_nack = std::time::Instant::now();
+            // Nothing decodable has arrived yet: ask once so the stream can
+            // start even if the host's first IDR predates the answer.
+            if depacketizer.awaiting_keyframe() {
+                keyframe_requests.request();
+            }
             while let Ok((packet, _)) = track.read_rtp().await {
+                receive_counters.received();
                 let sequence = packet.header.sequence_number;
                 let mut ready = Vec::new();
                 match expected {
@@ -1086,10 +1258,25 @@ async fn controller_session(
                             }
                             last_nack = std::time::Instant::now();
                         }
+                        // Jitter, not loss, rarely holds a packet this long:
+                        // giving up on `want` has to drop everything queued
+                        // behind it too, or the buffer stays full of packets
+                        // the new `expected` has already passed and stalls
+                        // again on the next arrival.
                         if pending.len() > 128 {
                             log::warn!("video reorder buffer overflow; skipping to {sequence}");
+                            // The skipped packets are gone: the decoder needs
+                            // a fresh IDR to resynchronise.
+                            keyframe_requests.request();
                             expected = Some(sequence.wrapping_add(1));
                             ready.push(pending.remove(&sequence).unwrap());
+                            // Every other queued packet is older than the
+                            // one we jump to; keeping them would only make
+                            // the next arrival overflow again.
+                            for _ in 0..pending.len() {
+                                receive_counters.dropped();
+                            }
+                            pending.clear();
                         } else {
                             continue;
                         }
@@ -1111,6 +1298,9 @@ async fn controller_session(
                     {
                         return;
                     }
+                }
+                if depacketizer.take_keyframe_request() {
+                    keyframe_requests.request();
                 }
             }
         })
@@ -1285,6 +1475,7 @@ pub async fn controller_connect(
     token: String,
     data_dir: Option<PathBuf>,
     target_device_id: String,
+    display: (u32, u32),
     sender: std::sync::mpsc::Sender<Result<ControllerSessionInfo, String>>,
 ) {
     use farwing_protocol::realtime::{Envelope, Ping, RtcCandidate, RtcDescription, types};
@@ -1293,7 +1484,7 @@ pub async fn controller_connect(
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
     let (socket, mut info, pc, mut candidates, _data_channels, decoder_sender, video_frames) =
-        match controller_session(&server, &token, data_dir, &target_device_id).await {
+        match controller_session(&server, &token, data_dir, &target_device_id, display).await {
             Ok(value) => value,
             Err(error) => {
                 let _ = sender.send(Err(format!("{error:#}")));
@@ -1442,12 +1633,166 @@ pub async fn controller_connect(
 
 // -------------------------------------------------------- H.264 video path
 
+/// Report receive health to the host once a second, as the desktop controller
+/// does. Without it the host has no idea a phone is falling behind and keeps
+/// encoding frames the receiver cannot show.
+fn spawn_stats_reporter(
+    channel: std::sync::Arc<webrtc::data_channel::RTCDataChannel>,
+    counters: std::sync::Arc<ReceiverCounters>,
+) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if channel.ready_state()
+                == webrtc::data_channel::data_channel_state::RTCDataChannelState::Closed
+            {
+                break;
+            }
+            let Some(stats) = counters.snapshot() else {
+                continue;
+            };
+            let frame = receiver_stats_frame(&stats);
+            if channel.send(&bytes::Bytes::from(frame)).await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+impl ReceiverCounters {
+    /// One second's rates, or `None` when nothing arrived (the host ignores a
+    /// zero receive rate, so a stalled stream reports nothing rather than a
+    /// fake one).
+    pub(crate) fn snapshot(&self) -> Option<ReceiverStats> {
+        use std::sync::atomic::Ordering;
+        let received = self.received.swap(0, Ordering::Relaxed);
+        let decoded = self.decoded.swap(0, Ordering::Relaxed);
+        let rendered = self.rendered.swap(0, Ordering::Relaxed);
+        let micros = self.decode_micros.swap(0, Ordering::Relaxed);
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        if received == 0 {
+            return None;
+        }
+        Some(ReceiverStats {
+            receive_fps: received as f32,
+            decode_fps: decoded as f32,
+            render_fps: rendered as f32,
+            decode_delay_ms: if decoded == 0 {
+                0.0
+            } else {
+                micros as f32 / decoded as f32 / 1000.0
+            },
+            dropped_frames: dropped,
+        })
+    }
+}
+
+/// `SESSION` `ReceiverStats`, verbatim the wire shape the desktop sends.
+fn receiver_stats_frame(stats: &ReceiverStats) -> Vec<u8> {
+    fn varint(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push((value as u8 & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    fn tag(out: &mut Vec<u8>, field: u32, wire: u8) {
+        varint(out, u64::from((field << 3) | u32::from(wire)));
+    }
+    fn float(out: &mut Vec<u8>, field: u32, value: f32) {
+        tag(out, field, 5);
+        out.extend_from_slice(&value.to_bits().to_le_bytes());
+    }
+    // `SessionMessage` (tag 7 = ReceiverStats), then its five fields.
+    let mut stats_body = Vec::new();
+    float(&mut stats_body, 1, stats.receive_fps);
+    float(&mut stats_body, 2, stats.decode_fps);
+    float(&mut stats_body, 3, stats.render_fps);
+    float(&mut stats_body, 4, stats.decode_delay_ms);
+    if stats.dropped_frames > 0 {
+        tag(&mut stats_body, 5, 0);
+        varint(&mut stats_body, u64::from(stats.dropped_frames));
+    }
+    let mut message = Vec::new();
+    tag(&mut message, 7, 2);
+    varint(&mut message, stats_body.len() as u64);
+    message.extend_from_slice(&stats_body);
+    // A push: request ID 0, no flags.
+    farwing_protocol::peer::encode(farwing_protocol::peer::FrameType::Session, 0, 0, &message)
+}
+
+/// Asks for keyframes, throttled. A lossy link must not turn every lost packet
+/// into a PLI: at 1080p one IDR costs far more than the frame it repairs.
+pub(crate) struct KeyframeRequests {
+    notify: tokio::sync::Notify,
+    last: std::sync::Mutex<Option<std::time::Instant>>,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+/// The shortest gap between two keyframe requests. One IDR per second is
+/// already an expensive stream; more is a keyframe storm.
+const KEYFRAME_REQUEST_MIN_GAP: std::time::Duration = std::time::Duration::from_millis(750);
+
+impl KeyframeRequests {
+    pub(crate) fn new() -> Self {
+        Self {
+            notify: tokio::sync::Notify::new(),
+            last: std::sync::Mutex::new(None),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Ask for a keyframe. A request inside the minimum gap is dropped, not
+    /// queued: a burst of losses must produce one PLI.
+    pub(crate) fn request(&self) {
+        self.notify.notify_one();
+    }
+
+    async fn next_request(&self) -> Option<()> {
+        use std::sync::atomic::Ordering;
+        loop {
+            self.notify.notified().await;
+            if self.stopped.load(Ordering::Acquire) {
+                return None;
+            }
+            let wait = {
+                let last = self.last.lock().unwrap_or_else(|error| error.into_inner());
+                last.map(|at| KEYFRAME_REQUEST_MIN_GAP.saturating_sub(at.elapsed()))
+            };
+            if let Some(wait) = wait.filter(|wait| !wait.is_zero()) {
+                tokio::time::sleep(wait).await;
+                if self.stopped.load(Ordering::Acquire) {
+                    return None;
+                }
+            }
+            let mut last = self.last.lock().unwrap_or_else(|error| error.into_inner());
+            *last = Some(std::time::Instant::now());
+            return Some(());
+        }
+    }
+
+    fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
 /// Minimal RFC 6184 depacketizer: single NAL, STAP-A and FU-A, emitted as one
 /// Annex-B access unit per RTP marker.
 struct H264Depacketizer {
     au: Vec<u8>,
     fragment: Option<Vec<u8>>,
     frames: usize,
+    /// An access unit without an IDR cannot be decoded by the caller, and
+    /// neither can anything predicted from it.
+    awaiting_keyframe: bool,
+    /// Set for the frame loop to turn into one keyframe request.
+    request_keyframe: bool,
+    /// A fragment went missing inside the access unit being assembled.
+    incomplete: bool,
 }
 
 impl H264Depacketizer {
@@ -1456,7 +1801,40 @@ impl H264Depacketizer {
             au: Vec::new(),
             fragment: None,
             frames: 0,
+            awaiting_keyframe: true,
+            request_keyframe: false,
+            incomplete: false,
         }
+    }
+
+    /// Whether a decodable picture has not arrived yet.
+    fn awaiting_keyframe(&self) -> bool {
+        self.awaiting_keyframe
+    }
+
+    /// Whether this access unit holds an IDR slice (type 5).
+    fn au_has_idr(&self) -> bool {
+        self.au_nal_types().contains(&5)
+    }
+
+    /// The NAL unit types of the access unit being assembled.
+    fn au_nal_types(&self) -> Vec<u8> {
+        let mut types = Vec::new();
+        let mut at = 0;
+        while at + 4 <= self.au.len() {
+            if self.au[at..at + 4] == [0, 0, 0, 1] && at + 5 <= self.au.len() {
+                types.push(self.au[at + 4] & 0x1f);
+                at += 5;
+            } else {
+                at += 1;
+            }
+        }
+        types
+    }
+
+    /// Whether the last access unit asked for a keyframe.
+    fn take_keyframe_request(&mut self) -> bool {
+        std::mem::take(&mut self.request_keyframe)
     }
 
     fn append_nal(&mut self, nal: &[u8]) {
@@ -1477,6 +1855,8 @@ impl H264Depacketizer {
                     let len = u16::from_be_bytes([payload[at], payload[at + 1]]) as usize;
                     at += 2;
                     if at + len > payload.len() {
+                        // The aggregate names a NAL the packet does not hold.
+                        self.incomplete = true;
                         break;
                     }
                     self.append_nal(&payload[at..at + len]);
@@ -1497,10 +1877,15 @@ impl H264Depacketizer {
                     self.fragment = Some(nal);
                 } else if let Some(nal) = &mut self.fragment {
                     nal.extend_from_slice(&payload[2..]);
+                } else {
+                    // A continuation whose head was lost: the NAL is gone.
+                    self.incomplete = true;
                 }
                 if end {
                     if let Some(nal) = self.fragment.take() {
                         self.append_nal(&nal);
+                    } else {
+                        self.incomplete = true;
                     }
                 }
             }
@@ -1509,17 +1894,39 @@ impl H264Depacketizer {
         }
         if marker && !self.au.is_empty() {
             self.frames += 1;
-            if self.frames <= 5 {
-                let mut types = Vec::new();
-                let mut at = 0;
-                while at + 4 <= self.au.len() {
-                    if self.au[at..at + 4] == [0, 0, 0, 1] && at + 5 <= self.au.len() {
-                        types.push(self.au[at + 4] & 0x1f);
-                        at += 5;
-                    } else {
-                        at += 1;
-                    }
+            let idr = self.au_has_idr();
+            if self.awaiting_keyframe && idr {
+                self.awaiting_keyframe = false;
+                log::info!("H.264 stream started at access unit {}", self.frames);
+            } else if self.awaiting_keyframe {
+                // Predicted pictures before the first IDR are undecodable;
+                // dropping them here keeps the decoder's queue shallow.
+                self.au.clear();
+                self.fragment = None;
+                if self.frames == 1 || self.frames % 60 == 0 {
+                    self.request_keyframe = true;
+                    log::info!(
+                        "H.264 waiting for the first IDR; skipped {} access units",
+                        self.frames
+                    );
                 }
+                return None;
+            } else if !idr && self.incomplete {
+                // A fragmented NAL never completed: the picture is missing
+                // part of itself and every picture after it predicts from it.
+                self.awaiting_keyframe = true;
+                self.request_keyframe = true;
+                self.au.clear();
+                self.fragment = None;
+                self.incomplete = false;
+                log::warn!("H.264 lost a fragment; waiting for the next IDR");
+                return None;
+            } else if idr {
+                // An IDR repairs whatever came before it.
+                self.incomplete = false;
+            }
+            if self.frames <= 5 {
+                let types = self.au_nal_types();
                 log::info!(
                     "H.264 AU {} nals={types:?} bytes={}",
                     self.frames,
@@ -1538,7 +1945,9 @@ pub(crate) enum DecodeCommand {
     AccessUnit(Vec<u8>),
 }
 
-fn spawn_h264_decoder() -> (
+fn spawn_h264_decoder(
+    counters: std::sync::Arc<ReceiverCounters>,
+) -> (
     std::sync::mpsc::Sender<DecodeCommand>,
     std::sync::mpsc::Receiver<VideoFrame>,
 ) {
@@ -1546,13 +1955,14 @@ fn spawn_h264_decoder() -> (
     let (frame_sender, frame_receiver) = std::sync::mpsc::sync_channel::<VideoFrame>(2);
     #[cfg(target_os = "android")]
     {
-        crate::media_codec::spawn(receiver, frame_sender);
+        crate::media_codec::spawn(receiver, frame_sender, counters);
         return (sender, frame_receiver);
     }
     #[cfg(not(target_os = "android"))]
     let _ = std::thread::Builder::new()
         .name("farwing-h264".to_owned())
         .spawn(move || {
+            let counters = counters;
             let mut decoder = farwing_h264::stream::Decoder::new();
             let mut token = 0_u64;
             let mut decoded = 0_u64;
@@ -1590,7 +2000,9 @@ fn spawn_h264_decoder() -> (
                             Ok(outputs) => {
                                 for output in outputs {
                                     decoded += 1;
-                                    if decoded == 1 || decoded % 120 == 0 {
+                                    counters.decoded(std::time::Duration::ZERO);
+                                    let log_this = decoded == 1 || decoded % 120 == 0;
+                                    if log_this {
                                         let picture = &output.picture;
                                         let crop = picture.crop;
                                         let mut packed = Vec::new();
@@ -1607,11 +2019,16 @@ fn spawn_h264_decoder() -> (
                                                 crop.height
                                             );
                                             let rgba = nv12_to_rgba(&packed, crop.width, crop.height);
-                                            let _ = frame_sender.try_send(VideoFrame {
-                                                width: crop.width,
-                                                height: crop.height,
-                                                rgba,
-                                            });
+                                            if frame_sender
+                                                .try_send(VideoFrame {
+                                                    width: crop.width,
+                                                    height: crop.height,
+                                                    rgba,
+                                                })
+                                                .is_err()
+                                            {
+                                                counters.dropped();
+                                            }
                                         } else {
                                             log::info!(
                                                 "decoded H.264 frame {decoded} {}x{} chroma={:?}",
@@ -1694,4 +2111,109 @@ fn sdp_h264_seed(sdp: &str) -> Option<Vec<u8>> {
         }
     }
     (!seed.is_empty()).then_some(seed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The offer decides everything the host sends: a pinned 640x360 at a
+    /// fixed bitrate is what kept this controller at the smallest tier.
+    #[test]
+    fn the_offer_asks_for_automatic_quality_at_the_real_screen() {
+        let offer = offer_options((1080, 2400));
+        let stream = offer.stream.expect("the offer states its stream");
+        assert_eq!(
+            stream.quality,
+            farwing_protocol::session::Quality::Auto,
+            "a custom bitrate pins the session regardless of the link"
+        );
+        assert_eq!(
+            stream.bitrate_kbps, 0,
+            "automatic quality carries no fixed rate"
+        );
+        let display = offer.display.expect("the offer states its display");
+        assert_eq!((display.width, display.height), (1080, 2400));
+        let decoder = offer.decoders.first().expect("a decoder is offered");
+        assert!(
+            decoder.width >= 1920 && decoder.height >= 1080,
+            "a 720p ceiling would cap every session at 720p: {decoder:?}"
+        );
+    }
+
+    /// The host caps its own encoder by this, so it must not ask for more than
+    /// the decoder opens for.
+    #[test]
+    fn the_offered_decoder_matches_the_decoder_ceiling() {
+        let offer = offer_options((1920, 1080));
+        let decoder = offer.decoders.first().expect("a decoder is offered");
+        assert!(decoder.hardware, "MediaCodec is the hardware path");
+        assert!(!decoder.chroma444 && !decoder.bit10);
+        assert_eq!((decoder.width, decoder.height), (3840, 2160));
+    }
+
+    /// A `SESSION` push of `ReceiverStats`: the host reads the five fields
+    /// back and the frame is the one it expects.
+    #[test]
+    fn receiver_stats_encode_as_the_session_message_the_host_reads() {
+        let frame = receiver_stats_frame(&ReceiverStats {
+            receive_fps: 30.0,
+            decode_fps: 28.0,
+            render_fps: 28.0,
+            decode_delay_ms: 12.5,
+            dropped_frames: 3,
+        });
+        let (header, body) = farwing_protocol::peer::decode(&frame).expect("a peer frame");
+        assert_eq!(
+            header.frame_type(),
+            Some(farwing_protocol::peer::FrameType::Session)
+        );
+        assert_eq!(header.request_id, 0, "a push carries no request id");
+        assert!(!header.is_response());
+
+        // Field 7 is `ReceiverStats`; walk the protobuf by hand, as the host's
+        // prost decoder would.
+        let mut at = 0;
+        let (field, _) = varint(&body, &mut at);
+        assert_eq!(field >> 3, 7, "the oneof tag is ReceiverStats");
+        let (length, _) = varint(&body, &mut at);
+        let stats = &body[at..at + length as usize];
+        let mut at = 0;
+        let mut floats = Vec::new();
+        let mut dropped = 0;
+        while at < stats.len() {
+            let (key, _) = varint(stats, &mut at);
+            match (key >> 3, key & 7) {
+                (field @ 1..=4, 5) => {
+                    let bytes: [u8; 4] = stats[at..at + 4].try_into().unwrap();
+                    at += 4;
+                    floats.push((field, f32::from_bits(u32::from_le_bytes(bytes))));
+                }
+                (5, 0) => {
+                    let (value, _) = varint(stats, &mut at);
+                    dropped = value;
+                }
+                (field, wire) => panic!("unexpected field {field} of wire type {wire}"),
+            }
+        }
+        assert_eq!(floats, [(1, 30.0), (2, 28.0), (3, 28.0), (4, 12.5),]);
+        assert_eq!(dropped, 3);
+    }
+
+    /// A protobuf varint, positioned at `at`.
+    fn varint(bytes: &[u8], at: &mut usize) -> (u64, usize) {
+        let mut value = 0u64;
+        let mut shift = 0;
+        let start = *at;
+        loop {
+            let byte = bytes[*at];
+            *at += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        (value, *at - start)
+    }
 }

@@ -1,5 +1,6 @@
 //! Android MediaCodec H.264 decoder (ByteBuffer output).
 use crate::net::{DecodeCommand, VideoFrame};
+use crate::yuv::{i420_to_rgba, nv12_to_rgba};
 use ndk::media::media_codec::{
     DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
 };
@@ -7,26 +8,48 @@ use ndk::media::media_format::MediaFormat;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::time::Duration;
 
+/// `OMX_COLOR_FormatYUV420Planar`: I420.
 const COLOR_FORMAT_YUV420_PLANAR: i32 = 19;
-const COLOR_FORMAT_YUV420_SEMI_PLANAR: i32 = 21;
-const COLOR_FORMAT_YUV420_FLEXIBLE: i32 = 0x7F42_0888;
+/// `OMX_COLOR_FormatYUV420SemiPlanar` and its vendor aliases: NV12.
+const COLOR_FORMAT_YUV420_SEMI_PLANAR: [i32; 4] = [21, 0x7FA3_0A08, 0x7F00_0001, 0x7F42_0888];
 const BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
+const BUFFER_FLAG_KEY_FRAME: u32 = 1;
 
-pub(crate) fn spawn(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
+/// The largest picture this decoder opens for, matching the `session.start`
+/// offer. A phone that cannot take it falls back through MediaCodec's own
+/// resolution reporting.
+const DECODE_CEILING: (i32, i32) = (3840, 2160);
+/// A 4K intra frame at a high bitrate stays well inside this.
+const MAX_INPUT_SIZE: i32 = 8 << 20;
+
+pub(crate) fn spawn(
+    commands: Receiver<DecodeCommand>,
+    frames: SyncSender<VideoFrame>,
+    counters: std::sync::Arc<crate::net::ReceiverCounters>,
+) {
     let _ = std::thread::Builder::new()
         .name("farwing-mediacodec".to_owned())
-        .spawn(move || run(commands, frames));
+        .spawn(move || run(commands, frames, counters));
 }
 
-fn run(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
+fn run(
+    commands: Receiver<DecodeCommand>,
+    frames: SyncSender<VideoFrame>,
+    counters: std::sync::Arc<crate::net::ReceiverCounters>,
+) {
     let Some(codec) = MediaCodec::from_decoder_type("video/avc") else {
         log::error!("MediaCodec has no H.264 decoder");
         return;
     };
     let mut format = MediaFormat::new();
     format.set_str("mime", "video/avc");
-    format.set_i32("width", 640);
-    format.set_i32("height", 360);
+    // Announced in the SDP as 3840x2160: a hardware decoder allocates for
+    // what the format says, and the stream's own SPS is applied through the
+    // codec-config buffer and the `csd-*` peeks below. Declaring 640x360 here
+    // made every larger picture fail to configure on device.
+    format.set_i32("width", DECODE_CEILING.0);
+    format.set_i32("height", DECODE_CEILING.1);
+    format.set_i32("max-input-size", MAX_INPUT_SIZE);
     if let Err(error) = codec.configure(&format, None, MediaCodecDirection::Decoder) {
         log::error!("MediaCodec configure failed: {error:?}");
         return;
@@ -35,11 +58,20 @@ fn run(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
         log::error!("MediaCodec start failed: {error:?}");
         return;
     }
-    log::info!("MediaCodec H.264 decoder started");
+    log::info!(
+        "MediaCodec H.264 decoder started ({}x{} ceiling)",
+        DECODE_CEILING.0,
+        DECODE_CEILING.1
+    );
 
     let mut pts = 0_u64;
     let mut pending: Option<DecodeCommand> = None;
     let mut color_logged = false;
+    let mut awaiting_keyframe = false;
+    // When each queued input went in, so an output's age is its decode
+    // latency. Keyed by the `pts` this thread assigns.
+    let mut queued: std::collections::VecDeque<(u64, std::time::Instant)> =
+        std::collections::VecDeque::new();
     loop {
         // Drain every decoded frame before feeding more input.
         loop {
@@ -47,11 +79,7 @@ fn run(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
                 Ok(DequeuedOutputBufferInfoResult::Buffer(output)) => {
                     let info = *output.info();
                     let out_format = codec.output_format();
-                    let width = out_format.i32("width").unwrap_or(0) as usize;
-                    let height = out_format.i32("height").unwrap_or(0) as usize;
-                    let stride = out_format.i32("stride").unwrap_or(width as i32) as usize;
-                    let slice = out_format.i32("slice-height").unwrap_or(height as i32) as usize;
-                    let color = out_format.i32("color-format").unwrap_or(0);
+                    let (width, height, stride, slice, color) = output_geometry(&out_format);
                     if !color_logged {
                         color_logged = true;
                         log::info!(
@@ -63,23 +91,43 @@ fn run(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
                     let slice_data = output.buffer();
                     if offset + size <= slice_data.len() && width > 0 && height > 0 {
                         let data = &slice_data[offset..offset + size];
+                        // Every semi-planar and flexible layout a decoder
+                        // reports here is NV12; planar I420 is the only other
+                        // one, so an unknown code is treated as NV12 rather
+                        // than dropped.
                         let rgba = if color == COLOR_FORMAT_YUV420_PLANAR {
                             i420_to_rgba(data, width, height, stride, slice)
                         } else {
-                            // Flexible and semi-planar outputs are NV12 in practice.
+                            if !COLOR_FORMAT_YUV420_SEMI_PLANAR.contains(&color) {
+                                log::warn!(
+                                    "unexpected MediaCodec color format {color}; reading NV12"
+                                );
+                            }
                             nv12_to_rgba(data, width, height, stride, slice)
                         };
-                        let _ = frames.try_send(VideoFrame {
-                            width,
-                            height,
-                            rgba,
-                        });
+                        counters.decoded(std::time::Duration::from_micros(decode_latency_micros(
+                            &mut queued,
+                        )));
+                        if frames
+                            .try_send(VideoFrame {
+                                width,
+                                height,
+                                rgba,
+                            })
+                            .is_err()
+                        {
+                            // The UI could not take this frame; count it as
+                            // dropped instead of pretending it was shown.
+                            counters.dropped();
+                        }
                     }
                     let _ = codec.release_output_buffer(output, false);
                 }
                 Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
                     let out_format = codec.output_format();
+                    let geometry = output_geometry(&out_format);
                     log::info!("MediaCodec output format: {out_format:?}");
+                    log::info!("MediaCodec decodes {}x{}", geometry.0, geometry.1);
                 }
                 Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
                 Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
@@ -102,19 +150,33 @@ fn run(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
                 Err(TryRecvError::Disconnected) => break,
             }
         };
+        // After a dropped frame the decoder cannot use anything but a fresh
+        // IDR, so the access units in between are dropped rather than fed to a
+        // decoder with a broken reference chain.
+        if awaiting_keyframe {
+            if !matches!(&command, DecodeCommand::Seed(_)) && !is_keyframe(&command) {
+                continue;
+            }
+            awaiting_keyframe = false;
+        }
         let (data, flags) = match command {
             DecodeCommand::Seed(seed) => (seed, BUFFER_FLAG_CODEC_CONFIG),
-            DecodeCommand::AccessUnit(au) => (au, 0),
+            DecodeCommand::AccessUnit(au) => (au, keyframe_flags(&au)),
         };
         match codec.dequeue_input_buffer(Duration::ZERO) {
             Ok(DequeuedInputBufferResult::Buffer(mut input)) => {
                 let destination = input.buffer_mut();
                 if destination.len() < data.len() {
+                    // The stream outgrew the decoder's configured ceiling.
+                    // Skipping this access unit would leave the decoder
+                    // waiting on a reference it never got, so report it and
+                    // let the next keyframe re-enter.
                     log::warn!(
-                        "MediaCodec input buffer too small: {} < {}",
+                        "MediaCodec input buffer too small: {} < {} bytes; waiting for the next keyframe",
                         destination.len(),
                         data.len()
                     );
+                    awaiting_keyframe = true;
                     continue;
                 }
                 for (slot, byte) in destination.iter_mut().zip(&data) {
@@ -123,6 +185,10 @@ fn run(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
                 if let Err(error) = codec.queue_input_buffer(input, 0, data.len(), pts, flags) {
                     log::warn!("MediaCodec queue failed: {error:?}");
                     return;
+                }
+                queued.push_back((pts, std::time::Instant::now()));
+                while queued.len() > 32 {
+                    queued.pop_front();
                 }
                 pts += 33_333;
             }
@@ -142,48 +208,53 @@ fn run(commands: Receiver<DecodeCommand>, frames: SyncSender<VideoFrame>) {
     }
 }
 
-fn nv12_to_rgba(data: &[u8], width: usize, height: usize, stride: usize, slice: usize) -> Vec<u8> {
-    let y_size = stride * slice;
-    let mut out = vec![0_u8; width * height * 4];
-    if data.len() < y_size + y_size / 2 {
-        return out;
-    }
-    for row in 0..height {
-        for col in 0..width {
-            let y = i32::from(data[row * stride + col]) - 16;
-            let uv = y_size + (row / 2) * stride + (col / 2) * 2;
-            let u = i32::from(data[uv]) - 128;
-            let v = i32::from(data[uv + 1]) - 128;
-            let at = (row * width + col) * 4;
-            out[at] = ((298 * y + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-            out[at + 1] = ((298 * y - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-            out[at + 2] = ((298 * y + 516 * u + 128) >> 8).clamp(0, 255) as u8;
-            out[at + 3] = 255;
-        }
-    }
-    out
+/// The output format's geometry. `MediaFormat` reports the coded size, which
+/// is macroblock-aligned; `crop-*` carries the real picture inside it.
+fn output_geometry(format: &MediaFormat) -> (usize, usize, usize, usize, i32) {
+    let width = format
+        .i32("crop-width")
+        .or_else(|| format.i32("width"))
+        .unwrap_or(0)
+        .max(0) as usize;
+    let height = format
+        .i32("crop-height")
+        .or_else(|| format.i32("height"))
+        .unwrap_or(0)
+        .max(0) as usize;
+    let stride = format.i32("stride").unwrap_or(width as i32).max(0) as usize;
+    let slice = format.i32("slice-height").unwrap_or(height as i32).max(0) as usize;
+    let color = format.i32("color-format").unwrap_or(0);
+    (width, height, stride, slice, color)
 }
 
-fn i420_to_rgba(data: &[u8], width: usize, height: usize, stride: usize, slice: usize) -> Vec<u8> {
-    let y_size = stride * slice;
-    let chroma_stride = stride / 2;
-    let chroma_height = slice / 2;
-    let u_size = chroma_stride * chroma_height;
-    let mut out = vec![0_u8; width * height * 4];
-    if data.len() < y_size + u_size * 2 {
-        return out;
+/// Whether an access unit carries an IDR slice (type 5).
+fn is_keyframe(command: &DecodeCommand) -> bool {
+    let DecodeCommand::AccessUnit(au) = command else {
+        return false;
+    };
+    nal_types(au).iter().any(|kind| *kind == 5)
+}
+
+/// `BUFFER_FLAG_KEY_FRAME` for an IDR, so the decoder starts a fresh sequence
+/// instead of predicting from pictures dropped before it.
+fn keyframe_flags(au: &[u8]) -> u32 {
+    if nal_types(au).iter().any(|kind| *kind == 5) {
+        BUFFER_FLAG_KEY_FRAME
+    } else {
+        0
     }
-    for row in 0..height {
-        for col in 0..width {
-            let y = i32::from(data[row * stride + col]) - 16;
-            let u = i32::from(data[y_size + (row / 2) * chroma_stride + col / 2]) - 128;
-            let v = i32::from(data[y_size + u_size + (row / 2) * chroma_stride + col / 2]) - 128;
-            let at = (row * width + col) * 4;
-            out[at] = ((298 * y + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-            out[at + 1] = ((298 * y - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-            out[at + 2] = ((298 * y + 516 * u + 128) >> 8).clamp(0, 255) as u8;
-            out[at + 3] = 255;
+}
+
+fn nal_types(au: &[u8]) -> Vec<u8> {
+    let mut types = Vec::new();
+    let mut at = 0;
+    while at + 4 <= au.len() {
+        if au[at..at + 4] == [0, 0, 0, 1] && at + 5 <= au.len() {
+            types.push(au[at + 4] & 0x1f);
+            at += 5;
+        } else {
+            at += 1;
         }
     }
-    out
+    types
 }
