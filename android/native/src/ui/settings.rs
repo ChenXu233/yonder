@@ -206,8 +206,9 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
 
     controls::section(ui, "帧率", |ui| {
         let current = model.fps;
-        // An explicit rate off the list shows as the nearest lower one the
-        // user could have picked, instead of no selection at all.
+        // A rate off the list reads as 自动: 0 is the only stored value that
+        // means "follow the screen", and a saved 144 on a 90 Hz phone is not
+        // one of the levels the page offers.
         let shown = if FRAME_RATES.iter().any(|(fps, _)| *fps == current) {
             current
         } else {

@@ -59,10 +59,12 @@ farwing://watch/<device-id>?quality=high&fps=30&weak=frame&cursor=1&bitrate=20
 ```
 
 - `quality`：`auto` / `low` / `standard` / `high` / `ultra` / `custom`（也接受「自动」「流畅」「高清」「超清」「原画」「自定义」）
-- `fps`：0 表示跟随屏幕刷新率，最高 240
+- `fps`：`0`（或不写）表示跟随屏幕刷新率，最高 240。存储值是 0，发给被控端时换成
+  协议上限（被控端按所编码显示器的刷新率收窄）
 - `weak`：`frame`（优先降帧率）或 `bitrate`（优先降码率）
 - `cursor`：`1` / `0`
-- `bitrate`：1–500（Mbps），给出即表示 `custom` 档
+- `bitrate`：1–500（Mbps），给出即表示 `custom` 档；单独写 `quality=custom` 而不给
+  码率时按被控端接受的最小值 1 Mbps 存
 
 只写设备 ID 时链接只打开设备页；不写设置时不改动任何设置；不写设备时只改默认值。
 无法执行的取值（超范围码率、未知档位）会被拒绝并说明原因，新增字段在旧版本上被忽略。

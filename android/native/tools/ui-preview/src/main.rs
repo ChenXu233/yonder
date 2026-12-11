@@ -358,6 +358,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                             max_mbps: 500,
                             error: String::new(),
                             link: "farwing://watch/a2b3c4d5e6f7g2h3?quality=custom&fps=60&weak=frame&cursor=1&bitrate=20".to_owned(),
+                            copy_note: String::new(),
                         },
                     );
                 });

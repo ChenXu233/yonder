@@ -535,13 +535,6 @@ impl ControllerApp {
         }
     }
 
-    /// The link that reproduces the open device's settings.
-    fn open_device_link(&self) -> Option<(String, String)> {
-        let device_id = self.open.clone()?;
-        let stream = self.preferences.stream_for(&device_id);
-        Some((device_id.clone(), deeplink::format(&device_id, stream)))
-    }
-
     /// Start from a `farwing://` link: it is remembered until the device list
     /// arrives, because the stream it names has to be saved for a device the
     /// list confirms.

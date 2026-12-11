@@ -481,14 +481,6 @@ pub enum RestoreError {
     Unreachable(String),
 }
 
-impl RestoreError {
-    pub fn text(&self) -> &str {
-        match self {
-            Self::Rejected(text) | Self::Unreachable(text) => text,
-        }
-    }
-}
-
 /// Sign in again with a saved token: the server's `/me` proves the token
 /// still belongs to this device and account, then the device list follows.
 pub async fn restore(
