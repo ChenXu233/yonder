@@ -245,6 +245,10 @@ impl crate::ControllerApp {
                     .as_ref()
                     .map(|transport| transport.error())
                     .unwrap_or_default();
+                let link = crate::deeplink::format(
+                    &device_id,
+                    self.preferences.stream_for(&device_id),
+                );
                 ui::controls::page_scroll("viewing-settings").show(ui, |ui| {
                     ui::settings::body(
                         ui,
@@ -254,6 +258,7 @@ impl crate::ControllerApp {
                         effective_fps,
                         crate::prefs::MAX_CUSTOM_MBPS,
                         &error,
+                        &link,
                     );
                 });
                 let stream = prefs::sane(stream_of(model));

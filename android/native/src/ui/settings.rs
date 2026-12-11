@@ -15,7 +15,7 @@ use super::theme::{self, MUTED, SMALL, TEXT};
 use super::transport::{Model, Tier, Weak};
 
 /// What the page asked for.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct SettingsAction {
     pub back: bool,
 }
@@ -114,6 +114,7 @@ pub fn body(
     effective_fps: Option<u32>,
     max_mbps: u32,
     error: &str,
+    link: &str,
 ) {
     if !error.is_empty() {
         controls::banner(ui, Icon::Alert, error, theme::RED);
@@ -227,6 +228,20 @@ pub fn body(
                 .color(MUTED),
             )
             .wrap(),
+        );
+    });
+
+    controls::section(ui, "链接", |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new("这组设置也是一条链接：随时可以贴到别处，打开时按它连接。")
+                    .size(SMALL)
+                    .color(MUTED),
+            )
+            .wrap(),
+        );
+        ui.add(
+            egui::Label::new(RichText::new(link).size(SMALL).monospace().color(TEXT)).wrap(),
         );
     });
 

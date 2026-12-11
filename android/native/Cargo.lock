@@ -1218,6 +1218,7 @@ dependencies = [
  "farwing-rtc-wire",
  "futures-util",
  "image",
+ "jni 0.22.4",
  "keyring",
  "log",
  "ndk",

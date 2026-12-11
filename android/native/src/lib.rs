@@ -19,6 +19,9 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(target_os = "android")]
 mod media_codec;
+mod deeplink;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod intent;
 mod net;
 mod pages;
 mod prefs;
@@ -103,6 +106,9 @@ struct ControllerApp {
     counters: Option<Arc<net::ReceiverCounters>>,
     video_texture: Option<egui::TextureHandle>,
     video_size: egui::Vec2,
+    /// The `farwing://` link this launch came from, applied once the device
+    /// list can honour it.
+    pending_link: Option<String>,
     /// The viewer's chrome (title bar and transport controls) is showing. The
     /// picture owns the screen; a tap brings the controls back.
     chrome_visible: bool,
@@ -155,6 +161,7 @@ impl ControllerApp {
             counters: None,
             video_texture: None,
             video_size: egui::Vec2::ZERO,
+            pending_link: None,
             chrome_visible: true,
             chrome_until: std::time::Instant::now(),
             latency: Vec::new(),
@@ -365,6 +372,11 @@ impl ControllerApp {
         )));
         self.status = format!("已同步 {} 台设备", self.devices.len());
         self.screen = Screen::Devices;
+        // A link that started this launch is applied now, when the device it
+        // names can be looked up.
+        if let Some(link) = self.pending_link.take() {
+            self.apply_link(&link);
+        }
     }
 
     /// Collect the results of the background work started earlier.
@@ -453,6 +465,73 @@ impl ControllerApp {
                 Err(error) => self.list_error = format!("刷新设备列表失败：{error}"),
             }
         }
+    }
+
+    /// A `farwing://` link: choose the device and the stream it names.
+    ///
+    /// A link is applied like a tap would be — the stream it states is saved
+    /// for the device, and the viewer opens when it asked to watch — so the
+    /// link and the settings page have the same effect.
+    fn apply_link(&mut self, text: &str) {
+        let link = match deeplink::parse(text) {
+            Ok(link) => link,
+            Err(error) => {
+                self.login_error = format!("链接无法使用：{error}");
+                log::warn!("refused farwing link: {error}");
+                return;
+            }
+        };
+        log::info!(
+            "opening link: device={} watch={} settings={}",
+            link.device_id,
+            link.watch,
+            link.stream.is_some()
+        );
+        if link.device_id.is_empty() {
+            // No device: the link only changes the default every device
+            // starts at.
+            if let Some(stream) = link.stream {
+                self.preferences.stream = stream;
+                self.save_preferences();
+            }
+            return;
+        }
+        if let Some(stream) = link.stream {
+            self.preferences.set_stream_for(&link.device_id, stream);
+            self.save_preferences();
+        }
+        self.open = Some(link.device_id.clone());
+        // A link that names a device the list has not loaded yet still opens
+        // its page: the row comes from the list once it refreshes.
+        let known = self
+            .devices
+            .iter()
+            .any(|device| device.device_id == link.device_id);
+        if !known {
+            self.start_refresh();
+        }
+        self.screen = Screen::Device;
+        if link.watch && known {
+            self.start_connect();
+        }
+    }
+
+    /// The link that reproduces the open device's settings.
+    fn open_device_link(&self) -> Option<(String, String)> {
+        let device_id = self.open.clone()?;
+        let stream = self.preferences.stream_for(&device_id);
+        Some((
+            device_id.clone(),
+            deeplink::format(&device_id, stream),
+        ))
+    }
+
+    /// Start from a `farwing://` link: it is remembered until the device list
+    /// arrives, because the stream it names has to be saved for a device the
+    /// list confirms.
+    fn start_with_link(&mut self, link: Option<String>) {
+        self.pending_link = link;
+        self.start_restore();
     }
 
     /// The token from memory, or from Keystore when only the file kept the
@@ -666,6 +745,9 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     // uses the whole panel.
     app.set_window_flags(WindowManagerFlags::KEEP_SCREEN_ON, WindowManagerFlags::empty());
 
+    // A launch from a `farwing://` link says which device and stream to use.
+    let link = intent::launch_link(app.vm_as_ptr(), app.activity_as_ptr());
+
     let options = eframe::NativeOptions {
         android_app: Some(app),
         renderer: eframe::Renderer::Glow,
@@ -676,7 +758,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         options,
         Box::new(move |cc| {
             let mut app = ControllerApp::new(cc, data_dir.clone());
-            app.start_restore();
+            app.start_with_link(link.clone());
             Ok(Box::new(app))
         }),
     )

@@ -48,6 +48,8 @@ android_logger = "0.15"
 ndk = { version = "0.9", features = ["media", "api-level-28"] }
 android-keyring = "0.2"
 keyring = "3"
+# Reading the Intent the activity was launched with, for `farwing://` links.
+jni = "0.22"
 
 [package.metadata.android]
 package = "cool.cnb.farwing"
@@ -55,6 +57,14 @@ label = "Farwing"
 build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
+
+# `farwing://watch/<device>?quality=…`: a link can say which device to open
+# and how to watch it, so the same choice travels as a shortcut or a message.
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.VIEW"]
+categories = ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"]
+[[package.metadata.android.application.activity.intent_filter.data]]
+scheme = "farwing"
 
 [package.metadata.android.sdk]
 min_sdk_version = 28

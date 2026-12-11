@@ -278,6 +278,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                         Some(60),
                         500,
                         "",
+                        "farwing://watch/1c4d6b80a92e73f5?quality=custom&fps=60&weak=frame&cursor=1&bitrate=20",
                     );
                 });
             });
