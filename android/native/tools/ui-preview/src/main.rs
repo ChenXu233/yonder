@@ -43,6 +43,7 @@ fn main() {
     let ctx = egui::Context::default();
     install_cjk_font(&ctx);
     ui::theme::configure(&ctx);
+    let desktop = fake_desktop(&ctx);
 
     let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
     let shots: [(&str, fn(&mut State)); 8] = [
@@ -70,7 +71,7 @@ fn main() {
             s.screen = Screen::Device;
             s.online = true;
             s.status = "已同步 5 台设备".into();
-            s.open = Some("a2b3c4d5e6f7g2h3".into());
+            s.open = Some("m4rf7w2qk8dt5nxe".into());
         }),
         ("6-devices-offline", |s| {
             s.screen = Screen::Devices;
@@ -81,11 +82,11 @@ fn main() {
         ("7-viewer", |s| {
             s.screen = Screen::Viewer;
             s.online = true;
-            s.open = Some("a2b3c4d5e6f7g2h3".into());
+            s.open = Some("m4rf7w2qk8dt5nxe".into());
         }),
         ("8-viewing-settings", |s| {
             s.screen = Screen::ViewingSettings;
-            s.open = Some("a2b3c4d5e6f7g2h3".into());
+            s.open = Some("m4rf7w2qk8dt5nxe".into());
             s.stream.tier = ui::transport::Tier::Custom;
             s.stream.mbps = 20;
         }),
@@ -94,6 +95,9 @@ fn main() {
     for (name, setup) in shots {
         let mut state = State::default();
         setup(&mut state);
+        if state.screen == Screen::Viewer {
+            state.desktop = Some(desktop.clone());
+        }
         let image = render(&ctx, &mut state, &mut textures);
         let path = out.join(format!("{name}.png"));
         image
@@ -123,6 +127,8 @@ struct State {
     list_error: String,
     open: Option<String>,
     stream: ui::transport::Model,
+    /// The remote frame the viewer letterboxes, when there is one.
+    desktop: Option<egui::TextureHandle>,
 }
 
 impl Default for Screen {
@@ -155,7 +161,7 @@ fn sample_devices() -> Vec<ui::devices::DeviceRow> {
             "Pixel 8",
             "Android",
             "online",
-            "7a3f9c2e14b8d05f",
+            "lztcza37enak3u76",
             true,
             "",
             "0.1.0",
@@ -164,7 +170,7 @@ fn sample_devices() -> Vec<ui::devices::DeviceRow> {
             "Workstation",
             "Windows",
             "online",
-            "a2b3c4d5e6f7g2h3",
+            "m4rf7w2qk8dt5nxe",
             false,
             "",
             "0.1.0",
@@ -173,7 +179,7 @@ fn sample_devices() -> Vec<ui::devices::DeviceRow> {
             "MacBook Pro",
             "macOS",
             "online",
-            "5e09ab3c7d1f6482",
+            "onv4xk2qmw7d3jpe",
             false,
             "",
             "0.1.0",
@@ -182,7 +188,7 @@ fn sample_devices() -> Vec<ui::devices::DeviceRow> {
             "Living room",
             "Linux",
             "offline",
-            "9b2e4f70c81d5a36",
+            "qk6b2xr4tz7nm5wd",
             false,
             "",
             "0.1.0",
@@ -191,7 +197,7 @@ fn sample_devices() -> Vec<ui::devices::DeviceRow> {
             "ChenXu 的电脑",
             "Windows",
             "online",
-            "3d7c10a5e6b9248f",
+            "yz7px3kf2wb6rtqe",
             false,
             "ChenXu",
             "0.1.0",
@@ -324,10 +330,13 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
             ui::viewer::picture(
                 ui,
                 ui::viewer::Picture {
-                    texture: None,
-                    size: egui::Vec2::ZERO,
+                    texture: state.desktop.as_ref(),
+                    size: match state.desktop {
+                        Some(_) => egui::Vec2::new(1920.0, 1080.0),
+                        None => egui::Vec2::ZERO,
+                    },
                     connecting: false,
-                    status: "远端画面在手机上按 16:9 铺满，点一下调出控制条。",
+                    status: "远端画面独占面板、等比留边，点一下调出控制条。",
                     summary: "超清 · 60 FPS",
                     limit: "上限 原画",
                     held: ui::transport::Tier::High,
@@ -357,7 +366,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                             effective_fps: Some(60),
                             max_mbps: 500,
                             error: String::new(),
-                            link: "farwing://watch/a2b3c4d5e6f7g2h3?quality=custom&fps=60&weak=frame&cursor=1&bitrate=20".to_owned(),
+                            link: "farwing://watch/m4rf7w2qk8dt5nxe?quality=custom&fps=60&weak=frame&cursor=1&bitrate=20".to_owned(),
                             copy_note: String::new(),
                         },
                     );
@@ -596,6 +605,145 @@ fn blend(target: &mut image::RgbaImage, x: u32, y: u32, color: Color32) {
     dst[1] = mix(color.g(), dst[1]);
     dst[2] = mix(color.b(), dst[2]);
     dst[3] = 255;
+}
+
+/// A stand-in for the remote desktop: a 16:9 frame, so the viewer's
+/// letterboxing is visible for what it is. Drawn with plain rectangles —
+/// the point is the shape and the aspect ratio, not the content.
+fn fake_desktop(ctx: &egui::Context) -> egui::TextureHandle {
+    const W: usize = 960;
+    const H: usize = 540;
+    let mut pixels = vec![Color32::BLACK; W * H];
+    // Wallpaper: a diagonal gradient, so the frame is obviously not black.
+    for row in 0..H {
+        for col in 0..W {
+            let shade = ((col + row) % 180) as u8;
+            pixels[row * W + col] =
+                Color32::from_rgb(20 + shade / 6, 44 + shade / 5, 82 + shade / 4);
+        }
+    }
+    // The remote window.
+    fill(
+        &mut pixels,
+        W,
+        H,
+        120,
+        90,
+        720,
+        380,
+        Color32::from_rgb(30, 34, 42),
+    );
+    fill(
+        &mut pixels,
+        W,
+        H,
+        120,
+        90,
+        720,
+        34,
+        Color32::from_rgb(46, 52, 62),
+    );
+    fill(&mut pixels, W, H, 150, 98, 26, 18, ui::theme::ACCENT);
+    fill(
+        &mut pixels,
+        W,
+        H,
+        186,
+        104,
+        120,
+        7,
+        Color32::from_rgb(198, 206, 218),
+    );
+    for (i, top) in [150usize, 200, 250, 300, 350, 400].into_iter().enumerate() {
+        fill(
+            &mut pixels,
+            W,
+            H,
+            150,
+            top,
+            300 + (i * 37) % 160,
+            8,
+            Color32::from_rgb(120, 130, 146),
+        );
+        fill(
+            &mut pixels,
+            W,
+            H,
+            150,
+            top + 16,
+            180 + (i * 53) % 120,
+            6,
+            Color32::from_rgb(78, 86, 100),
+        );
+    }
+    fill(
+        &mut pixels,
+        W,
+        H,
+        520,
+        150,
+        290,
+        300,
+        Color32::from_rgb(24, 28, 35),
+    );
+    fill(&mut pixels, W, H, 540, 170, 250, 10, ui::theme::GREEN);
+    fill(
+        &mut pixels,
+        W,
+        H,
+        540,
+        196,
+        200,
+        7,
+        Color32::from_rgb(96, 104, 118),
+    );
+    // The remote taskbar.
+    fill(&mut pixels, W, H, 0, H - 28, W, 28, ui::theme::BG);
+    for i in 0..6 {
+        fill(
+            &mut pixels,
+            W,
+            H,
+            20 + i * 40,
+            H - 22,
+            24,
+            16,
+            Color32::from_rgb(60, 72, 90),
+        );
+    }
+    fill(
+        &mut pixels,
+        W,
+        H,
+        W - 90,
+        H - 26,
+        80,
+        22,
+        Color32::from_rgb(40, 47, 58),
+    );
+    ctx.load_texture(
+        "preview-desktop",
+        egui::ColorImage::new([W, H], pixels),
+        egui::TextureOptions::LINEAR,
+    )
+}
+
+/// One solid rectangle in a `width` x `height` pixel buffer, clipped.
+fn fill(
+    pixels: &mut [Color32],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    color: Color32,
+) {
+    for row in y..(y + h).min(height) {
+        for col in x..(x + w).min(width) {
+            pixels[row * width + col] = color;
+        }
+    }
 }
 
 /// The same CJK font the APK loads from the platform, when the host has one.
