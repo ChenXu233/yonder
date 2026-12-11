@@ -97,7 +97,6 @@ pub fn launch_link(_vm: *mut std::ffi::c_void, _activity: *mut std::ffi::c_void)
 #[cfg(target_os = "android")]
 pub fn copy_text(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void, text: &str) -> bool {
     use jni::objects::{JObject, JValue};
-    use jni::refs::IntoAuto as _;
 
     let vm = vm.cast::<jni::sys::JavaVM>();
     let activity = activity.cast::<jni::sys::_jobject>();
@@ -134,17 +133,17 @@ pub fn copy_text(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void, tex
             }
             let label = env.new_string("Farwing")?;
             let value = env.new_string(text)?;
+            let clip_class = env.find_class(jni::jni_str!("android/content/ClipData"))?;
             let clip = env
-            .find_class(jni::jni_str!("android/content/ClipData"))?
-            .auto()
-            .call_static_method(
-                jni::jni_str!("newPlainText"),
-                jni::jni_sig!(
-                    "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;"
-                ),
-                &[JValue::Object(&label), JValue::Object(&value)],
-            )?
-            .l()?;
+                .call_static_method(
+                    clip_class,
+                    jni::jni_str!("newPlainText"),
+                    jni::jni_sig!(
+                        "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;"
+                    ),
+                    &[JValue::Object(&label), JValue::Object(&value)],
+                )?
+                .l()?;
             env.call_method(
                 &manager,
                 jni::jni_str!("setPrimaryClip"),
