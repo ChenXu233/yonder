@@ -16,7 +16,7 @@ pub fn launch_link(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) -
     use jni::refs::Reference as _;
 
     let vm = vm.cast::<jni::sys::JavaVM>();
-    let activity = activity.cast::<jni::sys::jobject>();
+    let activity = activity.cast::<jni::sys::_jobject>();
     if vm.is_null() || activity.is_null() {
         return None;
     }
@@ -50,7 +50,7 @@ pub fn launch_link(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) -
         if data.is_null() {
             return Ok(None);
         }
-        let data: JString = env.cast_local(data)?;
+        let data: JString = env.cast_local::<JString>(data)?;
         let text = data.try_to_string(env)?;
         Ok((!text.is_empty()).then_some(text))
     })

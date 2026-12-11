@@ -256,8 +256,9 @@ impl crate::ControllerApp {
                     .unwrap_or_default();
                 let link =
                     crate::deeplink::format(&device_id, self.preferences.stream_for(&device_id));
+                let mut copy_link = false;
                 ui::controls::page_scroll("viewing-settings").show(ui, |ui| {
-                    ui::settings::body(
+                    let action = ui::settings::body(
                         ui,
                         &mut model,
                         &ui::settings::Context {
@@ -269,7 +270,11 @@ impl crate::ControllerApp {
                             link: link.clone(),
                         },
                     );
+                    copy_link = action.copy_link;
                 });
+                if copy_link {
+                    ui.ctx().copy_text(link.clone());
+                }
                 let stream = prefs::sane(stream_of(model));
                 let before =
                     prefs::sane(stream_of(model_of(self.preferences.stream_for(&device_id))));

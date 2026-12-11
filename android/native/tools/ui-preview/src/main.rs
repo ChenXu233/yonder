@@ -348,7 +348,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                 ui::settings::header(ui, "观看设置");
                 ui::controls::page_scroll("viewing-settings").show(ui, |ui| {
                     let mut stream = state.stream;
-                    ui::settings::body(
+                    let _ = ui::settings::body(
                         ui,
                         &mut stream,
                         &ui::settings::Context {

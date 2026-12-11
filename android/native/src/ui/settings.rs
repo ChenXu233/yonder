@@ -18,6 +18,8 @@ use super::transport::{Model, Tier, Weak};
 #[derive(Default, PartialEq, Eq)]
 pub struct SettingsAction {
     pub back: bool,
+    /// The link was asked for: the caller puts it on the clipboard.
+    pub copy_link: bool,
 }
 
 /// The frame rates a viewer picks between; 0 is "follow the screen".
@@ -124,7 +126,8 @@ pub struct Context<'a> {
 }
 
 /// The page's body. `model` is edited in place.
-pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) {
+pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> SettingsAction {
+    let mut action = SettingsAction::default();
     let Context {
         device,
         effective,
@@ -277,6 +280,7 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) {
         )
         .wrap(),
     );
+    action
 }
 
 #[cfg(test)]
