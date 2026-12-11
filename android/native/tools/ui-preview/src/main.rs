@@ -71,7 +71,7 @@ fn main() {
             s.screen = Screen::Device;
             s.online = true;
             s.status = "已同步 5 台设备".into();
-            s.open = Some("m4rf7w2qk8dt5nxe".into());
+            s.open = Some("m4rf7w2qk6dt5nxe".into());
         }),
         ("6-devices-offline", |s| {
             s.screen = Screen::Devices;
@@ -82,11 +82,11 @@ fn main() {
         ("7-viewer", |s| {
             s.screen = Screen::Viewer;
             s.online = true;
-            s.open = Some("m4rf7w2qk8dt5nxe".into());
+            s.open = Some("m4rf7w2qk6dt5nxe".into());
         }),
         ("8-viewing-settings", |s| {
             s.screen = Screen::ViewingSettings;
-            s.open = Some("m4rf7w2qk8dt5nxe".into());
+            s.open = Some("m4rf7w2qk6dt5nxe".into());
             s.stream.tier = ui::transport::Tier::Custom;
             s.stream.mbps = 20;
         }),
@@ -170,7 +170,7 @@ fn sample_devices() -> Vec<ui::devices::DeviceRow> {
             "Workstation",
             "Windows",
             "online",
-            "m4rf7w2qk8dt5nxe",
+            "m4rf7w2qk6dt5nxe",
             false,
             "",
             "0.1.0",
@@ -366,7 +366,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                             effective_fps: Some(60),
                             max_mbps: 500,
                             error: String::new(),
-                            link: "farwing://watch/m4rf7w2qk8dt5nxe?quality=custom&fps=60&weak=frame&cursor=1&bitrate=20".to_owned(),
+                            link: "farwing://watch/m4rf7w2qk6dt5nxe?quality=custom&fps=60&weak=frame&cursor=1&bitrate=20".to_owned(),
                             copy_note: String::new(),
                         },
                     );
