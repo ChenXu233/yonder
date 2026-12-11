@@ -322,8 +322,7 @@ pub fn detail_header(ui: &mut egui::Ui, refreshing: bool) -> DetailAction {
     action
 }
 
-/// The detail page's scrolling body: the summary card, the facts, and the note
-/// about what is not wired up yet.
+/// The detail page shows device facts and the controller's current session status.
 pub fn detail_body(
     ui: &mut egui::Ui,
     device: &DeviceRow,
@@ -349,14 +348,6 @@ pub fn detail_body(
         ui.add(egui::Label::new(RichText::new(session_status).size(SMALL).color(MUTED)).wrap());
         ui.add_space(10.0);
     }
-    ui.add(
-        egui::Label::new(
-            RichText::new("WebRTC 已连接；远端画面已显示。")
-                .size(SMALL)
-                .color(MUTED),
-        )
-        .wrap(),
-    );
     connect
 }
 

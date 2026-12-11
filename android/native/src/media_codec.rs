@@ -6,7 +6,7 @@ use ndk::media::media_codec::{
 };
 use ndk::media::media_format::MediaFormat;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// `OMX_COLOR_FormatYUV420Planar`: I420.
 const COLOR_FORMAT_YUV420_PLANAR: i32 = 19;
@@ -16,7 +16,7 @@ const BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
 const BUFFER_FLAG_KEY_FRAME: u32 = 1;
 
 /// A 4K intra frame at a high bitrate stays well inside this.
-const MAX_INPUT_SIZE: i32 = 8 << 20;
+const MAX_INPUT_SIZE: i32 = crate::video_receive::MAX_ACCESS_UNIT_BYTES as i32;
 
 pub(crate) fn spawn(
     commands: Receiver<DecodeCommand>,
@@ -72,9 +72,9 @@ fn run(
     let mut pending: Option<DecodeCommand> = None;
     let mut color_logged = false;
     let mut awaiting_keyframe = false;
-    // When each queued input went in, so an output's age is its decode
-    // latency. Keyed by the `pts` this thread assigns.
-    let mut queued: std::collections::VecDeque<(u64, std::time::Instant)> =
+    // Match the output PTS to its picture, not to the oldest input. Codec
+    // configuration buffers need not produce an output.
+    let mut queued: std::collections::VecDeque<(i64, Instant, Instant)> =
         std::collections::VecDeque::new();
     loop {
         // Drain every decoded frame before feeding more input.
@@ -93,7 +93,12 @@ fn run(
                     let offset = info.offset().max(0) as usize;
                     let size = info.size().max(0) as usize;
                     let slice_data = output.buffer();
-                    if offset + size <= slice_data.len() && width > 0 && height > 0 {
+                    if size > 0
+                        && info.flags() & BUFFER_FLAG_CODEC_CONFIG == 0
+                        && offset + size <= slice_data.len()
+                        && width > 0
+                        && height > 0
+                    {
                         let data = &slice_data[offset..offset + size];
                         // Every semi-planar and flexible layout a decoder
                         // reports here is NV12; planar I420 is the only other
@@ -109,14 +114,20 @@ fn run(
                             }
                             nv12_to_rgba(data, width, height, stride, slice)
                         };
-                        counters.decoded(std::time::Duration::from_micros(decode_latency_micros(
-                            &mut queued,
-                        )));
+                        let timing = queued
+                            .iter()
+                            .position(|(pts, ..)| *pts == info.presentation_time_us())
+                            .and_then(|index| queued.remove(index));
+                        counters.decoded(
+                            timing.map_or(Duration::ZERO, |(_, submitted, _)| submitted.elapsed()),
+                        );
+                        let arrived = timing.map(|(_, _, arrived)| arrived);
                         if frames
                             .try_send(VideoFrame {
                                 width,
                                 height,
                                 rgba,
+                                arrived,
                             })
                             .is_err()
                         {
@@ -157,17 +168,22 @@ fn run(
         // After a dropped frame the decoder cannot use anything but a fresh
         // IDR, so the access units in between are dropped rather than fed to a
         // decoder with a broken reference chain.
-        if awaiting_keyframe {
-            if !matches!(&command, DecodeCommand::Seed(_)) && !is_keyframe(&command) {
-                continue;
-            }
-            awaiting_keyframe = false;
-        }
-        let (data, flags) = match command {
-            DecodeCommand::Seed(seed) => (seed, BUFFER_FLAG_CODEC_CONFIG),
-            DecodeCommand::AccessUnit(au) => {
-                let flags = keyframe_flags(&au);
-                (au, flags)
+        let (data, flags, picture) = match command {
+            DecodeCommand::Seed(seed) => (seed, BUFFER_FLAG_CODEC_CONFIG, None),
+            DecodeCommand::AccessUnit {
+                data,
+                keyframe,
+                arrived,
+            } => {
+                if awaiting_keyframe && !keyframe {
+                    counters.dropped();
+                    continue;
+                }
+                (
+                    data,
+                    if keyframe { BUFFER_FLAG_KEY_FRAME } else { 0 },
+                    Some((keyframe, arrived)),
+                )
             }
         };
         match codec.dequeue_input_buffer(Duration::ZERO) {
@@ -183,7 +199,14 @@ fn run(
                         destination.len(),
                         data.len()
                     );
+                    counters.dropped();
                     awaiting_keyframe = true;
+                    // There is no API to release a dequeued input buffer.
+                    // Return it empty rather than exhausting the input pool.
+                    if codec.queue_input_buffer(input, 0, 0, pts, 0).is_err() {
+                        return;
+                    }
+                    pts += 33_333;
                     continue;
                 }
                 for (slot, byte) in destination.iter_mut().zip(&data) {
@@ -193,17 +216,25 @@ fn run(
                     log::warn!("MediaCodec queue failed: {error:?}");
                     return;
                 }
-                queued.push_back((pts, std::time::Instant::now()));
-                while queued.len() > 32 {
-                    queued.pop_front();
+                if let Some((keyframe, arrived)) = picture {
+                    if keyframe {
+                        awaiting_keyframe = false;
+                    }
+                    queued.push_back((pts as i64, Instant::now(), arrived));
+                    if queued.len() > 32 {
+                        queued.pop_front();
+                    }
                 }
                 pts += 33_333;
             }
             Ok(DequeuedInputBufferResult::TryAgainLater) => {
-                pending = Some(if flags == BUFFER_FLAG_CODEC_CONFIG {
-                    DecodeCommand::Seed(data)
-                } else {
-                    DecodeCommand::AccessUnit(data)
+                pending = Some(match picture {
+                    Some((keyframe, arrived)) => DecodeCommand::AccessUnit {
+                        data,
+                        keyframe,
+                        arrived,
+                    },
+                    None => DecodeCommand::Seed(data),
                 });
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -232,48 +263,4 @@ fn output_geometry(format: &MediaFormat) -> (usize, usize, usize, usize, i32) {
     let slice = format.i32("slice-height").unwrap_or(height as i32).max(0) as usize;
     let color = format.i32("color-format").unwrap_or(0);
     (width, height, stride, slice, color)
-}
-
-/// The decode latency of the oldest queued input, in microseconds. MediaCodec
-/// releases outputs in the order their inputs went in, so the head of the
-/// queue is the frame being handed back now.
-fn decode_latency_micros(
-    queued: &mut std::collections::VecDeque<(u64, std::time::Instant)>,
-) -> u64 {
-    let Some((_, queued_at)) = queued.pop_front() else {
-        return 0;
-    };
-    u64::try_from(queued_at.elapsed().as_micros()).unwrap_or(u64::MAX)
-}
-
-/// Whether an access unit carries an IDR slice (type 5).
-fn is_keyframe(command: &DecodeCommand) -> bool {
-    let DecodeCommand::AccessUnit(au) = command else {
-        return false;
-    };
-    nal_types(au).iter().any(|kind| *kind == 5)
-}
-
-/// `BUFFER_FLAG_KEY_FRAME` for an IDR, so the decoder starts a fresh sequence
-/// instead of predicting from pictures dropped before it.
-fn keyframe_flags(au: &[u8]) -> u32 {
-    if nal_types(au).iter().any(|kind| *kind == 5) {
-        BUFFER_FLAG_KEY_FRAME
-    } else {
-        0
-    }
-}
-
-fn nal_types(au: &[u8]) -> Vec<u8> {
-    let mut types = Vec::new();
-    let mut at = 0;
-    while at + 4 <= au.len() {
-        if au[at..at + 4] == [0, 0, 0, 1] && at + 5 <= au.len() {
-            types.push(au[at + 4] & 0x1f);
-            at += 5;
-        } else {
-            at += 1;
-        }
-    }
-    types
 }

@@ -399,7 +399,6 @@ async fn fetch_devices(
     Ok(device_rows(list))
 }
 
-#[derive(Clone, Debug)]
 pub struct CreatedSession {
     pub session_id: String,
     pub target_alias: String,
@@ -792,14 +791,14 @@ pub struct VideoFrame {
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
+    /// When the access unit was assembled, if it could be matched to this output.
+    pub arrived: Option<std::time::Instant>,
 }
 
 pub struct ControllerSessionInfo {
     pub session_id: String,
-    pub host_device_id: String,
     pub host_public_key: String,
     pub target_alias: String,
-    pub grants: Vec<String>,
     pub attempt_id: String,
     pub video: Option<std::sync::mpsc::Receiver<VideoFrame>>,
     /// This controller's receive counters, so the UI can report the frames it
@@ -875,7 +874,12 @@ fn media_engine() -> Result<(
     use webrtc::interceptor::twcc::receiver::Receiver as TransportFeedbackReceiver;
 
     let mut media = MediaEngine::default();
-    farwing_rtc_wire::register_codecs(&mut media).context("register codecs")?;
+    // Only advertise video we consume: H.264 and its RTX codec. The shared
+    // registry keeps the RTX entry of each selected primary codec.
+    farwing_rtc_wire::register_codecs_where(&mut media, |codec| {
+        codec.mime_type.eq_ignore_ascii_case("video/H264")
+    })
+    .context("register H.264 and RTX")?;
     farwing_rtc_wire::register_header_extensions(&mut media, &[]).context("register extensions")?;
 
     let mut registry = Registry::new();
@@ -920,21 +924,34 @@ fn setting_engine() -> webrtc::api::setting_engine::SettingEngine {
     settings
 }
 
-/// What this controller can do, as the peer `HELLO` declares it. The host
-/// decides how it sends video from these: `video.recovery` makes it offer
-/// long-term references instead of keyframes for every loss, and a controller
-/// that declares nothing is treated as one that cannot recover at all.
 fn controller_features() -> std::collections::BTreeMap<String, u32> {
-    use farwing_protocol::peer::feature;
-    [
-        // Recovery frames rather than full keyframes on every loss.
-        (feature::VIDEO_RECOVERY, 1),
-        // The cursor is drawn into the picture (`stream.cursor` above).
-        (feature::CURSOR_PARTICIPANTS, 1),
-    ]
-    .into_iter()
-    .map(|(name, level)| (name.to_owned(), level))
-    .collect()
+    // NACK/PLI are baseline RTP feedback, not Farwing's opt-in LTR/RFI.
+    // The host composites the cursor; we do not render participant pointers.
+    std::collections::BTreeMap::new()
+}
+
+fn ice_policy(
+    force_relay: bool,
+) -> webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy {
+    use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy::{
+        All, Relay,
+    };
+    if force_relay { Relay } else { All }
+}
+
+// The UI cancels a connection by aborting its task. Close the peer on that
+// path too, so the track readers and decoder are not left running.
+struct SessionPeer(std::sync::Arc<webrtc::peer_connection::RTCPeerConnection>);
+
+impl Drop for SessionPeer {
+    fn drop(&mut self) {
+        let peer = std::sync::Arc::clone(&self.0);
+        tokio::spawn(async move {
+            if let Err(error) = peer.close().await {
+                log::debug!("close controller peer: {error}");
+            }
+        });
+    }
 }
 
 /// Connect the controller WebSocket, complete `session.start`, and send
@@ -948,10 +965,10 @@ async fn controller_session(
 ) -> Result<(
     tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
     ControllerSessionInfo,
-    std::sync::Arc<webrtc::peer_connection::RTCPeerConnection>,
+    SessionPeer,
     tokio::sync::mpsc::UnboundedReceiver<webrtc::ice_transport::ice_candidate::RTCIceCandidateInit>,
     Vec<std::sync::Arc<webrtc::data_channel::RTCDataChannel>>,
-    std::sync::mpsc::Sender<DecodeCommand>,
+    std::sync::mpsc::SyncSender<DecodeCommand>,
     std::sync::mpsc::Receiver<VideoFrame>,
 )> {
     use farwing_protocol::realtime::{Envelope, SessionStart, types};
@@ -986,27 +1003,54 @@ async fn controller_session(
         .await
         .context("send session.start")?;
 
-    let started = loop {
-        let message = socket
-            .next()
-            .await
-            .context("controller WebSocket ended before session.start ack")??;
-        let Message::Text(text) = message else {
-            continue;
-        };
-        let envelope = Envelope::decode(&text).context("decode controller realtime frame")?;
-        if envelope.re.as_deref() != Some(request_id.as_str()) {
-            continue;
-        }
-        if envelope.kind == types::ERROR {
-            let error: farwing_protocol::ErrorBody =
-                envelope.body().context("decode session.start error")?;
-            bail!("创建会话失败：{}", error.message);
-        }
-        break envelope
-            .body::<farwing_protocol::realtime::SessionStarted>()
-            .context("decode session.started")?;
-    };
+    let started = tokio::time::timeout(
+        std::time::Duration::from_millis(u64::from(farwing_protocol::timing::REQUEST_TIMEOUT_MS)),
+        async {
+            loop {
+                let message = socket
+                    .next()
+                    .await
+                    .context("controller WebSocket ended before session.start ack")??;
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let envelope =
+                    Envelope::decode(&text).context("decode controller realtime frame")?;
+                anyhow::ensure!(
+                    envelope.v == farwing_protocol::PROTOCOL_VERSION,
+                    "incompatible server protocol"
+                );
+                if envelope.re.as_deref() != Some(request_id.as_str()) {
+                    continue;
+                }
+                if envelope.kind == types::ERROR {
+                    let error: farwing_protocol::ErrorBody =
+                        envelope.body().context("decode session.start error")?;
+                    bail!("创建会话失败：{}", error.message);
+                }
+                anyhow::ensure!(
+                    envelope.kind == types::ACK,
+                    "unexpected session.start reply"
+                );
+                break envelope
+                    .body::<farwing_protocol::realtime::SessionStarted>()
+                    .context("decode session.started");
+            }
+        },
+    )
+    .await
+    .context("timed out waiting for session.start")??;
+    anyhow::ensure!(
+        started.session_id == created.session_id,
+        "server acknowledged another session"
+    );
+    anyhow::ensure!(
+        started.host.device_id == target_device_id
+            && crypto::valid_public_key(&started.host.public_key)
+            && crypto::local_device_id(&started.host.public_key).as_deref()
+                == Some(target_device_id),
+        "host key does not match the selected device",
+    );
 
     let identity = SavedIdentity::load_or_create(data_dir.as_deref())?;
     let key = identity.key()?;
@@ -1017,8 +1061,9 @@ async fn controller_session(
         .with_interceptor_registry(registry)
         .with_setting_engine(setting_engine())
         .build();
-    let pc = std::sync::Arc::new(
+    let peer = SessionPeer(std::sync::Arc::new(
         api.new_peer_connection(RTCConfiguration {
+            ice_transport_policy: ice_policy(started.force_relay),
             ice_servers: started
                 .ice_servers
                 .iter()
@@ -1032,7 +1077,8 @@ async fn controller_session(
         })
         .await
         .context("create WebRTC peer connection")?,
-    );
+    ));
+    let pc = &peer.0;
 
     let transceiver = || RTCRtpTransceiverInit {
         direction: RTCRtpTransceiverDirection::Recvonly,
@@ -1071,10 +1117,13 @@ async fn controller_session(
     }
 
     for channel in &data_channels {
-        let reply_channel = std::sync::Arc::clone(channel);
+        let reply_channel = std::sync::Arc::downgrade(channel);
         channel.on_message(Box::new(move |message| {
-            let reply_channel = std::sync::Arc::clone(&reply_channel);
+            let reply_channel = reply_channel.upgrade();
             Box::pin(async move {
+                let Some(reply_channel) = reply_channel else {
+                    return;
+                };
                 use prost::Message as _;
                 let Ok((header, body)) = farwing_protocol::peer::decode(&message.data) else {
                     log::info!(
@@ -1121,10 +1170,13 @@ async fn controller_session(
                 }
             })
         }));
-        let hello_channel = std::sync::Arc::clone(channel);
+        let hello_channel = std::sync::Arc::downgrade(channel);
         channel.on_open(Box::new(move || {
-            let hello_channel = std::sync::Arc::clone(&hello_channel);
+            let hello_channel = hello_channel.upgrade();
             Box::pin(async move {
+                let Some(hello_channel) = hello_channel else {
+                    return;
+                };
                 use prost::Message as _;
                 let hello = farwing_protocol::peer::Hello::new(
                     env!("CARGO_PKG_VERSION"),
@@ -1161,160 +1213,25 @@ async fn controller_session(
     {
         spawn_stats_reporter(session_channel, std::sync::Arc::clone(&counters));
     }
-    let receive_counters = std::sync::Arc::clone(&counters);
+    let keyframe_pc = std::sync::Arc::downgrade(pc);
+    let video_counters = std::sync::Arc::clone(&counters);
     let track_sender = video_sender.clone();
-    let keyframe_pc = std::sync::Arc::clone(&pc);
-    pc.on_track(Box::new(move |track, _, _| {
-        if track.kind() != RTPCodecType::Video {
-            // The host's offer negotiates audio too, and it sends it. Nothing
-            // plays it yet, but the packets have to be *read*: the transport
-            // feedback is produced per stream, so an unread track is a stream
-            // of transport-wide sequence numbers the host never hears about —
-            // goog_cc then reads half its own packets as lost and pins the
-            // session to the minimum bitrate. Reading and dropping keeps the
-            // feedback dense until audio playback exists.
-            log::info!("draining remote {} track id={}", track.kind(), track.id());
-            return Box::pin(async move {
-                while track.read_rtp().await.is_ok() {}
-            });
-        }
-        let video_sender = track_sender.clone();
-        let ssrc = track.ssrc();
-        log::info!(
-            "video track id={} stream={} ssrc={ssrc}",
-            track.id(),
-            track.stream_id()
-        );
-        if track.id() != "video_0" {
-            return Box::pin(async move {});
-        }
-        // Keyframes are asked for, not sprayed: an IDR at 1080p is tens of
-        // times a predicted frame, so asking every two seconds forever spends
-        // the link on keyframes and starves the frames in between. The
-        // depacketizer asks when it needs one (a lost slice, a decode error,
-        // a stream that has not started); `keyframe_requests` rate-limits
-        // those asks so a broken link cannot turn into a keyframe storm.
-        let keyframe_requests = std::sync::Arc::new(KeyframeRequests::new());
-        let request_keyframe = std::sync::Arc::clone(&keyframe_requests);
-        let pli_pc = std::sync::Arc::clone(&keyframe_pc);
+    pc.on_track(Box::new(move |track, receiver, _| {
+        let pc = keyframe_pc.upgrade();
+        let decoder = track_sender.clone();
+        let counters = std::sync::Arc::clone(&video_counters);
+        // WebRTC serializes on_track handlers; do not hold the handler lock
+        // while draining a track for the lifetime of the session.
         tokio::spawn(async move {
-            while let Some(()) = request_keyframe.next_request().await {
-                use webrtc::rtcp::packet::Packet as RtcpPacket;
-                let pli: Box<dyn RtcpPacket + Send + Sync> = Box::new(
-                    webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication {
-                        sender_ssrc: 1,
-                        media_ssrc: ssrc,
-                    },
-                );
-                if pli_pc.write_rtcp(&[pli]).await.is_err() {
-                    break;
+            if track.kind() == RTPCodecType::Video && track.id() == "video_0" {
+                if let Some(pc) = pc {
+                    crate::video_receive::run(track, receiver, pc, decoder, counters).await;
                 }
-                log::debug!("requested video keyframe ssrc={ssrc}");
+            } else {
+                while track.read_rtp().await.is_ok() {}
             }
         });
-        let keyframe_requests = std::sync::Arc::clone(&keyframe_requests);
-        let receive_counters = std::sync::Arc::clone(&receive_counters);
-        let nack_pc = std::sync::Arc::clone(&keyframe_pc);
-        Box::pin(async move {
-            use webrtc::rtcp::packet::Packet as RtcpPacket;
-            use webrtc::rtcp::transport_feedbacks::transport_layer_nack::{
-                TransportLayerNack, nack_pairs_from_sequence_numbers,
-            };
-            let mut depacketizer = H264Depacketizer::new();
-            let mut expected: Option<u16> = None;
-            let mut pending = std::collections::BTreeMap::new();
-            let mut last_nack = std::time::Instant::now();
-            // Nothing decodable has arrived yet: ask once so the stream can
-            // start even if the host's first IDR predates the answer.
-            if depacketizer.awaiting_keyframe() {
-                keyframe_requests.request();
-            }
-            while let Ok((packet, _)) = track.read_rtp().await {
-                let sequence = packet.header.sequence_number;
-                let mut ready = Vec::new();
-                match expected {
-                    None => {
-                        expected = Some(sequence.wrapping_add(1));
-                        ready.push(packet);
-                    }
-                    Some(want) if sequence == want => {
-                        expected = Some(sequence.wrapping_add(1));
-                        ready.push(packet);
-                    }
-                    Some(want) => {
-                        let ahead = sequence.wrapping_sub(want);
-                        if ahead >= 0x8000 {
-                            continue;
-                        }
-                        pending.insert(sequence, packet);
-                        if last_nack.elapsed() >= std::time::Duration::from_millis(50) {
-                            let missing: Vec<u16> = (0..ahead.min(64))
-                                .map(|offset| want.wrapping_add(offset))
-                                .collect();
-                            let nack: Box<dyn RtcpPacket + Send + Sync> =
-                                Box::new(TransportLayerNack {
-                                    sender_ssrc: 1,
-                                    media_ssrc: ssrc,
-                                    nacks: nack_pairs_from_sequence_numbers(&missing),
-                                });
-                            if nack_pc.write_rtcp(&[nack]).await.is_err() {
-                                return;
-                            }
-                            last_nack = std::time::Instant::now();
-                        }
-                        // Jitter, not loss, rarely holds a packet this long:
-                        // giving up on `want` has to drop everything queued
-                        // behind it too, or the buffer stays full of packets
-                        // the new `expected` has already passed and stalls
-                        // again on the next arrival.
-                        if pending.len() > 128 {
-                            log::warn!("video reorder buffer overflow; skipping to {sequence}");
-                            // The skipped packets are gone: the decoder needs
-                            // a fresh IDR to resynchronise.
-                            keyframe_requests.request();
-                            expected = Some(sequence.wrapping_add(1));
-                            ready.push(pending.remove(&sequence).unwrap());
-                            // Every other queued packet is older than the
-                            // one we jump to; keeping them would only make
-                            // the next arrival overflow again.
-                            for _ in 0..pending.len() {
-                                receive_counters.dropped();
-                            }
-                            pending.clear();
-                        } else {
-                            continue;
-                        }
-                    }
-                }
-                while let Some(want) = expected {
-                    let Some(next) = pending.remove(&want) else {
-                        break;
-                    };
-                    expected = Some(want.wrapping_add(1));
-                    ready.push(next);
-                }
-                for packet in ready {
-                    if let Some(access_unit) =
-                        depacketizer.push(&packet.payload, packet.header.marker)
-                    {
-                        // `ReceiverStats::receive_fps` is frames per second: the
-                        // host divides it by `decode_fps` to cap the stream, and
-                        // counting RTP packets here made a healthy 30 fps stream
-                        // look ten times behind its own decoder.
-                        receive_counters.received();
-                        if video_sender
-                            .send(DecodeCommand::AccessUnit(access_unit))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-                if depacketizer.take_keyframe_request() {
-                    keyframe_requests.request();
-                }
-            }
-        })
+        Box::pin(async {})
     }));
 
     let (candidate_tx, candidate_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1337,7 +1254,11 @@ async fn controller_session(
     let description = farwing_protocol::realtime::RtcDescription {
         attempt_id: attempt_id.clone(),
         restart: false,
-        network: farwing_protocol::realtime::network::ALL,
+        network: if started.force_relay {
+            farwing_protocol::realtime::network::RELAY
+        } else {
+            farwing_protocol::realtime::network::ALL
+        },
         sdp: wire,
     };
     let envelope = Envelope::new(farwing_protocol::realtime::types::RTC_OFFER, description)
@@ -1351,15 +1272,13 @@ async fn controller_session(
         socket,
         ControllerSessionInfo {
             session_id: started.session_id,
-            host_device_id: started.host.device_id,
             host_public_key: started.host.public_key,
             target_alias: created.target_alias,
-            grants: started.grants,
             attempt_id,
             video: None,
             counters: std::sync::Arc::clone(&counters),
         },
-        pc,
+        peer,
         candidate_rx,
         data_channels,
         video_sender,
@@ -1431,6 +1350,32 @@ fn verify_host_sdp(host_key: &str, session_id: &str, attempt_id: &str, sdp: &str
     Ok(())
 }
 
+fn verified_answer(
+    envelope: &farwing_protocol::realtime::Envelope,
+    session_id: &str,
+    attempt_id: &str,
+    host_key: &str,
+) -> Result<Option<webrtc::peer_connection::sdp::session_description::RTCSessionDescription>> {
+    use farwing_protocol::realtime::{RtcDescription, types};
+    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+
+    if envelope.kind != types::RTC_ANSWER || envelope.sid.as_deref() != Some(session_id) {
+        return Ok(None);
+    }
+    let answer: RtcDescription = envelope.body().context("decode rtc.answer")?;
+    if answer.attempt_id != attempt_id {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        answer.sdp.len() <= farwing_protocol::limits::MAX_SDP_BYTES,
+        "remote SDP too large"
+    );
+    verify_host_sdp(host_key, session_id, attempt_id, &answer.sdp)?;
+    Ok(Some(
+        RTCSessionDescription::answer(answer.sdp).context("parse host SDP")?,
+    ))
+}
+
 async fn open_controller_socket(
     endpoint: &str,
     ticket: &str,
@@ -1479,9 +1424,8 @@ async fn open_controller_socket(
     Ok(socket)
 }
 
-/// Create, start and hold a controller session. The first message reports
-/// whether `session.start` was acknowledged; the task then keeps the realtime
-/// link alive until the session ends or the task is aborted.
+/// Create and hold a controller session. Report success after installing the
+/// verified remote description; keep the realtime link alive afterwards.
 pub async fn controller_connect(
     server: String,
     token: String,
@@ -1490,12 +1434,11 @@ pub async fn controller_connect(
     display: (u32, u32),
     sender: std::sync::mpsc::Sender<Result<ControllerSessionInfo, String>>,
 ) {
-    use farwing_protocol::realtime::{Envelope, Ping, RtcCandidate, RtcDescription, types};
+    use farwing_protocol::realtime::{Envelope, Ping, RtcCandidate, types};
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
-    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
-    let (socket, mut info, pc, mut candidates, _data_channels, decoder_sender, video_frames) =
+    let (socket, info, peer, mut candidates, _data_channels, decoder_sender, video_frames) =
         match controller_session(&server, &token, data_dir, &target_device_id, display).await {
             Ok(value) => value,
             Err(error) => {
@@ -1503,19 +1446,25 @@ pub async fn controller_connect(
                 return;
             }
         };
+    let pc = &peer.0;
     let session_id = info.session_id.clone();
     let attempt_id = info.attempt_id.clone();
     let host_key = info.host_public_key.clone();
-    info.video = Some(video_frames);
-    let _ = sender.send(Ok(info));
-    log::info!("controller session started: {session_id}");
+    let mut readiness = Some((info, video_frames));
+    let mut early_candidates = Vec::new();
+    // Like the desktop, allow the host time to start the encoder and answer.
+    let answer_timeout = tokio::time::sleep(std::time::Duration::from_secs(40));
+    tokio::pin!(answer_timeout);
 
     let (mut sink, mut reader) = socket.split();
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(20));
     loop {
         tokio::select! {
-            candidate = candidates.recv() => {
-                let Some(candidate) = candidate else { continue };
+            _ = &mut answer_timeout, if readiness.is_some() => {
+                let _ = sender.send(Err("等待被控端应答超时".to_owned()));
+                return;
+            }
+            Some(candidate) = candidates.recv() => {
                 let candidate = farwing_protocol::realtime::Candidate {
                     candidate: candidate.candidate,
                     sdp_mid: candidate.sdp_mid,
@@ -1554,6 +1503,11 @@ pub async fn controller_connect(
                         let Ok(envelope) = Envelope::decode(&text) else {
                             continue;
                         };
+                        if envelope.v != farwing_protocol::PROTOCOL_VERSION
+                            || (envelope.kind != types::PING && envelope.sid.as_deref() != Some(session_id.as_str()))
+                        {
+                            continue;
+                        }
                         match envelope.kind.as_str() {
                             types::PING => {
                                 let pong = Envelope {
@@ -1562,54 +1516,35 @@ pub async fn controller_connect(
                                 };
                                 let _ = sink.send(Message::Text(pong.encode().into())).await;
                             }
-                            types::RTC_ANSWER => {
-                                let answer: RtcDescription = match envelope.body() {
-                                    Ok(answer) => answer,
+                            types::RTC_ANSWER if readiness.is_some() => {
+                                let answer = match verified_answer(&envelope, &session_id, &attempt_id, &host_key) {
+                                    Ok(Some(answer)) => answer,
+                                    Ok(None) => continue,
                                     Err(error) => {
-                                        log::warn!("decode rtc.answer failed: {error}");
-                                        continue;
+                                        let _ = sender.send(Err(format!("被控端应答验证失败：{error:#}")));
+                                        return;
                                     }
                                 };
-                                if answer.attempt_id != attempt_id {
-                                    continue;
+                                if let Some(seed) = sdp_h264_seed(&answer.sdp) {
+                                    // The first access unit may arrive as soon as the answer is installed.
+                                    let _ = decoder_sender.try_send(DecodeCommand::Seed(seed));
                                 }
-                                let seed = sdp_h264_seed(&answer.sdp);
-                                log::info!("host SDP h264 seed present={}", seed.is_some());
-                                if let Some(seed) = seed {
-                                    let _ = decoder_sender.send(DecodeCommand::Seed(seed));
+                                if let Err(error) = pc.set_remote_description(answer).await {
+                                    let _ = sender.send(Err(format!("无法应用被控端应答：{error}")));
+                                    return;
                                 }
-                                if let Err(error) = verify_host_sdp(
-                                    &host_key,
-                                    &session_id,
-                                    &attempt_id,
-                                    &answer.sdp,
-                                ) {
-                                    log::warn!("host SDP rejected: {error:#}");
-                                    continue;
-                                }
-                                log::debug!(
-                                    "host answer m-lines: {:?}",
-                                    answer
-                                        .sdp
-                                        .lines()
-                                        .filter(|line| line.starts_with("m=")
-                                            || line.starts_with("a=mid:")
-                                            || line.starts_with("a=sendonly")
-                                            || line.starts_with("a=recvonly")
-                                            || line.starts_with("a=sendrecv")
-                                            || line.starts_with("a=inactive"))
-                                        .collect::<Vec<_>>()
-                                );
-                                match RTCSessionDescription::answer(answer.sdp) {
-                                    Ok(answer) => {
-                                        if let Err(error) = pc.set_remote_description(answer).await {
-                                            log::warn!("install answer failed: {error}");
-                                        } else {
-                                            log::info!("controller installed WebRTC answer");
-                                        }
+                                for candidate in early_candidates.drain(..) {
+                                    if let Err(error) = pc.add_ice_candidate(candidate).await {
+                                        log::debug!("add early host candidate: {error}");
                                     }
-                                    Err(error) => log::warn!("parse answer failed: {error}"),
                                 }
+                                if let Some((mut info, video_frames)) = readiness.take() {
+                                    info.video = Some(video_frames);
+                                    if sender.send(Ok(info)).is_err() {
+                                        return;
+                                    }
+                                }
+                                log::info!("controller installed WebRTC answer");
                             }
                             types::RTC_CANDIDATE => {
                                 let candidate: RtcCandidate = match envelope.body() {
@@ -1619,7 +1554,9 @@ pub async fn controller_connect(
                                         continue;
                                     }
                                 };
-                                if candidate.attempt_id != attempt_id {
+                                if candidate.attempt_id != attempt_id
+                                    || candidate.candidate.candidate.len() > farwing_protocol::limits::MAX_CANDIDATE_BYTES
+                                {
                                     continue;
                                 }
                                 let candidate = webrtc::ice_transport::ice_candidate::RTCIceCandidateInit {
@@ -1628,7 +1565,11 @@ pub async fn controller_connect(
                                     sdp_mline_index: candidate.candidate.sdp_mline_index,
                                     username_fragment: candidate.candidate.username_fragment,
                                 };
-                                if let Err(error) = pc.add_ice_candidate(candidate).await {
+                                if readiness.is_some() {
+                                    if early_candidates.len() < 128 {
+                                        early_candidates.push(candidate);
+                                    }
+                                } else if let Err(error) = pc.add_ice_candidate(candidate).await {
                                     log::warn!("add host candidate failed: {error}");
                                 }
                             }
@@ -1665,15 +1606,20 @@ fn spawn_stats_reporter(
     channel: std::sync::Arc<webrtc::data_channel::RTCDataChannel>,
     counters: std::sync::Arc<ReceiverCounters>,
 ) {
+    let channel = std::sync::Arc::downgrade(&channel);
     tokio::spawn(async move {
+        use webrtc::data_channel::data_channel_state::RTCDataChannelState;
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            if channel.ready_state()
-                == webrtc::data_channel::data_channel_state::RTCDataChannelState::Closed
-            {
+            let Some(channel) = channel.upgrade() else {
                 break;
+            };
+            match channel.ready_state() {
+                RTCDataChannelState::Connecting => continue,
+                RTCDataChannelState::Open => {}
+                _ => break,
             }
             let Some(stats) = counters.snapshot() else {
                 continue;
@@ -1748,226 +1694,13 @@ fn receiver_stats_frame(stats: &ReceiverStats) -> Vec<u8> {
     farwing_protocol::peer::encode(farwing_protocol::peer::FrameType::Session, 0, 0, &message)
 }
 
-/// Asks for keyframes, throttled. A lossy link must not turn every lost packet
-/// into a PLI: at 1080p one IDR costs far more than the frame it repairs.
-pub(crate) struct KeyframeRequests {
-    notify: tokio::sync::Notify,
-    last: std::sync::Mutex<Option<std::time::Instant>>,
-    stopped: std::sync::atomic::AtomicBool,
-}
-
-/// The shortest gap between two keyframe requests. One IDR per second is
-/// already an expensive stream; more is a keyframe storm.
-const KEYFRAME_REQUEST_MIN_GAP: std::time::Duration = std::time::Duration::from_millis(750);
-
-impl KeyframeRequests {
-    pub(crate) fn new() -> Self {
-        Self {
-            notify: tokio::sync::Notify::new(),
-            last: std::sync::Mutex::new(None),
-            stopped: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    /// Ask for a keyframe. A request inside the minimum gap is dropped, not
-    /// queued: a burst of losses must produce one PLI.
-    pub(crate) fn request(&self) {
-        self.notify.notify_one();
-    }
-
-    async fn next_request(&self) -> Option<()> {
-        use std::sync::atomic::Ordering;
-        loop {
-            self.notify.notified().await;
-            if self.stopped.load(Ordering::Acquire) {
-                return None;
-            }
-            let wait = {
-                let last = self.last.lock().unwrap_or_else(|error| error.into_inner());
-                last.map(|at| KEYFRAME_REQUEST_MIN_GAP.saturating_sub(at.elapsed()))
-            };
-            if let Some(wait) = wait.filter(|wait| !wait.is_zero()) {
-                tokio::time::sleep(wait).await;
-                if self.stopped.load(Ordering::Acquire) {
-                    return None;
-                }
-            }
-            let mut last = self.last.lock().unwrap_or_else(|error| error.into_inner());
-            *last = Some(std::time::Instant::now());
-            return Some(());
-        }
-    }
-
-    fn stop(&self) {
-        self.stopped
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.notify.notify_one();
-    }
-}
-
-/// Minimal RFC 6184 depacketizer: single NAL, STAP-A and FU-A, emitted as one
-/// Annex-B access unit per RTP marker.
-struct H264Depacketizer {
-    au: Vec<u8>,
-    fragment: Option<Vec<u8>>,
-    frames: usize,
-    /// An access unit without an IDR cannot be decoded by the caller, and
-    /// neither can anything predicted from it.
-    awaiting_keyframe: bool,
-    /// Set for the frame loop to turn into one keyframe request.
-    request_keyframe: bool,
-    /// A fragment went missing inside the access unit being assembled.
-    incomplete: bool,
-}
-
-impl H264Depacketizer {
-    fn new() -> Self {
-        Self {
-            au: Vec::new(),
-            fragment: None,
-            frames: 0,
-            awaiting_keyframe: true,
-            request_keyframe: false,
-            incomplete: false,
-        }
-    }
-
-    /// Whether a decodable picture has not arrived yet.
-    fn awaiting_keyframe(&self) -> bool {
-        self.awaiting_keyframe
-    }
-
-    /// Whether this access unit holds an IDR slice (type 5).
-    fn au_has_idr(&self) -> bool {
-        self.au_nal_types().contains(&5)
-    }
-
-    /// The NAL unit types of the access unit being assembled.
-    fn au_nal_types(&self) -> Vec<u8> {
-        let mut types = Vec::new();
-        let mut at = 0;
-        while at + 4 <= self.au.len() {
-            if self.au[at..at + 4] == [0, 0, 0, 1] && at + 5 <= self.au.len() {
-                types.push(self.au[at + 4] & 0x1f);
-                at += 5;
-            } else {
-                at += 1;
-            }
-        }
-        types
-    }
-
-    /// Whether the last access unit asked for a keyframe.
-    fn take_keyframe_request(&mut self) -> bool {
-        std::mem::take(&mut self.request_keyframe)
-    }
-
-    fn append_nal(&mut self, nal: &[u8]) {
-        if nal.is_empty() {
-            return;
-        }
-        self.au.extend_from_slice(&[0, 0, 0, 1]);
-        self.au.extend_from_slice(nal);
-    }
-
-    fn push(&mut self, payload: &[u8], marker: bool) -> Option<Vec<u8>> {
-        let first = *payload.first()?;
-        let kind = first & 0x1f;
-        match kind {
-            24 => {
-                let mut at = 1;
-                while at + 2 <= payload.len() {
-                    let len = u16::from_be_bytes([payload[at], payload[at + 1]]) as usize;
-                    at += 2;
-                    if at + len > payload.len() {
-                        // The aggregate names a NAL the packet does not hold.
-                        self.incomplete = true;
-                        break;
-                    }
-                    self.append_nal(&payload[at..at + len]);
-                    at += len;
-                }
-            }
-            28 => {
-                if payload.len() < 2 {
-                    return None;
-                }
-                let header = payload[1];
-                let start = header & 0x80 != 0;
-                let end = header & 0x40 != 0;
-                if start {
-                    let mut nal = Vec::with_capacity(payload.len());
-                    nal.push((first & 0xe0) | (header & 0x1f));
-                    nal.extend_from_slice(&payload[2..]);
-                    self.fragment = Some(nal);
-                } else if let Some(nal) = &mut self.fragment {
-                    nal.extend_from_slice(&payload[2..]);
-                } else {
-                    // A continuation whose head was lost: the NAL is gone.
-                    self.incomplete = true;
-                }
-                if end {
-                    if let Some(nal) = self.fragment.take() {
-                        self.append_nal(&nal);
-                    } else {
-                        self.incomplete = true;
-                    }
-                }
-            }
-            1..=23 => self.append_nal(payload),
-            _ => {}
-        }
-        if marker && !self.au.is_empty() {
-            self.frames += 1;
-            let idr = self.au_has_idr();
-            if self.awaiting_keyframe && idr {
-                self.awaiting_keyframe = false;
-                log::info!("H.264 stream started at access unit {}", self.frames);
-            } else if self.awaiting_keyframe {
-                // Predicted pictures before the first IDR are undecodable;
-                // dropping them here keeps the decoder's queue shallow.
-                self.au.clear();
-                self.fragment = None;
-                if self.frames == 1 || self.frames % 60 == 0 {
-                    self.request_keyframe = true;
-                    log::info!(
-                        "H.264 waiting for the first IDR; skipped {} access units",
-                        self.frames
-                    );
-                }
-                return None;
-            } else if !idr && self.incomplete {
-                // A fragmented NAL never completed: the picture is missing
-                // part of itself and every picture after it predicts from it.
-                self.awaiting_keyframe = true;
-                self.request_keyframe = true;
-                self.au.clear();
-                self.fragment = None;
-                self.incomplete = false;
-                log::warn!("H.264 lost a fragment; waiting for the next IDR");
-                return None;
-            } else if idr {
-                // An IDR repairs whatever came before it.
-                self.incomplete = false;
-            }
-            if self.frames <= 5 {
-                let types = self.au_nal_types();
-                log::info!(
-                    "H.264 AU {} nals={types:?} bytes={}",
-                    self.frames,
-                    self.au.len()
-                );
-            }
-            Some(std::mem::take(&mut self.au))
-        } else {
-            None
-        }
-    }
-}
-
 pub(crate) enum DecodeCommand {
     Seed(Vec<u8>),
-    AccessUnit(Vec<u8>),
+    AccessUnit {
+        data: Vec<u8>,
+        keyframe: bool,
+        arrived: std::time::Instant,
+    },
 }
 
 /// The decoder opens for the picture the host may send — the phone's own
@@ -1977,157 +1710,84 @@ fn spawn_h264_decoder(
     display: (u32, u32),
     counters: std::sync::Arc<ReceiverCounters>,
 ) -> (
-    std::sync::mpsc::Sender<DecodeCommand>,
+    std::sync::mpsc::SyncSender<DecodeCommand>,
     std::sync::mpsc::Receiver<VideoFrame>,
 ) {
-    let (sender, receiver) = std::sync::mpsc::channel::<DecodeCommand>();
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<DecodeCommand>(4);
     let (frame_sender, frame_receiver) = std::sync::mpsc::sync_channel::<VideoFrame>(2);
     #[cfg(target_os = "android")]
-    {
-        crate::media_codec::spawn(receiver, frame_sender, counters, display);
-        (sender, frame_receiver)
-    }
+    crate::media_codec::spawn(receiver, frame_sender, counters, display);
     #[cfg(not(target_os = "android"))]
     {
-        // The fallback decodes in-process and does not need the panel size.
         let _ = display;
         let _ = std::thread::Builder::new()
-        .name("farwing-h264".to_owned())
-        .spawn(move || {
-            let counters = counters;
-            let mut decoder = farwing_h264::stream::Decoder::new();
-            let mut token = 0_u64;
-            let mut decoded = 0_u64;
-            let mut started = false;
-            let mut skipped = 0_u64;
-            while let Ok(command) = receiver.recv() {
-                match command {
-                    DecodeCommand::Seed(extra) => match decoder.seed(&extra) {
-                        Ok(()) => log::info!("H.264 decoder seeded with {} bytes", extra.len()),
-                        Err(error) => log::warn!("H.264 decoder seed failed: {error:?}"),
-                    },
-                    DecodeCommand::AccessUnit(au) => {
-                        let types = h264_nal_types(&au);
-                        if !types.is_empty() && types.iter().all(|kind| matches!(kind, 7 | 8)) {
-                            match decoder.seed(&au) {
-                                Ok(()) => log::info!("H.264 decoder seeded from in-band SPS/PPS"),
-                                Err(error) => log::warn!("H.264 in-band seed failed: {error:?}"),
+            .name("farwing-h264".to_owned())
+            .spawn(move || {
+                let mut decoder = farwing_h264::stream::Decoder::new();
+                let mut waiting_for_idr = true;
+                while let Ok(command) = receiver.recv() {
+                    match command {
+                        DecodeCommand::Seed(data) => {
+                            if let Err(error) = decoder.seed(&data) {
+                                log::warn!("H.264 decoder seed failed: {error:?}");
                             }
-                            continue;
                         }
-                        if !started {
-                            if types.contains(&5) {
-                                started = true;
-                                log::info!("H.264 IDR received; starting decode");
-                            } else {
-                                skipped += 1;
-                                if skipped == 1 || skipped % 120 == 0 {
-                                    log::info!("H.264 waiting for IDR; skipped {skipped} access units");
-                                }
+                        DecodeCommand::AccessUnit {
+                            data,
+                            keyframe,
+                            arrived,
+                        } => {
+                            if waiting_for_idr && !keyframe {
+                                counters.dropped();
                                 continue;
                             }
-                        }
-                        token += 1;
-                        match decoder.submit(&au, token) {
-                            Ok(outputs) => {
-                                for output in outputs {
-                                    decoded += 1;
-                                    counters.decoded(std::time::Duration::ZERO);
-                                    let log_this = decoded == 1 || decoded % 120 == 0;
-                                    if log_this {
+                            let started = std::time::Instant::now();
+                            match decoder.submit(&data, 0) {
+                                Ok(outputs) => {
+                                    waiting_for_idr = false;
+                                    for output in outputs {
                                         let picture = &output.picture;
                                         let crop = picture.crop;
                                         let mut packed = Vec::new();
-                                        let nv12 = picture.chroma
-                                            == farwing_h264::picture::Chroma::Yuv420;
-                                        if nv12 && picture.pack_into(&mut packed).is_ok() {
-                                            let sample = packed
-                                                .iter()
-                                                .step_by((packed.len() / 16).max(1))
-                                                .fold(0_u64, |sum, byte| sum + u64::from(*byte));
-                                            log::info!(
-                                                "decoded H.264 frame {decoded} {}x{} checksum={sample}",
-                                                crop.width,
-                                                crop.height
-                                            );
-                                            let rgba = nv12_to_rgba(&packed, crop.width, crop.height);
-                                            if frame_sender
-                                                .try_send(VideoFrame {
-                                                    width: crop.width,
-                                                    height: crop.height,
-                                                    rgba,
-                                                })
-                                                .is_err()
-                                            {
-                                                counters.dropped();
-                                            }
-                                        } else {
-                                            log::info!(
-                                                "decoded H.264 frame {decoded} {}x{} chroma={:?}",
-                                                crop.width,
-                                                crop.height,
-                                                picture.chroma
-                                            );
+                                        if picture.chroma != farwing_h264::picture::Chroma::Yuv420
+                                            || picture.pack_into(&mut packed).is_err()
+                                        {
+                                            counters.dropped();
+                                            continue;
+                                        }
+                                        counters.decoded(started.elapsed());
+                                        let rgba = crate::yuv::nv12_to_rgba(
+                                            &packed,
+                                            crop.width,
+                                            crop.height,
+                                            crop.width,
+                                            crop.height,
+                                        );
+                                        if frame_sender
+                                            .try_send(VideoFrame {
+                                                width: crop.width,
+                                                height: crop.height,
+                                                rgba,
+                                                arrived: Some(arrived),
+                                            })
+                                            .is_err()
+                                        {
+                                            counters.dropped();
                                         }
                                     }
                                 }
-                            }
-                            Err(error) => {
-                                if started {
-                                    started = false;
-                                    log::warn!("H.264 decode failed; waiting for the next IDR: {error:?}");
-                                } else if decoded == 0 || token % 60 == 0 {
-                                    log::warn!("H.264 decode waiting for keyframe: {error:?}");
+                                Err(error) => {
+                                    waiting_for_idr = true;
+                                    counters.dropped();
+                                    log::debug!("H.264 preview decoder waiting for IDR: {error:?}");
                                 }
                             }
                         }
                     }
                 }
-            }
-        });
-        (sender, frame_receiver)
+            });
     }
-}
-
-#[cfg(not(target_os = "android"))]
-fn nv12_to_rgba(data: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let y_size = width * height;
-    if data.len() < y_size + y_size / 2 {
-        return vec![0; width * height * 4];
-    }
-    let mut out = vec![0_u8; width * height * 4];
-    for row in 0..height {
-        for col in 0..width {
-            let y = i32::from(data[row * width + col]) - 16;
-            let uv = y_size + (row / 2) * width + (col / 2) * 2;
-            let u = i32::from(data[uv]) - 128;
-            let v = i32::from(data[uv + 1]) - 128;
-            let r = ((298 * y + 409 * v + 128) >> 8).clamp(0, 255);
-            let g = ((298 * y - 100 * u - 208 * v + 128) >> 8).clamp(0, 255);
-            let b = ((298 * y + 516 * u + 128) >> 8).clamp(0, 255);
-            let at = (row * width + col) * 4;
-            out[at] = r as u8;
-            out[at + 1] = g as u8;
-            out[at + 2] = b as u8;
-            out[at + 3] = 255;
-        }
-    }
-    out
-}
-
-#[cfg(not(target_os = "android"))]
-fn h264_nal_types(au: &[u8]) -> Vec<u8> {
-    let mut types = Vec::new();
-    let mut at = 0;
-    while at + 4 <= au.len() {
-        if au[at..at + 4] == [0, 0, 0, 1] && at + 5 <= au.len() {
-            types.push(au[at + 4] & 0x1f);
-            at += 5;
-        } else {
-            at += 1;
-        }
-    }
-    types
+    (sender, frame_receiver)
 }
 
 fn sdp_h264_seed(sdp: &str) -> Option<Vec<u8>> {
@@ -2140,10 +1800,17 @@ fn sdp_h264_seed(sdp: &str) -> Option<Vec<u8>> {
         .trim();
     let mut seed = Vec::new();
     for part in value.split(',') {
-        if let Ok(nal) = base64::engine::general_purpose::STANDARD.decode(part.trim()) {
-            seed.extend_from_slice(&[0, 0, 0, 1]);
-            seed.extend_from_slice(&nal);
+        let nal = base64::engine::general_purpose::STANDARD
+            .decode(part.trim())
+            .ok()?;
+        if nal
+            .first()
+            .is_none_or(|header| !matches!(header & 31, 7 | 8))
+        {
+            return None;
         }
+        seed.extend_from_slice(&[0, 0, 0, 1]);
+        seed.extend_from_slice(&nal);
     }
     (!seed.is_empty()).then_some(seed)
 }
@@ -2151,6 +1818,66 @@ fn sdp_h264_seed(sdp: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtc_answer_is_checked_before_its_sdp_is_accepted() {
+        use farwing_protocol::realtime::{Envelope, RtcDescription, types};
+        let host = DeviceKey::from_seed(&[7; 32]);
+        let sdp =
+            "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=fingerprint:sha-256 AB:CD\r\n";
+        let signature = host.sign(&crypto::dtls_identity_message(
+            "session",
+            "attempt",
+            "host",
+            &sdp_fingerprints(sdp),
+        ));
+        let signed = insert_sdp_attribute(sdp, &format!("a=x-farwing-identity:{signature}"));
+        let envelope = |sdp: String| {
+            Envelope::new(
+                types::RTC_ANSWER,
+                RtcDescription {
+                    attempt_id: "attempt".to_owned(),
+                    restart: false,
+                    network: farwing_protocol::realtime::network::ALL,
+                    sdp,
+                },
+            )
+            .with_sid("session")
+        };
+        let key = host.public_key();
+        let valid = envelope(signed.clone());
+        assert!(
+            verified_answer(&valid, "session", "attempt", &key)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            verified_answer(&valid, "another", "attempt", &key)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            verified_answer(&valid, "session", "another", &key)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            verified_answer(
+                &envelope(signed.replace("AB:CD", "AB:CE")),
+                "session",
+                "attempt",
+                &key
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn force_relay_limits_the_local_ice_policy() {
+        use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
+        assert_eq!(ice_policy(true), RTCIceTransportPolicy::Relay);
+        assert_eq!(ice_policy(false), RTCIceTransportPolicy::All);
+    }
 
     /// The offer decides everything the host sends: a pinned 640x360 at a
     /// fixed bitrate is what kept this controller at the smallest tier, and a

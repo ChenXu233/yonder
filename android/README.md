@@ -1,6 +1,6 @@
 # Farwing Android
 
-Phase 1：Rust + eframe/glow 的 Android 控制器。已接签到设备注册、登录、设备在线状态和设备列表；传输、视频和远程输入在后续阶段。
+Rust + eframe/glow 的 Android 主控预览：设备注册、账号登录、设备列表及观看 Windows 被控端的 H.264 画面。不支持音频播放、远程输入或作为被控端。
 
 ## 工具链
 
@@ -38,19 +38,13 @@ cargo apk build --lib --target x86_64-linux-android --features local-test-tls
 ```
 
 服务器地址填 `https://127.0.0.1:8443`。`local-test-tls` 会跳过证书校验，发布 APK 不得启用。
+
 ## 传输与解码
 
-控制器与桌面端共用 `crates/rtc-wire` 的 RTP 线格式（载荷类型、RTX/RS-FEC 流、
-头部扩展 ID）和同一套 `webrtc` 分支。改动其中任何一侧都要同步另一侧，否则主控
-发来的流会被静默丢弃——这正是 360p / 300 kbps 以上会断的原因，见 Issue #8。
+Android 与桌面端使用同一份 [RTP 配置与 RTX 还原](../crates/rtc-wire/src/lib.rs)、
+[H.264 RTP 包解析](../crates/rtc-wire/src/h264.rs)和 [WebRTC 实现](../vendor/webrtc/Cargo.toml)。
+Android 只协商 H.264 和配套 RTX，不协商 RS-FEC、LTR/RFI 或音频。
 
-- 接收 MTU 是 2048：webrtc-rs 默认按 1460 字节读一个数据报，超长的直接丢，
-  而 1500 字节的路径能装 1472 字节 UDP 载荷。码率越高，满长包越多。
-- 会话按屏幕真实像素申请自动画质；固定 640x360 + 固定码率会把主控锁在最低档。
-- `SESSION` `ReceiverStats` 每秒上报一次，主控据此裁剪帧率。
-- 不协商音频：播放还没做，而未读的音频流（每帧 50 包，占链路一半）不经过接收
-  拦截器，传输反馈会把它们全算成丢包，主控的 goog_cc 因此把码率钉在 300 kbps。
-  有播放能力时再协商。
-- MediaCodec 按屏幕尺寸打开，丢帧后等下一个 IDR。按 4K 上限打开时，模拟器的软件
-  解码器接受配置、吃下每个访问单元，却一帧都不输出，所以配置的那个尺寸必须就是
-  将要到达的尺寸。
+[Android 接收器](native/src/video_receive.rs)按 RTP 包序和时间戳组帧；超过重传等待时丢弃
+可能不完整的帧，等到完整 IDR 再恢复。解码队列有上限，跟不上时不会持续累积延迟。
+会话按屏幕尺寸申请自动画质，使用 Android MediaCodec；接收到的画面负载按帧告知被控端。

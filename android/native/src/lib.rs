@@ -1,8 +1,7 @@
 //! Farwing Android controller.
 //!
-//! The Android activity hosts eframe/glow. Transport, video and remote input
-//! arrive in later phases; this crate stays independent of the desktop
-//! workspace so the Windows build is untouched.
+//! The Android activity hosts eframe/glow. The app builds separately from
+//! the desktop client and uses the shared protocol and RTP wire code.
 //!
 //! The screens live in [`ui`]: the Windows client's visual language in
 //! touch-sized pieces (see `android/native/src/ui/theme.rs`).
@@ -17,6 +16,7 @@ use std::sync::{Arc, OnceLock};
 mod media_codec;
 mod net;
 mod ui;
+mod video_receive;
 mod yuv;
 
 use ui::devices::DeviceRow;
@@ -75,6 +75,9 @@ struct ControllerApp {
     scroll_to_video: bool,
     video_texture: Option<egui::TextureHandle>,
     video_size: egui::Vec2,
+    /// Arrival-to-texture waits of the last second, for the latency log.
+    latency: Vec<std::time::Duration>,
+    latency_at: std::time::Instant,
 }
 
 impl ControllerApp {
@@ -111,6 +114,8 @@ impl ControllerApp {
             scroll_to_video: false,
             video_texture: None,
             video_size: egui::Vec2::ZERO,
+            latency: Vec::new(),
+            latency_at: std::time::Instant::now(),
         }
     }
 
@@ -136,6 +141,12 @@ impl ControllerApp {
         if self.connecting || self.token.is_empty() {
             return;
         }
+        self.video = None;
+        self.video_texture = None;
+        self.video_size = egui::Vec2::ZERO;
+        self.counters = None;
+        self.latency.clear();
+        self.latency_at = std::time::Instant::now();
         self.connecting = true;
         self.session_status = "正在连接 controller 会话…".to_owned();
         if let Some(task) = self.session_task.take() {
@@ -232,24 +243,23 @@ impl ControllerApp {
         if let Some(result) = self
             .session_result
             .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
+            .and_then(|rx| match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("连接在收到被控端应答前结束".to_owned()))
+                }
+            })
         {
             self.session_result = None;
             self.connecting = false;
             match result {
                 Ok(mut session) => {
-                    self.session_status = format!(
-                        "会话已建立：{}，目标 {}（主机 {}）",
-                        session.session_id, session.target_alias, session.host_device_id
-                    );
+                    self.session_status =
+                        format!("已收到 {} 的应答，等待画面…", session.target_alias);
                     self.video = session.video.take();
                     self.counters = Some(std::sync::Arc::clone(&session.counters));
                     self.scroll_to_video = true;
-                    self.video_texture = None;
-                    if !session.grants.is_empty() {
-                        self.session_status
-                            .push_str(&format!("，授权 {} 项", session.grants.len()));
-                    }
                 }
                 Err(error) => self.session_status = format!("连接失败：{error}"),
             }
@@ -460,7 +470,11 @@ impl ControllerApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.video = None;
-                    break;
+                    self.video_texture = None;
+                    self.video_size = egui::Vec2::ZERO;
+                    self.counters = None;
+                    self.session_status = "视频连接已结束".to_owned();
+                    return;
                 }
             }
         }
@@ -473,11 +487,30 @@ impl ControllerApp {
         if let Some(texture) = &mut self.video_texture {
             texture.set(image, egui::TextureOptions::LINEAR);
         } else {
+            self.session_status = "正在接收远端画面".to_owned();
             self.video_texture =
                 Some(ctx.load_texture("remote-video", image, egui::TextureOptions::LINEAR));
         }
         if let Some(counters) = self.counters.as_ref() {
             counters.rendered();
+        }
+        // Measure from access-unit assembly to texture upload, not network RTT.
+        if let Some(arrived) = frame.arrived {
+            self.latency.push(arrived.elapsed());
+        }
+        if self.latency_at.elapsed() >= std::time::Duration::from_secs(1) {
+            let samples = &mut self.latency;
+            samples.sort_unstable();
+            if let Some(middle) = samples.get(samples.len() / 2) {
+                log::info!(
+                    "video latency: {} ms (worst {} ms, {} frames)",
+                    middle.as_millis(),
+                    samples.last().map_or(0, |last| last.as_millis()),
+                    samples.len()
+                );
+            }
+            self.latency.clear();
+            self.latency_at = std::time::Instant::now();
         }
         ctx.request_repaint();
     }
