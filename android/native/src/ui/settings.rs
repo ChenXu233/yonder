@@ -332,7 +332,12 @@ mod height_tests {
     /// six sections, their cards and the page's own margins.
     #[test]
     fn the_page_is_no_taller_than_its_choices() {
-        let mut model = Model::default();
+        // The tallest arrangement: a custom bitrate adds the one section the
+        // other tiers leave out.
+        let mut model = Model {
+            tier: Tier::Custom,
+            ..Model::default()
+        };
         let view = Context {
             device: "Workstation",
             effective: Some(Tier::High),
@@ -341,8 +346,12 @@ mod height_tests {
             ..Context::default()
         };
         let height = page_height(&mut model, &view);
+        // The same page, with a paragraph under each card, came to 1419 pt in
+        // the preview: the sentences cost more than the controls they explain.
+        // The readouts beside the headings bring it under 1150; this keeps it
+        // there.
         assert!(
-            height <= 1080.0,
+            height <= 1150.0,
             "the settings page came out {height} pt tall at phone width: \
              a sentence under a card costs more room than the card's own controls"
         );
