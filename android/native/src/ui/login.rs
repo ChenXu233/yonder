@@ -129,11 +129,8 @@ pub fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     }
 }
 
-fn step_title(ui: &mut egui::Ui, title: &str, detail: &str) {
+fn step_title(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).size(theme::DIALOG_TITLE).strong());
-    if !detail.is_empty() {
-        ui.add(egui::Label::new(RichText::new(detail).size(SMALL).color(MUTED)).wrap());
-    }
     ui.add_space(6.0);
 }
 
@@ -152,7 +149,7 @@ pub fn form(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, error: &str) ->
     let mut action = LoginAction::default();
     let width = ui.available_width();
 
-    step_title(ui, "登录账号", "使用自建服务器上的账号连接你的设备。");
+    step_title(ui, "登录账号");
 
     ui.add_enabled_ui(!busy, |ui| {
         field_label(ui, Icon::Server, "服务器地址");
@@ -184,14 +181,5 @@ pub fn form(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, error: &str) ->
     if controls::submit_row(ui, "登录", busy, form.can_submit()).clicked() {
         action.submit = true;
     }
-    ui.add_space(2.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new("服务器地址只接受 HTTPS；自签名证书需在服务器端信任。")
-                .size(SMALL)
-                .color(MUTED),
-        )
-        .wrap(),
-    );
     action
 }

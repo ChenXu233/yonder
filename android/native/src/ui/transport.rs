@@ -46,17 +46,6 @@ impl Tier {
             Tier::Custom => "自定义",
         }
     }
-    /// What the tier caps the picture at.
-    pub fn detail(self) -> &'static str {
-        match self {
-            Tier::Auto => "由被控端按当前带宽决定，链路变化时自动调整。",
-            Tier::Low => "最高 1280 × 720。",
-            Tier::Standard => "最高 1920 × 1080。",
-            Tier::High => "最高 2560 × 1440。",
-            Tier::Ultra => "最高 3840 × 2160。",
-            Tier::Custom => "原始分辨率，码率由下方决定。",
-        }
-    }
     pub fn code(self) -> i32 {
         match self {
             Tier::Auto => 0,

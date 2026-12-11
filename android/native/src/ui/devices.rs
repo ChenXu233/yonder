@@ -231,14 +231,16 @@ pub fn header(
     );
     ui.add_space(4.0);
 
-    // The presence line: this installation's link to the server.
+    // The presence line: this installation's link to the server. When the
+    // link is down the statuses below are the last ones the server sent, which
+    // the line says in the same breath instead of in a sentence of its own.
     ui.horizontal(|ui| {
         status_dot(
             ui,
             if online {
                 "已连接服务器"
             } else {
-                "未连接服务器"
+                "未连接 · 上次同步的状态"
             },
             if online { theme::GREEN } else { MUTED },
         );
@@ -247,13 +249,6 @@ pub fn header(
             ui.add(egui::Label::new(RichText::new(status).size(SMALL).color(MUTED)).truncate());
         }
     });
-    if !online && !status.is_empty() {
-        ui.label(
-            RichText::new("设备状态为最后一次同步的结果，重连后自动更新。")
-                .size(SMALL)
-                .color(MUTED),
-        );
-    }
     ui.add_space(10.0);
     action
 }
@@ -363,12 +358,7 @@ pub fn detail_body(
         }
     } else {
         ui.add(
-            egui::Label::new(
-                RichText::new("这是本机。Android 控制器只能观看其他设备。")
-                    .size(SMALL)
-                    .color(MUTED),
-            )
-            .wrap(),
+            egui::Label::new(RichText::new("本机不能观看自己。").size(SMALL).color(MUTED)).wrap(),
         );
     }
     if !session_status.is_empty() {
