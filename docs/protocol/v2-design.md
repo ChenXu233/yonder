@@ -314,7 +314,7 @@ Hello {
 ### 6.3 StreamRequest
 
 - 会话从 `session.start` 的 `StreamSettings` 开始；之后主控只发变化的字段（`StreamRequest` 的字段都是 optional），被控合并后应用到本参与者的全部视频轨，回复 `StreamState`。
-- 画质、帧率、4:4:4、HDR 对本会话所有屏幕生效；HDR 只在 HDR 显示器上生效，其他屏幕照常 SDR。
+- 画质、帧率、4:4:4、HDR 对本会话所有屏幕生效；HDR 只在 HDR 显示器上生效，其他屏幕照常 SDR。被控自己的虚拟屏（超级屏、添加的虚拟屏）的 HDR 跟随主控：持有画面的参与者要求 HDR 时，被控在该虚拟屏上打开 Windows HDR（Windows 11 24H2 起用 `DISPLAYCONFIG_SET_HDR_STATE`，之前用高级颜色开关），不再要求、换到别的屏幕或结束时关回去；只看能否开 HDR（`Display.hdr_available`），不要求被控事先开着。实体显示器的 HDR 仍由被控本地决定，被控从不改动。
 - 被控单方决定实际格式：所要编码不可用时换用其他编码，做不到 4:4:4 或 HDR 时退回，帧率受屏幕刷新率与编码器限制；`StreamState.tracks` 报告实际值，主控据此提示。
 - 自动画质的起始档位由被控按主控设备记住（会话 ≥ 15 s、7 天内有效）。
 - 拒绝：`updating`、`invalid`（`PeerError.reason`）。
@@ -581,7 +581,7 @@ HostEvent { kind: UPDATING|RESTARTING|SLEEPING|SHUTTING_DOWN|SESSION_SWITCH|DISP
      - 主控不在本账号设备缓存中时，已登录且连着服务端的被控先刷新本账号设备与好友授权两份缓存（最多每 10 s 一次，5 s 超时）再判定：服务端可达时好友授权的撤销立即生效，不可达时按缓存。
      - `trusted`：被控 `trusted_devices.json` 中有该公钥（§12.6）。关系 `trusted`，能力为该设备记录的能力（总含 `view`），并更新其最近连接时间。
      - 都不是时回 `error{forbidden}`（“对方没有信任这台设备”），主控提示输入访问码或请对方确认。
-   - `assist`：主控 `direct.pake {kind: "assist", messages: [msg_0, msg_1]}`，SPAKE2（身份串 `"farwing-assist-v2"`），两个槽位与 §2 相同（临时 / 固定访问码）。被控回 `direct.pake {messages, confirm: [每槽 HMAC(K_i, "FWPAIR2\nhost\n" + hex(ekm))], confirmation}`；主控核对后发 `direct.confirm {confirm: HMAC(K, "FWPAIR2\ncontroller\n" + hex(ekm))}`。主控发现确认值都不符即为访问码错误，直接断开。仅确认模式时 `messages` 为空、应答中 `confirmation: true`；需要本机确认时由被控界面弹出确认（无界面、会话锁定或已有待确认请求时拒绝），被控用户可选“允许并信任”（§12.6）。关系 `assist`，能力为访客默认权限。错误码：`assist_unavailable`（未开启访问码）、`assist_code_required`、`assist_code_invalid`、`assist_rejected`、`rate_limited`。
+   - `assist`：主控 `direct.pake {kind: "assist", messages: [msg_0, msg_1]}`，SPAKE2（身份串 `"farwing-assist-v2"`），两个槽位与 §2 相同（临时 / 固定访问码）。被控回 `direct.pake {messages, confirm: [每槽 HMAC(K_i, "FWPAIR2\nhost\n" + hex(ekm))], confirmation}`；主控核对后发 `direct.confirm {confirm: HMAC(K, "FWPAIR2\ncontroller\n" + hex(ekm))}`。主控发现确认值都不符即为访问码错误，直接断开。仅确认模式时 `messages` 为空、应答中 `confirmation: true`；主控不带访问码（`messages` 为空）时，被控无论是否开启访问码、处于哪种模式都同样回 `confirmation: true`。需要本机确认时由被控界面弹出确认（无界面、会话锁定或已有待确认请求时拒绝），被控用户可选“允许并信任”（§12.6）。关系 `assist`，能力为访客默认权限。错误码：`assist_unavailable`（带访问码但未开启访问码）、`assist_code_invalid`、`assist_rejected`、`rate_limited`。
    - 失败计数与 §2 共用同一计数（经服务端与直连；每分钟 10 次，超出后 5 分钟拒绝访问码）。发出 PAKE 消息后未在 10 s 内给出正确确认值的尝试计为失败。日志不记录任何访问码。
 4. 被控回 `direct.authorized {relation, grants}`。主控把被控记入 `known_hosts.json`（地址与公钥；关系不是 `assist` 时标记为“对方信任本机”，§12.6）。
 5. 主控照常发送 `session.start`，并带上新增的可选字段 `purpose`（服务端不读取，仍以会话票据为准）。被控以 `ack SessionStarted` 回复：`session_id`、`participant_id` 由被控生成，`relation: own|friend|trusted|assist`，`grants`，`ice_servers` 为空，`network` 为默认。端点把它作为一条 `session.incoming` 交给被控的信令循环（`router.rs` 按会话 ID 转发两个方向的消息），与经服务端的会话共用同一套会话、参与者与显示布局管理，两类参与者可以同时在一个会话里。被控照常按目的检查所需能力。

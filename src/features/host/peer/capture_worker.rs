@@ -28,6 +28,68 @@ use tokio_util::sync::CancellationToken;
 const LOW_TIER: Tier = Tier::P720;
 const LOW_FPS: u32 = 60;
 
+/// HDR on the host's own virtual screen (the super screen, an added
+/// screen) follows what this participant asks for: Windows shows it there
+/// while asked, and not after. Physical displays stay as their user set them.
+#[derive(Default)]
+struct VirtualHdr {
+    /// The virtual screen this participant turned HDR on.
+    enabled: Option<String>,
+    /// Not before this, after a screen that can't or a failure.
+    retry_at: Option<Instant>,
+}
+
+impl VirtualHdr {
+    fn follow(&mut self, screen: &capture::Screen, wanted: bool) {
+        let Some(identity) = screen.identity.as_deref() else {
+            return;
+        };
+        // Moved to another screen: the one left goes back to SDR.
+        if self.enabled.as_deref().is_some_and(|old| old != identity) {
+            self.off();
+        }
+        let ours = self.enabled.is_some();
+        if wanted == (ours || screen.hdr) || self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        if !wanted {
+            if ours {
+                self.off();
+            }
+            return;
+        }
+        match crate::platform::display::topology::set_virtual_hdr(identity, true) {
+            Ok(true) => {
+                tracing::info!("HDR turned on for a virtual screen");
+                self.enabled = Some(identity.to_owned());
+                self.retry_at = None;
+            }
+            Ok(false) => self.retry_at = Some(Instant::now() + Duration::from_secs(30)),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "HDR not turned on for a virtual screen");
+                self.retry_at = Some(Instant::now() + Duration::from_secs(10));
+            }
+        }
+    }
+    fn off(&mut self) {
+        if let Some(identity) = self.enabled.take() {
+            match crate::platform::display::topology::set_virtual_hdr(&identity, false) {
+                Ok(_) => tracing::info!("HDR turned off for a virtual screen"),
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "HDR not turned off for a virtual screen")
+                }
+            }
+        }
+        self.retry_at = None;
+    }
+}
+
+impl Drop for VirtualHdr {
+    fn drop(&mut self) {
+        self.off();
+    }
+}
+
 pub(super) fn capture_loop(
     mut source: capture::Source,
     handle: Lease,
@@ -74,6 +136,7 @@ pub(super) fn capture_loop(
     // The pipeline's encoder and source last reported for this participant.
     let mut followed = None::<(i32, (u32, u32), String, capture::Source)>;
     let mut last_diagnostics = None;
+    let mut virtual_hdr = VirtualHdr::default();
 
     while !cancel.is_cancelled() && handle.requested() {
         let ready_seen = business_ready.changes();
@@ -121,10 +184,25 @@ pub(super) fn capture_loop(
             tracing::info!(shared, format = ?wanted.format, "participant stream policy");
         }
         let requested_hdr = wanted.color.is_hdr();
+        if let Some(screen) = source.screen() {
+            virtual_hdr.follow(screen, requested_hdr);
+        }
         let automatic_requested = wanted.quality == Quality::Auto && source.camera().is_none();
         // Gate HDR on the screen's reported state, so the keys of members
         // agree; the pipeline checks its source again.
         negotiated.apply_source(&mut wanted, source_size, source.hdr())?;
+        // Lossless only over a direct LAN path, a screen of its own and never
+        // through the forwarder or a relay; elsewhere the original picture.
+        let lossless_path = transport.route_class() == Some("LAN")
+            && !forwarded.in_room.load(Ordering::Acquire)
+            && !shared
+            && source.screen().is_some();
+        if wanted.quality == Quality::Lossless && !(lossless_path && wanted.color.is_lossless()) {
+            wanted.quality = Quality::Tier(crate::features::host::parameters::Tier::P2160);
+        }
+        if wanted.color.is_lossless() && wanted.quality != Quality::Lossless {
+            wanted.color = crate::features::host::format::Color::Sdr;
+        }
         control.settings(&wanted);
         let source_gpu = source.render_adapter();
         let candidate = shared
@@ -137,7 +215,15 @@ pub(super) fn capture_loop(
             })
             .context(t().features.peer_no_negotiated_encoder)?;
         wanted.format = candidate.capability.format;
-        if wanted.format.depth < 10 {
+        if wanted.color.is_lossless()
+            && (candidate.capability.format != crate::features::host::format::LOSSLESS
+                || candidate.capability.backend != crate::features::host::format::Backend::Nvidia)
+        {
+            // Not the lossless encoder after all: the original picture.
+            wanted.quality = Quality::Tier(crate::features::host::parameters::Tier::P2160);
+            control.settings(&wanted);
+        }
+        if wanted.format.depth < 10 && !(wanted.color.is_lossless() && wanted.quality == Quality::Lossless) {
             wanted.color = crate::features::host::format::Color::Sdr;
         }
         wanted.maximum = wanted.requested_maximum.map_or(candidate.maximum, |cap| {

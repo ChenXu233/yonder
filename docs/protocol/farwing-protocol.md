@@ -68,7 +68,7 @@ Farwing Protocol 是 Farwing Client 与 Farwing Server 之间、以及两个 Far
 | 项 | 值 |
 |----|----|
 | HTTPS JSON 请求体 | 64 KiB（超出 `413 payload_too_large`） |
-| 壁纸上传 | 4 MiB |
+| 壁纸上传 | 1 MiB（两张 WebP 合计） |
 | WSS 单帧 / SDP | 1 MiB / 1 MiB |
 | 单个候选（序列化后） | 2 KiB |
 | 每次尝试、每个方向的候选数 | 256 |
@@ -216,7 +216,7 @@ SPAKE2（`spake2` crate，Ed25519 群，对称模式），口令为访问码的 
 | `POST /devices/{id}/power` | 账号 | `{action}` | `PowerReceipt` |
 | `PUT /devices/self/policy` | 任一 | `DevicePolicy` | 规范化后的 `DevicePolicy` |
 | `GET /devices/self/friend-access` | 账号 | — | `FriendAccessList`（§3.12） |
-| `PUT /devices/self/wallpaper` | 账号 | PNG/JPEG/BMP 原始字节（≤ 4 MiB） | `{wallpaper_url}` |
+| `PUT /devices/self/wallpaper` | 账号 | 两张有损 WebP 紧接着：1080p 全图在前、360p 小图在后（合计 ≤ 1 MiB） | `{wallpaper_url}` |
 | `PUT /devices/self/wol` | 账号 | `{mac, inner_ip, subnet_mask}` | `{supported}` |
 | `POST /power/{request_id}/result` | 任一 | `{code, message, state}` | `{}` |
 | `GET /updates/{platform}?channel=stable\|beta` | 无 | — | `{latest: ReleaseInfo \| null}` |
@@ -323,7 +323,7 @@ SPAKE2（`spake2` crate，Ed25519 群，对称模式），口令为访问码的 
 - `DeviceDetail`：`{device_id, alias, platform, os, version, online, registered_at, last_seen_at, connect_id, hardware, owner}`；好友设备不含 `connect_id` 与 `hardware`。
 - 改名（1–64 个可打印字符）与删除只限本账号设备（好友设备 `403`）。删除即解绑：令牌吊销、实时连接以 `4003` 断开。
 - `PUT /devices/self/policy` 设置主人策略；变化时推送 `device.changed{updated}`。
-- 壁纸：上传按内容识别 PNG/JPEG/BMP；读取对本账号与好友可见的设备有效，支持 `ETag` / `If-None-Match`。
+- 壁纸：被控把桌面壁纸裁成 16:9，等比缩到 1920×1080（全图）与 640×360（小图），各编码为有损 WebP，一次上传（`farwing_protocol::wallpaper`：每张都是 RIFF 文件，头部给出长度；两张合计超过 1 MiB 时降低全图质量）。服务器只收这种格式，每个版本存成两个文件。读取对本账号与好友可见的设备有效：`wallpaper_url` 为全图，加 `size=small` 为小图（设备列表与卡片用小图，设备详情与连接时的背景用全图）；`wallpaper_url` 带版本 `v`，与当前版本一致时回 `Cache-Control: private, max-age=31536000, immutable`，否则 `no-cache`；支持 `ETag` / `If-None-Match`（小图的 ETag 另带 `-small`）。客户端按 URL 缓存：原生客户端把下载的 WebP 原样存在 `cache/wallpapers/v2`，网页端在页面内与浏览器缓存里各留一份。
 
 ### 3.9 配置与更新
 
@@ -355,11 +355,12 @@ SPAKE2（`spake2` crate，Ed25519 群，对称模式），口令为访问码的 
 
 本账号设备与好友用 `POST /sessions`（§3.10）；其他设备经下面的流程请求被控放行，由被控判定（v2-design §2）：被控信任的设备按设备密钥放行（`relation = trusted`），访客须知道访问码或由被控用户确认（`relation = assist`）。访问码从不经过服务端；服务端只中转 SPAKE2 消息与密钥确认（§2.2、§2.3）。主控有无账号均可（认证级别“任一”）。
 
-`AssistJoinRequest = {connect_id, device_id, pake}`：`connect_id`（9 位短号）与 `device_id` 恰好给一个，另一个为空串；`pake` 为 0 或 2 条 SPAKE2 消息（用户未输入访问码时为空）。
+`AssistJoinRequest = {connect_id, device_id, pake, ask}`：`connect_id`（9 位短号）与 `device_id` 恰好给一个，另一个为空串；`pake` 为 0 或 2 条 SPAKE2 消息（用户未输入访问码时为空）；`ask`（不带 `pake` 时有效）：主控选了“不使用访问码，由对方确认”，被控无论是否开启访问码、处于哪种模式，都交给被控用户确认。
 
-1. **主控** `POST /assist/join`：服务端按短号或设备 ID 找到被控（两者都给、都不给或格式无效 `400`，目标是自己 `400`，不存在 `404 device_not_found`，不在线 `409 device_offline`，`policy.assist` 为假 `409 assist_unavailable`），推送 `assist.join{request_id, controller, pake}`（无账号主控的 `controller` 账号字段为空），最多等待 10 秒。
+1. **主控** `POST /assist/join`：服务端按短号或设备 ID 找到被控（两者都给、都不给或格式无效 `400`，目标是自己 `400`，不存在 `404 device_not_found`，不在线 `409 device_offline`，`policy.assist` 为假且不是 `ask` 请求 `409 assist_unavailable`），推送 `assist.join{request_id, controller, pake, ask}`（无账号主控的 `controller` 账号字段为空），最多等待 10 秒。
 2. **被控** `POST /assist/requests/{id}/pake`，主体 `AssistPakeReply{allowed, mode, trusted, pake, key_confirm}`，`mode` 为 `password | confirmation | password_confirmation`：
    - 请求未带 `pake`、主控公钥在被控的受信任设备中且被控允许连接：`allowed: true, trusted: true`，`pake`、`key_confirm` 为空。
+   - `ask` 请求（不是受信任设备）：`allowed: true, mode: confirmation`，`pake`、`key_confirm` 为空，第 5 步由被控用户确认（不看访问码开关、模式与错误次数锁定）。
    - 否则 `pake: [msgB_0, msgB_1]`，`key_confirm: [HMAC(K_i, "FWAK2\nhost\n"+request_id)]`；仅确认模式 `pake` 为空。
 3. **服务端**返回主控 `AssistPending{request_id, mode, trusted, pake, key_confirm}`：被控放行之前不透露它的任何信息（设备 ID、名称、系统、版本、公钥都在第 6 步的 `AssistJoin.host` 中）。同样，第 1 步推给被控的 `assist.join.controller` 不含访客的账号（`user_id`、`username` 为空），只有设备与昵称。每个主控与每个地址每小时最多 60 / 300 次 `join`（无论结果），被控按解析出的设备计数。被控 `allowed: false` → `409 assist_unavailable`；非 `trusted` 且需要访问码而请求未带 `pake` → `409 assist_code_required`（`details.mode`）并推送 `assist.cancelled`；被控未应答 → `408 timeout`。
 4. **主控**：`trusted` 时直接 `accept`（`key_confirm` 为空串）。否则逐槽计算 K 并核对 `key_confirm`；都不匹配即访问码错误：本地报错并 `POST …/cancel`。匹配（或仅确认模式）则 `POST /assist/requests/{id}/accept {key_confirm: HMAC(K, "FWAK2\ncontroller\n"+request_id)}`（长轮询，最多 65 秒；确认模式为空串）。
@@ -506,7 +507,7 @@ SPAKE2（`spake2` crate，Ed25519 群，对称模式），口令为访问码的 
 - `ConnectOptions`（`crates/protocol/src/session.rs`）：`{decoders: [Decoder], display: LocalDisplay?, stream: StreamSettings?}`，服务端原样转发，只有被控解读。
   - `Decoder`：`{codec: "h264"|"hevc"|"av1", chroma444, bit10, width, height, hardware, av1_visible_size}`：主控能解码的格式与最大尺寸。被控只选两端都支持的格式；10 位格式只在有对应解码器时使用（SDR 10 位与 HDR 都需要）。`av1_visible_size`（缺省 false）：主控按 AV1 序列头后声明的可见尺寸显示。AV1 没有裁剪语法，只能编码对齐尺寸的编码器（AMD VCN4，64×16）会在右边和下边补边，序列头写的是补边后的尺寸，紧跟一个私有元数据 OBU（类型 31，`FWVS` 加大端的宽、高各 16 位）声明真实尺寸；不认识的解码器忽略它，显示补边。有成员没有这一项时（网页端），被控遇到补边的 AV1 就换别的编码器。
   - `LocalDisplay`：`{width, height, scale}`：被控为它新建的显示器（兜底屏、超级屏）取这个尺寸与缩放（`scale` 0 由被控决定）。
-  - `StreamSettings`：`{quality: "auto"|"low"|"standard"|"high"|"ultra"|"custom", bitrate_kbps（custom 的码率上限）, fps（不超过主控刷新率）, chroma444, hdr, codec?（空由被控选择）, cursor（光标画进画面）, weak_network: "bitrate"|"frame_rate", cinema}`：会话从这些设置开始；会话中用 SESSION `StreamRequest` 修改（§6、peer-messages.md）。自动画质的起始档位由被控按主控设备记住，不由主控提供。
+  - `StreamSettings`：`{quality: "auto"|"low"|"standard"|"high"|"ultra"|"custom"|"lossless", bitrate_kbps（custom 的码率上限）, fps（不超过主控刷新率）, chroma444, hdr, codec?（空由被控选择）, cursor（光标画进画面）, weak_network: "bitrate"|"frame_rate", cinema}`：会话从这些设置开始；会话中用 SESSION `StreamRequest` 修改（§6、peer-messages.md）。自动画质的起始档位由被控按主控设备记住，不由主控提供。`lossless`（无损）：被控用 NVENC 的无损模式编码 HEVC 4:4:4 8-bit，把桌面的 R、G、B 原样放进 V、Y、U 三个平面（`matrix_coefficients` 0、全范围，RTP 颜色扩展同样标明），观看端解码后逐像素与被控画面一致；只在媒体路径是局域网直连（两端都是内网地址、不经中转或转发器、不是多人共享流）时才发，其他路径、换到其他路径后或被控没有 NVIDIA 显卡、观看端没有 HEVC 4:4:4 硬件解码时按 `ultra`（原画）发。无损没有码率上限，拥塞时整帧丢弃（降帧率），每帧仍是原样；`StreamLimits.lossless` 告诉观看端这一档是否可用，`TrackState.quality` 为实际发送的档位。
 
 ### 4.6 会话流程与服务端校验
 
@@ -639,6 +640,7 @@ v1 的 `MOUSE_POLICY`、`AUDIO_QUALITY`、`FILE_BLOCK`、`DRAG_DATA`（0x0502）
 | 数据 | `clipboard`、`clipboard.files`、`files` | |
 | 丢包恢复 | `video.recovery`（§6.6） | 浏览器不声明 |
 | 输入 | `touch`、`pen` | 被控只在运行时具备合成指针（Windows 10 1809 起）时声明，主控只向声明了的被控发送 TOUCH / PEN，否则用鼠标模拟 |
+| 输入 | `input.sas` | 被控能发送 Ctrl+Alt+Del 时声明：后台服务在运行，并且系统策略允许服务发送（`SoftwareSASGeneration` 为 1 或 3）或 Farwing Input 虚拟键盘可用；主控只在声明了的被控上提供“发送 Ctrl+Alt+Del” |
 | 批注 | `annotation` | 被控声明；主控只向声明了的被控发 ANNOTATION 请求 |
 
 其余功能（音频、拖放、端口、诊断、权限、参与者、被控事件、FCT）两端总是具备，或由各自的推送、SDP 属性表明可用，不再作为特性声明。
@@ -878,7 +880,7 @@ ICE 代理在默认路由上发布私网 UDP/IPv4 主机候选后，为该端口
      - 主控不在本账号设备缓存中时，已登录且连着服务端的被控先刷新这两份缓存（最多每 10 秒一次）再判定，因此服务端可达时好友授权的撤销立即生效；不可达时按缓存。
      - `trusted` —— 被控受信任设备（`trusted_devices.json`）中有该公钥：关系 `trusted`，能力为为该设备记录的能力（总含 `view`）。
      - 都不是时 `error{forbidden}`。
-   - **访问码**（`direct.pake{kind: "assist"}`）：身份串 `farwing-assist-v2`，两个槽位同 §2.3；被控回 `{messages, confirm: [HMAC(K_i, "FWPAIR2\nhost\n"+hex(ekm))], confirmation}`，主控核对后发 `direct.confirm{HMAC(K, "FWPAIR2\ncontroller\n"+hex(ekm))}`。被控为仅确认模式时 `messages` 为空、`confirmation: true`，需要时由被控界面确认（被控用户可选“允许并信任”，把该设备加入受信任设备）。关系 `assist`，能力为访客默认权限。错误码：`assist_unavailable`（未开启访问码）、`assist_code_required`、`assist_code_invalid`、`assist_rejected`。
+   - **访问码**（`direct.pake{kind: "assist"}`）：身份串 `farwing-assist-v2`，两个槽位同 §2.3；被控回 `{messages, confirm: [HMAC(K_i, "FWPAIR2\nhost\n"+hex(ekm))], confirmation}`，主控核对后发 `direct.confirm{HMAC(K, "FWPAIR2\ncontroller\n"+hex(ekm))}`。被控为仅确认模式时 `messages` 为空、`confirmation: true`，需要时由被控界面确认（被控用户可选“允许并信任”，把该设备加入受信任设备）。主控不带访问码（`messages` 为空，即“不使用访问码，由对方确认”）时，被控无论是否开启访问码、处于哪种模式，都回 `confirmation: true` 并交给被控用户确认。关系 `assist`，能力为访客默认权限。错误码：`assist_unavailable`（带访问码但未开启访问码）、`assist_code_invalid`、`assist_rejected`。
 3. 被控回 `direct.authorized`；主控把被控记入 `known_hosts.json`，关系不是 `assist` 时记为“对方信任本机”，以后按设备密钥连接。
 4. 失败计数与经服务端的访问码共用（每分钟 10 次失败后 5 分钟内拒绝，`error{rate_limited}`）；发出 PAKE 消息后 10 秒内未给出正确确认值计为失败。
 
