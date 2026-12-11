@@ -10,11 +10,14 @@ crate-type = ["cdylib", "lib"]
 [features]
 # Local emulator test only; never enable for a release APK.
 local-test-tls = []
+# Type-checks the app shell on the host machine (no NDK): the same feature
+# set the preview tools use.
+host-preview = []
 
 [dependencies]
 egui = { version = "=0.36.1", default-features = false, features = ["default_fonts"] }
-eframe = { version = "=0.36.1", default-features = false, features = ["glow", "android-native-activity"] }
-winit = { version = "=0.30.13", default-features = false, features = ["android-native-activity", "rwh_06"] }
+eframe = { version = "=0.36.1", default-features = false, features = ["glow", "android-native-activity", "x11", "wayland"] }
+winit = { version = "=0.30.13", default-features = false, features = ["android-native-activity", "rwh_06", "x11", "wayland"] }
 log = "0.4"
 # The shared brand artwork (mark and wordmark) is resampled at runtime.
 image = { version = "0.25", default-features = false, features = ["png"] }
