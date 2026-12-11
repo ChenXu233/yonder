@@ -267,6 +267,9 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
             .wrap(),
         );
         ui.add(egui::Label::new(RichText::new(link).size(SMALL).monospace().color(TEXT)).wrap());
+        if controls::secondary_row(ui, "复制链接").clicked() {
+            action.copy_link = true;
+        }
     });
 
     ui.add_space(4.0);
