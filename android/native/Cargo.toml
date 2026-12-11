@@ -10,8 +10,9 @@ crate-type = ["cdylib", "lib"]
 [features]
 # Local emulator test only; never enable for a release APK.
 local-test-tls = []
-# Type-checks the app shell on the host machine (no NDK): the same feature
-# set the preview tools use.
+# Type-checks the app shell on the host machine (no NDK): the same screens the
+# preview tool renders, compiled against the host's window backends. The Android
+# target never builds the x11/wayland backends, so the APK is unaffected.
 host-preview = []
 
 [dependencies]
