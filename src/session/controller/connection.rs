@@ -9,7 +9,7 @@ use crate::account::client::AuthenticatedClient;
 use crate::application::viewer::ConnectionProgress;
 use crate::i18n::t;
 use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo};
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use anyhow::Context as _;
 use anyhow::{Result, bail};
 use std::sync::Arc;
@@ -39,6 +39,7 @@ pub(super) struct ResolvedConnection {
 
 /// The device being updated, among the account's own devices and those
 /// friends share with it (a friend's device updates too).
+#[cfg(any(windows, test))]
 fn updated_target<'a>(
     list: &'a crate::account::api::DeviceList,
     id: &str,

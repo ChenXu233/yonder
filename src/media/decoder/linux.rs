@@ -53,6 +53,9 @@ impl CpuVideoFrame {
             ColorMatrix::Bt601 => yuv::YuvStandardMatrix::Bt601,
             ColorMatrix::Bt709 => yuv::YuvStandardMatrix::Bt709,
             ColorMatrix::Bt2020 => yuv::YuvStandardMatrix::Bt2020,
+            // The lossless stream is HEVC 4:4:4, which this backend never
+            // offers: no software format carries it.
+            ColorMatrix::Identity => bail!("lossless 4:4:4 is not decoded here"),
         };
         let mut pixels = vec![0; width as usize * height as usize * 4];
         match &self.pixels {
