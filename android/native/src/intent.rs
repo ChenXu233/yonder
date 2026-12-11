@@ -95,11 +95,7 @@ pub fn launch_link(_vm: *mut std::ffi::c_void, _activity: *mut std::ffi::c_void)
 /// that no other app can paste. A link is meant to leave the app, so it goes to
 /// the platform's own `ClipboardManager`.
 #[cfg(target_os = "android")]
-pub fn copy_text(
-    vm: *mut std::ffi::c_void,
-    activity: *mut std::ffi::c_void,
-    text: &str,
-) -> bool {
+pub fn copy_text(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void, text: &str) -> bool {
     use jni::objects::{JObject, JValue};
     use jni::refs::IntoAuto as _;
 
@@ -112,32 +108,33 @@ pub fn copy_text(
     // SAFETY: both pointers come from `AndroidApp`, which holds them valid for
     // as long as the app lives, and neither is null.
     let vm = unsafe { jni::JavaVM::from_raw(vm) };
-    let copied = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
-        // SAFETY: the activity is an unowned global reference; only borrowed.
-        let activity = unsafe { JObject::from_raw(env, activity) };
-        let context = env
-            .call_method(
-                &activity,
-                jni::jni_str!("getApplicationContext"),
-                jni::jni_sig!("()Landroid/content/Context;"),
-                &[] as &[JValue],
-            )?
-            .l()?;
-        let service = env.new_string("clipboard")?;
-        let manager = env
-            .call_method(
-                &context,
-                jni::jni_str!("getSystemService"),
-                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
-                &[JValue::Object(&service)],
-            )?
-            .l()?;
-        if manager.is_null() {
-            return Ok(false);
-        }
-        let label = env.new_string("Farwing")?;
-        let value = env.new_string(text)?;
-        let clip = env
+    let copied = vm
+        .attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // SAFETY: the activity is an unowned global reference; only borrowed.
+            let activity = unsafe { JObject::from_raw(env, activity) };
+            let context = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getApplicationContext"),
+                    jni::jni_sig!("()Landroid/content/Context;"),
+                    &[] as &[JValue],
+                )?
+                .l()?;
+            let service = env.new_string("clipboard")?;
+            let manager = env
+                .call_method(
+                    &context,
+                    jni::jni_str!("getSystemService"),
+                    jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                    &[JValue::Object(&service)],
+                )?
+                .l()?;
+            if manager.is_null() {
+                return Ok(false);
+            }
+            let label = env.new_string("Farwing")?;
+            let value = env.new_string(text)?;
+            let clip = env
             .find_class(jni::jni_str!("android/content/ClipData"))?
             .auto()
             .call_static_method(
@@ -148,19 +145,23 @@ pub fn copy_text(
                 &[JValue::Object(&label), JValue::Object(&value)],
             )?
             .l()?;
-        env.call_method(
-            &manager,
-            jni::jni_str!("setPrimaryClip"),
-            jni::jni_sig!("(Landroid/content/ClipData;)V"),
-            &[JValue::Object(&clip)],
-        )?;
-        Ok(true)
-    })
-    .unwrap_or(false);
+            env.call_method(
+                &manager,
+                jni::jni_str!("setPrimaryClip"),
+                jni::jni_sig!("(Landroid/content/ClipData;)V"),
+                &[JValue::Object(&clip)],
+            )?;
+            Ok(true)
+        })
+        .unwrap_or(false);
     copied
 }
 
 #[cfg(not(target_os = "android"))]
-pub fn copy_text(_vm: *mut std::ffi::c_void, _activity: *mut std::ffi::c_void, _text: &str) -> bool {
+pub fn copy_text(
+    _vm: *mut std::ffi::c_void,
+    _activity: *mut std::ffi::c_void,
+    _text: &str,
+) -> bool {
     false
 }

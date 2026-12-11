@@ -309,7 +309,10 @@ mod tests {
 
         let upper = id.to_ascii_uppercase();
         let typed = parse(&format!("farwing://watch/{upper}")).expect("a link typed in caps");
-        assert_eq!(typed.device_id, id, "case is folded to the server's spelling");
+        assert_eq!(
+            typed.device_id, id,
+            "case is folded to the server's spelling"
+        );
     }
 
     /// 自动 (0 frames per second) survives the link: it is a setting, not an
