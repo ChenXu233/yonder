@@ -128,6 +128,11 @@ pub struct Context<'a> {
 }
 
 /// The page's body. `model` is edited in place.
+///
+/// Every section is a heading, an optional one-line readout beside it, and the
+/// choices. Nothing explains itself in a paragraph: on a phone the words under
+/// a card cost more room than the controls above them, and the same facts are
+/// either evident from the label or live from the host.
 pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> SettingsAction {
     let mut action = SettingsAction::default();
     let Context {
@@ -144,8 +149,16 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
         controls::banner(ui, Icon::Alert, error, theme::RED);
         ui.add_space(10.0);
     }
+    ui.add(egui::Label::new(RichText::new(*device).size(SMALL).color(MUTED)).truncate());
+    ui.add_space(10.0);
 
-    controls::section(ui, "画质", |ui| {
+    // What the host reports it is encoding, when it is not the plain choice:
+    // that is the one thing a tier's name cannot say for itself.
+    let quality_note = match (model.tier, effective) {
+        (Tier::Auto, Some(effective)) => format!("被控端在做「{}」", effective.label()),
+        _ => String::new(),
+    };
+    controls::section(ui, "画质", &quality_note, |ui| {
         let options: Vec<_> = Tier::ALL
             .into_iter()
             .map(|tier| (tier, tier.label()))
@@ -160,22 +173,13 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
                 0
             };
         }
-        ui.add(
-            egui::Label::new(RichText::new(model.tier.detail()).size(SMALL).color(MUTED)).wrap(),
-        );
-        if model.tier == Tier::Auto
-            && let Some(effective) = effective
-        {
-            ui.label(
-                RichText::new(format!("被控端当前按「{}」编码", effective.label()))
-                    .size(SMALL)
-                    .color(theme::GREEN),
-            );
-        }
     });
 
     if model.tier == Tier::Custom {
-        controls::section(ui, "码率上限", |ui| {
+        // The chosen rate is the button that is lit; the ceiling is the one
+        // number the card cannot show, so it goes beside the heading.
+        let bitrate_note = format!("上限 {max_mbps} Mbps");
+        controls::section(ui, "码率上限", &bitrate_note, |ui| {
             let current = model.mbps.max(1);
             let choices = bitrate_shortlist();
             let nearest = choices
@@ -193,40 +197,28 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
                     }
                 }
             });
-            ui.label(
-                RichText::new(format!(
-                    "当前 {} Mbps，可选上限 {} Mbps（与桌面端相同）。",
-                    model.mbps, max_mbps
-                ))
-                .size(SMALL)
-                .color(MUTED),
-            );
         });
     }
 
-    controls::section(ui, "帧率", |ui| {
-        let current = model.fps;
-        // A rate off the list reads as 自动: 0 is the only stored value that
-        // means "follow the screen", and a saved 144 on a 90 Hz phone is not
-        // one of the levels the page offers.
-        let shown = if FRAME_RATES.iter().any(|(fps, _)| *fps == current) {
-            current
-        } else {
-            0
-        };
+    // A rate off the list reads as 自动: 0 is the only stored value that means
+    // "follow the screen", and a saved 144 on a 90 Hz phone is not one of the
+    // levels the page offers.
+    let shown = if FRAME_RATES.iter().any(|(fps, _)| *fps == model.fps) {
+        model.fps
+    } else {
+        0
+    };
+    let fps_note = effective_fps
+        .map(|fps| format!("被控端在发 {fps} FPS"))
+        .unwrap_or_default();
+    controls::section(ui, "帧率", &fps_note, |ui| {
         let options: Vec<_> = FRAME_RATES.to_vec();
         if let Some(fps) = grid(ui, &options, shown) {
             model.fps = fps;
         }
-        let detail = match (shown, effective_fps) {
-            (0, Some(fps)) => format!("跟随屏幕刷新率，被控端当前按 {fps} FPS 发送。"),
-            (0, None) => "跟随屏幕刷新率，不超过被控端的显示刷新率。".to_owned(),
-            (fps, _) => format!("最高 {fps} FPS。"),
-        };
-        ui.add(egui::Label::new(RichText::new(detail).size(SMALL).color(MUTED)).wrap());
     });
 
-    controls::section(ui, "弱网时优先保证", |ui| {
+    controls::section(ui, "弱网时优先保证", "", |ui| {
         let options = [
             (Weak::FrameRate, Weak::FrameRate.label()),
             (Weak::Bitrate, Weak::Bitrate.label()),
@@ -234,42 +226,16 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
         if let Some(weak) = grid(ui, &options, model.weak) {
             model.weak = weak;
         }
-        ui.add(
-            egui::Label::new(
-                RichText::new("降低帧率时画面更清晰但可能不连贯；降低码率时动作更连贯但会糊。")
-                    .size(SMALL)
-                    .color(MUTED),
-            )
-            .wrap(),
-        );
     });
 
-    controls::section(ui, "游标", |ui| {
+    controls::section(ui, "游标", "", |ui| {
         let options = [(true, "画出远端游标"), (false, "不画")];
         if let Some(value) = grid(ui, &options, model.cursor) {
             model.cursor = value;
         }
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "4:4:4 与 HDR 需要被控端编码器和本机解码器同时支持，本机固定为 4:2:0 8-bit。",
-                )
-                .size(SMALL)
-                .color(MUTED),
-            )
-            .wrap(),
-        );
     });
 
-    controls::section(ui, "链接", |ui| {
-        ui.add(
-            egui::Label::new(
-                RichText::new("这组设置也是一条链接：随时可以贴到别处，打开时按它连接。")
-                    .size(SMALL)
-                    .color(MUTED),
-            )
-            .wrap(),
-        );
+    controls::section(ui, "链接", "", |ui| {
         ui.add(egui::Label::new(RichText::new(link).size(SMALL).monospace().color(TEXT)).wrap());
         if controls::secondary_row(ui, "复制链接").clicked() {
             action.copy_link = true;
@@ -281,17 +247,6 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
         }
     });
 
-    ui.add_space(4.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new(format!(
-                "这些设置只作用于「{device}」，观看中修改会立刻生效，下次连接沿用它。"
-            ))
-            .size(SMALL)
-            .color(MUTED),
-        )
-        .wrap(),
-    );
     action
 }
 
@@ -327,5 +282,104 @@ mod tests {
         assert_eq!(FRAME_RATES[0], (0, "自动"));
         assert!(FRAME_RATES.iter().any(|(fps, _)| *fps == 60));
         assert!(FRAME_RATES.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    }
+}
+
+#[cfg(test)]
+mod height_tests {
+    use super::*;
+
+    /// Lays the page out at phone width and reports how tall it came out.
+    fn page_height(model: &mut Model, view: &Context<'_>) -> f32 {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(411.0, 2400.0),
+            )),
+            ..Default::default()
+        };
+        let mut height = std::f32::NAN;
+        // Two passes: the fonts come back on the first, the sizes on the second.
+        for _ in 0..2 {
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                        left: theme::PAGE_MARGIN as i8,
+                        right: theme::PAGE_MARGIN as i8,
+                        top: 20,
+                        bottom: 0,
+                    }))
+                    .show(ui, |ui| {
+                        let before = ui.cursor().top();
+                        body(ui, model, view);
+                        height = ui.cursor().top() - before;
+                    });
+            });
+            // A test uploads no textures, and epaint panics on a dropped delta.
+            frame.textures_delta.clear();
+        }
+        height
+    }
+
+    /// The page stays the height of its choices.
+    ///
+    /// Every card used to carry a paragraph under it explaining what the
+    /// choices above it meant, and six of them made the page half again as tall
+    /// as the controls it holds: on a phone the reader scrolled through prose to
+    /// reach the next setting. This is the budget that keeps it that way — the
+    /// six sections, their cards and the page's own margins.
+    #[test]
+    fn the_page_is_no_taller_than_its_choices() {
+        let mut model = Model::default();
+        let view = Context {
+            device: "Workstation",
+            effective: Some(Tier::High),
+            effective_fps: Some(60),
+            max_mbps: 500,
+            ..Context::default()
+        };
+        let height = page_height(&mut model, &view);
+        assert!(
+            height <= 1080.0,
+            "the settings page came out {height} pt tall at phone width: \
+             a sentence under a card costs more room than the card's own controls"
+        );
+    }
+
+    /// A section with no readout is a heading and its card, nothing more: the
+    /// heading row must not inherit the height of a control a finger hits.
+    #[test]
+    fn a_section_is_a_heading_and_its_choices() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(411.0, 891.0),
+            )),
+            ..Default::default()
+        };
+        let mut height = std::f32::NAN;
+        for _ in 0..2 {
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let before = ui.cursor().top();
+                        controls::section_header(ui, "游标", "");
+                        height = ui.cursor().top() - before;
+                    });
+            });
+            frame.textures_delta.clear();
+        }
+        // A line of 13 pt text and the gaps around it. A heading that
+        // inherited the theme's interact size would be 46 pt on its own, and
+        // six of those put the page a screen further down.
+        assert!(
+            height < theme::CONTROL_HEIGHT,
+            "the heading row came out {height} pt tall: it grew to a control's height"
+        );
     }
 }

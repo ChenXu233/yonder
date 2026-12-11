@@ -450,11 +450,42 @@ pub fn segmented<T: Copy + PartialEq>(
     tapped
 }
 
-/// A labelled section: the heading above whatever `content` draws.
-pub fn section(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(4.0);
-    ui.label(RichText::new(title).size(SMALL).color(MUTED));
+/// A section's heading: its name on the left, an optional readout on the
+/// right, on a row as tall as one line of small text.
+///
+/// The row is given its height on purpose: a `horizontal` inherits the theme's
+/// 46 px interact size from the controls a finger hits, which would make a
+/// heading as tall as a button.
+pub fn section_header(ui: &mut egui::Ui, title: &str, note: &str) {
+    let height = ui.fonts_mut(|fonts| fonts.row_height(&egui::FontId::proportional(SMALL)));
+    ui.add_space(2.0);
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), height),
+        egui::Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.label(RichText::new(title).size(SMALL).color(MUTED));
+            if !note.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(note).size(SMALL).color(MUTED)).truncate(),
+                    );
+                });
+            }
+        },
+    );
     ui.add_space(6.0);
+}
+
+/// A labelled section: the heading above whatever `content` draws, and an
+/// optional short value on the right of that heading.
+///
+/// The value is where a live readout belongs — what the host is actually
+/// sending, what the custom bitrate is set to. A paragraph under the card said
+/// the same thing in a sentence, and six of them added up to a page twice the
+/// height of the choices it held.
+pub fn section(ui: &mut egui::Ui, title: &str, note: &str, content: impl FnOnce(&mut egui::Ui)) {
+    section_header(ui, title, note);
     card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 8.0;
