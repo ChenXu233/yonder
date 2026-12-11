@@ -208,6 +208,33 @@ pub fn banner(ui: &mut egui::Ui, icon: Icon, text: &str, color: Color32) {
         });
 }
 
+/// The frame every non-viewer page draws in: the page background, the shared
+/// margin, and no bottom margin (the scroll area keeps its own).
+///
+/// `width` is the panel the page has to fill. Past [`theme::COLUMN_WIDTH`] the
+/// side margins grow so the page stays a column in the middle: a phone held
+/// sideways hands a page twice the width it was drawn for, and a row stretched
+/// across all of it puts the device's name and its id at opposite edges of the
+/// screen.
+pub fn page_frame(width: f32) -> egui::Frame {
+    let side = column_margin(width);
+    egui::Frame::new()
+        .fill(super::theme::BG)
+        .inner_margin(egui::Margin {
+            left: side as i8,
+            right: side as i8,
+            top: 20,
+            bottom: 0,
+        })
+}
+
+/// The side margin that holds a page `width` wide inside the column: the shared
+/// margin until the screen is wider than the column, then whatever centres it.
+pub fn column_margin(width: f32) -> f32 {
+    let spare = (width - theme::COLUMN_WIDTH) / 2.0;
+    theme::PAGE_MARGIN.max(spare)
+}
+
 /// A page's scrolling body. The end of its contents keeps a margin.
 pub fn page_scroll(id: impl egui::AsIdSalt) -> egui::ScrollArea {
     egui::ScrollArea::vertical()

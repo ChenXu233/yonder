@@ -43,6 +43,11 @@ pub const PANEL_RADIUS: u8 = 14;
 pub const ICON_STROKE: f32 = 1.6;
 /// Horizontal page margin.
 pub const PAGE_MARGIN: f32 = 18.0;
+/// The width a page's content is laid out in. A phone held sideways gives a
+/// page twice the width it was drawn for, and a row stretched across all of it
+/// puts the name and the device id at opposite edges of the screen; the column
+/// keeps the page the shape it was designed in, in either orientation.
+pub const COLUMN_WIDTH: f32 = 640.0;
 pub const LOGO_HEIGHT: f32 = 34.0;
 
 /// The sign-in card: the desktop's 460 px column, capped by the screen.

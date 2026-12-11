@@ -59,6 +59,16 @@ build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
 
+# The activity turns with the phone and takes the turn itself instead of being
+# rebuilt by it: a rebuild would drop the decoder and the session, so turning a
+# phone mid-stream would end the stream. `user` is the least surprising
+# setting — the phone's own rotation lock still decides whether it turns at
+# all; whether every page has a layout for the width it gets is the app's
+# business, and the pages centre their content in a column for it.
+[package.metadata.android.application.activity]
+orientation = "user"
+config_changes = "orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize"
+
 # `farwing://watch/<device>?quality=…`: a link can say which device to open
 # and how to watch it, so the same choice travels as a shortcut or a message.
 [[package.metadata.android.application.activity.intent_filter]]

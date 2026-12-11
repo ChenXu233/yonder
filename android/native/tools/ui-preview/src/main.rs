@@ -393,18 +393,12 @@ fn devices_page(ui: &mut egui::Ui, state: &mut State) {
 }
 
 /// The page frame the app uses: background, side margins, no bottom margin.
+/// It is the app's own frame, so a shot shows the column the pages keep on a
+/// screen wider than the one they were drawn for.
 fn page(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width();
     egui::CentralPanel::default()
-        .frame(
-            egui::Frame::new()
-                .fill(ui::theme::BG)
-                .inner_margin(egui::Margin {
-                    left: ui::theme::PAGE_MARGIN as i8,
-                    right: ui::theme::PAGE_MARGIN as i8,
-                    top: 20,
-                    bottom: 0,
-                }),
-        )
+        .frame(ui::controls::page_frame(width))
         .show(ui, content);
 }
 

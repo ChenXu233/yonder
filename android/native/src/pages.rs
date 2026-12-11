@@ -46,7 +46,7 @@ impl crate::ControllerApp {
             self.start_refresh();
         }
         egui::CentralPanel::default()
-            .frame(page_frame())
+            .frame(ui::controls::page_frame(ui.available_width()))
             .show(ui, |ui| {
                 let mut header = ui::devices::ListAction::default();
                 egui::Panel::top("devices-header")
@@ -85,7 +85,7 @@ impl crate::ControllerApp {
         };
         let online = self.online.load(std::sync::atomic::Ordering::Relaxed);
         egui::CentralPanel::default()
-            .frame(page_frame())
+            .frame(ui::controls::page_frame(ui.available_width()))
             .show(ui, |ui| {
                 let mut action = ui::devices::DetailAction::default();
                 egui::Panel::top("device-detail-header")
@@ -235,7 +235,7 @@ impl crate::ControllerApp {
             return;
         };
         egui::CentralPanel::default()
-            .frame(page_frame())
+            .frame(ui::controls::page_frame(ui.available_width()))
             .show(ui, |ui| {
                 let action = ui::settings::header(ui, "观看设置");
                 let stream = self.preferences.stream_for(&device_id);
@@ -310,18 +310,7 @@ impl crate::ControllerApp {
     }
 }
 
-/// The page frame every non-viewer page uses: the page background with the
-/// shared margin, and no bottom margin (the scroll area keeps its own).
-pub(crate) fn page_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(ui::theme::BG)
-        .inner_margin(egui::Margin {
-            left: ui::theme::PAGE_MARGIN as i8,
-            right: ui::theme::PAGE_MARGIN as i8,
-            top: 20,
-            bottom: 0,
-        })
-}
+
 
 /// The settings page's view of a saved stream.
 pub(crate) fn model_of(stream: StreamSettings) -> Model {
