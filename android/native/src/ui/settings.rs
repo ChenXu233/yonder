@@ -300,7 +300,7 @@ mod height_tests {
             )),
             ..Default::default()
         };
-        let mut height = std::f32::NAN;
+        let mut height = f32::NAN;
         // Two passes: the fonts come back on the first, the sizes on the second.
         for _ in 0..2 {
             let mut frame = ctx.run_ui(input.clone(), |ui| {
@@ -361,7 +361,7 @@ mod height_tests {
             )),
             ..Default::default()
         };
-        let mut height = std::f32::NAN;
+        let mut height = f32::NAN;
         for _ in 0..2 {
             let mut frame = ctx.run_ui(input.clone(), |ui| {
                 egui::CentralPanel::default()
