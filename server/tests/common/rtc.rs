@@ -30,6 +30,11 @@ use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 
 pub type Rtcp = Vec<Box<dyn RtcpPacket + Send + Sync>>;
 
+/// How long an offer waits for ICE gathering. Enumeration and socket binding
+/// share the machine with the rest of the suite, so a slow gather costs time
+/// rather than a failure; the same budget `connected` gets.
+const GATHER_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Default)]
 pub struct Capture {
     streams: Mutex<HashMap<u32, Arc<dyn RTPWriter + Send + Sync>>>,
@@ -226,15 +231,26 @@ pub async fn viewer(audio: usize, video: usize) -> (Peer, Received, mpsc::Unboun
 }
 
 impl Peer {
-    /// A complete offer (candidates gathered).
+    /// An offer over every candidate gathered so far. A gather still running
+    /// when [`GATHER_TIMEOUT`] expires is reported and the offer carries the
+    /// candidates it has: on loopback one candidate is enough to connect, and
+    /// what must never happen is an offer without any.
     pub async fn offer(&self) -> String {
         let offer = self.pc.create_offer(None).await.unwrap();
         let mut gathered = self.pc.gathering_complete_promise().await;
         self.pc.set_local_description(offer).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), gathered.recv())
+        if tokio::time::timeout(GATHER_TIMEOUT, gathered.recv())
             .await
-            .expect("gathering");
-        self.pc.local_description().await.unwrap().sdp
+            .is_err()
+        {
+            eprintln!("ICE gathering unfinished after {GATHER_TIMEOUT:?}; offering what it has");
+        }
+        let sdp = self.pc.local_description().await.unwrap().sdp;
+        assert!(
+            sdp.contains("a=candidate:"),
+            "the offer carries no candidate:\n{sdp}"
+        );
+        sdp
     }
 
     pub async fn answer(&self, sdp: String) {

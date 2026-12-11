@@ -167,6 +167,12 @@ export async function signedRaw<T>(method: string, path: string, bytes: Uint8Arr
   return value as T;
 }
 
+/// A device's wallpaper URL for one of its two images (`size=small`: 360p).
+export function wallpaperUrl(url: string, size: 'small' | 'full'): string {
+  if (!url || size === 'full') return url;
+  return url + (url.includes('?') ? '&' : '?') + 'size=small';
+}
+
 /// A signed GET of binary content (wallpapers).
 export async function fetchBlob(path: string): Promise<Blob> {
   const response = await fetch(sitePath(path), {
@@ -214,7 +220,7 @@ export async function registerDevice(): Promise<{ device_id: string; alias: stri
       name: browserName(),
       platform: 'web',
       os: navigator.platform || '',
-      version: '0.1.1',
+      version: '0.1.6',
       public_key: key.publicKey,
       timestamp,
       proof,
