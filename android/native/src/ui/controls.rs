@@ -537,3 +537,23 @@ pub fn secondary_row(ui: &mut egui::Ui, label: &str) -> egui::Response {
         .stroke(Stroke::new(1.0, LINE)),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page keeps its column. A phone upright gets the shared margin; a phone
+    /// lying down is wider than the column, so the margins grow to centre it —
+    /// the content still comes out the column's width, not the screen's.
+    #[test]
+    fn a_wide_screen_centres_the_page_column() {
+        assert!((column_margin(411.0) - theme::PAGE_MARGIN).abs() < 0.01);
+        assert!((column_margin(theme::COLUMN_WIDTH) - theme::PAGE_MARGIN).abs() < 0.01);
+
+        let sideways = 891.0;
+        let side = column_margin(sideways);
+        assert!(side > theme::PAGE_MARGIN);
+        let content = sideways - 2.0 * side;
+        assert!((content - theme::COLUMN_WIDTH).abs() < 0.01);
+    }
+}

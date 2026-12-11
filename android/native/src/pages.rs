@@ -310,8 +310,6 @@ impl crate::ControllerApp {
     }
 }
 
-
-
 /// The settings page's view of a saved stream.
 pub(crate) fn model_of(stream: StreamSettings) -> Model {
     Model {

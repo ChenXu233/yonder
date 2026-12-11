@@ -59,14 +59,19 @@ build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
 
-# The activity turns with the phone and takes the turn itself instead of being
-# rebuilt by it: a rebuild would drop the decoder and the session, so turning a
-# phone mid-stream would end the stream. `user` is the least surprising
-# setting — the phone's own rotation lock still decides whether it turns at
-# all; whether every page has a layout for the width it gets is the app's
-# business, and the pages centre their content in a column for it.
+# The activity follows the device in all four positions, the way a video player
+# does: the thing being watched is a desktop, and it is wide. Naming no
+# orientation at all, which is what this had, is not "follow the device" — with
+# no preference stated the system applies the user's rotation lock, and a
+# locked phone keeps an app upright.
+#
+# It takes the turn itself instead of being rebuilt by it. A rotation changes
+# `screenLayout` and `smallestScreenSize` as well as `orientation` and
+# `screenSize`, and an activity that does not claim those two is destroyed and
+# re-created: the decoder, the RTP receiver and the session go with it, so a
+# phone turned mid-stream would have lost the stream.
 [package.metadata.android.application.activity]
-orientation = "user"
+orientation = "fullSensor"
 config_changes = "orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize"
 
 # `farwing://watch/<device>?quality=…`: a link can say which device to open

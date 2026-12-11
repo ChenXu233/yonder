@@ -137,10 +137,34 @@ fn top_bar(ui: &mut egui::Ui, area: Rect, view: &Picture<'_>, action: &mut Viewe
     });
 }
 
+/// Whether the strip fits its readout beside the tiers instead of above them.
+/// A panel at least as wide as a page's column is a phone lying down, where
+/// height is the scarce side.
+fn strip_is_one_row(area: Rect) -> bool {
+    area.width() >= theme::COLUMN_WIDTH
+}
+
+/// The strip's height: one control tall when the readout shares the row, two
+/// when it sits above it.
+fn strip_height(area: Rect) -> f32 {
+    if strip_is_one_row(area) {
+        theme::CONTROL_HEIGHT + 16.0
+    } else {
+        theme::CONTROL_HEIGHT * 2.0 + 30.0
+    }
+}
+
 /// The control strip: what the stream actually is, the tier, and the actions
 /// that are worth a tap while watching.
+///
+/// Two rows on a phone held upright, where the strip is a small share of the
+/// picture. On a phone held sideways there is width to spare and very little
+/// height, so the readout moves into the tier row and the strip stays one
+/// control tall: two rows there would cover a third of the desktop being
+/// watched.
 fn bottom_bar(ui: &mut egui::Ui, area: Rect, view: &Picture<'_>, action: &mut ViewerAction) {
-    let height = theme::CONTROL_HEIGHT * 2.0 + 30.0;
+    let single_row = strip_is_one_row(area);
+    let height = strip_height(area);
     let bar = Rect::from_min_size(
         pos2(area.left(), area.bottom() - height),
         vec2(area.width(), height),
@@ -154,24 +178,24 @@ fn bottom_bar(ui: &mut egui::Ui, area: Rect, view: &Picture<'_>, action: &mut Vi
     );
     child.spacing_mut().item_spacing.y = 6.0;
 
-    child.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.label(RichText::new(view.summary).size(SMALL).color(MUTED));
-        if !view.limit.is_empty() {
-            ui.label(RichText::new(view.limit).size(SMALL).color(MUTED));
-        }
-        if !view.error.is_empty() {
-            ui.label(RichText::new(view.error).size(SMALL).color(theme::RED));
-        }
-    });
+    if !single_row {
+        // Upright, the readout is a line of its own above the tiers.
+        child.horizontal(|ui| summary(ui, view));
+    }
 
     // The tiers in one row: changing quality while watching is the whole
     // point of a transport that is not hard-coded.
-    let held = view.held;
     let mut row = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_size(
-                pos2(child.min_rect().left(), child.min_rect().bottom() + 2.0),
+                pos2(
+                    child.min_rect().left(),
+                    if single_row {
+                        child.min_rect().top()
+                    } else {
+                        child.min_rect().bottom() + 2.0
+                    },
+                ),
                 vec2(child.available_width(), theme::CONTROL_HEIGHT),
             ))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
@@ -180,13 +204,18 @@ fn bottom_bar(ui: &mut egui::Ui, area: Rect, view: &Picture<'_>, action: &mut Vi
     let tiers = Tier::STRIP;
     // Five tiers and the reconnect control share the strip: the tier width is
     // what is left after the gaps and the icon button, so nothing overflows.
+    // Beside them, when the strip is one row tall, the readout takes whatever
+    // the tiers do not need.
     let gap = row.spacing().item_spacing.x;
     let reserved = theme::CONTROL_HEIGHT + gap;
-    let width = ((row.available_width() - reserved - gap * tiers.len() as f32)
-        / tiers.len() as f32)
-        .max(44.0);
+    let room = row.available_width() - reserved - gap * tiers.len() as f32;
+    let width = if single_row {
+        (room / 2.0 / tiers.len() as f32).clamp(44.0, 140.0)
+    } else {
+        (room / tiers.len() as f32).max(44.0)
+    };
     for tier in tiers {
-        let picked = tier == held;
+        let picked = tier == view.held;
         let (rect, response) =
             row.allocate_exact_size(vec2(width, theme::CONTROL_HEIGHT), egui::Sense::click());
         response.widget_info(|| {
@@ -221,8 +250,35 @@ fn bottom_bar(ui: &mut egui::Ui, area: Rect, view: &Picture<'_>, action: &mut Vi
             action.quality = Some(tier);
         }
     }
+    if single_row {
+        let spare = row.available_width() - theme::CONTROL_HEIGHT - gap;
+        row.allocate_ui_with_layout(
+            vec2(spare.max(0.0), theme::CONTROL_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            // `right_to_left` puts the strip's spare room on the right; the
+            // readout inside it still reads left to right.
+            |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    summary(ui, view)
+                });
+            },
+        );
+    }
     if controls::icon_button(&mut row, Icon::Refresh, "重新连接").clicked() {
         action.reconnect = true;
+    }
+}
+
+/// What the stream is, in one line: the tier and frame rate the host reports,
+/// the limit it set, and why the last change was refused.
+fn summary(ui: &mut egui::Ui, view: &Picture<'_>) {
+    ui.spacing_mut().item_spacing.x = 8.0;
+    ui.label(RichText::new(view.summary).size(SMALL).color(MUTED));
+    if !view.limit.is_empty() {
+        ui.label(RichText::new(view.limit).size(SMALL).color(MUTED));
+    }
+    if !view.error.is_empty() {
+        ui.label(RichText::new(view.error).size(SMALL).color(theme::RED));
     }
 }
 
@@ -270,5 +326,20 @@ mod tests {
     fn an_unknown_picture_size_fills_the_panel() {
         let area = Rect::from_min_size(pos2(10.0, 20.0), vec2(400.0, 800.0));
         assert_eq!(picture_rect(area, egui::Vec2::ZERO), area);
+    }
+
+    /// Phone upright, the strip stacks the readout over the tiers; phone lying
+    /// down, it keeps them on one line. Two rows on a landscape panel cover a
+    /// third of the desktop being watched.
+    #[test]
+    fn the_strip_takes_one_row_when_the_panel_is_wide() {
+        let upright = Rect::from_min_size(pos2(0.0, 0.0), vec2(411.0, 891.0));
+        let sideways = Rect::from_min_size(pos2(0.0, 0.0), vec2(891.0, 411.0));
+        assert!(!strip_is_one_row(upright));
+        assert!(strip_is_one_row(sideways));
+        assert!(strip_height(sideways) < strip_height(upright));
+        // Even one row tall, the strip is a whole control plus its margins:
+        // a finger still has to hit the tiers.
+        assert!(strip_height(sideways) >= theme::CONTROL_HEIGHT + 16.0);
     }
 }
