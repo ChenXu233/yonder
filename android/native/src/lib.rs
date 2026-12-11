@@ -15,6 +15,8 @@ use std::sync::{Arc, OnceLock};
 #[cfg(target_os = "android")]
 mod media_codec;
 mod net;
+mod prefs;
+mod session;
 mod ui;
 mod video_receive;
 mod yuv;
