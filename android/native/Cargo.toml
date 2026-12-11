@@ -61,15 +61,16 @@ name = "android.permission.INTERNET"
 
 # The activity follows the device in all four positions, the way a video player
 # does: the thing being watched is a desktop, and it is wide. Naming no
-# orientation at all, which is what this had, is not "follow the device" — with
-# no preference stated the system applies the user's rotation lock, and a
-# locked phone keeps an app upright.
+# orientation at all — which is what this had — is `unspecified`: no preference
+# of its own, so the system keeps whatever the user's rotation lock asks for,
+# and a phone with auto-rotate off never turns this app.
 #
-# It takes the turn itself instead of being rebuilt by it. A rotation changes
-# `screenLayout` and `smallestScreenSize` as well as `orientation` and
-# `screenSize`, and an activity that does not claim those two is destroyed and
-# re-created: the decoder, the RTP receiver and the session go with it, so a
-# phone turned mid-stream would have lost the stream.
+# The claimed configuration changes grow the two a turn and a resize bring.
+# `screenLayout` carries the long/not-long aspect bits, which flip with the
+# rotation itself; `smallestScreenSize` moves with the window size class, which
+# split screen, a foldable and a resized window all change. An activity that
+# does not claim a change it receives is destroyed and re-created, and the
+# decoder, the RTP receiver and the session go with it.
 [package.metadata.android.application.activity]
 orientation = "fullSensor"
 config_changes = "orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize"
