@@ -561,6 +561,14 @@ impl ControllerApp {
     }
 }
 
+/// Whether the panel went from one orientation to the other. A size change on
+/// its own is not a turn: the same shape, larger or smaller, is the keyboard
+/// coming up or the insets settling.
+fn turned_over(was: (u32, u32), now: (u32, u32)) -> bool {
+    let known = |size: (u32, u32)| size.0 > 0 && size.1 > 0;
+    known(was) && known(now) && (was.0 > was.1) != (now.0 > now.1)
+}
+
 /// The screen in physical pixels: the host scores its tiers against this, so
 /// a phone asks for the size it actually shows instead of a fixed 720p.
 fn display_pixels(ctx: &egui::Context) -> (u32, u32) {
@@ -711,7 +719,17 @@ impl eframe::App for ControllerApp {
         // Before the first frame the context still reports a placeholder rect on
         // Android, so the panel size is read here rather than at construction:
         // the offer must state the screen the session will actually draw on.
-        self.display = display_pixels(ui.ctx());
+        let display = display_pixels(ui.ctx());
+        let turned = turned_over(self.display, display);
+        self.display = display;
+        // The offer states the size once, when the session starts, and the
+        // host keeps encoding for it: a phone turned mid-stream would go on
+        // receiving the shape it was held in. Turning it is the one moment
+        // worth starting over for.
+        if turned && (self.video.is_some() || self.connecting) {
+            log::info!("the panel turned; asking the host for the new shape");
+            self.start_connect();
+        }
         self.poll();
         // Upload the newest frame before the viewer draws it, so the picture
         // on screen is this frame rather than the previous one.
@@ -790,4 +808,23 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         }),
     )
     .expect("eframe Android event loop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turned_over;
+
+    /// A turn is a change of shape, in either direction.
+    #[test]
+    fn only_a_change_of_shape_counts_as_a_turn() {
+        assert!(turned_over((1080, 2400), (2400, 1080)));
+        assert!(turned_over((2400, 1080), (1080, 2400)));
+        // The same shape at another size is the keyboard, the insets, or a
+        // split-screen resize: the host is still encoding for the right shape.
+        assert!(!turned_over((1080, 2400), (1080, 2260)));
+        assert!(!turned_over((1080, 2400), (1080, 2400)));
+        // Before the first frame the panel has no size at all.
+        assert!(!turned_over((0, 0), (2400, 1080)));
+        assert!(!turned_over((1080, 2400), (0, 0)));
+    }
 }
