@@ -40,7 +40,7 @@ pub enum WeakNetwork {
 }
 
 impl Quality {
-    pub fn of(quality: farwing_protocol::session::Quality) -> Self {
+    fn of(quality: farwing_protocol::session::Quality) -> Self {
         use farwing_protocol::session::Quality as Q;
         match quality {
             Q::Auto => Self::Auto,
@@ -51,7 +51,7 @@ impl Quality {
             Q::Custom => Self::Custom,
         }
     }
-    pub fn session(self) -> farwing_protocol::session::Quality {
+    fn protocol(self) -> farwing_protocol::session::Quality {
         use farwing_protocol::session::Quality as Q;
         match self {
             Self::Auto => Q::Auto,
@@ -62,59 +62,21 @@ impl Quality {
             Self::Custom => Q::Custom,
         }
     }
-    /// The tier's name, in the words the desktop's menu uses.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "自动",
-            Self::Low => "流畅",
-            Self::Standard => "高清",
-            Self::High => "超清",
-            Self::Ultra => "原画",
-            Self::Custom => "自定义",
-        }
-    }
-    /// The tiers a user picks between, worst first.
-    pub fn choices() -> [Self; 6] {
-        [
-            Self::Auto,
-            Self::Low,
-            Self::Standard,
-            Self::High,
-            Self::Ultra,
-            Self::Custom,
-        ]
-    }
-    /// The next tier down, for the automatic fallback; `None` at the bottom.
-    pub fn lower(self) -> Option<Self> {
-        match self {
-            Self::Auto | Self::Low => None,
-            Self::Custom => Some(Self::Ultra),
-            Self::Ultra => Some(Self::High),
-            Self::High => Some(Self::Standard),
-            Self::Standard => Some(Self::Low),
-        }
-    }
 }
 
 impl WeakNetwork {
-    pub fn of(weak: farwing_protocol::session::WeakNetwork) -> Self {
+    fn of(weak: farwing_protocol::session::WeakNetwork) -> Self {
         use farwing_protocol::session::WeakNetwork as W;
         match weak {
             W::Bitrate => Self::Bitrate,
             W::FrameRate => Self::FrameRate,
         }
     }
-    pub fn session(self) -> farwing_protocol::session::WeakNetwork {
+    fn protocol(self) -> farwing_protocol::session::WeakNetwork {
         use farwing_protocol::session::WeakNetwork as W;
         match self {
             Self::Bitrate => W::Bitrate,
             Self::FrameRate => W::FrameRate,
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Bitrate => "优先降低码率",
-            Self::FrameRate => "优先降低帧率",
         }
     }
 }
@@ -163,11 +125,38 @@ impl StreamSettings {
             cinema: settings.cinema,
         }
     }
-    pub fn quality_of(&self) -> Quality {
-        Quality::try_from(self.quality).unwrap_or(Quality::Auto)
+    /// The tier this settings value names, in the type the settings page and
+    /// the offer speak.
+    pub fn quality_of(&self) -> farwing_protocol::session::Quality {
+        Quality::try_from(self.quality)
+            .unwrap_or(Quality::Auto)
+            .protocol()
     }
-    pub fn weak_network_of(&self) -> WeakNetwork {
-        WeakNetwork::try_from(self.weak_network).unwrap_or(WeakNetwork::FrameRate)
+    /// What gives way on a weak link, in the type the settings page speaks.
+    pub fn weak_network_of(&self) -> farwing_protocol::session::WeakNetwork {
+        WeakNetwork::try_from(self.weak_network)
+            .unwrap_or(WeakNetwork::FrameRate)
+            .protocol()
+    }
+    /// The value off the wire, as the protocol type the app keeps.
+    pub fn into_protocol(self) -> farwing_protocol::session::StreamSettings {
+        use farwing_protocol::session::{Codec as C, StreamSettings};
+        StreamSettings {
+            quality: self.quality_of(),
+            bitrate_kbps: self.bitrate_kbps,
+            fps: self.fps,
+            chroma444: self.chroma444,
+            hdr: self.hdr,
+            codec: match Codec::try_from(self.codec) {
+                Ok(Codec::H264) => Some(C::H264),
+                Ok(Codec::Hevc) => Some(C::Hevc),
+                Ok(Codec::Av1) => Some(C::Av1),
+                _ => None,
+            },
+            cursor: self.cursor,
+            weak_network: self.weak_network_of(),
+            cinema: self.cinema,
+        }
     }
 }
 
@@ -244,9 +233,11 @@ pub struct StreamLimits {
 }
 
 impl StreamLimits {
-    /// The best tier this host offers, as a name.
-    pub fn best_quality(&self) -> Quality {
-        Quality::try_from(self.max_quality).unwrap_or(Quality::Ultra)
+    /// The best tier this host offers.
+    pub fn best_quality(&self) -> farwing_protocol::session::Quality {
+        Quality::try_from(self.max_quality)
+            .unwrap_or(Quality::Ultra)
+            .protocol()
     }
 }
 
@@ -279,8 +270,11 @@ pub struct TrackState {
 }
 
 impl TrackState {
-    pub fn quality_of(&self) -> Quality {
-        Quality::try_from(self.quality).unwrap_or(Quality::Standard)
+    /// The tier this track is encoded at.
+    pub fn quality_of(&self) -> farwing_protocol::session::Quality {
+        Quality::try_from(self.quality)
+            .unwrap_or(Quality::Standard)
+            .protocol()
     }
 }
 
@@ -301,7 +295,7 @@ pub struct StreamState {
 
 impl StreamState {
     /// The tier the picture is actually encoded at.
-    pub fn effective_quality(&self) -> Option<Quality> {
+    pub fn effective_quality(&self) -> Option<farwing_protocol::session::Quality> {
         self.tracks
             .iter()
             .find(|track| track.track == 0)
@@ -508,11 +502,14 @@ mod tests {
             panic!("a StreamState push");
         };
         assert_eq!(state.revision, 7);
-        assert_eq!(state.effective_quality(), Some(Quality::High));
+        assert_eq!(
+            state.effective_quality(),
+            Some(farwing_protocol::session::Quality::High)
+        );
         assert_eq!(state.effective_fps(), Some(60));
         assert_eq!(
             state.limits.as_ref().map(StreamLimits::best_quality),
-            Some(Quality::Ultra)
+            Some(farwing_protocol::session::Quality::Ultra)
         );
     }
 

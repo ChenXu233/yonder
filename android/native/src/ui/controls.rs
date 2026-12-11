@@ -460,3 +460,20 @@ pub fn section(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::U
     });
     ui.add_space(12.0);
 }
+
+/// The secondary action: a surface fill with a hairline, filling the row. It
+/// sits under the primary one for the choice that is not the main path.
+pub fn secondary_row(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let width = ui.available_width();
+    ui.add_sized(
+        [width, CONTROL_HEIGHT],
+        egui::Button::new((
+            egui::Atom::grow(),
+            RichText::new(label).color(TEXT),
+            egui::Atom::grow(),
+        ))
+        .gap(0.0)
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, LINE)),
+    )
+}

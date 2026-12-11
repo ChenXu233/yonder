@@ -471,6 +471,77 @@ pub async fn list_devices(
     fetch_devices(&client, &base, &identity, &key, token).await
 }
 
+/// Why restoring a saved login failed.
+pub enum RestoreError {
+    /// The server refused the token: it was revoked, or the device was
+    /// removed. The saved session is worth nothing now.
+    Rejected(String),
+    /// The server could not be reached, or answered with something else. The
+    /// session may be fine; the app shows the sign-in card with the reason.
+    Unreachable(String),
+}
+
+impl RestoreError {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Rejected(text) | Self::Unreachable(text) => text,
+        }
+    }
+}
+
+/// Sign in again with a saved token: the server's `/me` proves the token
+/// still belongs to this device and account, then the device list follows.
+pub async fn restore(
+    server: &str,
+    token: &str,
+    data_dir: Option<PathBuf>,
+) -> std::result::Result<Vec<DeviceRow>, RestoreError> {
+    let base = normalize_server(server)
+        .map_err(|error| RestoreError::Rejected(format!("{error:#}")))?;
+    let identity = SavedIdentity::load_or_create(data_dir.as_deref())
+        .map_err(|error| RestoreError::Unreachable(format!("{error:#}")))?;
+    if identity.device_id.is_empty() {
+        return Err(RestoreError::Rejected("设备尚未注册".to_owned()));
+    }
+    let key = identity
+        .key()
+        .map_err(|error| RestoreError::Unreachable(format!("{error:#}")))?;
+    let client = local_client().map_err(|error| RestoreError::Unreachable(format!("{error:#}")))?;
+
+    let request = client
+        .request(Method::GET, url(&base, api::path::ME))
+        .headers(
+            signed_headers(&identity, &key, "GET", api::path::ME, &[], Some(token))
+                .map_err(|error| RestoreError::Unreachable(format!("{error:#}")))?,
+        );
+    let response = request
+        .send()
+        .await
+        .map_err(|error| RestoreError::Unreachable(format!("{error}")))?;
+    let status = response.status();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| RestoreError::Unreachable(format!("{error}")))?;
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        return Err(RestoreError::Rejected(format!(
+            "登录已失效（HTTP {}），请重新登录。",
+            status.as_u16()
+        )));
+    }
+    if !status.is_success() {
+        return Err(RestoreError::Unreachable(format!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&bytes)
+        )));
+    }
+
+    fetch_devices(&client, &base, &identity, &key, token)
+        .await
+        .map_err(|error| RestoreError::Unreachable(format!("{error:#}")))
+}
+
 // ------------------------------------------------------------------ presence
 
 use futures_util::{SinkExt, StreamExt};
@@ -804,6 +875,119 @@ pub struct ControllerSessionInfo {
     /// This controller's receive counters, so the UI can report the frames it
     /// actually shows.
     pub counters: std::sync::Arc<ReceiverCounters>,
+    /// What the host reports it holds and sends, as it changes.
+    pub transport: std::sync::Arc<TransportChannel>,
+}
+
+/// The stream as the host reports it, and the way to ask for another.
+///
+/// A change made while watching is a `SESSION` `StreamRequest` over the
+/// session data channel: the transfer stays up, the host re-encodes, and the
+/// next `StreamState` says what the picture became.
+#[derive(Default)]
+pub struct TransportChannel {
+    /// The last state the host sent.
+    state: std::sync::Mutex<Option<crate::session::StreamState>>,
+    /// What the host holds of this controller's request, in the protocol's
+    /// own type so it can be compared with a saved setting.
+    held: std::sync::Mutex<Option<farwing_protocol::session::StreamSettings>>,
+    /// Requests to send, handed to the session task.
+    outgoing: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
+    /// Why the last change failed, in the interface language.
+    error: std::sync::Mutex<String>,
+    /// The sequence of the last request put on the wire.
+    sequence: std::sync::atomic::AtomicI64,
+}
+
+impl TransportChannel {
+    /// What the host last reported: its revision, the tier and rate in effect,
+    /// and what it can send at most.
+    pub fn state(&self) -> Option<crate::session::StreamState> {
+        self.state.lock().ok().and_then(|state| state.clone())
+    }
+
+    /// The stream the host holds of this controller's request.
+    pub fn held(&self) -> Option<farwing_protocol::session::StreamSettings> {
+        *self.held.lock().ok()?
+    }
+
+    /// Why the last change was refused or could not be sent; empty when the
+    /// last change went through.
+    pub fn error(&self) -> String {
+        self.error
+            .lock()
+            .map(|error| error.clone())
+            .unwrap_or_default()
+    }
+
+    fn clear_error(&self) {
+        if let Ok(mut error) = self.error.lock() {
+            error.clear();
+        }
+    }
+
+    fn fail(&self, text: impl Into<String>) {
+        if let Ok(mut error) = self.error.lock() {
+            *error = text.into();
+        }
+    }
+
+    /// Ask the host for `wanted`. Returns whether the request reached the
+    /// session (false: the data channels are not open yet, or have closed).
+    pub fn request(&self, wanted: farwing_protocol::session::StreamSettings) -> bool {
+        let held = self
+            .held()
+            .map(crate::session::StreamSettings::of)
+            .unwrap_or_else(|| crate::session::StreamSettings::of(crate::prefs::default_stream()));
+        let request = crate::session::StreamRequest::between(
+            held,
+            crate::session::StreamSettings::of(wanted),
+        );
+        if request.is_empty() {
+            self.clear_error();
+            return true;
+        }
+        let Ok(outgoing) = self.outgoing.lock() else {
+            return false;
+        };
+        let Some(outgoing) = outgoing.as_ref() else {
+            return false;
+        };
+        // One sequence space per session: 1, 2, 3, … (0 means "a push").
+        let sequence = self.sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let frame = crate::session::request(
+            sequence,
+            crate::session::SessionBody::StreamRequest(request),
+        );
+        if outgoing.send(frame).is_err() {
+            self.fail("会话已断开，画质修改没有发送。");
+            return false;
+        }
+        self.clear_error();
+        true
+    }
+
+    /// Take the `StreamState` the host pushed, and note what it now holds.
+    fn absorb(&self, state: crate::session::StreamState) {
+        if let Some(settings) = state.settings
+            && let Ok(mut held) = self.held.lock()
+        {
+            *held = Some(settings.into_protocol());
+        }
+        if let Ok(mut held) = self.state.lock()
+            && held.as_ref().is_none_or(|held| state.revision >= held.revision)
+        {
+            *held = Some(state);
+        }
+    }
+
+    /// Answer to request `sequence`: refused when `error` is set.
+    fn settled(&self, error: Option<farwing_protocol::peer::PeerError>) {
+        match error {
+            Some(error) => self.fail(crate::session::refusal_text(&error)),
+            None => self.clear_error(),
+        }
+    }
 }
 
 /// The picture this controller can actually take: its own screen, clamped to
@@ -819,10 +1003,11 @@ pub(crate) fn decode_geometry(display: (u32, u32)) -> (u32, u32) {
 /// gets is the largest both sides take. Asking for 640x360 (as this used to)
 /// pinned every session to the smallest tier whatever the host could send,
 /// because the host only encodes what it was asked for.
-fn offer_options(display: (u32, u32)) -> farwing_protocol::session::ConnectOptions {
-    use farwing_protocol::session::{
-        Codec, ConnectOptions, Decoder, LocalDisplay, Quality, StreamSettings, WeakNetwork,
-    };
+fn offer_options(
+    display: (u32, u32),
+    stream: farwing_protocol::session::StreamSettings,
+) -> farwing_protocol::session::ConnectOptions {
+    use farwing_protocol::session::{Codec, ConnectOptions, Decoder, LocalDisplay, StreamSettings};
     // MediaCodec decodes H.264 High in 4:2:0 8-bit, and it is opened for the
     // screen: claiming more than that invites a tier this decoder cannot take,
     // and a 4K *format* on this emulator decodes nothing at all.
@@ -843,20 +1028,12 @@ fn offer_options(display: (u32, u32)) -> farwing_protocol::session::ConnectOptio
             height: display.1,
             scale: 0,
         }),
+        // The user's saved transport, with the two fields this decoder owns:
+        // it takes H.264 only, and asks for no more frames than the screen
+        // shows (0 means "the host's default", which follows the display).
         stream: Some(StreamSettings {
-            // Automatic: the host picks the tier the link supports and
-            // re-decides as its estimate moves. A fixed custom bitrate is
-            // what pinned this controller at 500 kbps before.
-            quality: Quality::Auto,
-            bitrate_kbps: 0,
-            fps: 60,
             codec: Some(Codec::H264),
-            cursor: true,
-            // Shed frames before pixels when the link cannot keep up: a
-            // sharper picture at a lower rate reads better on a phone than a
-            // stuttering one.
-            weak_network: WeakNetwork::FrameRate,
-            ..Default::default()
+            ..stream
         }),
         e2ee_only: false,
     }
@@ -962,6 +1139,7 @@ async fn controller_session(
     data_dir: Option<PathBuf>,
     target_device_id: &str,
     display: (u32, u32),
+    stream: farwing_protocol::session::StreamSettings,
 ) -> Result<(
     tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
     ControllerSessionInfo,
@@ -993,7 +1171,7 @@ async fn controller_session(
     let request_id = format!("c-{}", uuid::Uuid::new_v4());
     let start = SessionStart {
         attempt_id: attempt_id.clone(),
-        options: offer_options(display),
+        options: offer_options(display, stream),
         purpose: None,
         visit: String::new(),
     };
@@ -1205,13 +1383,18 @@ async fn controller_session(
     let (video_sender, video_frames) =
         spawn_h264_decoder(display, std::sync::Arc::clone(&counters));
     // The receiver reports on the session channel, the one the host reads
-    // `SESSION` frames from.
+    // `SESSION` frames from; so do the stream changes made while watching.
+    let transport = std::sync::Arc::new(TransportChannel::default());
     if let Some(session_channel) = data_channels
         .iter()
         .find(|channel| channel.label() == farwing_protocol::peer::channel::SESSION)
         .cloned()
     {
-        spawn_stats_reporter(session_channel, std::sync::Arc::clone(&counters));
+        spawn_stats_reporter(
+            std::sync::Arc::clone(&session_channel),
+            std::sync::Arc::clone(&counters),
+        );
+        spawn_transport(session_channel, std::sync::Arc::clone(&transport), stream);
     }
     let keyframe_pc = std::sync::Arc::downgrade(pc);
     let video_counters = std::sync::Arc::clone(&counters);
@@ -1277,6 +1460,7 @@ async fn controller_session(
             attempt_id,
             video: None,
             counters: std::sync::Arc::clone(&counters),
+            transport,
         },
         peer,
         candidate_rx,
@@ -1432,6 +1616,7 @@ pub async fn controller_connect(
     data_dir: Option<PathBuf>,
     target_device_id: String,
     display: (u32, u32),
+    stream: farwing_protocol::session::StreamSettings,
     sender: std::sync::mpsc::Sender<Result<ControllerSessionInfo, String>>,
 ) {
     use farwing_protocol::realtime::{Envelope, Ping, RtcCandidate, types};
@@ -1439,7 +1624,8 @@ pub async fn controller_connect(
     use tokio_tungstenite::tungstenite::Message;
 
     let (socket, info, peer, mut candidates, _data_channels, decoder_sender, video_frames) =
-        match controller_session(&server, &token, data_dir, &target_device_id, display).await {
+        match controller_session(&server, &token, data_dir, &target_device_id, display, stream).await
+        {
             Ok(value) => value,
             Err(error) => {
                 let _ = sender.send(Err(format!("{error:#}")));
@@ -1598,6 +1784,68 @@ pub async fn controller_connect(
 }
 
 // -------------------------------------------------------- H.264 video path
+
+/// Carries this controller's stream changes on the session data channel and
+/// reads back what the host holds: the same `SESSION` frames the desktop sends
+/// and reads, so a host treats a phone exactly like another viewer.
+fn spawn_transport(
+    channel: std::sync::Arc<webrtc::data_channel::RTCDataChannel>,
+    transport: std::sync::Arc<TransportChannel>,
+    offer: farwing_protocol::session::StreamSettings,
+) {
+    // The offer is what the host starts holding: request changes are a diff
+    // against it, not against a guess.
+    if let Ok(mut held) = transport.held.lock() {
+        *held = Some(offer);
+    }
+    let weak = std::sync::Arc::downgrade(&transport);
+    let requests = channel.clone();
+    let (outgoing, mut queue) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    if let Ok(mut slot) = transport.outgoing.lock() {
+        *slot = Some(outgoing);
+    }
+
+    tokio::spawn(async move {
+        use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+        while let Some(frame) = queue.recv().await {
+            if requests.ready_state() != RTCDataChannelState::Open {
+                if let Some(transport) = weak.upgrade() {
+                    transport.fail("会话已断开，画质修改没有发送。");
+                }
+                break;
+            }
+            if requests.send(&bytes::Bytes::from(frame)).await.is_err() {
+                if let Some(transport) = weak.upgrade() {
+                    transport.fail("画质修改发送失败。");
+                }
+                break;
+            }
+        }
+    });
+
+    let reader = std::sync::Arc::downgrade(&transport);
+    channel.on_message(Box::new(move |message| {
+        let transport = reader.upgrade();
+        Box::pin(async move {
+            let Some(transport) = transport else {
+                return;
+            };
+            let Some(received) = crate::session::decode(&message.data) else {
+                return;
+            };
+            if let Some(error) = received.error {
+                transport.settled(Some(error));
+                return;
+            }
+            match received.body {
+                Some(crate::session::SessionBody::Stream(state)) => transport.absorb(state),
+                // An empty answer settles the request that carried it.
+                Some(_) if received.request_id != 0 => transport.settled(None),
+                _ => {}
+            }
+        })
+    }));
+}
 
 /// Report receive health to the host once a second, as the desktop controller
 /// does. Without it the host has no idea a phone is falling behind and keeps
@@ -1885,12 +2133,12 @@ mod tests {
     #[test]
     fn the_offer_asks_for_automatic_quality_at_the_real_screen() {
         let display = (1080, 2400);
-        let offer = offer_options(display);
+        let offer = offer_options(display, crate::prefs::default_stream());
         let stream = offer.stream.expect("the offer states its stream");
         assert_eq!(
             stream.quality,
             farwing_protocol::session::Quality::Auto,
-            "a custom bitrate pins the session regardless of the link"
+            "the default asks for automatic quality, not a pinned tier"
         );
         assert_eq!(
             stream.bitrate_kbps, 0,
@@ -1917,7 +2165,7 @@ mod tests {
     #[test]
     fn the_offered_decoder_is_the_picture_the_decoder_opens() {
         for display in [(1920, 1080), (1280, 720), (3840, 2160), (7680, 4320)] {
-            let offer = offer_options(display);
+            let offer = offer_options(display, crate::prefs::default_stream());
             let decoder = offer.decoders.first().expect("a decoder is offered");
             assert!(decoder.hardware, "MediaCodec is the hardware path");
             assert!(!decoder.chroma444 && !decoder.bit10);

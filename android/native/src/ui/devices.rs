@@ -287,12 +287,21 @@ pub fn list(ui: &mut egui::Ui, devices: &[DeviceRow], online: bool, error: &str)
     action
 }
 
-/// What the detail page asked for.
+/// What the detail page's header asked for.
 #[derive(Default)]
 pub struct DetailAction {
     pub back: bool,
     /// Reload the device list so the facts on this page are current.
     pub refresh: bool,
+}
+
+/// What the detail page's body asked for.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct DetailPage {
+    /// Open the viewer for this device.
+    pub watch: bool,
+    /// Open this device's viewing settings.
+    pub settings: bool,
 }
 
 /// The detail page's fixed header: back on the left, where a thumb rests, and
@@ -322,7 +331,8 @@ pub fn detail_header(ui: &mut egui::Ui, refreshing: bool) -> DetailAction {
     action
 }
 
-/// The detail page shows device facts and the controller's current session status.
+/// A device's page: the facts, then the two things the page is for — watch it,
+/// or say how to watch it.
 pub fn detail_body(
     ui: &mut egui::Ui,
     device: &DeviceRow,
@@ -330,8 +340,8 @@ pub fn detail_body(
     list_error: &str,
     session_status: &str,
     connecting: bool,
-) -> bool {
-    let mut connect = false;
+) -> DetailPage {
+    let mut page = DetailPage::default();
     if !list_error.is_empty() {
         controls::banner(ui, Icon::Alert, list_error, theme::RED);
         ui.add_space(10.0);
@@ -341,14 +351,28 @@ pub fn detail_body(
     facts(ui, device, online);
     ui.add_space(14.0);
     if !device.current {
-        connect = controls::submit_row(ui, "连接", connecting, online).clicked();
-        ui.add_space(10.0);
+        // Watching a device needs it to be reachable. The settings are local
+        // and stay reachable when it is not, so a session can be set up
+        // before the host comes back.
+        if controls::submit_row(ui, "观看", connecting, online).clicked() {
+            page.watch = true;
+        }
+        ui.add_space(8.0);
+        if controls::secondary_row(ui, "观看设置").clicked() {
+            page.settings = true;
+        }
+    } else {
+        ui.add(egui::Label::new(
+            RichText::new("这是本机。Android 控制器只能观看其他设备。")
+                .size(SMALL)
+                .color(MUTED),
+        ).wrap());
     }
     if !session_status.is_empty() {
-        ui.add(egui::Label::new(RichText::new(session_status).size(SMALL).color(MUTED)).wrap());
         ui.add_space(10.0);
+        ui.add(egui::Label::new(RichText::new(session_status).size(SMALL).color(MUTED)).wrap());
     }
-    connect
+    page
 }
 
 /// The card at the top of the detail page: the same tile the row shows, the

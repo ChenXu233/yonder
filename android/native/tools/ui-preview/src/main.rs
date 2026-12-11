@@ -29,7 +29,7 @@ fn main() {
     ui::theme::configure(&ctx);
 
     let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
-    let shots: [(&str, fn(&mut State)); 6] = [
+    let shots: [(&str, fn(&mut State)); 8] = [
         ("1-sign-in", |s| s.form.server = "farwing.example.com:8443".into()),
         ("2-sign-in-busy", |s| {
             s.form.server = "farwing.example.com:8443".into();
@@ -49,7 +49,7 @@ fn main() {
             s.status = "已同步 5 台设备".into();
         }),
         ("5-device-detail", |s| {
-            s.screen = Screen::Devices;
+            s.screen = Screen::Device;
             s.online = true;
             s.status = "已同步 5 台设备".into();
             s.open = Some("1c4d6b80a92e73f5".into());
@@ -59,6 +59,17 @@ fn main() {
             s.online = false;
             s.status = "正在连接服务器…".into();
             s.list_error = "刷新设备列表失败：connection refused".into();
+        }),
+        ("7-viewer", |s| {
+            s.screen = Screen::Viewer;
+            s.online = true;
+            s.open = Some("1c4d6b80a92e73f5".into());
+        }),
+        ("8-viewing-settings", |s| {
+            s.screen = Screen::ViewingSettings;
+            s.open = Some("1c4d6b80a92e73f5".into());
+            s.stream.tier = ui::transport::Tier::Custom;
+            s.stream.mbps = 20;
         }),
     ];
 
@@ -78,6 +89,9 @@ fn main() {
 enum Screen {
     SignIn,
     Devices,
+    Device,
+    Viewer,
+    ViewingSettings,
 }
 
 #[derive(Default)]
@@ -90,6 +104,7 @@ struct State {
     status: String,
     list_error: String,
     open: Option<String>,
+    stream: ui::transport::Model,
 }
 
 impl Default for Screen {
@@ -203,65 +218,104 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                 ui::login::form(ui, &mut state.form, state.busy, &state.error);
             });
         }
-        Screen::Devices => {
-            egui::CentralPanel::default()
-                .frame(
-                    egui::Frame::new().fill(ui::theme::BG).inner_margin(egui::Margin {
-                        left: ui::theme::PAGE_MARGIN as i8,
-                        right: ui::theme::PAGE_MARGIN as i8,
-                        top: 20,
-                        bottom: 0,
-                    }),
-                )
-                .show(ui, |ui| {
-                    let devices = sample_devices();
-                    let open = state
-                        .open
-                        .as_ref()
-                        .and_then(|id| devices.iter().find(|d| &d.device_id == id).cloned());
-                    match open {
-                        Some(device) => {
-                            egui::Panel::top("device-detail-header")
-                                .frame(egui::Frame::NONE)
-                                .show_separator_line(false)
-                                .show(ui, |ui| {
-                                    ui::devices::detail_header(ui, false);
-                                });
-                            ui::controls::page_scroll("device-detail").show(ui, |ui| {
-                                ui::devices::detail_body(
-                                    ui,
-                                    &device,
-                                    state.online,
-                                    &state.list_error,
-                                );
-                            });
-                        }
-                        None => {
-                            egui::Panel::top("devices-header")
-                                .frame(egui::Frame::NONE)
-                                .show_separator_line(false)
-                                .show(ui, |ui| {
-                                    ui::devices::header(
-                                        ui,
-                                        devices.len(),
-                                        state.online,
-                                        false,
-                                        &state.status,
-                                    );
-                                });
-                            ui::controls::page_scroll("devices").show(ui, |ui| {
-                                ui::devices::list(
-                                    ui,
-                                    &devices,
-                                    state.online,
-                                    &state.list_error,
-                                );
-                            });
-                        }
-                    }
+        Screen::Devices => devices_page(ui, state),
+        Screen::Device => {
+            let devices = sample_devices();
+            let Some(device) = open_device(&devices, state) else {
+                return;
+            };
+            page(ui, |ui| {
+                egui::Panel::top("device-detail-header")
+                    .frame(egui::Frame::NONE)
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui::devices::detail_header(ui, false);
+                    });
+                ui::controls::page_scroll("device-detail").show(ui, |ui| {
+                    ui::devices::detail_body(ui, &device, state.online, &state.list_error, "", false);
                 });
+            });
+        }
+        Screen::Viewer => {
+            let devices = sample_devices();
+            let alias = open_device(&devices, state)
+                .map(|device| device.alias)
+                .unwrap_or_default();
+            let mut action = ui::viewer::ViewerAction::default();
+            let mut tapped = false;
+            ui::viewer::picture(
+                ui,
+                ui::viewer::Picture {
+                    texture: None,
+                    size: egui::Vec2::ZERO,
+                    connecting: false,
+                    status: "远端画面在手机上按 16:9 铺满，点一下调出控制条。",
+                    summary: "超清 · 60 FPS",
+                    limit: "上限 原画",
+                    held: ui::transport::Tier::High,
+                    error: "",
+                    chrome: true,
+                    alias,
+                },
+                &mut action,
+                &mut tapped,
+            );
+        }
+        Screen::ViewingSettings => {
+            let devices = sample_devices();
+            let device = open_device(&devices, state)
+                .map(|device| device.alias)
+                .unwrap_or_default();
+            page(ui, |ui| {
+                ui::settings::header(ui, "观看设置");
+                ui::controls::page_scroll("viewing-settings").show(ui, |ui| {
+                    let mut stream = state.stream;
+                    ui::settings::body(
+                        ui,
+                        &mut stream,
+                        &device,
+                        Some(ui::transport::Tier::High),
+                        Some(60),
+                        500,
+                        "",
+                    );
+                });
+            });
         }
     }
+}
+
+/// The list page: its fixed header and the scrolling rows.
+fn devices_page(ui: &mut egui::Ui, state: &mut State) {
+    let devices = sample_devices();
+    page(ui, |ui| {
+        egui::Panel::top("devices-header")
+            .frame(egui::Frame::NONE)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui::devices::header(ui, devices.len(), state.online, false, &state.status);
+            });
+        ui::controls::page_scroll("devices").show(ui, |ui| {
+            ui::devices::list(ui, &devices, state.online, &state.list_error);
+        });
+    });
+}
+
+/// The page frame the app uses: background, side margins, no bottom margin.
+fn page(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(ui::theme::BG).inner_margin(egui::Margin {
+            left: ui::theme::PAGE_MARGIN as i8,
+            right: ui::theme::PAGE_MARGIN as i8,
+            top: 20,
+            bottom: 0,
+        }))
+        .show(ui, content);
+}
+
+fn open_device(devices: &[ui::devices::DeviceRow], state: &State) -> Option<ui::devices::DeviceRow> {
+    let id = state.open.as_deref()?;
+    devices.iter().find(|device| device.device_id == id).cloned()
 }
 
 /// A minimal software rasteriser for egui's triangle meshes. The meshes are in
