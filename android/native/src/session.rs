@@ -190,15 +190,13 @@ impl StreamRequest {
     pub fn between(held: StreamSettings, wanted: StreamSettings) -> Self {
         Self {
             quality: (held.quality != wanted.quality).then_some(wanted.quality),
-            bitrate_kbps: (held.bitrate_kbps != wanted.bitrate_kbps)
-                .then_some(wanted.bitrate_kbps),
+            bitrate_kbps: (held.bitrate_kbps != wanted.bitrate_kbps).then_some(wanted.bitrate_kbps),
             fps: (held.fps != wanted.fps).then_some(wanted.fps),
             chroma444: (held.chroma444 != wanted.chroma444).then_some(wanted.chroma444),
             hdr: (held.hdr != wanted.hdr).then_some(wanted.hdr),
             codec: (held.codec != wanted.codec).then_some(wanted.codec),
             cursor: (held.cursor != wanted.cursor).then_some(wanted.cursor),
-            weak_network: (held.weak_network != wanted.weak_network)
-                .then_some(wanted.weak_network),
+            weak_network: (held.weak_network != wanted.weak_network).then_some(wanted.weak_network),
             cinema: (held.cinema != wanted.cinema).then_some(wanted.cinema),
         }
     }
@@ -518,10 +516,13 @@ mod tests {
     fn a_request_is_addressed_by_its_sequence() {
         assert_eq!(request_id(1), 1);
         assert_eq!(request_id(2), 2);
-        let frame = request(2, SessionBody::StreamRequest(StreamRequest::between(
-            StreamSettings::of(crate::prefs::default_stream()),
-            StreamSettings::of(crate::prefs::default_stream()),
-        )));
+        let frame = request(
+            2,
+            SessionBody::StreamRequest(StreamRequest::between(
+                StreamSettings::of(crate::prefs::default_stream()),
+                StreamSettings::of(crate::prefs::default_stream()),
+            )),
+        );
         let received = decode(&frame).expect("decode");
         assert_eq!(received.request_id, 2);
         assert!(received.error.is_none());

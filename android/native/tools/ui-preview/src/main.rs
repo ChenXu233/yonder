@@ -17,6 +17,22 @@ mod ui;
 const SCREEN: Vec2 = Vec2::new(411.0, 891.0);
 const SCALE: f32 = 2.0;
 
+/// The viewport actually rendered. Both can be overridden to check a page
+/// below the fold (`FARWING_PREVIEW_HEIGHT=1800`) or at another density.
+fn screen() -> Vec2 {
+    let dimension = |name: &str, fallback: f32| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| *value > 1.0)
+            .unwrap_or(fallback)
+    };
+    Vec2::new(
+        dimension("FARWING_PREVIEW_WIDTH", SCREEN.x),
+        dimension("FARWING_PREVIEW_HEIGHT", SCREEN.y),
+    )
+}
+
 fn main() {
     let out = std::env::args()
         .nth(1)
@@ -30,7 +46,9 @@ fn main() {
 
     let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
     let shots: [(&str, fn(&mut State)); 8] = [
-        ("1-sign-in", |s| s.form.server = "farwing.example.com:8443".into()),
+        ("1-sign-in", |s| {
+            s.form.server = "farwing.example.com:8443".into()
+        }),
         ("2-sign-in-busy", |s| {
             s.form.server = "farwing.example.com:8443".into();
             s.form.username = "alice".into();
@@ -114,7 +132,13 @@ impl Default for Screen {
 }
 
 fn sample_devices() -> Vec<ui::devices::DeviceRow> {
-    let row = |alias: &str, platform: &str, status: &str, id: &str, current: bool, owner: &str, version: &str| {
+    let row = |alias: &str,
+               platform: &str,
+               status: &str,
+               id: &str,
+               current: bool,
+               owner: &str,
+               version: &str| {
         ui::devices::DeviceRow {
             alias: alias.to_owned(),
             platform: platform.to_owned(),
@@ -127,11 +151,51 @@ fn sample_devices() -> Vec<ui::devices::DeviceRow> {
         }
     };
     vec![
-        row("Pixel 8", "Android", "online", "7a3f9c2e14b8d05f", true, "", "0.1.0"),
-        row("Workstation", "Windows", "online", "1c4d6b80a92e73f5", false, "", "0.1.0"),
-        row("MacBook Pro", "macOS", "online", "5e09ab3c7d1f6482", false, "", "0.1.0"),
-        row("Living room", "Linux", "offline", "9b2e4f70c81d5a36", false, "", "0.1.0"),
-        row("ChenXu 的电脑", "Windows", "online", "3d7c10a5e6b9248f", false, "ChenXu", "0.1.0"),
+        row(
+            "Pixel 8",
+            "Android",
+            "online",
+            "7a3f9c2e14b8d05f",
+            true,
+            "",
+            "0.1.0",
+        ),
+        row(
+            "Workstation",
+            "Windows",
+            "online",
+            "1c4d6b80a92e73f5",
+            false,
+            "",
+            "0.1.0",
+        ),
+        row(
+            "MacBook Pro",
+            "macOS",
+            "online",
+            "5e09ab3c7d1f6482",
+            false,
+            "",
+            "0.1.0",
+        ),
+        row(
+            "Living room",
+            "Linux",
+            "offline",
+            "9b2e4f70c81d5a36",
+            false,
+            "",
+            "0.1.0",
+        ),
+        row(
+            "ChenXu 的电脑",
+            "Windows",
+            "online",
+            "3d7c10a5e6b9248f",
+            false,
+            "ChenXu",
+            "0.1.0",
+        ),
     ]
 }
 
@@ -143,15 +207,16 @@ fn render(
     state: &mut State,
     textures: &mut HashMap<TextureId, ColorImage>,
 ) -> image::RgbaImage {
-    let size = (SCREEN * SCALE).round();
+    let screen = screen();
+    let size = (screen * SCALE).round();
     let mut input = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
         ..Default::default()
     };
     input.viewports.insert(
         egui::ViewportId::ROOT,
         egui::ViewportInfo {
-            inner_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            inner_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
             native_pixels_per_point: Some(SCALE),
             ..Default::default()
         },
@@ -177,7 +242,13 @@ fn render(
     textures.insert(TextureId::default(), ctx.fonts(|fonts| fonts.image()));
 
     let primitives = ctx.tessellate(output.shapes, SCALE);
-    rasterize(&primitives, textures, size.x as usize, size.y as usize, SCALE)
+    rasterize(
+        &primitives,
+        textures,
+        size.x as usize,
+        size.y as usize,
+        SCALE,
+    )
 }
 
 /// Applies one texture delta: a whole image, or a patch at `pos`.
@@ -232,7 +303,14 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                         ui::devices::detail_header(ui, false);
                     });
                 ui::controls::page_scroll("device-detail").show(ui, |ui| {
-                    ui::devices::detail_body(ui, &device, state.online, &state.list_error, "", false);
+                    ui::devices::detail_body(
+                        ui,
+                        &device,
+                        state.online,
+                        &state.list_error,
+                        "",
+                        false,
+                    );
                 });
             });
         }
@@ -273,12 +351,14 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                     ui::settings::body(
                         ui,
                         &mut stream,
-                        &device,
-                        Some(ui::transport::Tier::High),
-                        Some(60),
-                        500,
-                        "",
-                        "farwing://watch/1c4d6b80a92e73f5?quality=custom&fps=60&weak=frame&cursor=1&bitrate=20",
+                        &ui::settings::Context {
+                            device: &device,
+                            effective: Some(ui::transport::Tier::High),
+                            effective_fps: Some(60),
+                            max_mbps: 500,
+                            error: String::new(),
+                            link: "farwing://watch/1c4d6b80a92e73f5?quality=custom&fps=60&weak=frame&cursor=1&bitrate=20".to_owned(),
+                        },
                     );
                 });
             });
@@ -305,18 +385,28 @@ fn devices_page(ui: &mut egui::Ui, state: &mut State) {
 /// The page frame the app uses: background, side margins, no bottom margin.
 fn page(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(ui::theme::BG).inner_margin(egui::Margin {
-            left: ui::theme::PAGE_MARGIN as i8,
-            right: ui::theme::PAGE_MARGIN as i8,
-            top: 20,
-            bottom: 0,
-        }))
+        .frame(
+            egui::Frame::new()
+                .fill(ui::theme::BG)
+                .inner_margin(egui::Margin {
+                    left: ui::theme::PAGE_MARGIN as i8,
+                    right: ui::theme::PAGE_MARGIN as i8,
+                    top: 20,
+                    bottom: 0,
+                }),
+        )
         .show(ui, content);
 }
 
-fn open_device(devices: &[ui::devices::DeviceRow], state: &State) -> Option<ui::devices::DeviceRow> {
+fn open_device(
+    devices: &[ui::devices::DeviceRow],
+    state: &State,
+) -> Option<ui::devices::DeviceRow> {
     let id = state.open.as_deref()?;
-    devices.iter().find(|device| device.device_id == id).cloned()
+    devices
+        .iter()
+        .find(|device| device.device_id == id)
+        .cloned()
 }
 
 /// A minimal software rasteriser for egui's triangle meshes. The meshes are in
@@ -334,7 +424,11 @@ fn rasterize(
         image::Rgba([ui::theme::BG.r(), ui::theme::BG.g(), ui::theme::BG.b(), 255]),
     );
     let debug = std::env::var_os("FARWING_PREVIEW_DEBUG").is_some();
-    for ClippedPrimitive { clip_rect, primitive } in primitives {
+    for ClippedPrimitive {
+        clip_rect,
+        primitive,
+    } in primitives
+    {
         let Primitive::Mesh(mesh) = primitive else {
             continue;
         };
@@ -355,8 +449,14 @@ fn rasterize(
                 mesh.indices.len(),
                 mesh.texture_id,
                 bad,
-                min.x, min.y, max.x, max.y,
-                clip_rect.min.x, clip_rect.min.y, clip_rect.max.x, clip_rect.max.y,
+                min.x,
+                min.y,
+                max.x,
+                max.y,
+                clip_rect.min.x,
+                clip_rect.min.y,
+                clip_rect.max.x,
+                clip_rect.max.y,
             );
         }
         draw_mesh(&mut target, mesh, textures, *clip_rect, scale);
@@ -386,7 +486,11 @@ fn draw_mesh(
                 ..v
             }
         };
-        let [a, b, c] = [vertex(triangle[0]), vertex(triangle[1]), vertex(triangle[2])];
+        let [a, b, c] = [
+            vertex(triangle[0]),
+            vertex(triangle[1]),
+            vertex(triangle[2]),
+        ];
         let min = Pos2::new(
             a.pos.x.min(b.pos.x).min(c.pos.x),
             a.pos.y.min(b.pos.y).min(c.pos.y),

@@ -362,11 +362,14 @@ pub fn detail_body(
             page.settings = true;
         }
     } else {
-        ui.add(egui::Label::new(
-            RichText::new("这是本机。Android 控制器只能观看其他设备。")
-                .size(SMALL)
-                .color(MUTED),
-        ).wrap());
+        ui.add(
+            egui::Label::new(
+                RichText::new("这是本机。Android 控制器只能观看其他设备。")
+                    .size(SMALL)
+                    .color(MUTED),
+            )
+            .wrap(),
+        );
     }
     if !session_status.is_empty() {
         ui.add_space(10.0);

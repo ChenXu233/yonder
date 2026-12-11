@@ -38,9 +38,6 @@ pub fn launch_link(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) -
 }
 
 #[cfg(not(target_os = "android"))]
-pub fn launch_link(
-    _vm: *mut std::ffi::c_void,
-    _activity: *mut std::ffi::c_void,
-) -> Option<String> {
+pub fn launch_link(_vm: *mut std::ffi::c_void, _activity: *mut std::ffi::c_void) -> Option<String> {
     None
 }

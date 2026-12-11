@@ -8,9 +8,9 @@
 
 use egui::{Color32, Rect, RichText, Stroke, StrokeKind, pos2, vec2};
 
+use super::controls;
 use super::icons::Icon;
 use super::theme::{self, BODY, LINE, MUTED, PANEL_RADIUS, SMALL, TEXT};
-use super::controls;
 use super::transport::Tier;
 
 /// What the viewer's controls asked for.
@@ -56,12 +56,7 @@ pub fn picture_rect(area: Rect, size: egui::Vec2) -> Rect {
 
 /// Draws the viewer. `tapped` says the picture itself was tapped, which is how
 /// the controls come back.
-pub fn picture(
-    ui: &mut egui::Ui,
-    view: Picture<'_>,
-    action: &mut ViewerAction,
-    tapped: &mut bool,
-) {
+pub fn picture(ui: &mut egui::Ui, view: Picture<'_>, action: &mut ViewerAction, tapped: &mut bool) {
     let area = ui.available_rect_before_wrap();
     ui.painter().rect_filled(area, 0.0, Color32::BLACK);
 
@@ -90,20 +85,14 @@ pub fn picture(
             } else {
                 "等待远端画面…"
             };
-            let mut child = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(area)
-                    .layout(egui::Layout::centered_and_justified(
-                        egui::Direction::TopDown,
-                    )),
-            );
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(
+                egui::Layout::centered_and_justified(egui::Direction::TopDown),
+            ));
             child.spacing_mut().item_spacing.y = 10.0;
             if view.connecting {
                 child.add(egui::Spinner::new().size(26.0).color(MUTED));
             }
-            child.add(
-                egui::Label::new(RichText::new(message).size(BODY).color(MUTED)).wrap(),
-            );
+            child.add(egui::Label::new(RichText::new(message).size(BODY).color(MUTED)).wrap());
         }
     }
 
@@ -201,12 +190,7 @@ fn bottom_bar(ui: &mut egui::Ui, area: Rect, view: &Picture<'_>, action: &mut Vi
         let (rect, response) =
             row.allocate_exact_size(vec2(width, theme::CONTROL_HEIGHT), egui::Sense::click());
         response.widget_info(|| {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::RadioButton,
-                true,
-                picked,
-                tier.label(),
-            )
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, picked, tier.label())
         });
         if row.is_rect_visible(rect) {
             ui.painter().rect_filled(
@@ -247,8 +231,12 @@ fn bottom_bar(ui: &mut egui::Ui, area: Rect, view: &Picture<'_>, action: &mut Vi
 fn scrim(ui: &mut egui::Ui, bar: Rect) {
     ui.painter()
         .rect_filled(bar, PANEL_RADIUS, Color32::from_black_alpha(170));
-    ui.painter()
-        .rect_stroke(bar, PANEL_RADIUS, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        bar,
+        PANEL_RADIUS,
+        Stroke::new(1.0, LINE),
+        StrokeKind::Inside,
+    );
 }
 
 #[cfg(test)]

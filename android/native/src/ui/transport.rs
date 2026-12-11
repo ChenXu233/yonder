@@ -143,7 +143,11 @@ mod tests {
         }
         assert_eq!(Weak::of(Weak::Bitrate.code()), Weak::Bitrate);
         assert_eq!(Weak::of(Weak::FrameRate.code()), Weak::FrameRate);
-        assert_eq!(Tier::of(9), Tier::Auto, "an unknown tier reads as automatic");
+        assert_eq!(
+            Tier::of(9),
+            Tier::Auto,
+            "an unknown tier reads as automatic"
+        );
     }
 
     /// Every tier the settings page offers has its own words.

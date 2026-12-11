@@ -144,12 +144,18 @@ impl Preferences {
     pub fn signed_in_with(&mut self, server: &str, username: &str, token: &str) -> SavedSession {
         let keyring = store_token(token).is_ok();
         if !keyring {
-            log::warn!("Android Keystore unavailable; keeping the session token in private app files");
+            log::warn!(
+                "Android Keystore unavailable; keeping the session token in private app files"
+            );
         }
         let session = SavedSession {
             server: server.to_owned(),
             username: username.to_owned(),
-            token: if keyring { String::new() } else { token.to_owned() },
+            token: if keyring {
+                String::new()
+            } else {
+                token.to_owned()
+            },
             keyring,
         };
         self.session = Some(session.clone());
@@ -170,9 +176,7 @@ pub fn sane(stream: StreamSettings) -> StreamSettings {
     let mut stream = stream;
     stream.fps = stream.fps.clamp(1, 240);
     if stream.quality == Quality::Custom {
-        stream.bitrate_kbps = stream
-            .bitrate_kbps
-            .clamp(1, MAX_CUSTOM_MBPS * 1_000);
+        stream.bitrate_kbps = stream.bitrate_kbps.clamp(1, MAX_CUSTOM_MBPS * 1_000);
     } else {
         stream.bitrate_kbps = 0;
     }

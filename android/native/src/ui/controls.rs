@@ -332,7 +332,13 @@ pub fn id_row(ui: &mut egui::Ui, label: &str, value: &str) {
 /// A row that opens something: a title, an optional detail line and a value on
 /// the right. The whole row is the tap target, the way a settings list works on
 /// a phone.
-pub fn nav_row(ui: &mut egui::Ui, icon: Icon, title: &str, detail: &str, value: &str) -> egui::Response {
+pub fn nav_row(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    title: &str,
+    detail: &str,
+    value: &str,
+) -> egui::Response {
     let height = if detail.is_empty() {
         ROW_STEP
     } else {
@@ -372,11 +378,9 @@ pub fn nav_row(ui: &mut egui::Ui, icon: Icon, title: &str, detail: &str, value: 
         text.add(egui::Label::new(RichText::new(detail).size(SMALL).color(MUTED)).truncate());
     }
 
-    let galley = ui.painter().layout_no_wrap(
-        value.to_owned(),
-        FontId::proportional(SMALL),
-        value_color,
-    );
+    let galley =
+        ui.painter()
+            .layout_no_wrap(value.to_owned(), FontId::proportional(SMALL), value_color);
     ui.painter().galley(
         egui::pos2(
             rect.right() - 12.0 - galley.size().x,
@@ -400,7 +404,8 @@ pub fn segmented<T: Copy + PartialEq>(
 ) -> Option<T> {
     let mut tapped = None;
     let width = ui.available_width();
-    let segment = ((width - ui.spacing().item_spacing.x * (options.len().saturating_sub(1) as f32))
+    let segment = ((width
+        - ui.spacing().item_spacing.x * (options.len().saturating_sub(1) as f32))
         / options.len().max(1) as f32)
         .max(1.0);
     ui.horizontal_wrapped(|ui| {
@@ -434,11 +439,8 @@ pub fn segmented<T: Copy + PartialEq>(
                     FontId::proportional(theme::SMALL.max(13.0)),
                     color,
                 );
-                ui.painter().galley(
-                    rect.center() - galley.size() / 2.0,
-                    galley,
-                    color,
-                );
+                ui.painter()
+                    .galley(rect.center() - galley.size() / 2.0, galley, color);
             }
             if response.clicked() && !picked {
                 tapped = Some(*value);

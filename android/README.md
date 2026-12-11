@@ -1,6 +1,17 @@
 # Farwing Android
 
-Rust + eframe/glow 的 Android 主控预览：设备注册、账号登录、设备列表及观看 Windows 被控端的 H.264 画面。不支持音频播放、远程输入或作为被控端。
+Rust + eframe/glow 的 Android 主控：设备注册、账号登录、设备列表、设备页、全屏观看页与观看设置页。
+观看 Windows 被控端的 H.264 画面。不支持音频播放、远程输入或作为被控端。
+
+页面与 Windows 端一一对应，返回手势逐级退回：
+
+- 登录（登录信息保存在本地，Token 存 Android Keystore，重开无需再输密码）
+- 设备列表 → 设备页（「观看」与「观看设置」）
+- 观看页：画面独占屏幕并按原始比例留边，点击调出控制条（画质档位、重连、进入设置）
+- 观看设置页：画质档位、帧率、弱网策略、游标、自定义码率
+
+传输不再硬编码：默认 `auto`（由被控端按带宽决定档位），每台设备可单独保存覆盖值，
+观看中修改会立刻以 `StreamRequest` 发给被控端，被控端回 `StreamState` 报告实际档位。
 
 ## 工具链
 
@@ -38,6 +49,23 @@ cargo apk build --lib --target x86_64-linux-android --features local-test-tls
 ```
 
 服务器地址填 `https://127.0.0.1:8443`。`local-test-tls` 会跳过证书校验，发布 APK 不得启用。
+
+## 链接（deep link）
+
+一套设置也是一条链接，可存成快捷方式或发给别人：
+
+```
+farwing://watch/<device-id>?quality=high&fps=30&weak=frame&cursor=1&bitrate=20
+```
+
+- `quality`：`auto` / `low` / `standard` / `high` / `ultra` / `custom`（也接受「自动」「流畅」「高清」「超清」「原画」「自定义」）
+- `fps`：0 表示跟随屏幕刷新率，最高 240
+- `weak`：`frame`（优先降帧率）或 `bitrate`（优先降码率）
+- `cursor`：`1` / `0`
+- `bitrate`：1–500（Mbps），给出即表示 `custom` 档
+
+只写设备 ID 时链接只打开设备页；不写设置时不改动任何设置；不写设备时只改默认值。
+无法执行的取值（超范围码率、未知档位）会被拒绝并说明原因，新增字段在旧版本上被忽略。
 
 ## 传输与解码
 

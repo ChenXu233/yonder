@@ -496,8 +496,8 @@ pub async fn restore(
     token: &str,
     data_dir: Option<PathBuf>,
 ) -> std::result::Result<Vec<DeviceRow>, RestoreError> {
-    let base = normalize_server(server)
-        .map_err(|error| RestoreError::Rejected(format!("{error:#}")))?;
+    let base =
+        normalize_server(server).map_err(|error| RestoreError::Rejected(format!("{error:#}")))?;
     let identity = SavedIdentity::load_or_create(data_dir.as_deref())
         .map_err(|error| RestoreError::Unreachable(format!("{error:#}")))?;
     if identity.device_id.is_empty() {
@@ -954,7 +954,10 @@ impl TransportChannel {
             return false;
         };
         // One sequence space per session: 1, 2, 3, … (0 means "a push").
-        let sequence = self.sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let sequence = self
+            .sequence
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
         let frame = crate::session::request(
             sequence,
             crate::session::SessionBody::StreamRequest(request),
@@ -975,7 +978,9 @@ impl TransportChannel {
             *held = Some(settings.into_protocol());
         }
         if let Ok(mut held) = self.state.lock()
-            && held.as_ref().is_none_or(|held| state.revision >= held.revision)
+            && held
+                .as_ref()
+                .is_none_or(|held| state.revision >= held.revision)
         {
             *held = Some(state);
         }
@@ -1624,7 +1629,15 @@ pub async fn controller_connect(
     use tokio_tungstenite::tungstenite::Message;
 
     let (socket, info, peer, mut candidates, _data_channels, decoder_sender, video_frames) =
-        match controller_session(&server, &token, data_dir, &target_device_id, display, stream).await
+        match controller_session(
+            &server,
+            &token,
+            data_dir,
+            &target_device_id,
+            display,
+            stream,
+        )
+        .await
         {
             Ok(value) => value,
             Err(error) => {
@@ -1837,11 +1850,14 @@ fn spawn_transport(
                 transport.settled(Some(error));
                 return;
             }
-            match received.body {
-                Some(crate::session::SessionBody::Stream(state)) => transport.absorb(state),
-                // An empty answer settles the request that carried it.
-                Some(_) if received.request_id != 0 => transport.settled(None),
-                _ => {}
+            // The host answers a `StreamRequest` with the `StreamState` it now
+            // holds, so one arriving with a request ID is both the answer and
+            // the new state.
+            if let Some(crate::session::SessionBody::Stream(state)) = received.body {
+                transport.absorb(state);
+            }
+            if received.request_id != 0 {
+                transport.settled(None);
             }
         })
     }));

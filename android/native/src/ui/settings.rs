@@ -56,8 +56,10 @@ pub fn header(ui: &mut egui::Ui, title: &str) -> SettingsAction {
 
 /// One choice in a grid: the tap target, its fill and its label.
 fn choice_cell(ui: &mut egui::Ui, width: f32, label: &str, picked: bool) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, theme::CONTROL_HEIGHT), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, theme::CONTROL_HEIGHT),
+        egui::Sense::click(),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, picked, label)
     });
@@ -103,26 +105,45 @@ fn grid<T: Copy + PartialEq>(ui: &mut egui::Ui, options: &[(T, &str)], chosen: T
     tapped
 }
 
-/// The page's body. `stream` is edited in place; `device` names the device the
-/// choices are saved for; `effective` is the tier the host reports it actually
-/// encodes, so an automatic choice does not look like it did nothing.
-pub fn body(
-    ui: &mut egui::Ui,
-    model: &mut Model,
-    device: &str,
-    effective: Option<Tier>,
-    effective_fps: Option<u32>,
-    max_mbps: u32,
-    error: &str,
-    link: &str,
-) {
+/// What the page shows that it does not edit: the device the choices are saved
+/// for, what the host reports it is actually sending, and the link this setup
+/// becomes.
+#[derive(Default)]
+pub struct Context<'a> {
+    pub device: &'a str,
+    /// The tier the host reports it encodes, so an automatic choice does not
+    /// look like it did nothing.
+    pub effective: Option<Tier>,
+    pub effective_fps: Option<u32>,
+    /// The protocol's custom-bitrate ceiling, Mbps.
+    pub max_mbps: u32,
+    /// Why the last change was refused; empty when it went through.
+    pub error: String,
+    /// `farwing://` link equivalent to the choices on screen.
+    pub link: String,
+}
+
+/// The page's body. `model` is edited in place.
+pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) {
+    let Context {
+        device,
+        effective,
+        effective_fps,
+        max_mbps,
+        error,
+        link,
+    } = view;
+    let (effective, effective_fps, max_mbps) = (*effective, *effective_fps, *max_mbps);
     if !error.is_empty() {
         controls::banner(ui, Icon::Alert, error, theme::RED);
         ui.add_space(10.0);
     }
 
     controls::section(ui, "画质", |ui| {
-        let options: Vec<_> = Tier::ALL.into_iter().map(|tier| (tier, tier.label())).collect();
+        let options: Vec<_> = Tier::ALL
+            .into_iter()
+            .map(|tier| (tier, tier.label()))
+            .collect();
         if let Some(tier) = grid(ui, &options, model.tier) {
             model.tier = tier;
             // A custom tier needs a bitrate; leaving it drops the old one, or
@@ -169,8 +190,7 @@ pub fn body(
             ui.label(
                 RichText::new(format!(
                     "当前 {} Mbps，可选上限 {} Mbps（与桌面端相同）。",
-                    model.mbps,
-                    max_mbps
+                    model.mbps, max_mbps
                 ))
                 .size(SMALL)
                 .color(MUTED),
@@ -200,7 +220,10 @@ pub fn body(
     });
 
     controls::section(ui, "弱网时优先保证", |ui| {
-        let options = [(Weak::FrameRate, Weak::FrameRate.label()), (Weak::Bitrate, Weak::Bitrate.label())];
+        let options = [
+            (Weak::FrameRate, Weak::FrameRate.label()),
+            (Weak::Bitrate, Weak::Bitrate.label()),
+        ];
         if let Some(weak) = grid(ui, &options, model.weak) {
             model.weak = weak;
         }
@@ -240,9 +263,7 @@ pub fn body(
             )
             .wrap(),
         );
-        ui.add(
-            egui::Label::new(RichText::new(link).size(SMALL).monospace().color(TEXT)).wrap(),
-        );
+        ui.add(egui::Label::new(RichText::new(link).size(SMALL).monospace().color(TEXT)).wrap());
     });
 
     ui.add_space(4.0);

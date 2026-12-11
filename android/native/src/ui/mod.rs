@@ -8,6 +8,6 @@ pub mod devices;
 pub mod icons;
 pub mod login;
 pub mod settings;
-pub mod viewer;
 pub mod theme;
 pub mod transport;
+pub mod viewer;

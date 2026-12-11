@@ -5,9 +5,9 @@
 //! keeps its fixed header outside its scrolling body, so a long list cannot
 //! push the controls off the top of a phone.
 
+use crate::ui::transport::{Model, Tier, Weak};
 use eframe::egui;
 use farwing_protocol::session::{Quality, StreamSettings};
-use crate::ui::transport::{Model, Tier, Weak};
 
 use crate::prefs;
 use crate::ui;
@@ -208,10 +208,16 @@ impl crate::ControllerApp {
     }
 
     /// Send `stream` to the running session and remember it for this device.
-    fn apply_stream(&mut self, transport: &std::sync::Arc<crate::net::TransportChannel>, stream: StreamSettings) {
+    fn apply_stream(
+        &mut self,
+        transport: &std::sync::Arc<crate::net::TransportChannel>,
+        stream: StreamSettings,
+    ) {
         let stream = prefs::sane(stream);
         if !transport.request(stream) {
-            log::warn!("the session has no transport channel; keeping the setting for the next connect");
+            log::warn!(
+                "the session has no transport channel; keeping the setting for the next connect"
+            );
         }
         if let Some(device_id) = self.open.clone() {
             self.preferences.set_stream_for(&device_id, stream);
@@ -234,7 +240,10 @@ impl crate::ControllerApp {
                 let action = ui::settings::header(ui, "观看设置");
                 let stream = self.preferences.stream_for(&device_id);
                 let mut model = model_of(stream);
-                let state = self.transport.as_ref().and_then(|transport| transport.state());
+                let state = self
+                    .transport
+                    .as_ref()
+                    .and_then(|transport| transport.state());
                 let effective = state
                     .as_ref()
                     .and_then(|state| state.effective_quality())
@@ -245,24 +254,25 @@ impl crate::ControllerApp {
                     .as_ref()
                     .map(|transport| transport.error())
                     .unwrap_or_default();
-                let link = crate::deeplink::format(
-                    &device_id,
-                    self.preferences.stream_for(&device_id),
-                );
+                let link =
+                    crate::deeplink::format(&device_id, self.preferences.stream_for(&device_id));
                 ui::controls::page_scroll("viewing-settings").show(ui, |ui| {
                     ui::settings::body(
                         ui,
                         &mut model,
-                        &device,
-                        effective,
-                        effective_fps,
-                        crate::prefs::MAX_CUSTOM_MBPS,
-                        &error,
-                        &link,
+                        &ui::settings::Context {
+                            device: &device,
+                            effective,
+                            effective_fps,
+                            max_mbps: crate::prefs::MAX_CUSTOM_MBPS,
+                            error: error.clone(),
+                            link: link.clone(),
+                        },
                     );
                 });
                 let stream = prefs::sane(stream_of(model));
-                let before = prefs::sane(stream_of(model_of(self.preferences.stream_for(&device_id))));
+                let before =
+                    prefs::sane(stream_of(model_of(self.preferences.stream_for(&device_id))));
                 if stream != before {
                     // A change takes effect immediately when a session is up,
                     // and is saved either way so the next connect starts here.

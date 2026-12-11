@@ -17,11 +17,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-#[cfg(target_os = "android")]
-mod media_codec;
 mod deeplink;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod intent;
+#[cfg(target_os = "android")]
+mod media_codec;
 mod net;
 mod pages;
 mod prefs;
@@ -123,10 +123,7 @@ impl ControllerApp {
         install_cjk_font(&cc.egui_ctx);
         ui::theme::configure(&cc.egui_ctx);
         let store = data_dir.as_deref().map(prefs::Store::new);
-        let preferences = store
-            .as_ref()
-            .map(prefs::Store::load)
-            .unwrap_or_default();
+        let preferences = store.as_ref().map(prefs::Store::load).unwrap_or_default();
         Self {
             screen: Screen::SignIn,
             data_dir,
@@ -381,7 +378,11 @@ impl ControllerApp {
 
     /// Collect the results of the background work started earlier.
     fn poll(&mut self) {
-        if let Some(restored) = self.restore_result.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        if let Some(restored) = self
+            .restore_result
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
             self.restore_result = None;
             self.restoring = false;
             match restored {
@@ -430,13 +431,17 @@ impl ControllerApp {
                 Err(error) => self.login_error = format!("登录失败：{error}"),
             }
         }
-        if let Some(result) = self.session_result.as_ref().and_then(|rx| match rx.try_recv() {
-            Ok(result) => Some(result),
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Some(Err("连接在收到被控端应答前结束".to_owned()))
-            }
-        }) {
+        if let Some(result) = self
+            .session_result
+            .as_ref()
+            .and_then(|rx| match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("连接在收到被控端应答前结束".to_owned()))
+                }
+            })
+        {
             self.session_result = None;
             self.connecting = false;
             match result {
@@ -453,7 +458,11 @@ impl ControllerApp {
                 }
             }
         }
-        if let Some(result) = self.refresh_result.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        if let Some(result) = self
+            .refresh_result
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
             self.refresh_result = None;
             self.refreshing = false;
             self.last_refresh = std::time::Instant::now();
@@ -520,10 +529,7 @@ impl ControllerApp {
     fn open_device_link(&self) -> Option<(String, String)> {
         let device_id = self.open.clone()?;
         let stream = self.preferences.stream_for(&device_id);
-        Some((
-            device_id.clone(),
-            deeplink::format(&device_id, stream),
-        ))
+        Some((device_id.clone(), deeplink::format(&device_id, stream)))
     }
 
     /// Start from a `farwing://` link: it is remembered until the device list
@@ -545,7 +551,10 @@ impl ControllerApp {
 
     fn open_device(&self) -> Option<DeviceRow> {
         let id = self.open.as_deref()?;
-        self.devices.iter().find(|device| device.device_id == id).cloned()
+        self.devices
+            .iter()
+            .find(|device| device.device_id == id)
+            .cloned()
     }
 }
 
@@ -693,6 +702,9 @@ impl eframe::App for ControllerApp {
         // the offer must state the screen the session will actually draw on.
         self.display = display_pixels(ui.ctx());
         self.poll();
+        // Upload the newest frame before the viewer draws it, so the picture
+        // on screen is this frame rather than the previous one.
+        self.pump_video(ui.ctx());
         self.handle_back(ui.ctx());
         if self.chrome_visible && std::time::Instant::now() > self.chrome_until {
             self.chrome_visible = false;
@@ -704,7 +716,6 @@ impl eframe::App for ControllerApp {
             Screen::Viewer => self.viewer_screen(ui),
             Screen::ViewingSettings => self.settings_screen(ui),
         }
-        self.pump_video(ui.ctx());
         // Presence connects on a background task; keep the status line fresh
         // without waiting for the next pointer event. A viewer repaints on
         // arrival instead, and its chrome needs a tick to hide itself.
@@ -743,7 +754,10 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     // A remote desktop on a phone is read, not touched: keep the screen on
     // while the viewer is up, and draw behind the status bar so the picture
     // uses the whole panel.
-    app.set_window_flags(WindowManagerFlags::KEEP_SCREEN_ON, WindowManagerFlags::empty());
+    app.set_window_flags(
+        WindowManagerFlags::KEEP_SCREEN_ON,
+        WindowManagerFlags::empty(),
+    );
 
     // A launch from a `farwing://` link says which device and stream to use.
     let link = intent::launch_link(app.vm_as_ptr(), app.activity_as_ptr());

@@ -72,7 +72,9 @@ pub fn parse(text: &str) -> Result<Link, LinkError> {
         match key {
             "quality" | "tier" => {
                 stream.quality = tier(&value).ok_or_else(|| {
-                    LinkError(format!("未知的画质「{value}」，可选自动/流畅/高清/超清/原画/自定义"))
+                    LinkError(format!(
+                        "未知的画质「{value}」，可选自动/流畅/高清/超清/原画/自定义"
+                    ))
                 })?;
                 touched = true;
             }
@@ -211,8 +213,9 @@ mod tests {
     /// A full link sets every field the settings page has.
     #[test]
     fn a_full_link_states_every_setting() {
-        let link = parse("farwing://watch/1c4d6b80a92e73f5?quality=high&fps=30&weak=bitrate&cursor=0")
-            .expect("a valid link");
+        let link =
+            parse("farwing://watch/1c4d6b80a92e73f5?quality=high&fps=30&weak=bitrate&cursor=0")
+                .expect("a valid link");
         assert_eq!(link.device_id, "1c4d6b80a92e73f5");
         assert!(link.watch);
         let stream = link.stream.expect("settings");
