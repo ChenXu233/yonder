@@ -7,4 +7,5 @@ pub mod controls;
 pub mod devices;
 pub mod icons;
 pub mod login;
+pub mod settings;
 pub mod theme;

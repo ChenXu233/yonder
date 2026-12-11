@@ -23,6 +23,10 @@ pub enum Icon {
     Key,
     /// An arrow to the left.
     ArrowLeft,
+    /// A slider: the viewing settings.
+    Sliders,
+    /// A monitor with a play mark: watch this device.
+    Play,
 }
 
 /// Paint `icon` centred in `rect`, scaled to the box's smaller side.
@@ -122,6 +126,20 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             p.line_segment([q(8.0, 0.0), q(-8.0, 0.0)], s);
             p.add(Shape::line(
                 vec![q(-3.0, -5.0), q(-8.0, 0.0), q(-3.0, 5.0)],
+                s,
+            ));
+        }
+        Icon::Sliders => {
+            for y in [-6.0, 0.0, 6.0] {
+                p.line_segment([q(-9.0, y), q(9.0, y)], s);
+            }
+            p.circle_filled(q(-3.0, -6.0), 2.2 * k, color);
+            p.circle_filled(q(4.0, 0.0), 2.2 * k, color);
+            p.circle_filled(q(-5.0, 6.0), 2.2 * k, color);
+        }
+        Icon::Play => {
+            p.add(Shape::closed_line(
+                vec![q(-4.0, -6.0), q(6.0, 0.0), q(-4.0, 6.0)],
                 s,
             ));
         }

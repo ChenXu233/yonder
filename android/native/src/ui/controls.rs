@@ -328,3 +328,135 @@ pub fn id_row(ui: &mut egui::Ui, label: &str, value: &str) {
         .hline(rect.x_range(), rect.bottom() + 5.0, Stroke::new(0.5, LINE));
     ui.add_space(9.0);
 }
+
+/// A row that opens something: a title, an optional detail line and a value on
+/// the right. The whole row is the tap target, the way a settings list works on
+/// a phone.
+pub fn nav_row(ui: &mut egui::Ui, icon: Icon, title: &str, detail: &str, value: &str) -> egui::Response {
+    let height = if detail.is_empty() {
+        ROW_STEP
+    } else {
+        ROW_STEP + 14.0
+    };
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    if response.is_pointer_button_down_on() || response.hovered() {
+        ui.painter().rect_filled(rect, CONTROL_RADIUS, theme::HOVER);
+    }
+    let icon_box = Rect::from_center_size(
+        egui::pos2(rect.left() + 12.0 + 11.0, rect.center().y),
+        vec2(22.0, 22.0),
+    );
+    paint_icon(ui.painter(), icon_box, icon, MUTED);
+
+    let text_left = icon_box.right() + 14.0;
+    let value_color = if value.is_empty() { MUTED } else { TEXT };
+    let mut text = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                egui::pos2(text_left, rect.top() + 9.0),
+                egui::pos2(rect.right() - 12.0, rect.bottom() - 9.0),
+            ))
+            .layout(egui::Layout::top_down(Align::Min)),
+    );
+    // Labels only: the 46 px interact size the theme reserves for controls a
+    // finger hits would push the second line out of the row.
+    text.spacing_mut().interact_size.y = 0.0;
+    text.spacing_mut().item_spacing.y = 3.0;
+    text.add(egui::Label::new(RichText::new(title).color(TEXT)).truncate());
+    if !detail.is_empty() {
+        text.add(egui::Label::new(RichText::new(detail).size(SMALL).color(MUTED)).truncate());
+    }
+
+    let galley = ui.painter().layout_no_wrap(
+        value.to_owned(),
+        FontId::proportional(SMALL),
+        value_color,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.right() - 12.0 - galley.size().x,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        value_color,
+    );
+    response
+}
+
+/// The height of a one-line [`nav_row`].
+const ROW_STEP: f32 = 52.0;
+
+/// A segmented choice: one option per segment, the chosen one filled with the
+/// accent. Returns the option that was tapped, if any.
+pub fn segmented<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    options: &[(T, String)],
+    chosen: T,
+) -> Option<T> {
+    let mut tapped = None;
+    let width = ui.available_width();
+    let segment = ((width - ui.spacing().item_spacing.x * (options.len().saturating_sub(1) as f32))
+        / options.len().max(1) as f32)
+        .max(1.0);
+    ui.horizontal_wrapped(|ui| {
+        for (value, label) in options {
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(segment, CONTROL_HEIGHT), Sense::click());
+            let picked = *value == chosen;
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, picked, label)
+            });
+            if ui.is_rect_visible(rect) {
+                let fill = if picked {
+                    ACCENT
+                } else if response.is_pointer_button_down_on() {
+                    theme::ACTIVE
+                } else if response.hovered() {
+                    theme::HOVER
+                } else {
+                    SURFACE
+                };
+                ui.painter().rect_filled(rect, CONTROL_RADIUS, fill);
+                ui.painter().rect_stroke(
+                    rect,
+                    CONTROL_RADIUS,
+                    Stroke::new(1.0, if picked { ACCENT } else { LINE }),
+                    egui::StrokeKind::Inside,
+                );
+                let color = if picked { Color32::WHITE } else { TEXT };
+                let galley = ui.painter().layout_no_wrap(
+                    label.clone(),
+                    FontId::proportional(theme::SMALL.max(13.0)),
+                    color,
+                );
+                ui.painter().galley(
+                    rect.center() - galley.size() / 2.0,
+                    galley,
+                    color,
+                );
+            }
+            if response.clicked() && !picked {
+                tapped = Some(*value);
+            }
+        }
+    });
+    tapped
+}
+
+/// A labelled section: the heading above whatever `content` draws.
+pub fn section(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(title).size(SMALL).color(MUTED));
+    ui.add_space(6.0);
+    card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 8.0;
+        content(ui);
+    });
+    ui.add_space(12.0);
+}
