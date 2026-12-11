@@ -123,6 +123,8 @@ pub struct Context<'a> {
     pub error: String,
     /// `farwing://` link equivalent to the choices on screen.
     pub link: String,
+    /// What the last copy did, or why it could not; empty before the first.
+    pub copy_note: String,
 }
 
 /// The page's body. `model` is edited in place.
@@ -135,6 +137,7 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
         max_mbps,
         error,
         link,
+        copy_note,
     } = view;
     let (effective, effective_fps, max_mbps) = (*effective, *effective_fps, *max_mbps);
     if !error.is_empty() {
@@ -269,6 +272,11 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
         ui.add(egui::Label::new(RichText::new(link).size(SMALL).monospace().color(TEXT)).wrap());
         if controls::secondary_row(ui, "复制链接").clicked() {
             action.copy_link = true;
+        }
+        if !copy_note.is_empty() {
+            ui.add(
+                egui::Label::new(RichText::new(copy_note.as_str()).size(SMALL).color(MUTED)).wrap(),
+            );
         }
     });
 

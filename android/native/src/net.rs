@@ -935,6 +935,10 @@ impl TransportChannel {
     /// Ask the host for `wanted`. Returns whether the request reached the
     /// session (false: the data channels are not open yet, or have closed).
     pub fn request(&self, wanted: farwing_protocol::session::StreamSettings) -> bool {
+        // 自动 is stored as 0 frames per second; the host has no such value, so
+        // it goes out as the protocol's maximum and the host clamps it to the
+        // display it encodes.
+        let wanted = crate::prefs::for_host(wanted);
         let held = self
             .held()
             .map(crate::session::StreamSettings::of)
@@ -1033,12 +1037,12 @@ fn offer_options(
             height: display.1,
             scale: 0,
         }),
-        // The user's saved transport, with the two fields this decoder owns:
-        // it takes H.264 only, and asks for no more frames than the screen
-        // shows (0 means "the host's default", which follows the display).
+        // The user's saved transport, with the one field this decoder owns: it
+        // takes H.264 only. 自动 (stored as 0 frames per second) goes out as the
+        // protocol's maximum, which the host clamps to the display it encodes.
         stream: Some(StreamSettings {
             codec: Some(Codec::H264),
-            ..stream
+            ..crate::prefs::for_host(stream)
         }),
         e2ee_only: false,
     }
@@ -1399,7 +1403,13 @@ async fn controller_session(
             std::sync::Arc::clone(&session_channel),
             std::sync::Arc::clone(&counters),
         );
-        spawn_transport(session_channel, std::sync::Arc::clone(&transport), stream);
+        // The host starts holding what the offer said, which is the settings as
+        // they go on the wire (自动 resolved), not the stored zero.
+        spawn_transport(
+            session_channel,
+            std::sync::Arc::clone(&transport),
+            crate::prefs::for_host(stream),
+        );
     }
     let keyframe_pc = std::sync::Arc::downgrade(pc);
     let video_counters = std::sync::Arc::clone(&counters);

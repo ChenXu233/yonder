@@ -268,12 +268,23 @@ impl crate::ControllerApp {
                             max_mbps: crate::prefs::MAX_CUSTOM_MBPS,
                             error: error.clone(),
                             link: link.clone(),
+                            copy_note: self.copy_note.clone(),
                         },
                     );
                     copy_link = action.copy_link;
                 });
                 if copy_link {
-                    ui.ctx().copy_text(link.clone());
+                    // The platform clipboard, not egui's: on Android egui's is
+                    // a string inside the app that nothing else can paste.
+                    let copied = self.native.copy_text(&link);
+                    if !copied {
+                        ui.ctx().copy_text(link.clone());
+                    }
+                    self.copy_note = if copied {
+                        "链接已复制。".to_owned()
+                    } else {
+                        "无法写入系统剪贴板，链接已放在下面的框里供手动选取。".to_owned()
+                    };
                 }
                 let stream = prefs::sane(stream_of(model));
                 let before =
@@ -327,7 +338,8 @@ pub(crate) fn model_of(stream: StreamSettings) -> Model {
 }
 
 /// The saved stream a page's choices ask for. H.264 is the only codec this
-/// controller decodes, so it is stated here rather than in the page.
+/// controller decodes, so it is stated here rather than in the page. `fps` 0 is
+/// 自动 and is kept as 0: it is what the page reads back as "follow the screen".
 pub(crate) fn stream_of(model: Model) -> StreamSettings {
     StreamSettings {
         quality: tier_of(model.tier),

@@ -19,7 +19,7 @@ pub const MAX_CUSTOM_MBPS: u32 = 500;
 /// Android Keystore when available, and only falls back to the app's private
 /// files when the Keystore cannot be opened.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct SavedSession {
     pub server: String,
     pub username: String,
@@ -63,9 +63,22 @@ fn load_token() -> Result<Option<String>> {
     }
 }
 
+#[cfg(target_os = "android")]
+fn forget_token() -> Result<()> {
+    match token_entry()?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error).context("remove session token from Android Keystore"),
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 fn store_token(_token: &str) -> Result<()> {
     anyhow::bail!("Android Keystore unavailable")
+}
+
+#[cfg(not(target_os = "android"))]
+fn forget_token() -> Result<()> {
+    Ok(())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -75,7 +88,7 @@ fn load_token() -> Result<Option<String>> {
 
 /// Everything the app restores on launch.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Preferences {
     pub session: Option<SavedSession>,
     /// What a session starts at until a device says otherwise.
@@ -130,6 +143,7 @@ impl Preferences {
 
     /// Forget the login but keep the transport choices.
     pub fn sign_out(&mut self) {
+        self.clear_token();
         self.session = None;
     }
 
@@ -162,7 +176,13 @@ impl Preferences {
         session
     }
 
+    /// Drop the token everywhere: the file, and the Keystore entry the file
+    /// pointed at. A revoked token left in the Keystore is still a live secret
+    /// on the device, so signing out removes it rather than orphaning it.
     pub fn clear_token(&mut self) {
+        if let Err(error) = forget_token() {
+            log::warn!("could not clear the Android Keystore token: {error:#}");
+        }
         if let Some(session) = &mut self.session {
             session.token.clear();
             session.keyring = false;
@@ -170,18 +190,44 @@ impl Preferences {
     }
 }
 
-/// Keep a setting the host can act on: a custom bitrate without a value would
-/// be a request for zero, and a tier outside the enum is refused on the wire.
+/// The frame rate the settings page calls 自动: the protocol's maximum. The host
+/// clamps it to the refresh rate of the display it encodes, which is what
+/// "follow the screen" means; the host's own menu resolves 自动 the same way,
+/// because it has no value for it either.
+pub const FOLLOW_SCREEN_FPS: u32 = 240;
+
+/// The smallest custom bitrate the host takes, kbit/s.
+const MIN_CUSTOM_KBPS: u32 = 1_000;
+
+/// Keep a setting the host can act on: the frame rate is 0 ("自动") or inside
+/// the range the host takes, and a custom bitrate is inside the range it
+/// accepts — a smaller one is refused on the wire, so it is never stored.
 pub fn sane(stream: StreamSettings) -> StreamSettings {
     let mut stream = stream;
-    stream.fps = stream.fps.clamp(1, 240);
+    stream.fps = match stream.fps {
+        0 => 0,
+        fps => fps.min(FOLLOW_SCREEN_FPS),
+    };
     if stream.quality == Quality::Custom {
-        stream.bitrate_kbps = stream.bitrate_kbps.clamp(1, MAX_CUSTOM_MBPS * 1_000);
+        stream.bitrate_kbps = stream
+            .bitrate_kbps
+            .clamp(MIN_CUSTOM_KBPS, MAX_CUSTOM_MBPS * 1_000);
     } else {
         stream.bitrate_kbps = 0;
     }
     stream.chroma444 = false;
     stream.hdr = false;
+    stream
+}
+
+/// The settings as they go on the wire: stored settings may say 自动 (0 frames
+/// per second), which the host has no value for, so it becomes the protocol's
+/// maximum and the host clamps it to the display it encodes.
+pub fn for_host(stream: StreamSettings) -> StreamSettings {
+    let mut stream = sane(stream);
+    if stream.fps == 0 {
+        stream.fps = FOLLOW_SCREEN_FPS;
+    }
     stream
 }
 
@@ -217,7 +263,11 @@ impl Store {
             std::fs::create_dir_all(parent).context("create Android preferences directory")?;
         }
         let bytes = serde_json::to_vec_pretty(preferences).context("encode Android preferences")?;
-        std::fs::write(&self.path, bytes).context("write Android preferences")
+        // Written beside the file and renamed: a save that dies half way must
+        // not leave a truncated file that the next launch reads as "signed out".
+        let staging = self.path.with_extension("json.new");
+        std::fs::write(&staging, bytes).context("write Android preferences")?;
+        std::fs::rename(&staging, &self.path).context("replace Android preferences")
     }
 }
 
@@ -275,19 +325,38 @@ mod tests {
         assert_eq!(preferences.stream_for("phone").quality, Quality::Auto);
     }
 
-    /// A custom tier without a bitrate would ask the host for zero kbps.
+    /// A custom tier without a bitrate would ask the host for zero kbps, and a
+    /// bitrate the host does not take is refused on the wire — so the stored
+    /// value is always one the host accepts.
     #[test]
-    fn a_custom_tier_keeps_a_bitrate() {
+    fn a_custom_tier_keeps_a_bitrate_the_host_accepts() {
         let mut stream = default_stream();
         stream.quality = Quality::Custom;
         stream.bitrate_kbps = 0;
-        assert_eq!(sane(stream).bitrate_kbps, 1);
+        assert_eq!(sane(stream).bitrate_kbps, MIN_CUSTOM_KBPS);
 
         stream.bitrate_kbps = 90_000;
         assert_eq!(sane(stream).bitrate_kbps, 90_000);
 
+        stream.bitrate_kbps = MAX_CUSTOM_MBPS * 10_000;
+        assert_eq!(sane(stream).bitrate_kbps, MAX_CUSTOM_MBPS * 1_000);
+
         stream.quality = Quality::High;
         assert_eq!(sane(stream).bitrate_kbps, 0);
+    }
+
+    /// 自动 is 0 frames per second on disk — it is what the page reads back as
+    /// "follow the screen" — and the protocol's maximum on the wire.
+    #[test]
+    fn following_the_screen_is_zero_on_disk_and_the_maximum_on_the_wire() {
+        let mut stream = default_stream();
+        stream.fps = 0;
+        assert_eq!(sane(stream).fps, 0, "the page reads 0 as 自动");
+        assert_eq!(for_host(stream).fps, FOLLOW_SCREEN_FPS);
+        // Anything else is clamped to the range the host takes.
+        stream.fps = 1_000;
+        assert_eq!(sane(stream).fps, FOLLOW_SCREEN_FPS);
+        assert_eq!(for_host(stream).fps, FOLLOW_SCREEN_FPS);
     }
 
     /// Signing out forgets the session, not the transport the user chose.

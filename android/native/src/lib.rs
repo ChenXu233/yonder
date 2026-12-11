@@ -106,6 +106,11 @@ struct ControllerApp {
     counters: Option<Arc<net::ReceiverCounters>>,
     video_texture: Option<egui::TextureHandle>,
     video_size: egui::Vec2,
+    /// The JVM and Activity, for the two platform calls this app makes.
+    native: intent::Native,
+    /// Said under the settings page after the link was put on the clipboard, or
+    /// why it could not be.
+    copy_note: String,
     /// The `farwing://` link this launch came from, applied once the device
     /// list can honour it.
     pending_link: Option<String>,
@@ -158,6 +163,8 @@ impl ControllerApp {
             counters: None,
             video_texture: None,
             video_size: egui::Vec2::ZERO,
+            native: intent::Native::default(),
+            copy_note: String::new(),
             pending_link: None,
             chrome_visible: true,
             chrome_until: std::time::Instant::now(),
@@ -485,7 +492,10 @@ impl ControllerApp {
         let link = match deeplink::parse(text) {
             Ok(link) => link,
             Err(error) => {
+                // The link is read once the device list is up, so the reason has
+                // to appear there; the sign-in card is no longer on screen.
                 self.login_error = format!("链接无法使用：{error}");
+                self.list_error = format!("链接无法使用：{error}");
                 log::warn!("refused farwing link: {error}");
                 return;
             }
@@ -621,7 +631,15 @@ impl ControllerApp {
                 self.close_session();
                 self.screen = Screen::Device;
             }
-            Screen::ViewingSettings => self.screen = Screen::Viewer,
+            // Back to where the settings were opened from, as the page's own
+            // back button does.
+            Screen::ViewingSettings => {
+                self.screen = if self.video.is_some() || self.connecting {
+                    Screen::Viewer
+                } else {
+                    Screen::Device
+                };
+            }
             Screen::Device => {
                 self.open = None;
                 self.screen = Screen::Devices;
@@ -760,7 +778,8 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     );
 
     // A launch from a `farwing://` link says which device and stream to use.
-    let link = intent::launch_link(app.vm_as_ptr(), app.activity_as_ptr());
+    let native = intent::Native::new(app.vm_as_ptr(), app.activity_as_ptr());
+    let link = native.launch_link();
 
     let options = eframe::NativeOptions {
         android_app: Some(app),
@@ -772,6 +791,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         options,
         Box::new(move |cc| {
             let mut app = ControllerApp::new(cc, data_dir.clone());
+            app.native = native;
             app.start_with_link(link.clone());
             Ok(Box::new(app))
         }),

@@ -51,13 +51,20 @@ pub fn parse(text: &str) -> Result<Link, LinkError> {
     let mut segments = path.split('/').filter(|segment| !segment.is_empty());
     let first = segments.next().unwrap_or_default();
     let device_id = match first {
-        "watch" | "view" => segments.next().unwrap_or_default().to_owned(),
+        "watch" | "view" => segments.next().unwrap_or_default(),
         // `farwing://<device-id>` is the short form.
-        other => other.to_owned(),
+        other => other,
     };
-    if !device_id.is_empty() && !valid_device_id(&device_id) {
+    let device_id = if device_id.is_empty() {
+        String::new()
+    } else if farwing_protocol::ids::is_device_id(&device_id.to_ascii_lowercase()) {
+        // A link pasted from a page or typed by hand may be upper case; the
+        // server's id is lower case, and an override saved under the upper-case
+        // spelling would never be read back.
+        device_id.to_ascii_lowercase()
+    } else {
         return Err(LinkError("链接里的设备 ID 格式不对".to_owned()));
-    }
+    };
 
     let mut link = Link {
         device_id,
@@ -125,12 +132,6 @@ pub fn parse(text: &str) -> Result<Link, LinkError> {
         link.stream = Some(prefs::sane(stream));
     }
     Ok(link)
-}
-
-/// The device ids the server issues (16 lowercase hex characters). Browsers
-/// paste links with the id in either case, so both are accepted.
-fn valid_device_id(id: &str) -> bool {
-    id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// A tier by its link name; also its Chinese label, because a link someone
@@ -214,9 +215,9 @@ mod tests {
     #[test]
     fn a_full_link_states_every_setting() {
         let link =
-            parse("farwing://watch/1c4d6b80a92e73f5?quality=high&fps=30&weak=bitrate&cursor=0")
+            parse("farwing://watch/a2b3c4d5e6f7g2h3?quality=high&fps=30&weak=bitrate&cursor=0")
                 .expect("a valid link");
-        assert_eq!(link.device_id, "1c4d6b80a92e73f5");
+        assert_eq!(link.device_id, "a2b3c4d5e6f7g2h3");
         assert!(link.watch);
         let stream = link.stream.expect("settings");
         assert_eq!(stream.quality, Quality::High);
@@ -229,8 +230,8 @@ mod tests {
     /// A link that only names a device opens the device and changes nothing.
     #[test]
     fn a_link_without_settings_keeps_what_the_device_had() {
-        let link = parse("farwing://watch/1c4d6b80a92e73f5").expect("a valid link");
-        assert_eq!(link.device_id, "1c4d6b80a92e73f5");
+        let link = parse("farwing://watch/a2b3c4d5e6f7g2h3").expect("a valid link");
+        assert_eq!(link.device_id, "a2b3c4d5e6f7g2h3");
         assert_eq!(link.stream, None);
         assert!(link.watch);
     }
@@ -238,7 +239,7 @@ mod tests {
     /// A bitrate means the custom tier: the two only make sense together.
     #[test]
     fn a_bitrate_selects_the_custom_tier() {
-        let link = parse("farwing://watch/1c4d6b80a92e73f5?bitrate=35").expect("a valid link");
+        let link = parse("farwing://watch/a2b3c4d5e6f7g2h3?bitrate=35").expect("a valid link");
         let stream = link.stream.expect("settings");
         assert_eq!(stream.quality, Quality::Custom);
         assert_eq!(stream.bitrate_kbps, 35_000);
@@ -248,11 +249,11 @@ mod tests {
     /// percent-encode it.
     #[test]
     fn a_tier_may_be_written_in_chinese_or_escaped() {
-        let chinese = parse("farwing://watch/1c4d6b80a92e73f5?quality=高清").expect("a link");
+        let chinese = parse("farwing://watch/a2b3c4d5e6f7g2h3?quality=高清").expect("a link");
         assert_eq!(chinese.stream.expect("settings").quality, Quality::Standard);
 
         let escaped =
-            parse("farwing://watch/1c4d6b80a92e73f5?quality=%E8%B6%85%E6%B8%85").expect("a link");
+            parse("farwing://watch/a2b3c4d5e6f7g2h3?quality=%E8%B6%85%E6%B8%85").expect("a link");
         assert_eq!(escaped.stream.expect("settings").quality, Quality::High);
     }
 
@@ -260,10 +261,10 @@ mod tests {
     /// silently dropped.
     #[test]
     fn an_impossible_setting_is_refused_with_a_reason() {
-        let too_much = parse("farwing://watch/1c4d6b80a92e73f5?bitrate=9000").unwrap_err();
+        let too_much = parse("farwing://watch/a2b3c4d5e6f7g2h3?bitrate=9000").unwrap_err();
         assert!(too_much.0.contains("1–500"), "{}", too_much.0);
 
-        let unknown = parse("farwing://watch/1c4d6b80a92e73f5?quality=8k").unwrap_err();
+        let unknown = parse("farwing://watch/a2b3c4d5e6f7g2h3?quality=8k").unwrap_err();
         assert!(unknown.0.contains("画质"), "{}", unknown.0);
 
         let not_a_link = parse("https://example.com/watch").unwrap_err();
@@ -274,15 +275,15 @@ mod tests {
     /// device: a newer build's link still reaches what this one understands.
     #[test]
     fn an_unknown_key_is_ignored() {
-        let link = parse("farwing://watch/1c4d6b80a92e73f5?hdr=1&fps=90").expect("a link");
+        let link = parse("farwing://watch/a2b3c4d5e6f7g2h3?hdr=1&fps=90").expect("a link");
         assert_eq!(link.stream.expect("settings").fps, 90);
     }
 
     /// The short form names the device in the first segment.
     #[test]
     fn the_short_form_names_the_device_directly() {
-        let link = parse("farwing://1c4d6b80a92e73f5?quality=low").expect("a link");
-        assert_eq!(link.device_id, "1c4d6b80a92e73f5");
+        let link = parse("farwing://a2b3c4d5e6f7g2h3?quality=low").expect("a link");
+        assert_eq!(link.device_id, "a2b3c4d5e6f7g2h3");
         assert!(!link.watch, "only watch/view asks for the viewer");
     }
 
@@ -292,6 +293,33 @@ mod tests {
     fn a_malformed_device_id_is_refused() {
         assert!(parse("farwing://watch/../etc/passwd").is_err());
         assert!(parse("farwing://watch/not-hex-at-all").is_err());
+        // 16 characters, but `0`, `1`, `8` and `9` are outside the server's
+        // base32 alphabet.
+        assert!(parse("farwing://watch/0189018901890189").is_err());
+    }
+
+    /// The ids the server mints are 16 characters of lower-case base32 — the
+    /// link the app itself copies out has to parse back.
+    #[test]
+    fn the_servers_own_device_ids_round_trip() {
+        let key = farwing_protocol::crypto::DeviceKey::generate();
+        let id = farwing_protocol::crypto::local_device_id(&key.public_key()).expect("a device id");
+        let link = format(&id, prefs::default_stream());
+        assert_eq!(parse(&link).expect("a valid link").device_id, id);
+
+        let upper = id.to_ascii_uppercase();
+        let typed = parse(&format!("farwing://watch/{upper}")).expect("a link typed in caps");
+        assert_eq!(typed.device_id, id, "case is folded to the server's spelling");
+    }
+
+    /// 自动 (0 frames per second) survives the link: it is a setting, not an
+    /// error, and it must not come back as "1 fps".
+    #[test]
+    fn following_the_screen_survives_a_link() {
+        let mut stream = prefs::default_stream();
+        stream.fps = 0;
+        let parsed = parse(&format("a2b3c4d5e6f7g2h3", stream)).expect("a valid link");
+        assert_eq!(parsed.stream.expect("settings").fps, 0);
     }
 
     /// The link a device's settings produce carries them back unchanged: the
@@ -303,10 +331,10 @@ mod tests {
         stream.fps = 30;
         stream.weak_network = WeakNetwork::Bitrate;
         stream.cursor = false;
-        let link = format("1c4d6b80a92e73f5", stream);
+        let link = format("a2b3c4d5e6f7g2h3", stream);
         assert_eq!(
             link,
-            "farwing://watch/1c4d6b80a92e73f5?quality=high&fps=30&weak=bitrate&cursor=0"
+            "farwing://watch/a2b3c4d5e6f7g2h3?quality=high&fps=30&weak=bitrate&cursor=0"
         );
         let parsed = parse(&link).expect("a valid link");
         assert_eq!(parsed.stream.expect("settings"), stream);
@@ -318,7 +346,7 @@ mod tests {
         let mut stream = prefs::default_stream();
         stream.quality = Quality::Custom;
         stream.bitrate_kbps = 35_000;
-        let parsed = parse(&format("1c4d6b80a92e73f5", stream)).expect("a valid link");
+        let parsed = parse(&format("a2b3c4d5e6f7g2h3", stream)).expect("a valid link");
         let round = parsed.stream.expect("settings");
         assert_eq!(round.quality, Quality::Custom);
         assert_eq!(round.bitrate_kbps, 35_000);
