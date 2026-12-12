@@ -1,5 +1,5 @@
 //! The viewer: the remote picture on the whole panel, and the controls that
-//! float over it.
+//! live in the black the picture does not use.
 //!
 //! The picture owns the screen and is letterboxed into it at its own aspect
 //! ratio, so a phone is never the shape of the desktop being watched: there is
