@@ -13,6 +13,10 @@ use egui::{Color32, ColorImage, Pos2, Rect, Vec2};
 #[path = "../../../src/ui/mod.rs"]
 mod ui;
 
+/// How many frames a shot is laid out over. More than the two a static page
+/// needs, so a state that animates in or out settles before it is saved.
+const PASSES: usize = 6;
+
 /// A phone-sized viewport in points, and its device pixel ratio.
 const SCREEN: Vec2 = Vec2::new(411.0, 891.0);
 const SCALE: f32 = 2.0;
@@ -46,7 +50,7 @@ fn main() {
     let desktop = fake_desktop(&ctx);
 
     let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
-    let shots: [(&str, fn(&mut State)); 8] = [
+    let shots: [(&str, fn(&mut State)); 9] = [
         ("1-sign-in", |s| {
             s.form.server = "farwing.example.com:8443".into()
         }),
@@ -84,6 +88,13 @@ fn main() {
             s.online = true;
             s.open = Some("m4rf7w2qk6dt5nxe".into());
         }),
+        // The HUD put away: what the viewer looks like the rest of the time.
+        ("9-viewer-clean", |s| {
+            s.screen = Screen::Viewer;
+            s.online = true;
+            s.open = Some("m4rf7w2qk6dt5nxe".into());
+            s.chrome = false;
+        }),
         ("8-viewing-settings", |s| {
             s.screen = Screen::ViewingSettings;
             s.open = Some("m4rf7w2qk6dt5nxe".into());
@@ -116,7 +127,6 @@ enum Screen {
     ViewingSettings,
 }
 
-#[derive(Default)]
 struct State {
     screen: Screen,
     form: ui::login::LoginForm,
@@ -129,6 +139,27 @@ struct State {
     stream: ui::transport::Model,
     /// The remote frame the viewer letterboxes, when there is one.
     desktop: Option<egui::TextureHandle>,
+    /// Whether the viewer's HUD is up. It hides itself after a few seconds, so
+    /// both states are worth a look.
+    chrome: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            screen: Screen::default(),
+            form: ui::login::LoginForm::default(),
+            busy: false,
+            error: String::new(),
+            online: false,
+            status: String::new(),
+            list_error: String::new(),
+            open: None,
+            stream: ui::transport::Model::default(),
+            desktop: None,
+            chrome: true,
+        }
+    }
 }
 
 impl Default for Screen {
@@ -228,9 +259,12 @@ fn render(
         },
     );
 
-    // Two passes: the first measures the content, the second lays it out.
+    // A few passes: the first measures the content, the rest lay it out. The
+    // clock advances between them, so anything that animates — the viewer's
+    // HUD fading out, for one — is drawn at rest rather than caught mid-move.
     let mut output = None;
-    for _ in 0..2 {
+    for pass in 0..PASSES {
+        input.time = Some(pass as f64 * 0.1);
         let mut frame = ctx.run_ui(input.clone(), |ui| draw(ui, state));
         for (id, deltas) in &frame.textures_delta.set {
             for delta in deltas {
@@ -341,7 +375,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                     limit: "上限 原画",
                     held: ui::transport::Tier::High,
                     error: "",
-                    chrome: true,
+                    chrome: state.chrome,
                     alias,
                 },
                 &mut action,
