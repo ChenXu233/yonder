@@ -132,6 +132,25 @@ pub fn dock(area: Rect, picture: Rect) -> Dock {
     Dock::Overlay
 }
 
+/// A bar that floats over the picture: lifted off the panel's edge by a
+/// margin, and inset sideways, so it reads as laid on top rather than as the
+/// panel's own edge. `at_top` says which edge to lift it from.
+fn floated(bar: Rect, at_top: bool) -> Rect {
+    let width = bar.width() - RAIL_MARGIN * 2.0;
+    if width <= 0.0 {
+        return bar;
+    }
+    let top = if at_top {
+        bar.top() + RAIL_MARGIN
+    } else {
+        bar.top() - RAIL_MARGIN
+    };
+    Rect::from_min_size(
+        pos2(bar.left() + RAIL_MARGIN, top),
+        vec2(width, bar.height()),
+    )
+}
+
 /// The title bar's rect: the top edge of the panel.
 fn top_band(area: Rect, height: f32) -> Rect {
     Rect::from_min_size(area.min, vec2(area.width(), height))
@@ -212,19 +231,18 @@ pub fn picture(ui: &mut egui::Ui, view: Picture<'_>, action: &mut ViewerAction, 
             bottom_bar(&mut chrome, bottom, Seat::Band, &view, action);
         }
         Dock::Overlay => {
-            // Floated over the picture's own edges, and inset so the picture's
-            // border still reads as the panel's edge.
-            let inset = 8.0;
+            // Floated over the picture's own edges, held off the panel's edge
+            // by a margin so they read as laid on top of it.
             top_bar(
                 &mut chrome,
-                top_band(area, MIN_DOCK).shrink(inset),
+                floated(top_band(area, MIN_DOCK), true),
                 Seat::Floating,
                 &view,
                 action,
             );
             bottom_bar(
                 &mut chrome,
-                bottom_band(area, strip_height(area)).shrink(inset),
+                floated(bottom_band(area, strip_height(area)), false),
                 Seat::Floating,
                 &view,
                 action,
@@ -262,7 +280,12 @@ fn left_rail(ui: &mut egui::Ui, rail: Rect, view: &Picture<'_>, action: &mut Vie
     if !view.alias.is_empty() {
         rail_line(&mut top, &view.alias, TEXT);
     }
+    // The readout is the first thing to go when the rail runs out of height:
+    // the way out and the actions are what a thumb is looking for.
     for (text, color) in readout_lines(view) {
+        if top.available_height() < TINY + 4.0 {
+            break;
+        }
         rail_line(&mut top, text, color);
     }
 
@@ -672,7 +695,9 @@ mod tests {
             panic!("a 2.17:1 panel watching 16:9 has pillars to dock into");
         };
         // The rails take exactly the black, and never a point of the picture.
-        assert!(!left.intersects(picture) && !right.intersects(picture));
+        // They share an edge with it, so the overlap is a line, not an area.
+        assert!(left.intersect(picture).area() == 0.0);
+        assert!(right.intersect(picture).area() == 0.0);
         assert!(left.width() >= MIN_DOCK && right.width() >= MIN_DOCK);
         // They own the full height, so five tiers have room to stack.
         assert!(left.height() >= rail_height_needed());
@@ -691,7 +716,8 @@ mod tests {
         let Dock::Bands { top, bottom } = dock(area, picture) else {
             panic!("a 0.46:1 panel watching 16:9 has bands to dock into");
         };
-        assert!(!top.intersects(picture) && !bottom.intersects(picture));
+        assert!(top.intersect(picture).area() == 0.0);
+        assert!(bottom.intersect(picture).area() == 0.0);
         assert_eq!(top.top(), area.top());
         assert_eq!(bottom.bottom(), area.bottom());
         // The whole two-row strip fits in the band, so nothing spills back

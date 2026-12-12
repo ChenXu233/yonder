@@ -35,10 +35,6 @@ use ui::login::LoginForm;
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
-/// How long the viewer's controls stay up after the last touch before the HUD
-/// hides itself.
-const CHROME_HOLD: std::time::Duration = std::time::Duration::from_secs(4);
-
 fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -118,13 +114,10 @@ struct ControllerApp {
     /// The `farwing://` link this launch came from, applied once the device
     /// list can honour it.
     pending_link: Option<String>,
-    /// The viewer's chrome (title bar and transport controls) is showing. The
-    /// picture owns the screen; a tap brings the controls back and a second
-    /// tap puts them away.
-    chrome_visible: bool,
-    /// When the chrome hides itself. A HUD that stays is chrome; a HUD that
-    /// never returns is a hidden control. Both are wrong.
-    chrome_until: std::time::Instant,
+    /// The viewer's controls: whether they are up and when they hide
+    /// themselves. The picture owns the screen; a tap brings the controls back
+    /// and a second tap puts them away.
+    chrome: ui::hud::Hud,
     /// Arrival-to-texture waits of the last second, for the latency log.
     latency: Vec<std::time::Duration>,
     latency_at: std::time::Instant,
@@ -173,8 +166,7 @@ impl ControllerApp {
             native: intent::Native::default(),
             copy_note: String::new(),
             pending_link: None,
-            chrome_visible: true,
-            chrome_until: std::time::Instant::now(),
+            chrome: ui::hud::Hud::showing(),
             latency: Vec::new(),
             latency_at: std::time::Instant::now(),
         }
@@ -330,8 +322,9 @@ impl ControllerApp {
         self.connecting = true;
         self.session_status = "正在连接…".to_owned();
         self.screen = Screen::Viewer;
-        self.chrome_visible = true;
-        self.chrome_until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        // Connecting is something to watch, so the controls start up and a
+        // failure has somewhere to be said.
+        self.show_chrome();
         let (sender, receiver) = std::sync::mpsc::channel();
         self.session_result = Some(receiver);
         let server = self.server.clone();
@@ -464,11 +457,13 @@ impl ControllerApp {
                     self.video = session.video.take();
                     self.counters = Some(Arc::clone(&session.counters));
                     self.transport = Some(Arc::clone(&session.transport));
-                    self.chrome_visible = false;
+                    // The picture is live: the HUD gets out of the way on its
+                    // own countdown.
+                    self.chrome.show();
                 }
                 Err(error) => {
                     self.session_status = format!("连接失败：{error}");
-                    self.chrome_visible = true;
+                    self.show_chrome();
                 }
             }
         }
@@ -634,7 +629,7 @@ impl ControllerApp {
         match self.screen {
             // A viewer shows its controls first: the gesture is the way back
             // to them without reaching for the screen.
-            Screen::Viewer if !self.chrome_visible => self.show_chrome(),
+            Screen::Viewer if !self.chrome.visible() => self.show_chrome(),
             Screen::Viewer => {
                 self.close_session();
                 self.screen = Screen::Device;
@@ -658,24 +653,7 @@ impl ControllerApp {
 
     /// Show the viewer's controls for a few seconds.
     fn show_chrome(&mut self) {
-        self.chrome_visible = true;
-        self.hold_chrome();
-    }
-
-    /// Keep the controls up, from now.
-    fn hold_chrome(&mut self) {
-        self.chrome_until = std::time::Instant::now() + CHROME_HOLD;
-    }
-
-    /// A tap on the picture: the controls come back, or go away if they are
-    /// already up. Without this, the only way to clear the HUD early is to
-    /// wait it out.
-    fn toggle_chrome(&mut self) {
-        if self.chrome_visible {
-            self.chrome_visible = false;
-        } else {
-            self.show_chrome();
-        }
+        self.chrome.show();
     }
 
     fn pump_video(&mut self, ctx: &egui::Context) {
@@ -693,7 +671,9 @@ impl ControllerApp {
                     self.video_size = egui::Vec2::ZERO;
                     self.counters = None;
                     self.session_status = "画面已结束".to_owned();
-                    self.chrome_visible = true;
+                    // The picture is gone: the reason has to be on screen, not
+                    // tucked behind a HUD that hid itself.
+                    self.show_chrome();
                     return;
                 }
             }
@@ -758,9 +738,7 @@ impl eframe::App for ControllerApp {
         // on screen is this frame rather than the previous one.
         self.pump_video(ui.ctx());
         self.handle_back(ui.ctx());
-        if self.chrome_visible && std::time::Instant::now() > self.chrome_until {
-            self.chrome_visible = false;
-        }
+        self.chrome.settle(std::time::Instant::now());
         match self.screen {
             Screen::SignIn => self.sign_in_screen(ui),
             Screen::Devices => self.devices_screen(ui),
@@ -770,9 +748,13 @@ impl eframe::App for ControllerApp {
         }
         // Presence connects on a background task; keep the status line fresh
         // without waiting for the next pointer event. A viewer repaints on
-        // arrival instead, and its chrome needs a tick to hide itself.
+        // arrival instead, and its HUD asks for one frame at the moment it is
+        // due to hide rather than for sixty a second until then.
         let interval = if self.screen == Screen::Viewer {
-            std::time::Duration::from_millis(if self.chrome_visible { 16 } else { 250 })
+            match self.chrome.hides_at() {
+                Some(at) => at.saturating_duration_since(std::time::Instant::now()),
+                None => std::time::Duration::from_millis(250),
+            }
         } else if self.video.is_some() {
             std::time::Duration::from_millis(16)
         } else {

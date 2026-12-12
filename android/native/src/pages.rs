@@ -161,7 +161,7 @@ impl crate::ControllerApp {
                         limit: &limit,
                         held,
                         error: &error,
-                        chrome: self.chrome_visible,
+                        chrome: self.chrome.visible(),
                         alias,
                     },
                     &mut action,
@@ -171,13 +171,13 @@ impl crate::ControllerApp {
                 // again: the HUD hides itself after a few seconds, and this is
                 // how the user beats it to it.
                 if tapped {
-                    self.toggle_chrome();
+                    self.chrome.toggle();
                 }
-                // Keep the chrome up while a finger is on the screen: the
+                // Keep the controls up while a finger is on the screen: the
                 // countdown is for a viewer who has walked away, not for one
                 // who is reaching for a control.
-                if self.chrome_visible && ui.input(|input| input.pointer.any_down()) {
-                    self.hold_chrome();
+                if self.chrome.visible() && ui.input(|input| input.pointer.any_down()) {
+                    self.chrome.hold();
                 }
                 if action.close {
                     self.close_session();
