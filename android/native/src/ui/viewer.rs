@@ -97,20 +97,12 @@ impl Default for Control {
 }
 
 impl Control {
-    /// What the toggle reads: the state, or why it cannot be turned on. A
-    /// refusal outranks an empty hand — the reason is what the viewer needs.
-    pub fn summary(&self, refusal: &str) -> Option<String> {
+    /// Why control is not available, in one sentence; empty when it is.
+    pub fn blocked(&self) -> Option<&str> {
         if !self.granted {
-            return Some("这台设备没有共享键鼠控制".to_owned());
+            return Some("这台设备没有共享键鼠控制");
         }
-        if let Some(holder) = &self.held_by {
-            return Some(holder.clone());
-        }
-        let refusal = refusal.trim();
-        if !refusal.is_empty() && self.state == ControlState::Viewing {
-            return Some(refusal.to_owned());
-        }
-        None
+        self.held_by.as_deref()
     }
 }
 
@@ -127,9 +119,14 @@ fn drive(
     ui: &mut egui::Ui,
     gesture: &mut Gesture,
     target: Rect,
+    blocked: &[Rect],
     tapped: &mut bool,
     send: &mut dyn FnMut(&[gesture::Action]),
 ) {
+    // A finger that lands on a control is the control's, not the host's: the
+    // HUD is laid over the picture, and a tap meant for Esc must not also
+    // click the desktop where Esc happens to sit.
+    let free = |pos: egui::Pos2| target.contains(pos) && !blocked.iter().any(|rect| rect.contains(pos));
     let size = target.size();
     let now = std::time::Instant::now();
     let local = |pos: egui::Pos2| pos2(pos.x - target.left(), pos.y - target.top());
@@ -147,9 +144,9 @@ fn drive(
         for (id, phase, pos) in touches {
             match phase {
                 egui::TouchPhase::Start => {
-                    if inside(pos) {
+                    if free(pos) {
                         out.extend(gesture.down(id, local(pos), size, now));
-                    } else {
+                    } else if !inside(pos) {
                         *tapped = true;
                     }
                 }
@@ -170,9 +167,9 @@ fn drive(
                     ..
                 } => {
                     if pressed {
-                        if inside(pos) {
+                        if free(pos) {
                             out.extend(gesture.down(1, local(pos), size, now));
-                        } else {
+                        } else if !inside(pos) {
                             *tapped = true;
                         }
                     } else {
@@ -234,17 +231,14 @@ pub enum Dock {
 }
 
 /// The tallest stack a rail must hold: five tiers at their smallest, a control
-/// above and below them, and the rail's own margins. While the token is held
-/// the rail holds the key bar instead, which is taller still.
-fn rail_height_needed(keys: bool) -> f32 {
-    let stack = if keys {
-        let rows = (keys::BAR.len() + keys::MODIFIERS.len()) as f32;
-        rows * MIN_CHIP + (rows - 1.0) * CHIP_GAP
-    } else {
-        let tiers = Tier::STRIP.len() as f32;
-        tiers * MIN_CHIP + (tiers - 1.0) * CHIP_GAP
-    };
-    RAIL_MARGIN * 2.0 + stack + theme::CONTROL_HEIGHT * 2.0 + CHIP_GAP * 2.0
+/// above and below them, and the rail's own margins.
+fn rail_height_needed() -> f32 {
+    let tiers = Tier::STRIP.len() as f32;
+    RAIL_MARGIN * 2.0
+        + tiers * MIN_CHIP
+        + (tiers - 1.0) * CHIP_GAP
+        + theme::CONTROL_HEIGHT * 2.0
+        + CHIP_GAP * 2.0
 }
 
 /// Where this picture's leftover bands can hold the controls.
@@ -256,7 +250,7 @@ pub fn dock(area: Rect, picture: Rect, keys: bool) -> Dock {
     let side = (picture.left() - area.left()).min(area.right() - picture.right());
     let band = (picture.top() - area.top()).min(area.bottom() - picture.bottom());
 
-    if side >= MIN_DOCK && side >= band && rail_height_needed(keys) <= area.height() {
+    if side >= MIN_DOCK && side >= band && rail_height_needed() <= area.height() {
         return Dock::Rails {
             left: Rect::from_min_max(
                 pos2(area.left(), area.top()),
@@ -314,6 +308,69 @@ fn bottom_band(area: Rect, height: f32) -> Rect {
     )
 }
 
+/// Where the HUD's pieces will be, worked out before anything is drawn.
+///
+/// The fingers need it before the paint does: a touch that lands where a
+/// control is going to be belongs to the control, and the picture must not
+/// also click the desktop underneath it.
+struct Chrome {
+    left: Option<Rect>,
+    right: Option<Rect>,
+    top: Rect,
+    bottom: Rect,
+    /// Sideways, the key row has no band to live in and lies over the
+    /// picture's own bottom edge; upright it is a row of the strip.
+    keys: Option<Rect>,
+}
+
+impl Chrome {
+    fn layout(area: Rect, target: Rect, controlling: bool) -> Self {
+        match dock(area, target, controlling) {
+            Dock::Rails { left, right } => {
+                let keys = controlling.then(|| {
+                    Rect::from_min_size(
+                        pos2(target.left(), area.bottom() - theme::CONTROL_HEIGHT - 8.0),
+                        vec2(target.width(), theme::CONTROL_HEIGHT),
+                    )
+                });
+                Self {
+                    left: Some(left),
+                    right: Some(right),
+                    top: top_band(area, MIN_DOCK),
+                    bottom: bottom_band(area, MIN_DOCK),
+                    keys,
+                }
+            }
+            Dock::Bands { top, bottom } => Self {
+                left: None,
+                right: None,
+                top,
+                bottom,
+                keys: None,
+            },
+            Dock::Overlay => Self {
+                left: None,
+                right: None,
+                top: floated(top_band(area, MIN_DOCK), true),
+                bottom: floated(bottom_band(area, strip_height(area, controlling)), false),
+                keys: None,
+            },
+        }
+    }
+
+    /// The rectangles a finger must not reach the host through.
+    fn blocked(&self) -> Vec<Rect> {
+        let mut rects: Vec<Rect> = [Some(self.top), Some(self.bottom)]
+            .into_iter()
+            .flatten()
+            .chain(self.left)
+            .chain(self.right)
+            .collect();
+        rects.extend(self.keys.map(|keys| keys.expand2(vec2(8.0, 8.0))));
+        rects
+    }
+}
+
 /// Draws the viewer. `tapped` says the picture itself was tapped, which is how
 /// the controls come back — and how they are dismissed early.
 ///
@@ -335,11 +392,13 @@ pub fn picture(
     // controls, and the controls then take the taps they cover.
     let response = ui.allocate_rect(area, egui::Sense::click_and_drag());
     let target = picture_rect(area, view.size);
+    let docked = Chrome::layout(area, target, view.control.state == ControlState::Holding);
     let driving = gesture.filter(|_| view.control.state == ControlState::Holding);
     match driving {
         Some(gesture) => {
             let _ = &response;
-            drive(ui, gesture, target, tapped, send)
+            let blocked = docked.blocked();
+            drive(ui, gesture, target, &blocked, tapped, send)
         }
         None => {
             if response.clicked() {
@@ -402,53 +461,41 @@ pub fn picture(
     );
     chrome.set_opacity(fade);
 
-    let controlling = view.control.state == ControlState::Holding;
-    match dock(area, target, controlling) {
-        Dock::Rails { left, right } => {
-            left_rail(&mut chrome, left, &view, action);
-            if controlling {
-                keys_rail(&mut chrome, right, &view, action);
-            } else {
-                tiers_rail(&mut chrome, right, &view, action);
-            }
-        }
-        Dock::Bands { top, bottom } => {
-            top_bar(&mut chrome, top, Seat::Band, &view, action);
-            bottom_bar(&mut chrome, bottom, Seat::Band, &view, action);
+    if let Some(left) = docked.left {
+        left_rail(&mut chrome, left, &view, action, hint);
+    }
+    if let Some(right) = docked.right {
+        tiers_rail(&mut chrome, right, &view, action);
+    }
+    if let Some(keys) = docked.keys {
+        card_fill(&mut chrome, keys.expand2(vec2(8.0, 8.0)));
+        keys_bar(&mut chrome, keys.shrink2(vec2(8.0, 0.0)), &view, action);
+    }
+    match dock(area, target, view.control.state == ControlState::Holding) {
+        // Sideways, the pillars hold the way out and the tiers: a bar across
+        // the top would cover the desktop's title line for nothing.
+        Dock::Rails { .. } => {}
+        Dock::Bands { .. } => {
+            top_bar(&mut chrome, docked.top, Seat::Band, &view, action);
+            bottom_bar(&mut chrome, docked.bottom, Seat::Band, &view, action);
         }
         Dock::Overlay => {
-            // Floated over the picture's own edges, held off the panel's edge
-            // by a margin so they read as laid on top of it.
-            top_bar(
-                &mut chrome,
-                floated(top_band(area, MIN_DOCK), true),
-                Seat::Floating,
-                &view,
-                action,
-            );
-            bottom_bar(
-                &mut chrome,
-                floated(bottom_band(area, strip_height(area, controlling)), false),
-                Seat::Floating,
-                &view,
-                action,
-            );
+            top_bar(&mut chrome, docked.top, Seat::Floating, &view, action);
+            bottom_bar(&mut chrome, docked.bottom, Seat::Floating, &view, action);
         }
     }
     if let Some(at) = view.cursor {
         draw_cursor(&mut chrome, target, at);
     }
-    if let Some(text) = hint.filter(|_| view.chrome) {
+    if let (Some(text), false) = (hint.filter(|_| view.chrome), docked.left.is_some()) {
         let galley = chrome.painter().layout_no_wrap(
             text.to_owned(),
             egui::FontId::proportional(TINY),
             MUTED,
         );
-        let at = pos2(
-            area.left() + RAIL_MARGIN,
-            area.top() + theme::CONTROL_HEIGHT + RAIL_MARGIN + 2.0,
-        );
-        chrome.painter().galley(at, galley, MUTED);
+        chrome
+            .painter()
+            .galley(pos2(area.left() + RAIL_MARGIN, docked.top.bottom() + 4.0), galley, MUTED);
     }
 }
 
@@ -467,52 +514,24 @@ fn draw_cursor(ui: &mut egui::Ui, target: Rect, at: egui::Pos2) {
         .circle_filled(centre, 2.5, Color32::from_white_alpha(230));
 }
 
-/// The right rail while the token is held: the key bar as a pillar, the same
-/// way the tiers stack there.
-fn keys_rail(ui: &mut egui::Ui, rail: Rect, view: &Picture<'_>, action: &mut ViewerAction) {
-    if rail.width() < MIN_DOCK || rail.height() <= 0.0 {
-        return;
-    }
-    band_fill(ui, rail);
-    let inner = rail.shrink(RAIL_MARGIN);
-    let rows = (keys::BAR.len() + keys::MODIFIERS.len()) as f32;
-    let height = ((inner.height() - CHIP_GAP * (rows - 1.0)) / rows).clamp(MIN_CHIP, 40.0);
-    let stack = height * rows + CHIP_GAP * (rows - 1.0);
-    let top = inner.top();
-    let mut column = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_size(
-                pos2(inner.left(), top),
-                vec2(inner.width(), stack),
-            ))
-            .layout(egui::Layout::top_down(egui::Align::Center)),
-    );
-    column.spacing_mut().item_spacing.y = CHIP_GAP;
-    for chip in keys::MODIFIERS.iter().chain(keys::BAR) {
-        let latched = view.latched.contains(&chip.usage);
-        let hit = key_chip(&mut column, vec2(inner.width(), height), chip.label, latched);
-        if hit.clicked() {
-            if keys::MODIFIERS.iter().any(|m| m.usage == chip.usage) {
-                action.toggle_modifier = Some(chip.usage);
-            } else {
-                action.key = Some(chip.usage);
-            }
-        }
-    }
-}
-
 /// The left rail: the way out, what is being watched, what the stream is, and
 /// the two actions worth a tap mid-stream — stacked in the black pillar beside
 /// the picture, where a thumb reaches them without covering the desktop.
-fn left_rail(ui: &mut egui::Ui, rail: Rect, view: &Picture<'_>, action: &mut ViewerAction) {
+fn left_rail(
+    ui: &mut egui::Ui,
+    rail: Rect,
+    view: &Picture<'_>,
+    action: &mut ViewerAction,
+    hint: Option<&str>,
+) {
     if rail.width() < MIN_DOCK || rail.height() <= 0.0 {
         return;
     }
     band_fill(ui, rail);
 
     let inner = rail.shrink(RAIL_MARGIN);
-    // Reconnect, the viewing settings, and the two the control token adds:
-    // driving or watching, and how the fingers drive.
+    // Reconnect, the viewing settings, and the control toggle, which grows a
+    // companion chip once the token is held.
     let rows = if view.control.state == ControlState::Holding {
         4.0
     } else {
@@ -544,6 +563,16 @@ fn left_rail(ui: &mut egui::Ui, rail: Rect, view: &Picture<'_>, action: &mut Vie
             break;
         }
         rail_line(&mut top, text, color);
+    }
+    // What the fingers do, on the one line the pillar has left for it: the
+    // gestures are not discoverable from a picture.
+    if let (Some(hint), true) = (hint, top.available_height() >= TINY * 3.0 + 8.0) {
+        for line in hint.split('　') {
+            if top.available_height() < TINY + 4.0 {
+                break;
+            }
+            rail_line(&mut top, line, MUTED);
+        }
     }
 
     // Pinned to the bottom, where the thumb already is.
@@ -700,6 +729,9 @@ fn readout_lines<'a>(view: &'a Picture<'_>) -> Vec<(&'a str, Color32)> {
     if !limit.is_empty() {
         lines.push((limit, MUTED));
     }
+    if let Some(reason) = view.control.blocked() {
+        lines.push((reason, theme::AMBER));
+    }
     let error = view.error.trim();
     if !error.is_empty() {
         lines.push((error, theme::RED));
@@ -785,13 +817,15 @@ fn strip_is_one_row(area: Rect) -> bool {
 /// The strip's height: one control tall when the readout shares the row, two
 /// when it sits above it, and one more for the key bar while the token is held.
 fn strip_height(area: Rect, keys: bool) -> f32 {
-    let rows = if strip_is_one_row(area) { 1.0 } else { 2.0 };
-    let base = theme::CONTROL_HEIGHT * rows + if rows > 1.0 { 30.0 } else { 16.0 };
-    if keys {
-        base + theme::CONTROL_HEIGHT + CHIP_GAP * 2.0
+    // The margins are 8 above and below; a row is a control tall, and the
+    // readout line adds its own height on a narrow panel.
+    let readout = if strip_is_one_row(area) { 0.0 } else { SMALL + 6.0 };
+    let keys = if keys {
+        theme::CONTROL_HEIGHT + CHIP_GAP
     } else {
-        base
-    }
+        0.0
+    };
+    16.0 + readout + keys + theme::CONTROL_HEIGHT
 }
 
 /// The control strip: what the stream actually is, the tier, and the actions
@@ -812,41 +846,33 @@ fn bottom_bar(
     seat.fill(ui, bar);
 
     let single_row = strip_is_one_row(bar);
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(bar.shrink2(vec2(12.0, 8.0)))
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    child.spacing_mut().item_spacing.y = 6.0;
+    let inner = bar.shrink2(vec2(12.0, 8.0));
+    let mut y = inner.top();
 
+    // Upright, the readout is a line of its own above the tiers.
     if !single_row {
-        // Upright, the readout is a line of its own above the tiers.
-        child.horizontal(|ui| summary(ui, view));
-    }
-
-    // While the token is held the strip grows a row of keys: a phone has
-    // none, and half the remote desktop needs one. It scrolls sideways
-    // because eleven chips never fit a phone's width at a finger's size.
-    if view.control.state == ControlState::Holding {
-        let top = child.min_rect().bottom() + 2.0;
-        let mut keys = ui.new_child(
+        let height = SMALL + 6.0;
+        let mut line = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(Rect::from_min_size(
-                    pos2(child.min_rect().left(), top),
-                    vec2(child.available_width(), theme::CONTROL_HEIGHT),
+                    pos2(inner.left(), y),
+                    vec2(inner.width(), height),
                 ))
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        egui::ScrollArea::horizontal()
-            .id_salt("viewer-keys")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(&mut keys, |ui| {
-                ui.spacing_mut().item_spacing.x = CHIP_GAP;
-                ui.horizontal(|ui| {
-                    chips(ui, action, view);
-                });
-            });
-        // The row above pushed the tiers down; measure from here.
+        summary(&mut line, view);
+        y += height;
+    }
+
+    // While the token is held the strip grows a row of keys: a phone has
+    // none, and half the remote desktop needs one.
+    if view.control.state == ControlState::Holding {
+        let row = Rect::from_min_size(
+            pos2(inner.left(), y),
+            vec2(inner.width(), theme::CONTROL_HEIGHT),
+        );
+        keys_bar(ui, row, view, action);
+        y += theme::CONTROL_HEIGHT + CHIP_GAP;
     }
 
     // The tiers in one row: changing quality while watching is the whole
@@ -854,17 +880,8 @@ fn bottom_bar(
     let mut row = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_size(
-                pos2(
-                    child.min_rect().left(),
-                    if single_row {
-                        child.min_rect().top()
-                    } else if view.control.state == ControlState::Holding {
-                        child.min_rect().bottom() + theme::CONTROL_HEIGHT + CHIP_GAP * 2.0
-                    } else {
-                        child.min_rect().bottom() + 2.0
-                    },
-                ),
-                vec2(child.available_width(), theme::CONTROL_HEIGHT),
+                pos2(inner.left(), y),
+                vec2(inner.width(), theme::CONTROL_HEIGHT),
             ))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
@@ -946,6 +963,25 @@ fn tier_chip(ui: &mut egui::Ui, size: egui::Vec2, tier: Tier, picked: bool) -> e
             .galley(rect.center() - galley.size() / 2.0, galley, color);
     }
     response
+}
+
+/// The key row: the chips, scrolling sideways when they do not fit.
+///
+/// A horizontal scroll rather than a wrap: a wrapped bar changes height with
+/// the panel and a thumb reaching for Esc would find Enter there instead.
+fn keys_bar(ui: &mut egui::Ui, row: Rect, view: &Picture<'_>, action: &mut ViewerAction) {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(row)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    egui::ScrollArea::horizontal()
+        .id_salt("viewer-keys")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing.x = CHIP_GAP;
+            ui.horizontal(|ui| chips(ui, action, view));
+        });
 }
 
 /// The key bar's chips: the latching modifiers, then the keys themselves.
@@ -1069,8 +1105,8 @@ fn control_chip(ui: &mut egui::Ui, size: egui::Vec2, view: &Picture<'_>) -> egui
         ui.painter()
             .galley(rect.center() - galley.size() / 2.0, galley, color);
     }
-    let hint = match view.control.summary("") {
-        Some(refusal) => refusal,
+    let hint = match view.control.blocked() {
+        Some(reason) => reason.to_owned(),
         None if held => "点击交还键鼠控制".to_owned(),
         None => "点击开启键鼠控制".to_owned(),
     };
@@ -1084,6 +1120,11 @@ fn summary(ui: &mut egui::Ui, view: &Picture<'_>) {
     ui.label(RichText::new(view.summary).size(SMALL).color(MUTED));
     if !view.limit.is_empty() {
         ui.label(RichText::new(view.limit).size(SMALL).color(MUTED));
+    }
+    if let Some(reason) = view.control.blocked() {
+        // Why the toggle cannot be used is worth more than the stream's
+        // numbers: it is the one fact the viewer has to act on.
+        ui.label(RichText::new(reason).size(SMALL).color(theme::AMBER));
     }
     if !view.error.is_empty() {
         ui.label(RichText::new(view.error).size(SMALL).color(theme::RED));
@@ -1157,10 +1198,10 @@ mod tests {
         let sideways = area(891.0, 411.0);
         assert!(!strip_is_one_row(upright));
         assert!(strip_is_one_row(sideways));
-        assert!(strip_height(sideways) < strip_height(upright));
+        assert!(strip_height(sideways, false) < strip_height(upright, false));
         // Even one row tall, the strip is a whole control plus its margins:
         // a finger still has to hit the tiers.
-        assert!(strip_height(sideways) >= theme::CONTROL_HEIGHT + 16.0);
+        assert!(strip_height(sideways, false) >= theme::CONTROL_HEIGHT + 16.0);
     }
 
     /// A phone held sideways watching a wide desktop has pillars of black
@@ -1170,7 +1211,7 @@ mod tests {
     fn a_landscape_phone_hangs_its_controls_in_the_side_pillars() {
         let area = area(891.0, 411.0);
         let picture = picture_rect(area, vec2(1920.0, 1080.0));
-        let Dock::Rails { left, right } = dock(area, picture) else {
+        let Dock::Rails { left, right } = dock(area, picture, false) else {
             panic!("a 2.17:1 panel watching 16:9 has pillars to dock into");
         };
         // The rails take exactly the black, and never a point of the picture.
@@ -1192,7 +1233,7 @@ mod tests {
     fn an_upright_phone_puts_its_bars_in_the_letterbox_bands() {
         let area = area(411.0, 891.0);
         let picture = picture_rect(area, vec2(1920.0, 1080.0));
-        let Dock::Bands { top, bottom } = dock(area, picture) else {
+        let Dock::Bands { top, bottom } = dock(area, picture, false) else {
             panic!("a 0.46:1 panel watching 16:9 has bands to dock into");
         };
         assert!(top.intersect(picture).area() == 0.0);
@@ -1201,7 +1242,7 @@ mod tests {
         assert_eq!(bottom.bottom(), area.bottom());
         // The whole two-row strip fits in the band, so nothing spills back
         // onto the picture.
-        assert!(bottom.height() >= strip_height(area) - 0.01);
+        assert!(bottom.height() >= strip_height(area, false) - 0.01);
     }
 
     /// When the picture is already the shape of the panel there is no band to
@@ -1210,7 +1251,7 @@ mod tests {
     fn a_picture_the_shape_of_the_panel_leaves_the_bars_floating() {
         let area = area(891.0, 501.0);
         let picture = picture_rect(area, vec2(1920.0, 1080.0));
-        assert_eq!(dock(area, picture), Dock::Overlay);
+        assert_eq!(dock(area, picture, false), Dock::Overlay);
     }
 
     /// A panel that is both too short for the stack and too tight for a band
@@ -1220,7 +1261,7 @@ mod tests {
         let area = area(900.0, 200.0);
         let picture = picture_rect(area, vec2(1920.0, 1080.0));
         assert!(area.height() < rail_height_needed());
-        assert_eq!(dock(area, picture), Dock::Overlay);
+        assert_eq!(dock(area, picture, false), Dock::Overlay);
     }
 
     /// The readout splits into one line per fact, so a narrow rail can show it
@@ -1238,11 +1279,79 @@ mod tests {
             error: "",
             chrome: true,
             alias: String::new(),
+            control: Control::default(),
+            cursor: None,
+            latched: &[],
         };
         let lines: Vec<&str> = readout_lines(&view)
             .into_iter()
             .map(|(text, _)| text)
             .collect();
         assert_eq!(lines, ["超清", "60 FPS", "上限 原画"]);
+    }
+
+    /// Why control is unavailable goes into the readout: a toggle that says
+    /// "控制" and does nothing is worse than a sentence.
+    #[test]
+    fn a_refusal_reaches_the_readout() {
+        let view = Picture {
+            texture: None,
+            size: egui::Vec2::ZERO,
+            connecting: false,
+            status: "",
+            summary: "超清",
+            limit: "",
+            held: Tier::High,
+            error: "",
+            chrome: true,
+            alias: String::new(),
+            control: Control {
+                state: ControlState::Viewing,
+                granted: true,
+                held_by: Some("客厅 正在控制".to_owned()),
+                mode: gesture::Mode::Direct,
+            },
+            cursor: None,
+            latched: &[],
+        };
+        assert_eq!(view.control.blocked(), Some("客厅 正在控制"));
+        let lines: Vec<&str> = readout_lines(&view).into_iter().map(|(text, _)| text).collect();
+        assert!(lines.contains(&"客厅 正在控制"));
+
+        // A device that was never shared for control says so, whichever way
+        // the rest of the state reads.
+        let unshared = Control {
+            granted: false,
+            ..Control::default()
+        };
+        assert_eq!(unshared.blocked(), Some("这台设备没有共享键鼠控制"));
+        // And a plain watching viewer has nothing to explain.
+        assert_eq!(Control::default().blocked(), None);
+    }
+
+    /// A finger that lands where a control is does not also reach the host:
+    /// the blocks are exactly the pieces the HUD draws.
+    #[test]
+    fn the_hud_marks_the_places_a_finger_must_not_reach_through() {
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(891.0, 411.0));
+        let picture = picture_rect(area, vec2(1920.0, 1080.0));
+        let chrome = Chrome::layout(area, picture, true);
+        let blocked = chrome.blocked();
+        // Sideways: both pillars, and the key row that lies along the bottom.
+        assert!(chrome.left.is_some() && chrome.right.is_some());
+        for rect in [chrome.left.unwrap(), chrome.right.unwrap()] {
+            assert!(blocked.iter().any(|b| b.contains(rect.center())));
+        }
+        let keys = chrome.keys.expect("the key row has a place");
+        assert!(blocked.iter().any(|b| b.contains(keys.center())));
+        // The middle of the picture is still the desktop.
+        assert!(!blocked.iter().any(|b| b.contains(picture.center())));
+        // Upright there are no pillars, and the keys live in the strip.
+        let upright = Rect::from_min_size(pos2(0.0, 0.0), vec2(411.0, 891.0));
+        let tall = picture_rect(upright, vec2(1920.0, 1080.0));
+        let chrome = Chrome::layout(upright, tall, true);
+        assert!(chrome.left.is_none() && chrome.right.is_none());
+        assert!(chrome.keys.is_none());
+        assert!(chrome.blocked().iter().any(|b| b.contains(tall.center())) == false);
     }
 }

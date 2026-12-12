@@ -65,7 +65,6 @@ const fn plain(label: &'static str, usage: u32) -> Chip {
 pub const BAR: &[Chip] = &[
     plain("Esc", usage::ESCAPE),
     plain("Tab", usage::TAB),
-    plain("Win", usage::META_LEFT),
     plain("←", usage::ARROW_LEFT),
     plain("↑", usage::ARROW_UP),
     plain("↓", usage::ARROW_DOWN),

@@ -50,7 +50,7 @@ fn main() {
     let desktop = fake_desktop(&ctx);
 
     let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
-    let shots: [(&str, fn(&mut State)); 9] = [
+    let shots: [(&str, fn(&mut State)); 10] = [
         ("1-sign-in", |s| {
             s.form.server = "farwing.example.com:8443".into()
         }),
@@ -94,6 +94,14 @@ fn main() {
             s.online = true;
             s.open = Some("m4rf7w2qk6dt5nxe".into());
             s.chrome = false;
+        }),
+        // Driving the host: the key bar, the mode chip, and the pointer the
+        // trackpad mode has to draw.
+        ("10-viewer-control", |s| {
+            s.screen = Screen::Viewer;
+            s.online = true;
+            s.open = Some("m4rf7w2qk6dt5nxe".into());
+            s.controlling = true;
         }),
         ("8-viewing-settings", |s| {
             s.screen = Screen::ViewingSettings;
@@ -142,6 +150,9 @@ struct State {
     /// Whether the viewer's HUD is up. It hides itself after a few seconds, so
     /// both states are worth a look.
     chrome: bool,
+    /// Whether the control token is held: the key bar, the mode chip and the
+    /// trackpad pointer only exist then.
+    controlling: bool,
 }
 
 impl Default for State {
@@ -158,6 +169,7 @@ impl Default for State {
             stream: ui::transport::Model::default(),
             desktop: None,
             chrome: true,
+            controlling: false,
         }
     }
 }
@@ -361,6 +373,23 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                 .unwrap_or_default();
             let mut action = ui::viewer::ViewerAction::default();
             let mut tapped = false;
+            let mut gesture = ui::gesture::Gesture::default();
+            let latched: Vec<u32> = if state.controlling {
+                vec![ui::keys::usage::ALT_LEFT]
+            } else {
+                Vec::new()
+            };
+            let control = ui::viewer::Control {
+                state: if state.controlling {
+                    ui::viewer::ControlState::Holding
+                } else {
+                    ui::viewer::ControlState::Viewing
+                },
+                granted: true,
+                held_by: None,
+                mode: ui::gesture::Mode::Trackpad,
+            };
+            let cursor = state.controlling.then(|| egui::pos2(0.62, 0.44));
             ui::viewer::picture(
                 ui,
                 ui::viewer::Picture {
@@ -377,9 +406,14 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                     error: "",
                     chrome: state.chrome,
                     alias,
+                    control,
+                    cursor,
+                    latched: &latched,
                 },
                 &mut action,
                 &mut tapped,
+                Some(&mut gesture),
+                &mut |_| {},
             );
         }
         Screen::ViewingSettings => {

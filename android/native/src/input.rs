@@ -7,6 +7,7 @@
 //! bodies a controller sends are declared here. The key table itself is the
 //! bar's (`crate::ui::keys`), because the bar is what names a key.
 
+use crate::ui::keys::key;
 use prost::Message as _;
 
 

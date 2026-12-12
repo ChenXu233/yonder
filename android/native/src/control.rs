@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::session;
 
-/// How long an answer to a take may take to arrive.
+/// How long an answer to a take may take to arrive. The host answers straight
+/// away (`src/features/stream_control/control_turn.rs`), so this is the time a
+/// link gets to deliver one word before the toggle stops waiting.
 const TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// The most held keys and buttons. A phone has no reason to hold more, and the
 /// host drops a stream that saturates its queue.
@@ -89,9 +91,8 @@ pub struct ControlChannel {
     sequence: AtomicI64,
     /// When the last input frame went out.
     quiet_since: Mutex<std::time::Instant>,
-    /// The take this controller is waiting on: sequence and whether it asked
-    /// the host's user for control.
-    pending_take: Mutex<Option<i64>>,
+    /// The take this controller is waiting on, and when it was asked.
+    pending_take: Mutex<Option<(i64, std::time::Instant)>>,
 }
 
 impl Default for ControlChannel {
@@ -160,7 +161,8 @@ impl ControlChannel {
     }
 
     /// Ask the host for the token. Returns whether the request left; a refusal
-    /// arrives later as a new [`State`].
+    /// arrives later as a new [`State`], and so does silence: a take that is
+    /// never answered stops being "asking" once [`TURN_WAIT`] has passed.
     pub fn take(&self) -> bool {
         if let Ok(mut state) = self.state.lock() {
             *state = State::Asking;
@@ -174,10 +176,34 @@ impl ControlChannel {
                 ask: false,
             }),
         );
-        if let Ok(mut pending) = self.pending_take.lock() {
-            *pending = Some(sequence);
+        let sent = self.send_session(frame);
+        if sent
+            && let Ok(mut pending) = self.pending_take.lock()
+        {
+            *pending = Some((sequence, std::time::Instant::now()));
         }
-        self.send_session(frame)
+        sent
+    }
+
+    /// Give up on a take the host never answered. A refusal names a reason;
+    /// silence means the link is not delivering, and the toggle must not stay
+    /// "asking" for the rest of the session. Called from the viewer's frame,
+    /// which is the only clock this module has.
+    pub fn settle_turn(&self) {
+        let waited = match self.pending_take.lock() {
+            Ok(pending) => match *pending {
+                Some((_, asked)) => asked.elapsed(),
+                None => return,
+            },
+            Err(_) => return,
+        };
+        if waited < TURN_TIMEOUT {
+            return;
+        }
+        if let Ok(mut pending) = self.pending_take.lock() {
+            *pending = None;
+        }
+        self.stop_sending("被控端没有回应控制请求".to_owned());
     }
 
     /// Give the token back, letting go of everything held first: the host
@@ -261,7 +287,11 @@ impl ControlChannel {
         let Some(received) = session::decode(bytes) else {
             return;
         };
-        let pending = self.pending_take.lock().ok().and_then(|pending| *pending);
+        let pending = self
+            .pending_take
+            .lock()
+            .ok()
+            .and_then(|pending| pending.map(|(sequence, _)| sequence));
         if received.request_id == 0 || Some(i64::from(received.request_id)) != pending {
             return;
         }
@@ -295,10 +325,7 @@ impl ControlChannel {
             self.send_input(frame);
         }
         if let Ok(mut state) = self.state.lock() {
-            *state = match *state {
-                State::Refused(_) => State::Refused(why),
-                _ => State::Refused(why),
-            };
+            *state = State::Refused(why);
         }
     }
 
@@ -467,11 +494,32 @@ pub const TURN_WAIT: std::time::Duration = TURN_TIMEOUT;
 mod tests {
     use super::*;
 
+    /// The control channel with both of its queues wired, the way a session
+    /// wires them; the session queue is dropped here, which is what a closed
+    /// session looks like.
     fn channel() -> (Arc<ControlChannel>, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
         let (input, received) = tokio::sync::mpsc::unbounded_channel();
+        let (session, requests) = tokio::sync::mpsc::unbounded_channel();
         let control = Arc::new(ControlChannel::new());
         control.bind_input(input);
+        control.bind_session(session);
+        // The requests are what the host would read; the tests that care hold
+        // the receiver with `channel_with_requests`.
+        drop(requests);
         (control, received)
+    }
+
+    fn channel_with_requests() -> (
+        Arc<ControlChannel>,
+        tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
+        let (input, received) = tokio::sync::mpsc::unbounded_channel();
+        let (session, requests) = tokio::sync::mpsc::unbounded_channel();
+        let control = Arc::new(ControlChannel::new());
+        control.bind_input(input);
+        control.bind_session(session);
+        (control, received, requests)
     }
 
     fn permissions(grants: &[&str]) -> Vec<u8> {
@@ -521,7 +569,7 @@ mod tests {
             button: 1,
             down: true,
         }]);
-        control.tap_key(crate::input::usage::ENTER, &[]);
+        control.tap_key(crate::ui::keys::usage::ENTER, &[]);
         assert!(received.try_recv().is_err());
     }
 
@@ -541,7 +589,7 @@ mod tests {
     /// before the tap is wasted on a refusal.
     #[test]
     fn another_holder_is_named() {
-        let (control, _received) = channel();
+        let (control, _received, _requests) = channel_with_requests();
         control.absorb(&participants(0, 42));
         assert!(control.held_by().is_none(), "nobody controls");
         control.absorb(&participants(42, 42));
@@ -553,7 +601,7 @@ mod tests {
     /// Losing the token stops the input and says so.
     #[test]
     fn losing_the_token_stops_the_input() {
-        let (control, mut received) = channel();
+        let (control, mut received, _requests) = channel_with_requests();
         control.absorb(&participants(42, 42));
         let _ = control.take();
         control.absorb(&session_answer(1, None));
@@ -561,7 +609,7 @@ mod tests {
         let _ = received.try_recv();
         control.absorb(&participants(0, 42));
         assert!(matches!(control.state(), State::Refused(_)));
-        control.tap_key(crate::input::usage::ENTER, &[]);
+        control.tap_key(crate::ui::keys::usage::ENTER, &[]);
         assert!(received.try_recv().is_err());
     }
 
@@ -591,7 +639,7 @@ mod tests {
     /// A refusal is kept as the sentence the interface shows, not as a code.
     #[test]
     fn a_refused_take_is_worded_for_the_user() {
-        let (control, _received) = channel();
+        let (control, _received, _requests) = channel_with_requests();
         control.absorb(&participants(7, 42));
         let _ = control.take();
         control.absorb(&session_answer(1, Some("busy")));
@@ -601,7 +649,7 @@ mod tests {
     /// A held button is let go before the token is given back.
     #[tokio::test]
     async fn giving_the_token_back_lets_go_of_everything() {
-        let (control, mut received) = channel();
+        let (control, mut received, _requests) = channel_with_requests();
         control.absorb(&participants(42, 42));
         let _ = control.take();
         control.absorb(&session_answer(1, None));

@@ -251,17 +251,16 @@ impl Gesture {
     }
 
     pub fn moved(&mut self, id: u64, at: Pos2, size: Vec2, _now: Instant) -> Vec<Action> {
-        // Read before the finger is borrowed: two fingers scroll by their
-        // middle, which is over all of them.
-        let middle = self.middle();
         let Some(finger) = self.fingers.get_mut(&id) else {
             return Vec::new();
         };
         let before = finger.last;
         finger.last = at;
-        if !finger.moved && finger.start.distance(at) > TAP_SLOP {
-            finger.moved = true;
-        }
+        finger.moved = finger.moved || finger.start.distance(at) > TAP_SLOP;
+        let moved = finger.moved;
+        // Every finger, after this one moved: two fingers scroll by their
+        // middle.
+        let middle = self.middle();
         let mut out = Vec::new();
         if let Some(scroll) = self.scroll.as_mut() {
             let Some(middle) = middle else {
@@ -286,9 +285,9 @@ impl Gesture {
             }
             return out;
         }
-        if let Some(press) = self.press.as_mut()
+        if moved
+            && let Some(press) = self.press.as_mut()
             && press.id == id
-            && finger.moved
         {
             press.dragging = true;
         }
@@ -313,19 +312,22 @@ impl Gesture {
             return Vec::new();
         };
         let mut out = Vec::new();
-        if let Some(scroll) = self.scroll.take() {
-            // A two-finger tap that never travelled is a right click, the
-            // gesture a laptop's trackpad teaches.
-            if self.fingers.is_empty() && !scroll.moved && now.duration_since(scroll.at) < LONG_PRESS
-            {
-                let (x, y) = match self.mode {
-                    Mode::Direct => unit(scroll.start, size),
-                    Mode::Trackpad => (f64::from(self.cursor.x), f64::from(self.cursor.y)),
-                };
-                out.push(Action::Move { x, y });
-                out.extend(click(RIGHT));
+        if self.scroll.is_some() {
+            // The scroll lasts while any finger of it is still down; the last
+            // one to lift ends it. A two-finger tap that never travelled is a
+            // right click, the gesture a laptop's trackpad teaches.
+            if self.fingers.is_empty() {
+                let scroll = self.scroll.take().expect("a scroll was just seen");
+                self.press = None;
+                if !scroll.moved && now.duration_since(scroll.at) < LONG_PRESS {
+                    let (x, y) = match self.mode {
+                        Mode::Direct => unit(scroll.start, size),
+                        Mode::Trackpad => (f64::from(self.cursor.x), f64::from(self.cursor.y)),
+                    };
+                    out.push(Action::Move { x, y });
+                    out.extend(click(RIGHT));
+                }
             }
-            self.press = None;
             return out;
         }
         let Some(press) = self.press.take() else {
@@ -518,13 +520,10 @@ mod tests {
         let mut g = Gesture::default();
         g.down(1, point(50.0, 50.0), SIZE, at(0));
         let out = g.moved(1, point(200.0, 100.0), SIZE, at(30));
-        assert_eq!(
-            out,
-            vec![Action::Move {
-                x: 0.5,
-                y: 1.0 / 3.0
-            }]
-        );
+        let Action::Move { x, y } = out[0] else {
+            panic!("a move, got {:?}", out[0]);
+        };
+        assert!((x - 0.5).abs() < 1e-6 && (y - 1.0 / 3.0).abs() < 1e-6);
         // Nothing was pressed a second time: a drag is one hold, not many.
         assert!(g.press.as_ref().is_some_and(|press| press.left_down));
     }
@@ -539,8 +538,8 @@ mod tests {
             2,
             "the pointer arrives and the left button goes down"
         );
-        assert!(g.tick(at(LONG_PRESS / 2)).is_empty(), "not yet");
-        let out = g.tick(at(LONG_PRESS));
+        assert!(g.tick(at((LONG_PRESS / 2).as_millis() as u64)).is_empty(), "not yet");
+        let out = g.tick(at(LONG_PRESS.as_millis() as u64));
         assert_eq!(
             out,
             vec![
@@ -576,11 +575,28 @@ mod tests {
         };
         // 60 points of finger, 96 of pointer, on a 400-point-wide picture.
         assert!((x - (0.5 + 96.0 / 400.0)).abs() < 1e-6);
-        let out = g.up(1, point(260.0, 150.0), SIZE, at(60));
+        // A finger that moved the pointer and lifted is not a click: that
+        // would put the button down wherever it stopped, every time.
+        assert!(g.up(1, point(260.0, 150.0), SIZE, at(60)).is_empty());
+    }
+
+    /// A finger that goes down and up without travelling is the click; one
+    /// that travels is not, or the button would go down wherever the finger
+    /// happened to stop.
+    #[test]
+    fn a_tap_clicks_on_the_trackpad_and_a_swipe_does_not() {
+        let mut tap = Gesture::default();
+        tap.set_mode(Mode::Trackpad);
+        tap.down(1, point(200.0, 150.0), SIZE, at(0));
+        tap.moved(1, point(206.0, 150.0), SIZE, at(10));
+        let out = tap.up(1, point(206.0, 150.0), SIZE, at(30));
+        let Action::Move { x, y } = out[0] else {
+            panic!("a move, got {:?}", out[0]);
+        };
+        assert_eq!((x, y), (f64::from(tap.cursor().x), 0.5));
         assert_eq!(
-            out,
-            vec![
-                Action::Move { x, y: 0.5 },
+            &out[1..],
+            [
                 Action::Button {
                     button: LEFT,
                     down: true
@@ -591,6 +607,12 @@ mod tests {
                 },
             ]
         );
+
+        let mut swipe = Gesture::default();
+        swipe.set_mode(Mode::Trackpad);
+        swipe.down(1, point(200.0, 150.0), SIZE, at(0));
+        swipe.moved(1, point(280.0, 150.0), SIZE, at(10));
+        assert!(swipe.up(1, point(280.0, 150.0), SIZE, at(30)).is_empty());
     }
 
     /// 触控板 长按 is press-and-drag: the left button goes down and stays down
@@ -601,7 +623,7 @@ mod tests {
         g.set_mode(Mode::Trackpad);
         g.down(1, point(100.0, 100.0), SIZE, at(0));
         assert_eq!(
-            g.tick(at(LONG_PRESS)),
+            g.tick(at(LONG_PRESS.as_millis() as u64)),
             vec![Action::Button {
                 button: LEFT,
                 down: true
@@ -632,16 +654,19 @@ mod tests {
             }],
             "the left button is let go before the wheel starts turning"
         );
-        let out = g.moved(2, point(200.0, 160.0), SIZE, at(40));
+        // One finger of the two moved 60 points, so their middle moved 30: at
+        // three wheel units a point that is 90 units, or three quarters of a
+        // notch. The host keeps the fraction, so fine scrolling survives.
+        let out = g.moved(2, point(200.0, 140.0), SIZE, at(40));
         assert_eq!(
             out,
-            vec![Action::Wheel { dx: 0, dy: -120 }],
-            "fingers up carry the page up, which is one wheel notch down"
+            vec![Action::Wheel { dx: 0, dy: -90 }],
+            "fingers up carry the page up, which is a wheel notch down"
         );
         assert!(g.up(1, point(100.0, 100.0), SIZE, at(60)).is_empty());
         // The last finger lifting ends the scroll; it travelled, so it is not
         // a click.
-        assert!(g.up(2, point(200.0, 160.0), SIZE, at(80)).is_empty());
+        assert!(g.up(2, point(200.0, 140.0), SIZE, at(80)).is_empty());
         assert!(g.scroll.is_none());
     }
 
@@ -653,13 +678,13 @@ mod tests {
         g.down(2, point(120.0, 100.0), SIZE, at(20));
         g.up(1, point(100.0, 100.0), SIZE, at(60));
         let out = g.up(2, point(120.0, 100.0), SIZE, at(70));
+        let Action::Move { x, y } = out[0] else {
+            panic!("a move, got {:?}", out[0]);
+        };
+        assert!((x - 0.275).abs() < 1e-6 && (y - 1.0 / 3.0).abs() < 1e-6);
         assert_eq!(
-            out,
-            vec![
-                Action::Move {
-                    x: 0.275,
-                    y: 1.0 / 3.0
-                },
+            &out[1..],
+            [
                 Action::Button {
                     button: RIGHT,
                     down: true

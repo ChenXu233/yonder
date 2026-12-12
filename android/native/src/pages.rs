@@ -150,6 +150,13 @@ impl crate::ControllerApp {
                     .map(|device| device.alias)
                     .unwrap_or_default();
                 let token = self.control.clone();
+                let refusal = token
+                    .as_ref()
+                    .map(|control| match control.state() {
+                        crate::control::State::Refused(why) => why,
+                        _ => String::new(),
+                    })
+                    .unwrap_or_default();
                 let control = ui::viewer::Control {
                     state: token
                         .as_ref()
@@ -163,7 +170,10 @@ impl crate::ControllerApp {
                         })
                         .unwrap_or(ui::viewer::ControlState::Viewing),
                     granted: token.as_ref().is_none_or(|control| control.granted()),
-                    held_by: token.as_ref().and_then(|control| control.held_by()),
+                    held_by: token
+                        .as_ref()
+                        .and_then(|control| control.held_by())
+                        .or_else(|| (!refusal.is_empty()).then_some(refusal)),
                     mode: self.gesture.mode(),
                 };
                 let cursor = (control.state == ui::viewer::ControlState::Holding
@@ -211,6 +221,11 @@ impl crate::ControllerApp {
                 // how the user beats it to it.
                 if tapped {
                     self.chrome.toggle();
+                }
+                // A take the host never answered stops being "asking" here,
+                // where a frame is drawn anyway.
+                if let Some(control) = self.control.clone() {
+                    control.settle_turn();
                 }
                 if action.toggle_control {
                     if let Some(control) = self.control.clone() {
