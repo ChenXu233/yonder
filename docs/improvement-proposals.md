@@ -223,6 +223,10 @@
 **A4：移动端输入接口。**
 - 现状：`MouseClick`、`RelativeScaled`、`Text`、`Combination`、触摸、SimpleAction 快捷命令都没有发送方。
 - 方案：删除，或冻结为保留编号。`RelativeScaled` 的算法疑似有误（0.1 屏宽约移动 6553 像素）。
+- 已落地（2026-12）：安卓主控用 v2 的 `INPUT` 发送绝对坐标、按键与滚轮，走 `MouseAbsolute` /
+  `MouseButton` / `MouseWheel`，不复活上面这些编号；触摸不单独发 `TOUCH`，而是按
+  [web-control-brief.md](protocol/web-control-brief.md) §6 的建议用鼠标模拟（见
+  [android/README.md](../android/README.md)）。
 
 **A5：光标。**
 - 现状：整张 PNG 借 SystemStateChange 发送，没有缓存；被控上程序自己移动光标时，位置不会同步到主控。
@@ -508,7 +512,8 @@
 
 **范围**
 - 局域网发现、IP/域名直连、免账号配对：在本轮其余工作完成后实施。
-- 手机主控：预留触控和笔的帧类型。
+- 手机主控：键鼠已落地（安卓主控，2026-12，见 [android/README.md](../android/README.md)）；触控和笔的
+  帧类型仍未使用，触摸暂按鼠标模拟。
 - **麦克风：** 行为不变，只把消息迁移到 v2 格式。
 - **版本号：** 0.1.0。
 
