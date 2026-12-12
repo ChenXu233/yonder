@@ -227,20 +227,20 @@ impl crate::ControllerApp {
                 if let Some(control) = self.control.clone() {
                     control.settle_turn();
                 }
-                if action.toggle_control {
-                    if let Some(control) = self.control.clone() {
-                        match control.state() {
-                            crate::control::State::Holding => {
-                                let released = self.gesture.release();
-                                control.send_actions(&released);
-                                control.release();
-                            }
-                            _ => {
-                                control.take();
-                            }
+                if action.toggle_control
+                    && let Some(control) = self.control.clone()
+                {
+                    match control.state() {
+                        crate::control::State::Holding => {
+                            let released = self.gesture.release();
+                            control.send_actions(&released);
+                            control.release();
                         }
-                        self.chrome.hold();
+                        _ => {
+                            control.take();
+                        }
                     }
+                    self.chrome.hold();
                 }
                 if action.toggle_mode {
                     let mode = self.gesture.mode().other();

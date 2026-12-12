@@ -373,13 +373,13 @@ impl Gesture {
             return Vec::new();
         }
         let mut out = Vec::new();
-        if let Some(press) = self.press.take() {
-            if press.left_down {
-                out.push(Action::Button {
-                    button: LEFT,
-                    down: false,
-                });
-            }
+        if let Some(press) = self.press.take()
+            && press.left_down
+        {
+            out.push(Action::Button {
+                button: LEFT,
+                down: false,
+            });
         }
         if self.fingers.is_empty() {
             self.scroll = None;
