@@ -231,14 +231,16 @@ pub fn header(
     );
     ui.add_space(4.0);
 
-    // The presence line: this installation's link to the server.
+    // The presence line: this installation's link to the server. When the
+    // link is down the statuses below are the last ones the server sent, which
+    // the line says in the same breath instead of in a sentence of its own.
     ui.horizontal(|ui| {
         status_dot(
             ui,
             if online {
                 "已连接服务器"
             } else {
-                "未连接服务器"
+                "未连接 · 上次同步的状态"
             },
             if online { theme::GREEN } else { MUTED },
         );
@@ -247,13 +249,6 @@ pub fn header(
             ui.add(egui::Label::new(RichText::new(status).size(SMALL).color(MUTED)).truncate());
         }
     });
-    if !online && !status.is_empty() {
-        ui.label(
-            RichText::new("设备状态为最后一次同步的结果，重连后自动更新。")
-                .size(SMALL)
-                .color(MUTED),
-        );
-    }
     ui.add_space(10.0);
     action
 }
@@ -287,12 +282,21 @@ pub fn list(ui: &mut egui::Ui, devices: &[DeviceRow], online: bool, error: &str)
     action
 }
 
-/// What the detail page asked for.
+/// What the detail page's header asked for.
 #[derive(Default)]
 pub struct DetailAction {
     pub back: bool,
     /// Reload the device list so the facts on this page are current.
     pub refresh: bool,
+}
+
+/// What the detail page's body asked for.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct DetailPage {
+    /// Open the viewer for this device.
+    pub watch: bool,
+    /// Open this device's viewing settings.
+    pub settings: bool,
 }
 
 /// The detail page's fixed header: back on the left, where a thumb rests, and
@@ -322,7 +326,8 @@ pub fn detail_header(ui: &mut egui::Ui, refreshing: bool) -> DetailAction {
     action
 }
 
-/// The detail page shows device facts and the controller's current session status.
+/// A device's page: the facts, then the two things the page is for — watch it,
+/// or say how to watch it.
 pub fn detail_body(
     ui: &mut egui::Ui,
     device: &DeviceRow,
@@ -330,8 +335,8 @@ pub fn detail_body(
     list_error: &str,
     session_status: &str,
     connecting: bool,
-) -> bool {
-    let mut connect = false;
+) -> DetailPage {
+    let mut page = DetailPage::default();
     if !list_error.is_empty() {
         controls::banner(ui, Icon::Alert, list_error, theme::RED);
         ui.add_space(10.0);
@@ -341,14 +346,26 @@ pub fn detail_body(
     facts(ui, device, online);
     ui.add_space(14.0);
     if !device.current {
-        connect = controls::submit_row(ui, "连接", connecting, online).clicked();
-        ui.add_space(10.0);
+        // Watching a device needs it to be reachable. The settings are local
+        // and stay reachable when it is not, so a session can be set up
+        // before the host comes back.
+        if controls::submit_row(ui, "观看", connecting, online).clicked() {
+            page.watch = true;
+        }
+        ui.add_space(8.0);
+        if controls::secondary_row(ui, "观看设置").clicked() {
+            page.settings = true;
+        }
+    } else {
+        ui.add(
+            egui::Label::new(RichText::new("本机不能观看自己。").size(SMALL).color(MUTED)).wrap(),
+        );
     }
     if !session_status.is_empty() {
-        ui.add(egui::Label::new(RichText::new(session_status).size(SMALL).color(MUTED)).wrap());
         ui.add_space(10.0);
+        ui.add(egui::Label::new(RichText::new(session_status).size(SMALL).color(MUTED)).wrap());
     }
-    connect
+    page
 }
 
 /// The card at the top of the detail page: the same tile the row shows, the

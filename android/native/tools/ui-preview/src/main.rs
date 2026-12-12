@@ -13,9 +13,29 @@ use egui::{Color32, ColorImage, Pos2, Rect, Vec2};
 #[path = "../../../src/ui/mod.rs"]
 mod ui;
 
+/// How many frames a shot is laid out over. More than the two a static page
+/// needs, so a state that animates in or out settles before it is saved.
+const PASSES: usize = 6;
+
 /// A phone-sized viewport in points, and its device pixel ratio.
 const SCREEN: Vec2 = Vec2::new(411.0, 891.0);
 const SCALE: f32 = 2.0;
+
+/// The viewport actually rendered. Both can be overridden to check a page
+/// below the fold (`FARWING_PREVIEW_HEIGHT=1800`) or at another density.
+fn screen() -> Vec2 {
+    let dimension = |name: &str, fallback: f32| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| *value > 1.0)
+            .unwrap_or(fallback)
+    };
+    Vec2::new(
+        dimension("FARWING_PREVIEW_WIDTH", SCREEN.x),
+        dimension("FARWING_PREVIEW_HEIGHT", SCREEN.y),
+    )
+}
 
 fn main() {
     let out = std::env::args()
@@ -27,10 +47,13 @@ fn main() {
     let ctx = egui::Context::default();
     install_cjk_font(&ctx);
     ui::theme::configure(&ctx);
+    let desktop = fake_desktop(&ctx);
 
     let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
-    let shots: [(&str, fn(&mut State)); 6] = [
-        ("1-sign-in", |s| s.form.server = "farwing.example.com:8443".into()),
+    let shots: [(&str, fn(&mut State)); 9] = [
+        ("1-sign-in", |s| {
+            s.form.server = "farwing.example.com:8443".into()
+        }),
         ("2-sign-in-busy", |s| {
             s.form.server = "farwing.example.com:8443".into();
             s.form.username = "alice".into();
@@ -49,10 +72,10 @@ fn main() {
             s.status = "已同步 5 台设备".into();
         }),
         ("5-device-detail", |s| {
-            s.screen = Screen::Devices;
+            s.screen = Screen::Device;
             s.online = true;
             s.status = "已同步 5 台设备".into();
-            s.open = Some("1c4d6b80a92e73f5".into());
+            s.open = Some("m4rf7w2qk6dt5nxe".into());
         }),
         ("6-devices-offline", |s| {
             s.screen = Screen::Devices;
@@ -60,11 +83,32 @@ fn main() {
             s.status = "正在连接服务器…".into();
             s.list_error = "刷新设备列表失败：connection refused".into();
         }),
+        ("7-viewer", |s| {
+            s.screen = Screen::Viewer;
+            s.online = true;
+            s.open = Some("m4rf7w2qk6dt5nxe".into());
+        }),
+        // The HUD put away: what the viewer looks like the rest of the time.
+        ("9-viewer-clean", |s| {
+            s.screen = Screen::Viewer;
+            s.online = true;
+            s.open = Some("m4rf7w2qk6dt5nxe".into());
+            s.chrome = false;
+        }),
+        ("8-viewing-settings", |s| {
+            s.screen = Screen::ViewingSettings;
+            s.open = Some("m4rf7w2qk6dt5nxe".into());
+            s.stream.tier = ui::transport::Tier::Custom;
+            s.stream.mbps = 20;
+        }),
     ];
 
     for (name, setup) in shots {
         let mut state = State::default();
         setup(&mut state);
+        if state.screen == Screen::Viewer {
+            state.desktop = Some(desktop.clone());
+        }
         let image = render(&ctx, &mut state, &mut textures);
         let path = out.join(format!("{name}.png"));
         image
@@ -78,9 +122,11 @@ fn main() {
 enum Screen {
     SignIn,
     Devices,
+    Device,
+    Viewer,
+    ViewingSettings,
 }
 
-#[derive(Default)]
 struct State {
     screen: Screen,
     form: ui::login::LoginForm,
@@ -90,6 +136,30 @@ struct State {
     status: String,
     list_error: String,
     open: Option<String>,
+    stream: ui::transport::Model,
+    /// The remote frame the viewer letterboxes, when there is one.
+    desktop: Option<egui::TextureHandle>,
+    /// Whether the viewer's HUD is up. It hides itself after a few seconds, so
+    /// both states are worth a look.
+    chrome: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            screen: Screen::default(),
+            form: ui::login::LoginForm::default(),
+            busy: false,
+            error: String::new(),
+            online: false,
+            status: String::new(),
+            list_error: String::new(),
+            open: None,
+            stream: ui::transport::Model::default(),
+            desktop: None,
+            chrome: true,
+        }
+    }
 }
 
 impl Default for Screen {
@@ -99,7 +169,13 @@ impl Default for Screen {
 }
 
 fn sample_devices() -> Vec<ui::devices::DeviceRow> {
-    let row = |alias: &str, platform: &str, status: &str, id: &str, current: bool, owner: &str, version: &str| {
+    let row = |alias: &str,
+               platform: &str,
+               status: &str,
+               id: &str,
+               current: bool,
+               owner: &str,
+               version: &str| {
         ui::devices::DeviceRow {
             alias: alias.to_owned(),
             platform: platform.to_owned(),
@@ -112,11 +188,51 @@ fn sample_devices() -> Vec<ui::devices::DeviceRow> {
         }
     };
     vec![
-        row("Pixel 8", "Android", "online", "7a3f9c2e14b8d05f", true, "", "0.1.0"),
-        row("Workstation", "Windows", "online", "1c4d6b80a92e73f5", false, "", "0.1.0"),
-        row("MacBook Pro", "macOS", "online", "5e09ab3c7d1f6482", false, "", "0.1.0"),
-        row("Living room", "Linux", "offline", "9b2e4f70c81d5a36", false, "", "0.1.0"),
-        row("ChenXu 的电脑", "Windows", "online", "3d7c10a5e6b9248f", false, "ChenXu", "0.1.0"),
+        row(
+            "Pixel 8",
+            "Android",
+            "online",
+            "lztcza37enak3u76",
+            true,
+            "",
+            "0.1.0",
+        ),
+        row(
+            "Workstation",
+            "Windows",
+            "online",
+            "m4rf7w2qk6dt5nxe",
+            false,
+            "",
+            "0.1.0",
+        ),
+        row(
+            "MacBook Pro",
+            "macOS",
+            "online",
+            "onv4xk2qmw7d3jpe",
+            false,
+            "",
+            "0.1.0",
+        ),
+        row(
+            "Living room",
+            "Linux",
+            "offline",
+            "qk6b2xr4tz7nm5wd",
+            false,
+            "",
+            "0.1.0",
+        ),
+        row(
+            "ChenXu 的电脑",
+            "Windows",
+            "online",
+            "yz7px3kf2wb6rtqe",
+            false,
+            "ChenXu",
+            "0.1.0",
+        ),
     ]
 }
 
@@ -128,23 +244,27 @@ fn render(
     state: &mut State,
     textures: &mut HashMap<TextureId, ColorImage>,
 ) -> image::RgbaImage {
-    let size = (SCREEN * SCALE).round();
+    let screen = screen();
+    let size = (screen * SCALE).round();
     let mut input = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
         ..Default::default()
     };
     input.viewports.insert(
         egui::ViewportId::ROOT,
         egui::ViewportInfo {
-            inner_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            inner_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
             native_pixels_per_point: Some(SCALE),
             ..Default::default()
         },
     );
 
-    // Two passes: the first measures the content, the second lays it out.
+    // A few passes: the first measures the content, the rest lay it out. The
+    // clock advances between them, so anything that animates — the viewer's
+    // HUD fading out, for one — is drawn at rest rather than caught mid-move.
     let mut output = None;
-    for _ in 0..2 {
+    for pass in 0..PASSES {
+        input.time = Some(pass as f64 * 0.1);
         let mut frame = ctx.run_ui(input.clone(), |ui| draw(ui, state));
         for (id, deltas) in &frame.textures_delta.set {
             for delta in deltas {
@@ -162,7 +282,13 @@ fn render(
     textures.insert(TextureId::default(), ctx.fonts(|fonts| fonts.image()));
 
     let primitives = ctx.tessellate(output.shapes, SCALE);
-    rasterize(&primitives, textures, size.x as usize, size.y as usize, SCALE)
+    rasterize(
+        &primitives,
+        textures,
+        size.x as usize,
+        size.y as usize,
+        SCALE,
+    )
 }
 
 /// Applies one texture delta: a whole image, or a patch at `pos`.
@@ -203,65 +329,122 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                 ui::login::form(ui, &mut state.form, state.busy, &state.error);
             });
         }
-        Screen::Devices => {
-            egui::CentralPanel::default()
-                .frame(
-                    egui::Frame::new().fill(ui::theme::BG).inner_margin(egui::Margin {
-                        left: ui::theme::PAGE_MARGIN as i8,
-                        right: ui::theme::PAGE_MARGIN as i8,
-                        top: 20,
-                        bottom: 0,
-                    }),
-                )
-                .show(ui, |ui| {
-                    let devices = sample_devices();
-                    let open = state
-                        .open
-                        .as_ref()
-                        .and_then(|id| devices.iter().find(|d| &d.device_id == id).cloned());
-                    match open {
-                        Some(device) => {
-                            egui::Panel::top("device-detail-header")
-                                .frame(egui::Frame::NONE)
-                                .show_separator_line(false)
-                                .show(ui, |ui| {
-                                    ui::devices::detail_header(ui, false);
-                                });
-                            ui::controls::page_scroll("device-detail").show(ui, |ui| {
-                                ui::devices::detail_body(
-                                    ui,
-                                    &device,
-                                    state.online,
-                                    &state.list_error,
-                                );
-                            });
-                        }
-                        None => {
-                            egui::Panel::top("devices-header")
-                                .frame(egui::Frame::NONE)
-                                .show_separator_line(false)
-                                .show(ui, |ui| {
-                                    ui::devices::header(
-                                        ui,
-                                        devices.len(),
-                                        state.online,
-                                        false,
-                                        &state.status,
-                                    );
-                                });
-                            ui::controls::page_scroll("devices").show(ui, |ui| {
-                                ui::devices::list(
-                                    ui,
-                                    &devices,
-                                    state.online,
-                                    &state.list_error,
-                                );
-                            });
-                        }
-                    }
+        Screen::Devices => devices_page(ui, state),
+        Screen::Device => {
+            let devices = sample_devices();
+            let Some(device) = open_device(&devices, state) else {
+                return;
+            };
+            page(ui, |ui| {
+                egui::Panel::top("device-detail-header")
+                    .frame(egui::Frame::NONE)
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui::devices::detail_header(ui, false);
+                    });
+                ui::controls::page_scroll("device-detail").show(ui, |ui| {
+                    ui::devices::detail_body(
+                        ui,
+                        &device,
+                        state.online,
+                        &state.list_error,
+                        "",
+                        false,
+                    );
                 });
+            });
+        }
+        Screen::Viewer => {
+            let devices = sample_devices();
+            let alias = open_device(&devices, state)
+                .map(|device| device.alias)
+                .unwrap_or_default();
+            let mut action = ui::viewer::ViewerAction::default();
+            let mut tapped = false;
+            ui::viewer::picture(
+                ui,
+                ui::viewer::Picture {
+                    texture: state.desktop.as_ref(),
+                    size: match state.desktop {
+                        Some(_) => egui::Vec2::new(1920.0, 1080.0),
+                        None => egui::Vec2::ZERO,
+                    },
+                    connecting: false,
+                    status: "远端画面独占面板、等比留边，点一下调出控制条。",
+                    summary: "超清 · 60 FPS",
+                    limit: "上限 原画",
+                    held: ui::transport::Tier::High,
+                    error: "",
+                    chrome: state.chrome,
+                    alias,
+                },
+                &mut action,
+                &mut tapped,
+            );
+        }
+        Screen::ViewingSettings => {
+            let devices = sample_devices();
+            let device = open_device(&devices, state)
+                .map(|device| device.alias)
+                .unwrap_or_default();
+            page(ui, |ui| {
+                ui::settings::header(ui, "观看设置");
+                ui::controls::page_scroll("viewing-settings").show(ui, |ui| {
+                    let mut stream = state.stream;
+                    let _ = ui::settings::body(
+                        ui,
+                        &mut stream,
+                        &ui::settings::Context {
+                            device: &device,
+                            effective: Some(ui::transport::Tier::High),
+                            effective_fps: Some(60),
+                            max_mbps: 500,
+                            error: String::new(),
+                            link: "farwing://watch/m4rf7w2qk6dt5nxe?quality=custom&fps=60&weak=frame&cursor=1&bitrate=20".to_owned(),
+                            copy_note: String::new(),
+                        },
+                    );
+                });
+            });
         }
     }
+}
+
+/// The list page: its fixed header and the scrolling rows.
+fn devices_page(ui: &mut egui::Ui, state: &mut State) {
+    let devices = sample_devices();
+    page(ui, |ui| {
+        egui::Panel::top("devices-header")
+            .frame(egui::Frame::NONE)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui::devices::header(ui, devices.len(), state.online, false, &state.status);
+            });
+        ui::controls::page_scroll("devices").show(ui, |ui| {
+            ui::devices::list(ui, &devices, state.online, &state.list_error);
+        });
+    });
+}
+
+/// The page frame the app uses: background, side margins, no bottom margin.
+/// It is the app's own frame, so a shot shows the column the pages keep on a
+/// screen wider than the one they were drawn for.
+fn page(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width();
+    egui::CentralPanel::default()
+        .frame(ui::controls::page_frame(width))
+        .show(ui, content);
+}
+
+fn open_device(
+    devices: &[ui::devices::DeviceRow],
+    state: &State,
+) -> Option<ui::devices::DeviceRow> {
+    let id = state.open.as_deref()?;
+    devices
+        .iter()
+        .find(|device| device.device_id == id)
+        .cloned()
 }
 
 /// A minimal software rasteriser for egui's triangle meshes. The meshes are in
@@ -279,7 +462,11 @@ fn rasterize(
         image::Rgba([ui::theme::BG.r(), ui::theme::BG.g(), ui::theme::BG.b(), 255]),
     );
     let debug = std::env::var_os("FARWING_PREVIEW_DEBUG").is_some();
-    for ClippedPrimitive { clip_rect, primitive } in primitives {
+    for ClippedPrimitive {
+        clip_rect,
+        primitive,
+    } in primitives
+    {
         let Primitive::Mesh(mesh) = primitive else {
             continue;
         };
@@ -300,8 +487,14 @@ fn rasterize(
                 mesh.indices.len(),
                 mesh.texture_id,
                 bad,
-                min.x, min.y, max.x, max.y,
-                clip_rect.min.x, clip_rect.min.y, clip_rect.max.x, clip_rect.max.y,
+                min.x,
+                min.y,
+                max.x,
+                max.y,
+                clip_rect.min.x,
+                clip_rect.min.y,
+                clip_rect.max.x,
+                clip_rect.max.y,
             );
         }
         draw_mesh(&mut target, mesh, textures, *clip_rect, scale);
@@ -331,7 +524,11 @@ fn draw_mesh(
                 ..v
             }
         };
-        let [a, b, c] = [vertex(triangle[0]), vertex(triangle[1]), vertex(triangle[2])];
+        let [a, b, c] = [
+            vertex(triangle[0]),
+            vertex(triangle[1]),
+            vertex(triangle[2]),
+        ];
         let min = Pos2::new(
             a.pos.x.min(b.pos.x).min(c.pos.x),
             a.pos.y.min(b.pos.y).min(c.pos.y),
@@ -436,6 +633,145 @@ fn blend(target: &mut image::RgbaImage, x: u32, y: u32, color: Color32) {
     dst[1] = mix(color.g(), dst[1]);
     dst[2] = mix(color.b(), dst[2]);
     dst[3] = 255;
+}
+
+/// A stand-in for the remote desktop: a 16:9 frame, so the viewer's
+/// letterboxing is visible for what it is. Drawn with plain rectangles —
+/// the point is the shape and the aspect ratio, not the content.
+fn fake_desktop(ctx: &egui::Context) -> egui::TextureHandle {
+    const W: usize = 960;
+    const H: usize = 540;
+    let mut pixels = vec![Color32::BLACK; W * H];
+    // Wallpaper: a diagonal gradient, so the frame is obviously not black.
+    for row in 0..H {
+        for col in 0..W {
+            let shade = ((col + row) % 180) as u8;
+            pixels[row * W + col] =
+                Color32::from_rgb(20 + shade / 6, 44 + shade / 5, 82 + shade / 4);
+        }
+    }
+    // The remote window.
+    fill(
+        &mut pixels,
+        W,
+        H,
+        120,
+        90,
+        720,
+        380,
+        Color32::from_rgb(30, 34, 42),
+    );
+    fill(
+        &mut pixels,
+        W,
+        H,
+        120,
+        90,
+        720,
+        34,
+        Color32::from_rgb(46, 52, 62),
+    );
+    fill(&mut pixels, W, H, 150, 98, 26, 18, ui::theme::ACCENT);
+    fill(
+        &mut pixels,
+        W,
+        H,
+        186,
+        104,
+        120,
+        7,
+        Color32::from_rgb(198, 206, 218),
+    );
+    for (i, top) in [150usize, 200, 250, 300, 350, 400].into_iter().enumerate() {
+        fill(
+            &mut pixels,
+            W,
+            H,
+            150,
+            top,
+            300 + (i * 37) % 160,
+            8,
+            Color32::from_rgb(120, 130, 146),
+        );
+        fill(
+            &mut pixels,
+            W,
+            H,
+            150,
+            top + 16,
+            180 + (i * 53) % 120,
+            6,
+            Color32::from_rgb(78, 86, 100),
+        );
+    }
+    fill(
+        &mut pixels,
+        W,
+        H,
+        520,
+        150,
+        290,
+        300,
+        Color32::from_rgb(24, 28, 35),
+    );
+    fill(&mut pixels, W, H, 540, 170, 250, 10, ui::theme::GREEN);
+    fill(
+        &mut pixels,
+        W,
+        H,
+        540,
+        196,
+        200,
+        7,
+        Color32::from_rgb(96, 104, 118),
+    );
+    // The remote taskbar.
+    fill(&mut pixels, W, H, 0, H - 28, W, 28, ui::theme::BG);
+    for i in 0..6 {
+        fill(
+            &mut pixels,
+            W,
+            H,
+            20 + i * 40,
+            H - 22,
+            24,
+            16,
+            Color32::from_rgb(60, 72, 90),
+        );
+    }
+    fill(
+        &mut pixels,
+        W,
+        H,
+        W - 90,
+        H - 26,
+        80,
+        22,
+        Color32::from_rgb(40, 47, 58),
+    );
+    ctx.load_texture(
+        "preview-desktop",
+        egui::ColorImage::new([W, H], pixels),
+        egui::TextureOptions::LINEAR,
+    )
+}
+
+/// One solid rectangle in a `width` x `height` pixel buffer, clipped.
+fn fill(
+    pixels: &mut [Color32],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    color: Color32,
+) {
+    for row in y..(y + h).min(height) {
+        for col in x..(x + w).min(width) {
+            pixels[row * width + col] = color;
+        }
+    }
 }
 
 /// The same CJK font the APK loads from the platform, when the host has one.

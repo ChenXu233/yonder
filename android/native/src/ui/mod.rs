@@ -5,6 +5,10 @@
 pub mod branding;
 pub mod controls;
 pub mod devices;
+pub mod hud;
 pub mod icons;
 pub mod login;
+pub mod settings;
 pub mod theme;
+pub mod transport;
+pub mod viewer;
