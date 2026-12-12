@@ -96,6 +96,10 @@ pub struct Preferences {
     /// Per-device overrides: a phone on cellular wants a different tier than
     /// the same phone on Wi-Fi.
     pub devices: BTreeMap<String, StreamSettings>,
+    /// How a finger drives the host's pointer: the trackpad mode leaves the
+    /// pointer where it was and moves it by the finger's delta. Remembered
+    /// across sessions, because it is a habit, not a per-device setting.
+    pub trackpad: bool,
 }
 
 /// The transport a phone starts at: automatic quality, the link decides the
@@ -119,6 +123,7 @@ impl Default for Preferences {
             session: None,
             stream: default_stream(),
             devices: BTreeMap::new(),
+            trackpad: false,
         }
     }
 }
