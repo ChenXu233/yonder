@@ -35,6 +35,10 @@ use ui::login::LoginForm;
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
+/// How long the viewer's controls stay up after the last touch before the HUD
+/// hides itself.
+const CHROME_HOLD: std::time::Duration = std::time::Duration::from_secs(4);
+
 fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -115,8 +119,11 @@ struct ControllerApp {
     /// list can honour it.
     pending_link: Option<String>,
     /// The viewer's chrome (title bar and transport controls) is showing. The
-    /// picture owns the screen; a tap brings the controls back.
+    /// picture owns the screen; a tap brings the controls back and a second
+    /// tap puts them away.
     chrome_visible: bool,
+    /// When the chrome hides itself. A HUD that stays is chrome; a HUD that
+    /// never returns is a hidden control. Both are wrong.
     chrome_until: std::time::Instant,
     /// Arrival-to-texture waits of the last second, for the latency log.
     latency: Vec<std::time::Duration>,
@@ -652,7 +659,23 @@ impl ControllerApp {
     /// Show the viewer's controls for a few seconds.
     fn show_chrome(&mut self) {
         self.chrome_visible = true;
-        self.chrome_until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        self.hold_chrome();
+    }
+
+    /// Keep the controls up, from now.
+    fn hold_chrome(&mut self) {
+        self.chrome_until = std::time::Instant::now() + CHROME_HOLD;
+    }
+
+    /// A tap on the picture: the controls come back, or go away if they are
+    /// already up. Without this, the only way to clear the HUD early is to
+    /// wait it out.
+    fn toggle_chrome(&mut self) {
+        if self.chrome_visible {
+            self.chrome_visible = false;
+        } else {
+            self.show_chrome();
+        }
     }
 
     fn pump_video(&mut self, ctx: &egui::Context) {

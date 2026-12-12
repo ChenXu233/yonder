@@ -167,13 +167,17 @@ impl crate::ControllerApp {
                     &mut action,
                     &mut tapped,
                 );
+                // A tap on the picture shows the controls, or puts them away
+                // again: the HUD hides itself after a few seconds, and this is
+                // how the user beats it to it.
                 if tapped {
-                    self.show_chrome();
+                    self.toggle_chrome();
                 }
-                // Keep the chrome up while a control is being reached for.
-                if ui.input(|input| input.pointer.any_down()) && self.chrome_visible {
-                    self.chrome_until =
-                        std::time::Instant::now() + std::time::Duration::from_secs(4);
+                // Keep the chrome up while a finger is on the screen: the
+                // countdown is for a viewer who has walked away, not for one
+                // who is reaching for a control.
+                if self.chrome_visible && ui.input(|input| input.pointer.any_down()) {
+                    self.hold_chrome();
                 }
                 if action.close {
                     self.close_session();
