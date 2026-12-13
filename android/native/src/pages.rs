@@ -149,57 +149,120 @@ impl crate::ControllerApp {
                     .open_device()
                     .map(|device| device.alias)
                     .unwrap_or_default();
+                let token = self.control.clone();
+                let refusal = token
+                    .as_ref()
+                    .map(|control| match control.state() {
+                        crate::control::State::Refused(why) => why,
+                        _ => String::new(),
+                    })
+                    .unwrap_or_default();
+                let control = ui::viewer::Control {
+                    state: token
+                        .as_ref()
+                        .map(|control| match control.state() {
+                            crate::control::State::Viewing
+                            | crate::control::State::Refused(_) => {
+                                ui::viewer::ControlState::Viewing
+                            }
+                            crate::control::State::Asking => ui::viewer::ControlState::Asking,
+                            crate::control::State::Holding => ui::viewer::ControlState::Holding,
+                        })
+                        .unwrap_or(ui::viewer::ControlState::Viewing),
+                    granted: token.as_ref().is_none_or(|control| control.granted()),
+                    held_by: token
+                        .as_ref()
+                        .and_then(|control| control.held_by())
+                        .or_else(|| (!refusal.is_empty()).then_some(refusal)),
+                    mode: self.gesture.mode(),
+                };
+                let cursor = (control.state == ui::viewer::ControlState::Holding
+                    && control.mode == ui::gesture::Mode::Trackpad)
+                    .then(|| self.gesture.cursor());
                 let mut tapped = false;
-                ui::viewer::picture(
-                    ui,
-                    ui::viewer::Picture {
-                        texture: self.video_texture.as_ref(),
-                        size: self.video_size,
-                        connecting: self.connecting,
-                        status: &self.session_status,
-                        summary: &summary,
-                        limit: &limit,
-                        held,
-                        error: &error,
-                        chrome: self.chrome.visible(),
-                        alias,
-                    },
-                    &mut action,
-                    &mut tapped,
-                );
+                // The gesture state and the token channel are two pieces of
+                // the app that the picture writes to while it draws, and the
+                // picture closure already borrows the app; they travel
+                // together for the length of the call.
+                let latched = self.latched.usages();
+                let mut gesture = std::mem::take(&mut self.gesture);
+                {
+                    let mut send = |actions: &[ui::gesture::Action]| {
+                        if let Some(control) = token.as_ref() {
+                            control.send_actions(actions);
+                        }
+                    };
+                    ui::viewer::picture(
+                        ui,
+                        ui::viewer::Picture {
+                            texture: self.video_texture.as_ref(),
+                            size: self.video_size,
+                            connecting: self.connecting,
+                            status: &self.session_status,
+                            summary: &summary,
+                            limit: &limit,
+                            held,
+                            error: &error,
+                            chrome: self.chrome.visible(),
+                            alias,
+                            control,
+                            cursor,
+                            latched: &latched,
+                        },
+                        &mut action,
+                        &mut tapped,
+                        Some(&mut gesture),
+                        &mut send,
+                    );
+                }
+                self.gesture = gesture;
                 // A tap on the picture shows the controls, or puts them away
                 // again: the HUD hides itself after a few seconds, and this is
                 // how the user beats it to it.
                 if tapped {
                     self.chrome.toggle();
                 }
-                // Keep the controls up while a finger is on the screen: the
-                // countdown is for a viewer who has walked away, not for one
-                // who is reaching for a control.
-                if self.chrome.visible() && ui.input(|input| input.pointer.any_down()) {
+                // A take the host never answered stops being "asking" here,
+                // where a frame is drawn anyway.
+                if let Some(control) = self.control.clone() {
+                    control.settle_turn();
+                }
+                if action.toggle_control
+                    && let Some(control) = self.control.clone()
+                {
+                    match control.state() {
+                        crate::control::State::Holding => {
+                            let released = self.gesture.release();
+                            control.send_actions(&released);
+                            control.release();
+                        }
+                        _ => {
+                            control.take();
+                        }
+                    }
                     self.chrome.hold();
                 }
-                if action.close {
-                    self.close_session();
-                    self.screen = crate::Screen::Device;
+                if action.toggle_mode {
+                    let mode = self.gesture.mode().other();
+                    // Releasing here means the host does not keep a button
+                    // held by a finger that changed the rules under it.
+                    let released = self.gesture.set_mode(mode);
+                    if let Some(control) = self.control.clone() {
+                        control.send_actions(&released);
+                    }
+                    self.preferences.trackpad = mode.code();
+                    self.save_preferences();
+                    self.chrome.hold();
                 }
-                if action.settings {
-                    self.screen = crate::Screen::ViewingSettings;
+                if let Some(modifier) = action.toggle_modifier {
+                    self.latched.toggle(modifier);
+                    self.chrome.hold();
                 }
-                if action.reconnect {
-                    self.start_connect();
-                }
-                if let Some(tier) = action.quality
-                    && let Some(transport) = self.transport.clone()
+                if let Some(usage) = action.key
+                    && let Some(control) = self.control.clone()
                 {
-                    let mut stream = self.stream_for_open_device();
-                    stream.quality = tier_of(tier);
-                    stream.bitrate_kbps = if tier == Tier::Custom {
-                        stream.bitrate_kbps.max(20_000)
-                    } else {
-                        0
-                    };
-                    self.apply_stream(&transport, stream);
+                    control.tap_key(usage, &self.latched.usages());
+                    self.chrome.hold();
                 }
                 if action.toggle_cursor
                     && let Some(transport) = self.transport.clone()

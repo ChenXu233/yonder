@@ -326,10 +326,27 @@ pub struct ReceiverStats {
     pub dropped_frames: u32,
 }
 
+/// Take (`true`) or release (`false`) the control token
+/// (`src/features/stream_control/control_turn.rs`).
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct TurnRequest {
+    #[prost(bool, tag = "1")]
+    pub take: bool,
+    /// Restoring the previous control state rather than answering a user
+    /// action: the host grants it only to the holder or to a participant
+    /// alone in the session.
+    #[prost(bool, tag = "2")]
+    pub automatic: bool,
+    /// Without the `control` grant, ask the host's user for control in this
+    /// session only.
+    #[prost(bool, tag = "3")]
+    pub ask: bool,
+}
+
 /// A `SESSION` body, by the tags the desktop's `SessionMessage` uses.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct SessionMessage {
-    #[prost(oneof = "SessionBody", tags = "2,7,10")]
+    #[prost(oneof = "SessionBody", tags = "2,7,10,17")]
     pub body: Option<SessionBody>,
 }
 
@@ -342,6 +359,10 @@ pub enum SessionBody {
     ReceiverStats(ReceiverStats),
     #[prost(message, tag = "10")]
     StreamRequest(StreamRequest),
+    /// Take or release the control token; an empty answer, or `PeerError`
+    /// naming why not.
+    #[prost(message, tag = "17")]
+    ControlTurn(TurnRequest),
 }
 
 /// One `SESSION` push of `body` (request ID 0, never answered).

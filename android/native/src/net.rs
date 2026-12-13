@@ -5,6 +5,7 @@
 //! the app's private files directory; Keystore wrapping comes with the Phase 1
 //! secure-storage follow-up.
 
+use crate::control::ControlChannel;
 use crate::ui::devices::DeviceRow;
 use anyhow::{Context, Result, bail};
 use farwing_protocol::crypto::{self, DeviceKey};
@@ -869,6 +870,8 @@ pub struct ControllerSessionInfo {
     pub counters: std::sync::Arc<ReceiverCounters>,
     /// What the host reports it holds and sends, as it changes.
     pub transport: std::sync::Arc<TransportChannel>,
+    /// The control token and the input frames it unlocks.
+    pub control: Option<std::sync::Arc<ControlChannel>>,
 }
 
 /// The stream as the host reports it, and the way to ask for another.
@@ -987,6 +990,34 @@ impl TransportChannel {
         match error {
             Some(error) => self.fail(crate::session::refusal_text(&error)),
             None => self.clear_error(),
+        }
+    }
+
+    /// The queue session requests go out on, once the channel is open.
+    pub(crate) fn sender(&self) -> tokio::sync::mpsc::UnboundedSender<Vec<u8>> {
+        self.outgoing
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .expect("the session channel is bound before the token uses it")
+    }
+
+    /// Take one frame as the stream's own reader does. The token's reader
+    /// shares the channel with it, so both parse what they know and ignore the
+    /// rest — the stream's answers are `StreamState`, the token's are empty.
+    pub(crate) fn absorb_frame(&self, bytes: &[u8]) {
+        let Some(received) = crate::session::decode(bytes) else {
+            return;
+        };
+        if let Some(error) = received.error {
+            self.settled(Some(error));
+            return;
+        }
+        if let Some(crate::session::SessionBody::Stream(state)) = received.body {
+            self.absorb(state);
+        }
+        if received.request_id != 0 {
+            self.settled(None);
         }
     }
 }
@@ -1149,6 +1180,7 @@ async fn controller_session(
     Vec<std::sync::Arc<webrtc::data_channel::RTCDataChannel>>,
     std::sync::mpsc::SyncSender<DecodeCommand>,
     std::sync::mpsc::Receiver<VideoFrame>,
+    std::sync::Arc<ControlChannel>,
 )> {
     use farwing_protocol::realtime::{Envelope, SessionStart, types};
     use futures_util::{SinkExt, StreamExt};
@@ -1380,6 +1412,19 @@ async fn controller_session(
         }));
     }
 
+    // Keyboard and mouse: the control-token requests go on the session
+    // channel, the `INPUT` frames on the control channel, and the answers and
+    // the participant list come back on the session channel.
+    let control = std::sync::Arc::new(ControlChannel::new());
+    if let Some(control_channel) = data_channels
+        .iter()
+        .find(|channel| channel.label() == farwing_protocol::peer::channel::CONTROL)
+        .cloned()
+    {
+        spawn_control_channel(control_channel, std::sync::Arc::clone(&control));
+    }
+    crate::control::spawn_heartbeat(std::sync::Arc::clone(&control));
+
     let counters = std::sync::Arc::new(ReceiverCounters::default());
     let (video_sender, video_frames) =
         spawn_h264_decoder(display, std::sync::Arc::clone(&counters));
@@ -1395,11 +1440,13 @@ async fn controller_session(
             std::sync::Arc::clone(&session_channel),
             std::sync::Arc::clone(&counters),
         );
+        control.bind_session(transport.sender());
         // The host starts holding what the offer said, which is the settings as
         // they go on the wire (自动 resolved), not the stored zero.
         spawn_transport(
             session_channel,
             std::sync::Arc::clone(&transport),
+            std::sync::Arc::clone(&control),
             crate::prefs::for_host(stream),
         );
     }
@@ -1468,12 +1515,14 @@ async fn controller_session(
             video: None,
             counters: std::sync::Arc::clone(&counters),
             transport,
+            control: None,
         },
         peer,
         candidate_rx,
         data_channels,
         video_sender,
         video_frames,
+        control,
     ))
 }
 
@@ -1630,8 +1679,16 @@ pub async fn controller_connect(
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let (socket, info, peer, mut candidates, _data_channels, decoder_sender, video_frames) =
-        match controller_session(
+    let (
+        socket,
+        mut info,
+        peer,
+        mut candidates,
+        _data_channels,
+        decoder_sender,
+        video_frames,
+        control,
+    ) = match controller_session(
             &server,
             &token,
             data_dir,
@@ -1651,6 +1708,7 @@ pub async fn controller_connect(
     let session_id = info.session_id.clone();
     let attempt_id = info.attempt_id.clone();
     let host_key = info.host_public_key.clone();
+    info.control = Some(control);
     let mut readiness = Some((info, video_frames));
     let mut early_candidates = Vec::new();
     // Like the desktop, allow the host time to start the encoder and answer.
@@ -1806,6 +1864,7 @@ pub async fn controller_connect(
 fn spawn_transport(
     channel: std::sync::Arc<webrtc::data_channel::RTCDataChannel>,
     transport: std::sync::Arc<TransportChannel>,
+    control: std::sync::Arc<ControlChannel>,
     offer: farwing_protocol::session::StreamSettings,
 ) {
     // The offer is what the host starts holding: request changes are a diff
@@ -1838,31 +1897,42 @@ fn spawn_transport(
         }
     });
 
-    let reader = std::sync::Arc::downgrade(&transport);
+    // One reader for the session channel, because a data channel has one
+    // handler: the stream's answers and the control token's are both here.
+    // The token also reads `PERMISSIONS` and `PARTICIPANTS`, which are
+    // pushes, not session bodies at all.
     channel.on_message(Box::new(move |message| {
-        let transport = reader.upgrade();
+        let transport = std::sync::Arc::downgrade(&transport);
+        let control = std::sync::Arc::clone(&control);
         Box::pin(async move {
-            let Some(transport) = transport else {
+            control.absorb(&message.data);
+            let Some(transport) = transport.upgrade() else {
                 return;
             };
-            let Some(received) = crate::session::decode(&message.data) else {
-                return;
-            };
-            if let Some(error) = received.error {
-                transport.settled(Some(error));
-                return;
-            }
-            // The host answers a `StreamRequest` with the `StreamState` it now
-            // holds, so one arriving with a request ID is both the answer and
-            // the new state.
-            if let Some(crate::session::SessionBody::Stream(state)) = received.body {
-                transport.absorb(state);
-            }
-            if received.request_id != 0 {
-                transport.settled(None);
-            }
+            transport.absorb_frame(&message.data);
         })
     }));
+}
+
+/// The control channel: `INPUT` frames out, nothing read. The host answers a
+/// token take on the *session* channel, so this one is a one-way street.
+fn spawn_control_channel(
+    channel: std::sync::Arc<webrtc::data_channel::RTCDataChannel>,
+    control: std::sync::Arc<ControlChannel>,
+) {
+    let (outgoing, mut queue) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    control.bind_input(outgoing);
+    tokio::spawn(async move {
+        use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+        while let Some(frame) = queue.recv().await {
+            if channel.ready_state() != RTCDataChannelState::Open {
+                break;
+            }
+            if channel.send(&bytes::Bytes::from(frame)).await.is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// Report receive health to the host once a second, as the desktop controller

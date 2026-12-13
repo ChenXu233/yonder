@@ -17,8 +17,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+mod control;
 mod deeplink;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod input;
+mod latched;
 mod intent;
 #[cfg(target_os = "android")]
 mod media_codec;
@@ -100,6 +103,13 @@ struct ControllerApp {
     /// What the session reports and how to change it. Kept apart from the
     /// video receiver so the settings page can reach it.
     transport: Option<Arc<net::TransportChannel>>,
+    /// The control token and the frames it unlocks: the finger's pointer, the
+    /// key bar and the phone's keyboard all go through here.
+    control: Option<Arc<control::ControlChannel>>,
+    /// The fingers on the picture while the token is held.
+    gesture: ui::gesture::Gesture,
+    /// Modifiers latched by the key bar: a chord is Alt, then Tab.
+    latched: latched::Latched,
     /// The screen in physical pixels, as the offer reports it.
     display: (u32, u32),
     video: Option<std::sync::mpsc::Receiver<net::VideoFrame>>,
@@ -156,6 +166,9 @@ impl ControllerApp {
             session_result: None,
             session_task: None,
             transport: None,
+            control: None,
+            gesture: ui::gesture::Gesture::default(),
+            latched: latched::Latched::default(),
             // Filled in from the first frame: the context still reports a
             // placeholder rect here, before the window exists.
             display: (0, 0),
@@ -229,6 +242,13 @@ impl ControllerApp {
             task.abort();
         }
         self.transport = None;
+        // Anything held stays held on the host otherwise: the fingers that
+        // held it are gone with the session.
+        if let Some(control) = self.control.take() {
+            control.release();
+        }
+        self.gesture.release();
+        self.latched.clear();
         self.video = None;
         self.video_texture = None;
         self.video_size = egui::Vec2::ZERO;
@@ -457,6 +477,11 @@ impl ControllerApp {
                     self.video = session.video.take();
                     self.counters = Some(Arc::clone(&session.counters));
                     self.transport = Some(Arc::clone(&session.transport));
+                    self.control = session.control.take();
+                    // The mode outlives the session: a viewer who works in
+                    // 触控板 keeps working in it on the next device.
+                    self.gesture
+                        .set_mode(ui::gesture::Mode::of(self.preferences.trackpad));
                     // The picture is live: the HUD gets out of the way on its
                     // own countdown.
                     self.chrome.show();

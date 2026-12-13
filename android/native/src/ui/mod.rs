@@ -5,8 +5,10 @@
 pub mod branding;
 pub mod controls;
 pub mod devices;
+pub mod gesture;
 pub mod hud;
 pub mod icons;
+pub mod keys;
 pub mod login;
 pub mod settings;
 pub mod theme;
