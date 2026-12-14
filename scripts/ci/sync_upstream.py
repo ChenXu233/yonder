@@ -7,6 +7,13 @@ lockfile policy, then pushes and opens/updates a CNB pull request.
 
 The merge is never squashed: the resulting commit has two parents, so future
 syncs keep the upstream ancestry and do not re-resolve old conflicts.
+
+The ledger in .cnb/upstream/resolutions.json matches a conflict by its exact
+(path, base, ours, theirs) blobs, so an entry only fires while those three
+sides stay bit-identical; once the conflict moves, the merge fails and needs
+hands again.  src/main.rs is resolved to the local thin entry point, so new
+upstream CLI surface has to be carried over to src/main_windows.rs by hand
+before the ledger entry is refreshed.
 """
 
 from __future__ import annotations
