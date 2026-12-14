@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# Keep the per-pixel conversion fast even when debugging the controller.
+[profile.dev.package.farwing-android]
+opt-level = 2
+
 [lib]
 crate-type = ["cdylib", "lib"]
 
@@ -16,7 +20,7 @@ local-test-tls = []
 host-preview = []
 
 [dependencies]
-egui = { version = "=0.36.1", default-features = false, features = ["default_fonts"] }
+egui = { version = "=0.36.1", default-features = false, features = ["default_fonts", "bytemuck"] }
 eframe = { version = "=0.36.1", default-features = false, features = ["glow", "android-native-activity", "x11", "wayland"] }
 winit = { version = "=0.30.13", default-features = false, features = ["android-native-activity", "rwh_06", "x11", "wayland"] }
 log = "0.4"
@@ -73,7 +77,7 @@ name = "android.permission.INTERNET"
 # decoder, the RTP receiver and the session go with it.
 [package.metadata.android.application.activity]
 orientation = "fullSensor"
-config_changes = "orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize"
+config_changes = "orientation|keyboard|keyboardHidden|navigation|screenSize|screenLayout|smallestScreenSize"
 
 # `farwing://watch/<device>?quality=…`: a link can say which device to open
 # and how to watch it, so the same choice travels as a shortcut or a message.

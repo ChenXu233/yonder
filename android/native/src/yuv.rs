@@ -114,18 +114,29 @@ pub(crate) mod tables {
     }
 }
 
+/// Write straight into the texture backing. Video alpha is always 255, so
+/// these bytes already satisfy egui’s premultiplied Color32 invariant.
+fn image(width: usize, height: usize) -> egui::ColorImage {
+    egui::ColorImage::new(
+        [width, height],
+        vec![egui::Color32::TRANSPARENT; width * height],
+    )
+}
+
 pub(crate) fn nv12_to_rgba(
     data: &[u8],
     width: usize,
     height: usize,
     stride: usize,
     slice: usize,
-) -> Vec<u8> {
+) -> egui::ColorImage {
     let y_size = stride * slice;
-    let mut out = vec![0_u8; width * height * 4];
-    if width == 0 || data.len() < y_size + stride * (slice / 2) {
-        return out;
+    let mut image = image(width, height);
+    if width == 0 || width > stride || height > slice || data.len() < y_size + stride * (slice / 2)
+    {
+        return image;
     }
+    let out = image.as_raw_mut();
     for row in 0..height {
         let luma = &data[row * stride..row * stride + width];
         // The interleaved plane holds U,V per 2x2 block: `u` starts at the
@@ -140,7 +151,7 @@ pub(crate) fn nv12_to_rgba(
         let start = row * width * 4;
         tables::row(&mut out[start..start + width * 4], luma, u, v, width, 2);
     }
-    out
+    image
 }
 
 pub(crate) fn i420_to_rgba(
@@ -149,14 +160,15 @@ pub(crate) fn i420_to_rgba(
     height: usize,
     stride: usize,
     slice: usize,
-) -> Vec<u8> {
+) -> egui::ColorImage {
     let y_size = stride * slice;
     let chroma_stride = stride / 2;
     let u_size = chroma_stride * (slice / 2);
-    let mut out = vec![0_u8; width * height * 4];
-    if width == 0 || data.len() < y_size + u_size * 2 {
-        return out;
+    let mut image = image(width, height);
+    if width == 0 || width > stride || height > slice || data.len() < y_size + u_size * 2 {
+        return image;
     }
+    let out = image.as_raw_mut();
     for row in 0..height {
         let luma = &data[row * stride..row * stride + width];
         let plane = y_size + (row / 2) * chroma_stride;
@@ -170,7 +182,7 @@ pub(crate) fn i420_to_rgba(
         // I420: one chroma byte per block in each separate plane.
         tables::row(&mut out[start..start + width * 4], luma, u, v, width, 1);
     }
-    out
+    image
 }
 
 #[cfg(test)]
@@ -213,6 +225,7 @@ mod tests {
         nv12.extend_from_slice(&[200, 16, 200, 16]); // luma row 1
         nv12.extend_from_slice(&[90, 240, 54, 34]); // (U,V) per block
         let rgba = nv12_to_rgba(&nv12, 4, 2, 4, 2);
+        let rgba = rgba.as_raw();
         // The first block's two pixels differ only in luma.
         assert_eq!(&rgba[..3], &reference(81, 90, 240)[..]);
         assert_eq!(&rgba[4..7], &reference(145, 90, 240)[..]);
@@ -235,6 +248,7 @@ mod tests {
         i420.extend_from_slice(&[90]); // U plane: one block
         i420.extend_from_slice(&[240]); // V plane
         let rgba = i420_to_rgba(&i420, 2, 2, 2, 2);
+        let rgba = rgba.as_raw();
         let expected = reference(81, 90, 240);
         for pixel in 0..4 {
             assert_eq!(&rgba[pixel * 4..pixel * 4 + 3], &expected[..]);
@@ -245,6 +259,7 @@ mod tests {
     #[test]
     fn a_short_buffer_yields_a_black_picture_instead_of_panicking() {
         let rgba = nv12_to_rgba(&[1, 2, 3], 4, 4, 4, 4);
+        let rgba = rgba.as_raw();
         assert_eq!(rgba.len(), 4 * 4 * 4);
         assert!(rgba.iter().all(|byte| *byte == 0));
     }

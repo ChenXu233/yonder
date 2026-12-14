@@ -1,23 +1,15 @@
-//! The viewer: the remote picture on the whole panel, and the controls that
-//! live in the black the picture does not use.
-//!
-//! The picture owns the screen and is letterboxed into it at its own aspect
-//! ratio, so a phone is never the shape of the desktop being watched: there is
-//! always a band of black on two opposite sides. Those bands are where the
-//! controls go — in the rails beside the picture when the phone is lying down,
-//! in the bars above and below it when it is standing up. Covering the picture
-//! to reach a quality tier is the one thing a viewer must not do.
-//!
-//! The controls are a HUD: they appear on a tap, fade out on their own, and the
-//! picture is the only thing left on screen.
+//! The stream always owns the full viewport. Only the visible edge tools and
+//! their open drawer intercept input; the trackpad pointer belongs to the stream.
 
-use egui::{Color32, Rect, RichText, Stroke, StrokeKind, pos2, vec2};
+use egui::{
+    Align2, Color32, CornerRadius, Event, FontId, PointerButton, Pos2, Rect, Sense, Stroke,
+    StrokeKind, TouchPhase, Vec2, pos2, vec2,
+};
 
-use super::controls;
-use super::gesture::{self, Gesture};
-use super::icons::Icon;
+use super::gesture::{self, Action, Gesture};
+use super::icons::{Icon, paint_icon};
 use super::keys;
-use super::theme::{self, BODY, LINE, MUTED, PANEL_RADIUS, SMALL, TEXT, TINY};
+use super::theme::{self, MUTED, SMALL, TEXT, TINY};
 use super::transport::Tier;
 
 /// What the viewer's controls asked for.
@@ -29,14 +21,16 @@ pub struct ViewerAction {
     /// A tier picked from the strip.
     pub quality: Option<Tier>,
     pub toggle_cursor: bool,
-    /// Keyboard and mouse control: ask for the token, or give it back.
-    pub toggle_control: bool,
     /// The other way of driving, from the 直接触控 / 触控板 button.
     pub toggle_mode: bool,
     /// A key chip, by HID usage: sent with whatever modifiers are latched.
     pub key: Option<u32>,
     /// A modifier chip: latches on or off.
     pub toggle_modifier: Option<u32>,
+    /// Open the phone’s input method, not the shortcut keypad.
+    pub keyboard: bool,
+    /// Keep the HUD timer alive while a control is in use.
+    pub interacting: bool,
 }
 
 /// Everything the viewer draws from.
@@ -45,6 +39,8 @@ pub struct Picture<'a> {
     pub size: egui::Vec2,
     pub connecting: bool,
     pub status: &'a str,
+    /// One short line per live metric. Empty until data is available.
+    pub stats: &'a str,
     /// What the stream is, as the app words it ("高清 · 60 FPS").
     pub summary: &'a str,
     /// The best tier the host offers, already named; empty when unknown.
@@ -52,7 +48,7 @@ pub struct Picture<'a> {
     /// The tier the viewer's strip marks as chosen.
     pub held: Tier,
     pub error: &'a str,
-    /// The controls are showing (the rest of the time only the picture is).
+    /// When false, only the edge handle remains.
     pub chrome: bool,
     pub alias: String,
     /// What the host granted and who holds the control token.
@@ -97,6 +93,10 @@ impl Default for Control {
 }
 
 impl Control {
+    fn holding(&self) -> bool {
+        self.state == ControlState::Holding && self.blocked().is_none()
+    }
+
     /// Why control is not available, in one sentence; empty when it is.
     pub fn blocked(&self) -> Option<&str> {
         if !self.granted {
@@ -105,100 +105,6 @@ impl Control {
         self.held_by.as_deref()
     }
 }
-
-/// A finger on the picture, while the control token is held.
-///
-/// Touches arrive as `Event::Touch` (Android reports every finger) and, through
-/// egui-winit's mouse emulation, also as pointer events. The touches win when
-/// there are any: the emulated mouse is the same finger counted twice.
-///
-/// A finger that lands in the black band beside the picture is not the host's:
-/// that band is where the controls live, so a tap there brings them back
-/// without clicking anything on the desktop.
-fn drive(
-    ui: &mut egui::Ui,
-    gesture: &mut Gesture,
-    target: Rect,
-    blocked: &[Rect],
-    tapped: &mut bool,
-    send: &mut dyn FnMut(&[gesture::Action]),
-) {
-    // A finger that lands on a control is the control's, not the host's: the
-    // HUD is laid over the picture, and a tap meant for Esc must not also
-    // click the desktop where Esc happens to sit.
-    let free = |pos: egui::Pos2| target.contains(pos) && !blocked.iter().any(|rect| rect.contains(pos));
-    let size = target.size();
-    let now = std::time::Instant::now();
-    let local = |pos: egui::Pos2| pos2(pos.x - target.left(), pos.y - target.top());
-    let inside = |pos: egui::Pos2| target.contains(pos);
-    let events = ui.input(|input| input.events.clone());
-    let touches: Vec<(u64, egui::TouchPhase, egui::Pos2)> = events
-        .iter()
-        .filter_map(|event| match event {
-            egui::Event::Touch { id, phase, pos, .. } => Some((id.0, *phase, *pos)),
-            _ => None,
-        })
-        .collect();
-    let mut out: Vec<gesture::Action> = Vec::new();
-    if !touches.is_empty() {
-        for (id, phase, pos) in touches {
-            match phase {
-                egui::TouchPhase::Start => {
-                    if free(pos) {
-                        out.extend(gesture.down(id, local(pos), size, now));
-                    } else if !inside(pos) {
-                        *tapped = true;
-                    }
-                }
-                egui::TouchPhase::Move => out.extend(gesture.moved(id, local(pos), size, now)),
-                egui::TouchPhase::End => out.extend(gesture.up(id, local(pos), size, now)),
-                egui::TouchPhase::Cancel => out.extend(gesture.cancel(id)),
-            }
-        }
-    } else {
-        // No touches this frame: a mouse on the preview, or a platform that
-        // only reports pointer events.
-        for event in &events {
-            match *event {
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    ..
-                } => {
-                    if pressed {
-                        if free(pos) {
-                            out.extend(gesture.down(1, local(pos), size, now));
-                        } else if !inside(pos) {
-                            *tapped = true;
-                        }
-                    } else {
-                        out.extend(gesture.up(1, local(pos), size, now));
-                    }
-                }
-                egui::Event::PointerMoved(pos) => {
-                    out.extend(gesture.moved(1, local(pos), size, now));
-                }
-                egui::Event::PointerGone => out.extend(gesture.cancel(1)),
-                _ => {}
-            }
-        }
-    }
-    out.extend(gesture.tick(now));
-    if !out.is_empty() {
-        send(&out);
-    }
-}
-
-/// The margin a rail keeps from the picture and from the screen edge.
-const RAIL_MARGIN: f32 = 8.0;
-/// The gap between the controls stacked in a rail.
-const CHIP_GAP: f32 = 6.0;
-/// The shortest a tier chip may be squeezed to before the rail is too crowded
-/// to be worth docking into.
-const MIN_CHIP: f32 = 28.0;
-/// The narrowest band that can hold a control with a margin on each side of it.
-const MIN_DOCK: f32 = theme::CONTROL_HEIGHT + 16.0;
 
 /// The picture, letterboxed into `area` at its own aspect ratio: the picture
 /// is never stretched, because a stretched remote desktop misplaces the
@@ -212,171 +118,270 @@ pub fn picture_rect(area: Rect, size: egui::Vec2) -> Rect {
     Rect::from_center_size(area.center(), drawn)
 }
 
-/// Where the controls sit.
-///
-/// The letterboxing leaves two bands of black. Docking the controls into them
-/// keeps the remote desktop uncovered; when the picture happens to be the
-/// shape of the panel there is no band to dock into, and the controls go back
-/// to floating over the picture's edges.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Dock {
-    /// No band is wide enough: the bars float over the picture.
-    Overlay,
-    /// A phone held upright watching a wide desktop: the bars take the bands
-    /// above and below the picture.
-    Bands { top: Rect, bottom: Rect },
-    /// A phone held sideways: the tiers and the actions take the pillars
-    /// beside the picture.
-    Rails { left: Rect, right: Rect },
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drawer {
+    Operations,
+    Shortcuts,
 }
 
-/// The tallest stack a rail must hold: five tiers at their smallest, a control
-/// above and below them, and the rail's own margins.
-fn rail_height_needed() -> f32 {
-    let tiers = Tier::STRIP.len() as f32;
-    RAIL_MARGIN * 2.0
-        + tiers * MIN_CHIP
-        + (tiers - 1.0) * CHIP_GAP
-        + theme::CONTROL_HEIGHT * 2.0
-        + CHIP_GAP * 2.0
+/// All coordinates are in points. Painting and routing share this exact snapshot,
+/// including on the frame which opens or closes a drawer.
+#[derive(Clone, Copy)]
+struct Hud {
+    rail: Rect,
+    horizontal: bool,
+    step: f32,
+    panel: Option<Rect>,
+    stats: Option<Rect>,
 }
 
-/// Where this picture's leftover bands can hold the controls.
-///
-/// The sides win over the top and bottom: a phone held sideways has width to
-/// spare and no height at all, and the tier stack reads better as a pillar
-/// than as a strip that eats the desktop's top or bottom edge.
-pub fn dock(area: Rect, picture: Rect, keys: bool) -> Dock {
-    let side = (picture.left() - area.left()).min(area.right() - picture.right());
-    let band = (picture.top() - area.top()).min(area.bottom() - picture.bottom());
+const TOOL: f32 = 50.0;
+const GAP: f32 = 6.0;
+const PAD: f32 = 12.0;
+const ROW: f32 = 39.0;
+const CAPTION: f32 = 20.0;
 
-    if side >= MIN_DOCK && side >= band && rail_height_needed() <= area.height() {
-        return Dock::Rails {
-            left: Rect::from_min_max(
-                pos2(area.left(), area.top()),
-                pos2(picture.left(), area.bottom()),
-            ),
-            right: Rect::from_min_max(
-                pos2(picture.right(), area.top()),
-                pos2(area.right(), area.bottom()),
-            ),
+impl Hud {
+    fn layout(
+        area: Rect,
+        target: Rect,
+        tools: usize,
+        drawer: Option<Drawer>,
+        holding: bool,
+    ) -> Self {
+        let band = (area.bottom() - target.bottom()).max(0.0);
+        let hidden = tools == 0;
+        let length = if hidden { 60.0 } else { TOOL * tools as f32 };
+        let width = if hidden { 26.0 } else { TOOL };
+        // In portrait, use the lower letterbox. A shallow band can still hold
+        // the tools sideways without touching the desktop.
+        let horizontal =
+            !hidden && band >= width && band < tools as f32 * 42.0 && area.width() >= length;
+        let height = if !horizontal && band >= tools as f32 * 42.0 && !hidden {
+            length.min(band)
+        } else {
+            length.min(area.height())
         };
-    }
-    // The bottom strip is two rows tall on a narrow panel, three with the key
-    // bar; the band has to hold it whole, or it would spill back over the
-    // picture.
-    if band >= MIN_DOCK.max(strip_height(area, keys)) {
-        let top_height = MIN_DOCK.min(band);
-        let bottom_height = strip_height(area, keys).min(band);
-        return Dock::Bands {
-            top: top_band(area, top_height),
-            bottom: bottom_band(area, bottom_height),
+        let step = if horizontal {
+            TOOL
+        } else {
+            height / tools.max(1) as f32
         };
-    }
-    Dock::Overlay
-}
-
-/// A bar that floats over the picture: lifted off the panel's edge by a
-/// margin, and inset sideways, so it reads as laid on top rather than as the
-/// panel's own edge. `at_top` says which edge to lift it from.
-fn floated(bar: Rect, at_top: bool) -> Rect {
-    let width = bar.width() - RAIL_MARGIN * 2.0;
-    if width <= 0.0 {
-        return bar;
-    }
-    let top = if at_top {
-        bar.top() + RAIL_MARGIN
-    } else {
-        bar.top() - RAIL_MARGIN
-    };
-    Rect::from_min_size(
-        pos2(bar.left() + RAIL_MARGIN, top),
-        vec2(width, bar.height()),
-    )
-}
-
-/// The title bar's rect: the top edge of the panel.
-fn top_band(area: Rect, height: f32) -> Rect {
-    Rect::from_min_size(area.min, vec2(area.width(), height))
-}
-
-/// The control strip's rect: the bottom edge of the panel.
-fn bottom_band(area: Rect, height: f32) -> Rect {
-    Rect::from_min_size(
-        pos2(area.left(), area.bottom() - height),
-        vec2(area.width(), height),
-    )
-}
-
-/// Where the HUD's pieces will be, worked out before anything is drawn.
-///
-/// The fingers need it before the paint does: a touch that lands where a
-/// control is going to be belongs to the control, and the picture must not
-/// also click the desktop underneath it.
-struct Chrome {
-    left: Option<Rect>,
-    right: Option<Rect>,
-    top: Rect,
-    bottom: Rect,
-    /// Sideways, the key row has no band to live in and lies over the
-    /// picture's own bottom edge; upright it is a row of the strip.
-    keys: Option<Rect>,
-}
-
-impl Chrome {
-    fn layout(area: Rect, target: Rect, controlling: bool) -> Self {
-        match dock(area, target, controlling) {
-            Dock::Rails { left, right } => {
-                let keys = controlling.then(|| {
-                    Rect::from_min_size(
-                        pos2(target.left(), area.bottom() - theme::CONTROL_HEIGHT - 8.0),
-                        vec2(target.width(), theme::CONTROL_HEIGHT),
-                    )
-                });
-                Self {
-                    left: Some(left),
-                    right: Some(right),
-                    top: top_band(area, MIN_DOCK),
-                    bottom: bottom_band(area, MIN_DOCK),
-                    keys,
+        let y = if band >= height {
+            area.bottom() - band * 0.5
+        } else {
+            area.center().y
+        };
+        let rail = if horizontal {
+            Rect::from_min_size(area.max - vec2(length, width), vec2(length, width))
+        } else {
+            let size = vec2(width.min(area.width()), height);
+            Rect::from_center_size(pos2(area.right() - size.x * 0.5, y), size)
+        };
+        let panel = drawer.map(|kind| {
+            let right = if horizontal {
+                area.right()
+            } else {
+                rail.left() - GAP
+            };
+            let bottom = if horizontal {
+                rail.top() - GAP
+            } else {
+                area.bottom()
+            };
+            let width = (right - area.left()).clamp(0.0, 274.0);
+            let rows = match kind {
+                Drawer::Operations => {
+                    let common = 2.0 * CAPTION + 3.0 * ROW + 4.0 * GAP;
+                    if holding {
+                        common + ROW + CAPTION + 2.0 * GAP
+                    } else {
+                        common
+                    }
                 }
-            }
-            Dock::Bands { top, bottom } => Self {
-                left: None,
-                right: None,
-                top,
-                bottom,
-                keys: None,
-            },
-            Dock::Overlay => Self {
-                left: None,
-                right: None,
-                top: floated(top_band(area, MIN_DOCK), true),
-                bottom: floated(bottom_band(area, strip_height(area, controlling)), false),
-                keys: None,
-            },
+                Drawer::Shortcuts => ROW * 3.0 + CAPTION + GAP * 3.0,
+            };
+            let height = (rows + 2.0 * PAD).min((bottom - area.top()).max(0.0));
+            let top = (rail.center().y - height * 0.5)
+                .min(bottom - height)
+                .max(area.top());
+            Rect::from_min_size(pos2(right - width, top), vec2(width, height))
+        });
+        Self {
+            rail,
+            horizontal,
+            step,
+            panel,
+            stats: None,
         }
     }
 
-    /// The rectangles a finger must not reach the host through.
-    fn blocked(&self) -> Vec<Rect> {
-        let mut rects: Vec<Rect> = [Some(self.top), Some(self.bottom)]
-            .into_iter()
-            .flatten()
-            .chain(self.left)
-            .chain(self.right)
-            .collect();
-        rects.extend(self.keys.map(|keys| keys.expand2(vec2(8.0, 8.0))));
-        rects
+    fn contains(&self, pos: Pos2) -> bool {
+        self.rail.contains(pos)
+            || self.panel.is_some_and(|r| r.contains(pos))
+            || self.stats.is_some_and(|r| r.contains(pos))
+    }
+
+    fn tool(&self, index: usize) -> Rect {
+        let (step, size) = if self.horizontal {
+            (vec2(self.step, 0.0), vec2(self.step, self.rail.height()))
+        } else {
+            (vec2(0.0, self.step), vec2(self.rail.width(), self.step))
+        };
+        Rect::from_min_size(self.rail.min + step * index as f32, size)
     }
 }
 
-/// Draws the viewer. `tapped` says the picture itself was tapped, which is how
-/// the controls come back — and how they are dismissed early.
-///
-/// With the control token held, the fingers on the picture are the host's
-/// pointer instead: `gesture` collects them and `send` is handed whatever the
-/// host has to be told, in order.
+/// Mouse buttons are wire masks, not egui indexes. Capture a press where it
+/// started: a local drag must not reach the host, and a remote drag must send
+/// its release even over a tool, in the letterbox, or after focus loss.
+#[derive(Clone, Default)]
+struct Mouse {
+    at: Option<Pos2>,
+    held: u32,
+    local: u32,
+}
+
+const BUTTONS: [u32; 5] = [gesture::LEFT, gesture::RIGHT, 16, 32, 64];
+
+impl Mouse {
+    fn release(&mut self, out: &mut Vec<Action>) {
+        for button in BUTTONS {
+            if self.held & button != 0 {
+                out.push(Action::Button {
+                    button,
+                    down: false,
+                });
+            }
+        }
+        *self = Self::default();
+    }
+
+    fn aim(pos: Pos2, target: Rect, gesture: &mut Gesture, out: &mut Vec<Action>) {
+        let unit = ((target.clamp(pos) - target.min) / target.size()).to_pos2();
+        gesture.set_cursor(unit);
+        let movement = Action::Move {
+            x: unit.x.into(),
+            y: unit.y.into(),
+        };
+        if out.last() != Some(&movement) {
+            out.push(movement);
+        }
+    }
+}
+
+/// egui-winit mirrors the first finger as a primary pointer. Keep the raw
+/// touch gestures but never feed that pointer to the physical mouse path.
+fn drive(
+    events: &[Event],
+    gesture: &mut Gesture,
+    mouse: &mut Mouse,
+    target: Rect,
+    hud: &Hud,
+) -> Vec<Action> {
+    let free = |pos| target.contains(pos) && !hud.contains(pos);
+    let now = std::time::Instant::now();
+    let mut out = Vec::new();
+    let mut events = events.iter().peekable();
+    while let Some(event) = events.next() {
+        match *event {
+            Event::Touch { id, phase, pos, .. } => {
+                // egui-winit appends the primary finger’s echoes immediately
+                // after Touch. Do not drop unrelated mouse events in the frame.
+                if matches!(phase, TouchPhase::Start | TouchPhase::Move) {
+                    events.next_if(|e| matches!(e, Event::PointerMoved(p) if *p == pos));
+                }
+                if matches!(phase, TouchPhase::Start | TouchPhase::End) {
+                    events.next_if(|e| {
+                        matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed, .. }
+                            if *pressed == (phase == TouchPhase::Start))
+                    });
+                }
+                if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+                    events.next_if(|e| matches!(e, Event::PointerGone));
+                }
+                let local = (pos - target.min).to_pos2();
+                match phase {
+                    TouchPhase::Start if free(pos) && mouse.held == 0 => {
+                        out.extend(gesture.down(id.0, local, target.size(), now));
+                    }
+                    TouchPhase::Start => {}
+                    TouchPhase::Move => out.extend(gesture.moved(id.0, local, target.size(), now)),
+                    TouchPhase::End => out.extend(gesture.up(id.0, local, target.size(), now)),
+                    TouchPhase::Cancel => out.extend(gesture.cancel(id.0)),
+                }
+            }
+            Event::WindowFocused(false) => {
+                mouse.release(&mut out);
+                out.extend(gesture.release());
+                break;
+            }
+            Event::PointerMoved(pos) => {
+                mouse.at = Some(pos);
+                if mouse.held != 0 || (free(pos) && mouse.local == 0 && !gesture.active()) {
+                    Mouse::aim(pos, target, gesture, &mut out);
+                }
+            }
+            Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } => {
+                mouse.at = Some(pos);
+                let button = BUTTONS[button as usize];
+                if pressed {
+                    if (mouse.held | mouse.local) & button != 0 {
+                        continue;
+                    }
+                    if !free(pos) || gesture.active() {
+                        mouse.local |= button;
+                        continue;
+                    }
+                    mouse.held |= button;
+                } else {
+                    mouse.local &= !button;
+                    if mouse.held & button == 0 {
+                        continue;
+                    }
+                    mouse.held &= !button;
+                }
+                Mouse::aim(pos, target, gesture, &mut out);
+                out.push(Action::Button {
+                    button,
+                    down: pressed,
+                });
+            }
+            Event::PointerGone => mouse.release(&mut out),
+            Event::MouseWheel { unit, delta, .. }
+                if mouse.at.is_some_and(free) && mouse.local == 0 && !gesture.active() =>
+            {
+                let units = match unit {
+                    egui::MouseWheelUnit::Point => gesture::WHEEL_UNITS_PER_POINT,
+                    egui::MouseWheelUnit::Line => 120.0,
+                    egui::MouseWheelUnit::Page => target.height() * gesture::WHEEL_UNITS_PER_POINT,
+                };
+                let dx = (delta.x * units).round() as i32;
+                let dy = (delta.y * units).round() as i32;
+                if dx != 0 || dy != 0 {
+                    out.push(Action::Wheel { dx, dy });
+                }
+            }
+            _ => {}
+        }
+    }
+    out.extend(gesture.tick(now));
+    out
+}
+
+#[derive(Clone, Default)]
+struct ViewerState {
+    drawer: Option<Drawer>,
+    mouse: Mouse,
+}
+
+/// A background tap toggles the HUD when watching. With control, the desktop
+/// belongs to the host; only the handle and unused letterbox toggle the HUD.
 pub fn picture(
     ui: &mut egui::Ui,
     view: Picture<'_>,
@@ -387,769 +392,534 @@ pub fn picture(
 ) {
     let area = ui.available_rect_before_wrap();
     ui.painter().rect_filled(area, 0.0, Color32::BLACK);
-
-    // The picture area is a tap target of its own: a tap anywhere shows the
-    // controls, and the controls then take the taps they cover.
-    let response = ui.allocate_rect(area, egui::Sense::click_and_drag());
-    let target = picture_rect(area, view.size);
-    let docked = Chrome::layout(area, target, view.control.state == ControlState::Holding);
-    let driving = gesture.filter(|_| view.control.state == ControlState::Holding);
-    match driving {
-        Some(gesture) => {
-            let _ = &response;
-            let blocked = docked.blocked();
-            drive(ui, gesture, target, &blocked, tapped, send)
-        }
-        None => {
-            if response.clicked() {
-                *tapped = true;
-            }
-        }
-    }
-
-    match view.texture {
-        Some(texture) if view.size.x > 0.0 => {
-            ui.painter().image(
-                texture.id(),
-                target,
-                Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
-        _ => {
-            let message = if !view.status.is_empty() {
-                view.status
-            } else if view.connecting {
-                "正在连接…"
-            } else {
-                "等待远端画面…"
-            };
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(
-                egui::Layout::centered_and_justified(egui::Direction::TopDown),
-            ));
-            child.spacing_mut().item_spacing.y = 10.0;
-            if view.connecting {
-                child.add(egui::Spinner::new().size(26.0).color(MUTED));
-            }
-            child.add(egui::Label::new(RichText::new(message).size(BODY).color(MUTED)).wrap());
-        }
-    }
-
-    // The controls fade rather than switch: a HUD that pops in is a splash of
-    // chrome over the thing being watched.
-    let fade = ui
-        .ctx()
-        .animate_bool_with_time(ui.id().with("chrome"), view.chrome, 0.16);
-    if fade <= 0.0 {
+    if !area.is_positive() {
         return;
     }
-    // While the token is held, the rails and the strip are the controls a
-    // finger aims at, and the picture is the desktop itself. A line under the
-    // title says how the fingers drive it, because the gestures are not
-    // discoverable from a picture.
-    let hint = match view.control.state {
-        ControlState::Holding => Some(match view.control.mode {
-            gesture::Mode::Direct => "轻点＝左键　长按＝右键　双指＝滚动",
-            gesture::Mode::Trackpad => "单指移动光标　轻点＝左键　长按＝拖动",
-        }),
-        _ => None,
+    let background = ui.allocate_rect(area, Sense::click());
+    let target = picture_rect(area, view.size);
+    let texture = view
+        .texture
+        .filter(|_| view.size.x > 0.0 && view.size.y > 0.0);
+    let holding = view.control.holding();
+    let state_id = ui.id().with("viewer");
+    let mut state = ui
+        .data(|data| data.get_temp::<ViewerState>(state_id))
+        .unwrap_or_default();
+    if !view.chrome || (!holding && state.drawer == Some(Drawer::Shortcuts)) {
+        state.drawer = None;
+    }
+    let tools: &[(Icon, &str)] = if texture.is_none() {
+        state.drawer = None;
+        if view.connecting {
+            &[(Icon::ArrowLeft, "返回"), (Icon::Collapse, "收起")]
+        } else {
+            &[
+                (Icon::ArrowLeft, "返回"),
+                (Icon::Refresh, "重连"),
+                (Icon::Collapse, "收起"),
+            ]
+        }
+    } else if holding {
+        &[
+            (Icon::Sliders, "操作"),
+            (Icon::Keyboard, "输入法"),
+            (Icon::Shortcuts, "快捷键"),
+            (Icon::Collapse, "收起"),
+        ]
+    } else {
+        &[(Icon::Sliders, "操作"), (Icon::Collapse, "收起")]
     };
-    let mut chrome = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(area)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    chrome.set_opacity(fade);
-
-    if let Some(left) = docked.left {
-        left_rail(&mut chrome, left, &view, action, hint);
-    }
-    if let Some(right) = docked.right {
-        tiers_rail(&mut chrome, right, &view, action);
-    }
-    if let Some(keys) = docked.keys {
-        card_fill(&mut chrome, keys.expand2(vec2(8.0, 8.0)));
-        keys_bar(&mut chrome, keys.shrink2(vec2(8.0, 0.0)), &view, action);
-    }
-    match dock(area, target, view.control.state == ControlState::Holding) {
-        // Sideways, the pillars hold the way out and the tiers: a bar across
-        // the top would cover the desktop's title line for nothing.
-        Dock::Rails { .. } => {}
-        Dock::Bands { .. } => {
-            top_bar(&mut chrome, docked.top, Seat::Band, &view, action);
-            bottom_bar(&mut chrome, docked.bottom, Seat::Band, &view, action);
-        }
-        Dock::Overlay => {
-            top_bar(&mut chrome, docked.top, Seat::Floating, &view, action);
-            bottom_bar(&mut chrome, docked.bottom, Seat::Floating, &view, action);
-        }
-    }
-    if let Some(at) = view.cursor {
-        draw_cursor(&mut chrome, target, at);
-    }
-    if let (Some(text), false) = (hint.filter(|_| view.chrome), docked.left.is_some()) {
-        let galley = chrome.painter().layout_no_wrap(
-            text.to_owned(),
-            egui::FontId::proportional(TINY),
-            MUTED,
+    let count = if view.chrome { tools.len() } else { 0 };
+    let mut hud = Hud::layout(area, target, count, state.drawer, holding);
+    if let Some(texture) = texture {
+        ui.painter().image(
+            texture.id(),
+            target,
+            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+            Color32::WHITE,
         );
-        chrome
-            .painter()
-            .galley(pos2(area.left() + RAIL_MARGIN, docked.top.bottom() + 4.0), galley, MUTED);
+        if let Some(at) = view.cursor {
+            draw_cursor(ui, target, at);
+        }
+    } else {
+        let message = if !view.status.is_empty() {
+            view.status
+        } else if view.connecting {
+            "正在连接…"
+        } else {
+            "等待远端画面…"
+        };
+        let galley = ui.painter().layout(
+            message.to_owned(),
+            FontId::proportional(theme::BODY),
+            TEXT,
+            area.width() * 0.7,
+        );
+        let origin = area.center() - galley.size() * 0.5;
+        ui.painter().galley(origin, galley, TEXT);
+        if view.connecting {
+            let rect =
+                Rect::from_center_size(pos2(area.center().x, origin.y - 24.0), Vec2::splat(26.0));
+            ui.put(rect, egui::Spinner::new().color(theme::ACCENT));
+        }
     }
+    let opened = state.drawer;
+    if view.chrome {
+        hud.stats = stats(ui, area, target, &view, &hud);
+        if let (Some(panel), Some(kind)) = (hud.panel, opened) {
+            drawer(ui, panel, kind, &view, action);
+        }
+        edge(ui, hud.rail);
+        for (index, &(icon, label)) in tools.iter().enumerate() {
+            let kind = match icon {
+                Icon::Sliders => Some(Drawer::Operations),
+                Icon::Shortcuts => Some(Drawer::Shortcuts),
+                _ => None,
+            };
+            let selected = kind.is_some() && kind == opened;
+            let marked = (icon == Icon::Sliders && holding)
+                || (icon == Icon::Shortcuts && !view.latched.is_empty());
+            if tool(ui, hud.tool(index), icon, label, selected, marked) {
+                state.drawer = if selected { None } else { kind };
+                match icon {
+                    Icon::ArrowLeft => action.close = true,
+                    Icon::Refresh => action.reconnect = true,
+                    Icon::Keyboard => action.keyboard = true,
+                    Icon::Collapse => *tapped = true,
+                    _ => {}
+                }
+            }
+        }
+    } else {
+        edge(ui, hud.rail);
+        if tool(ui, hud.rail, Icon::Expand, "展开工具", false, false) {
+            *tapped = true;
+        }
+    }
+
+    if background.clicked()
+        && let Some(pos) = background.interact_pointer_pos()
+        && !hud.rail.contains(pos)
+        && !hud.panel.is_some_and(|r| r.contains(pos))
+    {
+        if opened.is_some() {
+            state.drawer = None;
+        } else if !holding || !target.contains(pos) || texture.is_none() {
+            *tapped = true;
+        }
+    }
+    let interrupt = action.close || action.reconnect || action.settings || action.keyboard;
+    if interrupt || *tapped {
+        state.drawer = None;
+    }
+    action.interacting = opened.is_some()
+        || state.drawer.is_some()
+        || ui.input(|i| {
+            i.pointer.press_origin().is_some_and(|p| hud.contains(p))
+                || (i.pointer.any_released()
+                    && i.pointer.interact_pos().is_some_and(|p| hud.contains(p)))
+        });
+    if opened != state.drawer || *tapped {
+        ui.ctx().request_repaint();
+    }
+
+    if let Some(gesture) = gesture {
+        // The first click outside a drawer dismisses it, never the remote
+        // window behind it. Release any capture before opening the IME, a
+        // drawer or another page — the corresponding up may never arrive.
+        let focused = ui.input(|i| i.focused);
+        let can_drive = holding
+            && texture.is_some()
+            && focused
+            && !interrupt
+            && opened.is_none()
+            && state.drawer.is_none();
+        let out = if can_drive {
+            ui.input(|i| drive(&i.events, gesture, &mut state.mouse, target, &hud))
+        } else {
+            let mut out = gesture.release();
+            state.mouse.release(&mut out);
+            out
+        };
+        if gesture.active() {
+            ui.ctx().request_repaint_after(gesture::LONG_PRESS);
+        }
+        if view.cursor.is_some() && out.iter().any(|a| matches!(a, Action::Move { .. })) {
+            ui.ctx().request_repaint();
+        }
+        if !out.is_empty() {
+            send(&out);
+        }
+    }
+    ui.data_mut(|data| data.insert_temp(state_id, state));
 }
 
-/// The trackpad pointer: a ring where the host's cursor is, so a finger knows
-/// where it aims before it clicks. The host draws the real cursor into the
-/// picture; this is what stands in for a finger that cannot see it.
+/// The arrow drawn for the 触控板 pointer, in the pointer's own units: the
+/// tip is the click point, and the shaft joins the arrowhead's lower edge.
+const ARROW: [Vec2; 7] = [
+    Vec2::new(0.0, 0.0),
+    Vec2::new(0.0, 14.6),
+    Vec2::new(3.9, 13.2),
+    Vec2::new(6.2, 19.1),
+    Vec2::new(9.2, 18.0),
+    Vec2::new(6.9, 12.1),
+    Vec2::new(11.2, 10.6),
+];
+
+/// The trackpad pointer: an ordinary mouse arrow whose tip sits on the host's
+/// cursor position, so it reads the same way as the cursor drawn into the
+/// picture. The host still draws the real cursor into the stream; this one
+/// stands in for a finger that cannot see it.
 fn draw_cursor(ui: &mut egui::Ui, target: Rect, at: egui::Pos2) {
-    let centre = pos2(
+    let tip = pos2(
         target.left() + at.x * target.width(),
         target.top() + at.y * target.height(),
     );
-    ui.painter().circle_filled(centre, 14.0, Color32::from_black_alpha(70));
-    ui.painter()
-        .circle_stroke(centre, 12.0, Stroke::new(2.0, Color32::WHITE));
-    ui.painter()
-        .circle_filled(centre, 2.5, Color32::from_white_alpha(230));
-}
-
-/// The left rail: the way out, what is being watched, what the stream is, and
-/// the two actions worth a tap mid-stream — stacked in the black pillar beside
-/// the picture, where a thumb reaches them without covering the desktop.
-fn left_rail(
-    ui: &mut egui::Ui,
-    rail: Rect,
-    view: &Picture<'_>,
-    action: &mut ViewerAction,
-    hint: Option<&str>,
-) {
-    if rail.width() < MIN_DOCK || rail.height() <= 0.0 {
-        return;
-    }
-    band_fill(ui, rail);
-
-    let inner = rail.shrink(RAIL_MARGIN);
-    // Reconnect, the viewing settings, and the control toggle, which grows a
-    // companion chip once the token is held.
-    let rows = if view.control.state == ControlState::Holding {
-        4.0
-    } else {
-        3.0
+    let scale = 1.0;
+    let points = |offset: Vec2| -> Vec<Pos2> {
+        ARROW
+            .iter()
+            .map(|point| tip + *point * scale + offset)
+            .collect()
     };
-    let actions = theme::CONTROL_HEIGHT * rows + CHIP_GAP * (rows - 1.0);
-
-    // From the top: back, the device's name, then the readout lines that have
-    // room left over.
-    let mut top = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_max(
-                inner.min,
-                pos2(inner.right(), inner.bottom() - actions - CHIP_GAP),
-            ))
-            .layout(egui::Layout::top_down(egui::Align::Center)),
-    );
-    top.spacing_mut().item_spacing.y = CHIP_GAP;
-    if controls::icon_button(&mut top, Icon::ArrowLeft, "返回设备页").clicked() {
-        action.close = true;
-    }
-    if !view.alias.is_empty() {
-        rail_line(&mut top, &view.alias, TEXT);
-    }
-    // The readout is the first thing to go when the rail runs out of height:
-    // the way out and the actions are what a thumb is looking for.
-    for (text, color) in readout_lines(view) {
-        if top.available_height() < TINY + 4.0 {
-            break;
+    let fill = |points: &[Pos2], color: Color32| -> egui::Mesh {
+        let mut mesh = egui::Mesh::default();
+        for point in points {
+            mesh.colored_vertex(*point, color);
         }
-        rail_line(&mut top, text, color);
-    }
-    // What the fingers do, on the one line the pillar has left for it: the
-    // gestures are not discoverable from a picture.
-    if let (Some(hint), true) = (hint, top.available_height() >= TINY * 3.0 + 8.0) {
-        for line in hint.split('　') {
-            if top.available_height() < TINY + 4.0 {
-                break;
-            }
-            rail_line(&mut top, line, MUTED);
+        // The arrowhead, then the shaft where its corners meet the head's
+        // lower edge. The mesh has no seams inside the fill; the outline below
+        // covers the outside.
+        for [a, b, c] in [[0, 1, 6], [2, 3, 4], [2, 4, 5]] {
+            mesh.add_triangle(a, b, c);
         }
-    }
-
-    // Pinned to the bottom, where the thumb already is.
-    let mut bottom = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_size(
-                pos2(inner.left(), inner.bottom() - actions),
-                vec2(inner.width(), actions),
-            ))
-            .layout(egui::Layout::top_down(egui::Align::Center)),
-    );
-    bottom.spacing_mut().item_spacing.y = CHIP_GAP;
-    if control_chip(&mut bottom, vec2(inner.width(), theme::CONTROL_HEIGHT), view).clicked()
-        && view.control.granted
-        && view.control.held_by.is_none()
-    {
-        action.toggle_control = true;
-    }
-    if view.control.state == ControlState::Holding
-        && mode_chip(&mut bottom, vec2(inner.width(), theme::CONTROL_HEIGHT), view).clicked()
-    {
-        action.toggle_mode = true;
-    }
-    if controls::icon_button(&mut bottom, Icon::Refresh, "重新连接").clicked() {
-        action.reconnect = true;
-    }
-    if controls::icon_button(&mut bottom, Icon::Sliders, "观看设置").clicked() {
-        action.settings = true;
-    }
+        mesh
+    };
+    let arrow = points(Vec2::ZERO);
+    let painter = ui.painter();
+    painter.add(egui::Shape::mesh(fill(
+        &points(vec2(1.0, 1.5)),
+        Color32::from_black_alpha(70),
+    )));
+    painter.add(egui::Shape::mesh(fill(&arrow, Color32::WHITE)));
+    painter.add(egui::Shape::closed_line(
+        arrow,
+        Stroke::new(1.05, Color32::from_black_alpha(220)),
+    ));
 }
 
-/// The 直接触控 / 触控板 chip: it reads the mode in effect, and tapping it picks
-/// the other one.
-fn mode_chip(ui: &mut egui::Ui, size: egui::Vec2, view: &Picture<'_>) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+const BLUE: Color32 = Color32::from_rgb(142, 194, 255);
+const OUTLINE: Stroke = Stroke {
+    width: 0.8,
+    color: Color32::from_rgb(66, 79, 98),
+};
+
+fn edge(ui: &egui::Ui, rect: Rect) {
+    let corners = CornerRadius {
+        nw: 13,
+        sw: 13,
+        ne: 0,
+        se: 0,
+    };
+    ui.painter().rect(
+        rect,
+        corners,
+        Color32::from_rgba_unmultiplied(19, 25, 35, 235),
+        OUTLINE,
+        StrokeKind::Inside,
+    );
+}
+
+fn tool(ui: &egui::Ui, rect: Rect, icon: Icon, label: &str, selected: bool, marked: bool) -> bool {
+    let response = ui.interact(rect, ui.id().with(("tool", label)), Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, view.control.mode.label())
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
     });
-    if ui.is_rect_visible(rect) {
-        let down = response.is_pointer_button_down_on();
-        ui.painter().rect_filled(
-            rect,
-            theme::CONTROL_RADIUS,
-            if down {
-                theme::ACTIVE
+    let p = ui.painter();
+    if selected || response.hovered() || response.is_pointer_button_down_on() {
+        p.rect_filled(
+            rect.shrink(3.0),
+            9,
+            if selected {
+                theme::SELECTION
             } else {
-                Color32::from_black_alpha(140)
+                theme::HOVER
             },
         );
-        ui.painter().rect_stroke(
-            rect,
-            theme::CONTROL_RADIUS,
-            Stroke::new(1.0, LINE),
-            StrokeKind::Inside,
-        );
-        let galley = ui.painter().layout_no_wrap(
-            view.control.mode.label().to_owned(),
-            egui::FontId::proportional(if size.y < theme::CONTROL_HEIGHT {
-                TINY
-            } else {
-                SMALL
-            }),
-            TEXT,
-        );
-        ui.painter()
-            .galley(rect.center() - galley.size() / 2.0, galley, TEXT);
     }
-    response.on_hover_text(view.control.mode.other().label())
-}
-
-/// The right rail: the tiers as a pillar. The stack takes the rail's height
-/// and divides it, so the strip fits a phone held sideways instead of costing
-/// the desktop its top edge.
-fn tiers_rail(ui: &mut egui::Ui, rail: Rect, view: &Picture<'_>, action: &mut ViewerAction) {
-    if rail.width() < MIN_DOCK || rail.height() <= 0.0 {
-        return;
-    }
-    band_fill(ui, rail);
-
-    let inner = rail.shrink(RAIL_MARGIN);
-    let tiers = Tier::STRIP;
-    let rows = tiers.len() as f32;
-    let height =
-        ((inner.height() - CHIP_GAP * (rows - 1.0)) / rows).clamp(MIN_CHIP, theme::CONTROL_HEIGHT);
-    let stack = height * rows + CHIP_GAP * (rows - 1.0);
-    let top = inner.center().y - stack / 2.0;
-
-    let mut column = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_size(
-                pos2(inner.left(), top),
-                vec2(inner.width(), stack),
-            ))
-            .layout(egui::Layout::top_down(egui::Align::Center)),
-    );
-    column.spacing_mut().item_spacing.y = CHIP_GAP;
-    for tier in tiers {
-        let picked = tier == view.held;
-        if tier_chip(&mut column, vec2(inner.width(), height), tier, picked).clicked() && !picked {
-            action.quality = Some(tier);
-        }
-    }
-}
-
-/// One line of text centred in a rail. A rail is barely wider than a word, so
-/// the line is cut with an ellipsis rather than wrapped: a name broken
-/// mid-word ("Workstatio / n") reads as a bug.
-fn rail_line(ui: &mut egui::Ui, text: &str, color: Color32) {
-    let font = egui::FontId::proportional(TINY);
-    let room = ui.available_width();
-    let measured = |text: &str| {
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), font.clone(), color)
-            .size()
-            .x
-    };
-    let mut shown = text.to_owned();
-    if measured(text) > room {
-        // Drop characters from the end until the ellipsis itself fits.
-        let chars: Vec<char> = text.chars().collect();
-        let mut cut = chars.len();
-        while cut > 0 && measured(&format!("{}…", chars[..cut].iter().collect::<String>())) > room
-        {
-            cut -= 1;
-        }
-        shown = if cut == 0 {
-            String::new()
-        } else {
-            format!("{}…", chars[..cut].iter().collect::<String>())
-        };
-    }
-    if shown.is_empty() {
-        return;
-    }
-    let galley = ui
-        .painter()
-        .layout_no_wrap(shown, font, Color32::PLACEHOLDER);
-    let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, color);
-}
-
-/// The readout, one line per fact: a rail is too narrow for the strip's single
-/// line, but it has height to spare.
-fn readout_lines<'a>(view: &'a Picture<'_>) -> Vec<(&'a str, Color32)> {
-    let mut lines: Vec<(&str, Color32)> = view
-        .summary
-        .split('·')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(|part| (part, MUTED))
-        .collect();
-    let limit = view.limit.trim();
-    if !limit.is_empty() {
-        lines.push((limit, MUTED));
-    }
-    if let Some(reason) = view.control.blocked() {
-        lines.push((reason, theme::AMBER));
-    }
-    let error = view.error.trim();
-    if !error.is_empty() {
-        lines.push((error, theme::RED));
-    }
-    lines
-}
-
-/// How a bar sits on the panel: in a letterbox band of its own, or floating
-/// over the picture because there is no band to spare.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Seat {
-    Band,
-    Floating,
-}
-
-impl Seat {
-    fn fill(self, ui: &mut egui::Ui, bar: Rect) {
-        match self {
-            Seat::Band => band_fill(ui, bar),
-            Seat::Floating => card_fill(ui, bar),
-        }
-    }
-}
-
-/// The title bar: back, the device's name, and the settings action.
-fn top_bar(
-    ui: &mut egui::Ui,
-    bar: Rect,
-    seat: Seat,
-    view: &Picture<'_>,
-    action: &mut ViewerAction,
-) {
-    seat.fill(ui, bar);
-
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(bar.shrink2(vec2(8.0, 8.0)))
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    if controls::icon_button(&mut child, Icon::ArrowLeft, "返回设备页").clicked() {
-        action.close = true;
-    }
-    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if controls::icon_button(ui, Icon::Sliders, "观看设置").clicked() {
-            action.settings = true;
-        }
-        // The token and the way the fingers drive the pointer are what a
-        // viewer reaches for mid-session, so they sit where the thumb already
-        // is: beside the way in and out.
-        let chip = vec2(theme::CONTROL_HEIGHT * 1.7, theme::CONTROL_HEIGHT * 0.8);
-        let held = view.control.state == ControlState::Holding;
-        if held && mode_chip(ui, chip, view).clicked() {
-            action.toggle_mode = true;
-        }
-        if control_chip(ui, chip, view).clicked()
-            && view.control.granted
-            && view.control.held_by.is_none()
-        {
-            action.toggle_control = true;
-        }
-        ui.add(
-            egui::Label::new(
-                RichText::new(if view.alias.is_empty() {
-                    "远端画面"
-                } else {
-                    view.alias.as_str()
-                })
-                .size(BODY)
-                .color(TEXT),
-            )
-            .truncate(),
-        );
-    });
-}
-
-/// Whether the strip fits its readout beside the tiers instead of above them.
-/// A panel at least as wide as a page's column is a phone lying down, where
-/// height is the scarce side.
-fn strip_is_one_row(area: Rect) -> bool {
-    area.width() >= theme::COLUMN_WIDTH
-}
-
-/// The strip's height: one control tall when the readout shares the row, two
-/// when it sits above it, and one more for the key bar while the token is held.
-fn strip_height(area: Rect, keys: bool) -> f32 {
-    // The margins are 8 above and below; a row is a control tall, and the
-    // readout line adds its own height on a narrow panel.
-    let readout = if strip_is_one_row(area) { 0.0 } else { SMALL + 6.0 };
-    let keys = if keys {
-        theme::CONTROL_HEIGHT + CHIP_GAP
+    let color = if selected || icon == Icon::Expand {
+        BLUE
     } else {
-        0.0
+        TEXT
     };
-    16.0 + readout + keys + theme::CONTROL_HEIGHT
-}
-
-/// The control strip: what the stream actually is, the tier, and the actions
-/// that are worth a tap while watching.
-///
-/// Two rows on a phone held upright, where the strip is a small share of the
-/// picture. On a phone held sideways there is width to spare and very little
-/// height, so the readout moves into the tier row and the strip stays one
-/// control tall: two rows there would cover a third of the desktop being
-/// watched.
-fn bottom_bar(
-    ui: &mut egui::Ui,
-    bar: Rect,
-    seat: Seat,
-    view: &Picture<'_>,
-    action: &mut ViewerAction,
-) {
-    seat.fill(ui, bar);
-
-    let single_row = strip_is_one_row(bar);
-    let inner = bar.shrink2(vec2(12.0, 8.0));
-    let mut y = inner.top();
-
-    // Upright, the readout is a line of its own above the tiers.
-    if !single_row {
-        let height = SMALL + 6.0;
-        let mut line = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(Rect::from_min_size(
-                    pos2(inner.left(), y),
-                    vec2(inner.width(), height),
-                ))
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        summary(&mut line, view);
-        y += height;
-    }
-
-    // While the token is held the strip grows a row of keys: a phone has
-    // none, and half the remote desktop needs one.
-    if view.control.state == ControlState::Holding {
-        let row = Rect::from_min_size(
-            pos2(inner.left(), y),
-            vec2(inner.width(), theme::CONTROL_HEIGHT),
-        );
-        keys_bar(ui, row, view, action);
-        y += theme::CONTROL_HEIGHT + CHIP_GAP;
-    }
-
-    // The tiers in one row: changing quality while watching is the whole
-    // point of a transport that is not hard-coded.
-    let mut row = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_size(
-                pos2(inner.left(), y),
-                vec2(inner.width(), theme::CONTROL_HEIGHT),
-            ))
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    row.spacing_mut().item_spacing.x = CHIP_GAP;
-    let tiers = Tier::STRIP;
-    // Five tiers and the reconnect control share the strip: the tier width is
-    // what is left after the gaps and the icon button, so nothing overflows.
-    // Beside them, when the strip is one row tall, the readout takes whatever
-    // the tiers do not need.
-    let gap = row.spacing().item_spacing.x;
-    let reserved = theme::CONTROL_HEIGHT + gap;
-    let room = row.available_width() - reserved - gap * tiers.len() as f32;
-    let width = if single_row {
-        (room / 2.0 / tiers.len() as f32).clamp(44.0, 140.0)
+    let caption = rect.height() >= 40.0 && icon != Icon::Expand;
+    let center = if caption {
+        rect.center() - vec2(0.0, 7.0)
     } else {
-        (room / tiers.len() as f32).max(44.0)
+        rect.center()
     };
-    for tier in tiers {
-        let picked = tier == view.held;
-        if tier_chip(&mut row, vec2(width, theme::CONTROL_HEIGHT), tier, picked).clicked()
-            && !picked
-        {
-            action.quality = Some(tier);
-        }
+    let size = (rect.height() - 3.0).clamp(1.0, 20.0);
+    paint_icon(
+        p,
+        Rect::from_center_size(center, Vec2::splat(size)),
+        icon,
+        color,
+    );
+    if marked {
+        p.circle_filled(center + vec2(12.0, -7.0), 2.6, theme::GREEN);
     }
-    if single_row {
-        let spare = row.available_width() - theme::CONTROL_HEIGHT - gap;
-        row.allocate_ui_with_layout(
-            vec2(spare.max(0.0), theme::CONTROL_HEIGHT),
-            egui::Layout::right_to_left(egui::Align::Center),
-            // `right_to_left` puts the strip's spare room on the right; the
-            // readout inside it still reads left to right.
-            |ui| {
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    summary(ui, view)
-                });
-            },
-        );
-    }
-    if controls::icon_button(&mut row, Icon::Refresh, "重新连接").clicked() {
-        action.reconnect = true;
-    }
-}
-
-/// One tier of the strip or the rail: a chip that lights up when it is the
-/// tier the host is actually running at.
-fn tier_chip(ui: &mut egui::Ui, size: egui::Vec2, tier: Tier, picked: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, picked, tier.label())
-    });
-    if ui.is_rect_visible(rect) {
-        ui.painter().rect_filled(
-            rect,
-            theme::CONTROL_RADIUS,
-            if picked {
-                theme::ACCENT
-            } else {
-                Color32::from_black_alpha(140)
-            },
-        );
-        ui.painter().rect_stroke(
-            rect,
-            theme::CONTROL_RADIUS,
-            Stroke::new(1.0, if picked { theme::ACCENT } else { LINE }),
-            StrokeKind::Inside,
-        );
-        let color = if picked { Color32::WHITE } else { TEXT };
-        let galley = ui.painter().layout_no_wrap(
-            tier.label().to_owned(),
-            egui::FontId::proportional(if size.y < theme::CONTROL_HEIGHT {
-                TINY
-            } else {
-                SMALL
-            }),
+    if caption {
+        p.text(
+            rect.center() + vec2(0.0, 10.0),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(11.5),
             color,
         );
-        ui.painter()
-            .galley(rect.center() - galley.size() / 2.0, galley, color);
     }
-    response
+    response.clicked()
 }
 
-/// The key row: the chips, scrolling sideways when they do not fit.
-///
-/// A horizontal scroll rather than a wrap: a wrapped bar changes height with
-/// the panel and a thumb reaching for Esc would find Enter there instead.
-fn keys_bar(ui: &mut egui::Ui, row: Rect, view: &Picture<'_>, action: &mut ViewerAction) {
+/// Size the wash to the text, not to the width of a pillar. On black the
+/// numbers need no wash at all; on a bright desktop they need one.
+fn stats(ui: &egui::Ui, area: Rect, target: Rect, view: &Picture<'_>, hud: &Hud) -> Option<Rect> {
+    let mut lines = view
+        .stats
+        .lines()
+        .enumerate()
+        .map(|(i, text)| (text, if i == 0 { theme::GREEN } else { TEXT }))
+        .collect::<Vec<_>>();
+    if let Some(reason) = view.control.blocked() {
+        lines.push((reason, theme::AMBER));
+    } else if view.control.state == ControlState::Asking {
+        lines.push(("正在请求控制…", theme::AMBER));
+    }
+    if !view.error.is_empty() {
+        lines.push((view.error, theme::RED));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let p = ui.painter();
+    // Keep even a long refusal or transport error compact.
+    let width = (area.width() - TOOL - 20.0).clamp(1.0, 226.0);
+    let galleys: Vec<_> = lines
+        .into_iter()
+        .map(|(text, color)| {
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                text.to_owned(),
+                FontId::monospace(10.5),
+                color,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+            p.layout_job(job)
+        })
+        .collect();
+    let mut size = Vec2::ZERO;
+    for line in &galleys {
+        size.x = size.x.max(line.size().x);
+        size.y += line.size().y;
+    }
+    let padding = vec2(6.0, 5.0);
+    let rect = Rect::from_min_size(area.min, size + padding * 2.0).intersect(area);
+    if hud.panel.is_some_and(|r| r.intersects(rect)) {
+        return None;
+    }
+    if rect.intersects(target) {
+        p.rect_filled(
+            rect,
+            CornerRadius {
+                se: 9,
+                ..Default::default()
+            },
+            Color32::from_black_alpha(202),
+        );
+    }
+    let mut pos = rect.min + padding;
+    for line in galleys {
+        let height = line.size().y;
+        p.galley(pos, line, TEXT);
+        pos.y += height;
+    }
+    Some(rect)
+}
+
+/// Rows are fixed touch targets. Only a genuinely short window (for example
+/// with the IME up) scrolls; clipping is also the hit-test boundary.
+fn drawer(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    kind: Drawer,
+    view: &Picture<'_>,
+    action: &mut ViewerAction,
+) {
+    ui.painter().rect(
+        rect,
+        14,
+        Color32::from_rgba_unmultiplied(19, 25, 35, 248),
+        OUTLINE,
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink(PAD);
+    if !inner.is_positive() {
+        return;
+    }
     let mut child = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(row)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    egui::ScrollArea::horizontal()
-        .id_salt("viewer-keys")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(&mut child, |ui| {
-            ui.spacing_mut().item_spacing.x = CHIP_GAP;
-            ui.horizontal(|ui| chips(ui, action, view));
+    child.shrink_clip_rect(inner);
+    child.spacing_mut().item_spacing = Vec2::splat(GAP);
+    egui::ScrollArea::vertical()
+        .id_salt(("viewer-drawer", kind as u8))
+        .auto_shrink([false, true])
+        .show(&mut child, |ui| match kind {
+            Drawer::Operations => operations(ui, view, action),
+            Drawer::Shortcuts => shortcuts(ui, view, action),
         });
 }
 
-/// The key bar's chips: the latching modifiers, then the keys themselves.
-///
-/// The modifiers come first because a chord is built left to right — Alt, then
-/// Tab — and a lit modifier says the next tap will be sent with it.
-fn chips(ui: &mut egui::Ui, action: &mut ViewerAction, view: &Picture<'_>) {
-    for chip in keys::MODIFIERS {
-        let latched = view.latched.contains(&chip.usage);
-        if key_chip(ui, chip_size(chip.label), chip.label, latched).clicked() {
-            action.toggle_modifier = Some(chip.usage);
-        }
-    }
-    ui.add_space(CHIP_GAP);
-    for chip in keys::BAR {
-        if key_chip(ui, chip_size(chip.label), chip.label, false).clicked() {
-            action.key = Some(chip.usage);
-        }
+fn row(ui: &mut egui::Ui, count: usize) -> impl Fn(usize) -> Rect + use<> {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+    let stride = (rect.width() + GAP) / count as f32;
+    move |index| {
+        Rect::from_min_size(
+            rect.min + vec2(index as f32 * stride, 0.0),
+            vec2(stride - GAP, ROW),
+        )
     }
 }
 
-/// A chip's width: the word plus room for a fingertip, never shorter than a
-/// control.
-fn chip_size(label: &str) -> egui::Vec2 {
-    let width = (label.chars().count() as f32 * SMALL * 0.75 + 26.0).max(theme::CONTROL_HEIGHT);
-    vec2(width, theme::CONTROL_HEIGHT)
-}
-
-/// One key of the bar: a wide chip a thumb can hit. Unlike a tier it is never
-/// "chosen" — pressing Esc twice is two Escapes, so it lights up only while the
-/// finger is on it.
-fn key_chip(ui: &mut egui::Ui, size: egui::Vec2, label: &str, picked: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
-    });
-    if ui.is_rect_visible(rect) {
-        let down = response.is_pointer_button_down_on();
-        ui.painter().rect_filled(
-            rect,
-            theme::CONTROL_RADIUS,
-            if picked || down {
-                theme::ACCENT
-            } else {
-                Color32::from_black_alpha(140)
-            },
-        );
-        ui.painter().rect_stroke(
-            rect,
-            theme::CONTROL_RADIUS,
-            Stroke::new(1.0, if down { theme::ACCENT } else { LINE }),
-            StrokeKind::Inside,
-        );
-        let color = if picked || down { Color32::WHITE } else { TEXT };
-        let galley = ui.painter().layout_no_wrap(
-            label.to_owned(),
-            egui::FontId::proportional(if size.y < theme::CONTROL_HEIGHT {
-                TINY
-            } else {
-                SMALL
-            }),
-            color,
-        );
-        ui.painter()
-            .galley(rect.center() - galley.size() / 2.0, galley, color);
-    }
-    response
-}
-
-/// The control toggle, as a chip: it says what tapping it does, or why it
-/// cannot be tapped. The whole state of the token lives in its word.
-fn control_chip(ui: &mut egui::Ui, size: egui::Vec2, view: &Picture<'_>) -> egui::Response {
-    let held = view.control.state == ControlState::Holding;
-    let asking = view.control.state == ControlState::Asking;
-    let blocked = !view.control.granted || view.control.held_by.is_some();
-    let label = if held {
-        "控制中"
-    } else if asking {
-        "请求中…"
-    } else {
-        "控制"
-    };
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, !blocked, held, label)
-    });
-    if ui.is_rect_visible(rect) {
-        let down = response.is_pointer_button_down_on();
-        let fill = if held {
-            theme::ACCENT
-        } else if blocked {
-            MUTED
-        } else if down {
-            theme::ACTIVE
-        } else {
-            Color32::from_black_alpha(140)
-        };
-        ui.painter().rect_filled(rect, theme::CONTROL_RADIUS, fill);
-        ui.painter().rect_stroke(
-            rect,
-            theme::CONTROL_RADIUS,
-            Stroke::new(1.0, if held { theme::ACCENT } else { LINE }),
-            StrokeKind::Inside,
-        );
-        let color = if held {
-            Color32::WHITE
-        } else if blocked {
-            MUTED
-        } else {
-            TEXT
-        };
-        let galley = ui.painter().layout_no_wrap(
-            label.to_owned(),
-            egui::FontId::proportional(if size.y < theme::CONTROL_HEIGHT {
-                TINY
-            } else {
-                SMALL
-            }),
-            color,
-        );
-        ui.painter()
-            .galley(rect.center() - galley.size() / 2.0, galley, color);
-    }
-    let hint = match view.control.blocked() {
-        Some(reason) => reason.to_owned(),
-        None if held => "点击交还键鼠控制".to_owned(),
-        None => "点击开启键鼠控制".to_owned(),
-    };
-    response.on_hover_text(hint)
-}
-
-/// What the stream is, in one line: the tier and frame rate the host reports,
-/// the limit it set, and why the last change was refused.
-fn summary(ui: &mut egui::Ui, view: &Picture<'_>) {
-    ui.spacing_mut().item_spacing.x = 8.0;
-    ui.label(RichText::new(view.summary).size(SMALL).color(MUTED));
-    if !view.limit.is_empty() {
-        ui.label(RichText::new(view.limit).size(SMALL).color(MUTED));
-    }
-    if let Some(reason) = view.control.blocked() {
-        // Why the toggle cannot be used is worth more than the stream's
-        // numbers: it is the one fact the viewer has to act on.
-        ui.label(RichText::new(reason).size(SMALL).color(theme::AMBER));
-    }
-    if !view.error.is_empty() {
-        ui.label(RichText::new(view.error).size(SMALL).color(theme::RED));
-    }
-}
-
-/// The wash behind controls that sit in the letterbox bands. The band is
-/// already black, so this only has to lift the controls off it; the square
-/// edge keeps the boundary between band and picture a straight line.
-fn band_fill(ui: &mut egui::Ui, rect: Rect) {
-    ui.painter()
-        .rect_filled(rect, 0, Color32::from_black_alpha(170));
-}
-
-/// The wash behind controls that float over the picture: a card, so they read
-/// as something laid on top rather than a hole in the picture.
-fn card_fill(ui: &mut egui::Ui, rect: Rect) {
-    ui.painter()
-        .rect_filled(rect, PANEL_RADIUS, Color32::from_black_alpha(170));
-    ui.painter().rect_stroke(
-        rect,
-        PANEL_RADIUS,
-        Stroke::new(1.0, LINE),
-        StrokeKind::Inside,
+fn caption(ui: &mut egui::Ui, title: &str, note: &str, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), CAPTION), Sense::hover());
+    let p = ui.painter();
+    let note = p.text(
+        rect.right_center(),
+        Align2::RIGHT_CENTER,
+        note,
+        FontId::proportional(TINY),
+        color,
     );
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        FontId::proportional(SMALL),
+        TEXT,
+    );
+    job.wrap =
+        egui::text::TextWrapping::truncate_at_width((note.left() - rect.left() - GAP).max(1.0));
+    let galley = p.layout_job(job);
+    p.galley(
+        rect.left_center() - vec2(0.0, galley.size().y * 0.5),
+        galley,
+        TEXT,
+    );
+}
+
+fn chip(ui: &egui::Ui, rect: Rect, text: &str, picked: bool, color: Color32) -> bool {
+    let response = ui.interact(rect, ui.id().with(("chip", text)), Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, picked, text));
+    let fill = if picked || response.is_pointer_button_down_on() {
+        theme::SELECTION
+    } else if response.hovered() {
+        theme::HOVER
+    } else {
+        Color32::from_rgb(36, 45, 58)
+    };
+    ui.painter().rect_filled(rect, 8, fill);
+    if picked {
+        ui.painter()
+            .rect_stroke(rect, 8, Stroke::new(1.0, theme::ACCENT), StrokeKind::Inside);
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(SMALL),
+        if picked { BLUE } else { color },
+    );
+    response.clicked()
+}
+
+fn operations(ui: &mut egui::Ui, view: &Picture<'_>, action: &mut ViewerAction) {
+    let holding = view.control.holding();
+    let status = match view.control.state {
+        ControlState::Holding if holding => "控制中",
+        ControlState::Asking => "请求中…",
+        ControlState::Viewing | ControlState::Holding => "观看中",
+    };
+    let title = if view.alias.is_empty() {
+        "远端画面"
+    } else {
+        &view.alias
+    };
+    caption(ui, title, status, if holding { theme::GREEN } else { BLUE });
+    if holding {
+        let buttons = row(ui, 2);
+        for (i, mode) in [gesture::Mode::Direct, gesture::Mode::Trackpad]
+            .into_iter()
+            .enumerate()
+        {
+            let chosen = view.control.mode == mode;
+            if chip(ui, buttons(i), mode.label(), chosen, TEXT) && !chosen {
+                action.toggle_mode = true;
+            }
+        }
+        let hint = match view.control.mode {
+            gesture::Mode::Direct => "轻点左键 · 长按右键 · 双指滚动",
+            gesture::Mode::Trackpad => "单指移动 · 长按拖动 · 双指点按右键",
+        };
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), CAPTION), Sense::hover());
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            hint,
+            FontId::proportional(TINY),
+            MUTED,
+        );
+    }
+    caption(ui, view.summary, view.limit, MUTED);
+    let tiers = row(ui, Tier::STRIP.len());
+    for (i, tier) in Tier::STRIP.into_iter().enumerate() {
+        let chosen = tier == view.held;
+        if chip(ui, tiers(i), tier.label(), chosen, TEXT) && !chosen {
+            action.quality = Some(tier);
+        }
+    }
+    let stream = row(ui, 3);
+    action.toggle_cursor = chip(ui, stream(0), "显隐光标", false, TEXT);
+    action.settings = chip(ui, stream(1), "观看设置", false, TEXT);
+    action.reconnect = chip(ui, stream(2), "重连", false, TEXT);
+    let session = row(ui, 1);
+    action.close = chip(ui, session(0), "断开连接", false, theme::RED);
+}
+
+fn shortcuts(ui: &mut egui::Ui, view: &Picture<'_>, action: &mut ViewerAction) {
+    caption(ui, "快捷键", "点亮修饰键以组合", MUTED);
+    let mut buttons = row(ui, 5);
+    for (i, key) in keys::MODIFIERS.iter().chain(keys::BAR).enumerate() {
+        if i > 0 && i % 5 == 0 {
+            buttons = row(ui, 5);
+        }
+        if chip(
+            ui,
+            buttons(i % 5),
+            key.label,
+            view.latched.contains(&key.usage),
+            if i < keys::MODIFIERS.len() {
+                BLUE
+            } else {
+                TEXT
+            },
+        ) {
+            if i < keys::MODIFIERS.len() {
+                action.toggle_modifier = Some(key.usage);
+            } else {
+                action.key = Some(key.usage);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1189,169 +959,354 @@ mod tests {
         assert_eq!(picture_rect(area, egui::Vec2::ZERO), area);
     }
 
-    /// Phone upright, the strip stacks the readout over the tiers; phone lying
-    /// down, it keeps them on one line. Two rows on a landscape panel cover a
-    /// third of the desktop being watched.
     #[test]
-    fn the_strip_takes_one_row_when_the_panel_is_wide() {
-        let upright = area(411.0, 891.0);
-        let sideways = area(891.0, 411.0);
-        assert!(!strip_is_one_row(upright));
-        assert!(strip_is_one_row(sideways));
-        assert!(strip_height(sideways, false) < strip_height(upright, false));
-        // Even one row tall, the strip is a whole control plus its margins:
-        // a finger still has to hit the tiers.
-        assert!(strip_height(sideways, false) >= theme::CONTROL_HEIGHT + 16.0);
-    }
-
-    /// A phone held sideways watching a wide desktop has pillars of black
-    /// beside the picture, wide enough to hold the controls: the tiers go
-    /// there, not over the desktop's top or bottom edge.
-    #[test]
-    fn a_landscape_phone_hangs_its_controls_in_the_side_pillars() {
-        let area = area(891.0, 411.0);
-        let picture = picture_rect(area, vec2(1920.0, 1080.0));
-        let Dock::Rails { left, right } = dock(area, picture, false) else {
-            panic!("a 2.17:1 panel watching 16:9 has pillars to dock into");
-        };
-        // The rails take exactly the black, and never a point of the picture.
-        // They share an edge with it, so the overlap is a line, not an area.
-        assert!(left.intersect(picture).area() == 0.0);
-        assert!(right.intersect(picture).area() == 0.0);
-        assert!(left.width() >= MIN_DOCK && right.width() >= MIN_DOCK);
-        // They own the full height, so five tiers have room to stack.
-        assert!(left.height() >= rail_height_needed());
-        assert_eq!(left.left(), area.left());
-        assert_eq!(right.right(), area.right());
-        assert_eq!(left.right(), picture.left());
-        assert_eq!(right.left(), picture.right());
-    }
-
-    /// A phone held upright watching the same desktop has bands above and
-    /// below instead; the bars go there and the picture stays uncovered.
-    #[test]
-    fn an_upright_phone_puts_its_bars_in_the_letterbox_bands() {
-        let area = area(411.0, 891.0);
-        let picture = picture_rect(area, vec2(1920.0, 1080.0));
-        let Dock::Bands { top, bottom } = dock(area, picture, false) else {
-            panic!("a 0.46:1 panel watching 16:9 has bands to dock into");
-        };
-        assert!(top.intersect(picture).area() == 0.0);
-        assert!(bottom.intersect(picture).area() == 0.0);
-        assert_eq!(top.top(), area.top());
-        assert_eq!(bottom.bottom(), area.bottom());
-        // The whole two-row strip fits in the band, so nothing spills back
-        // onto the picture.
-        assert!(bottom.height() >= strip_height(area, false) - 0.01);
-    }
-
-    /// When the picture is already the shape of the panel there is no band to
-    /// dock into, and the controls go back to floating over its edges.
-    #[test]
-    fn a_picture_the_shape_of_the_panel_leaves_the_bars_floating() {
-        let area = area(891.0, 501.0);
-        let picture = picture_rect(area, vec2(1920.0, 1080.0));
-        assert_eq!(dock(area, picture, false), Dock::Overlay);
-    }
-
-    /// A panel that is both too short for the stack and too tight for a band
-    /// keeps the floating bars: there is nowhere better to put them.
-    #[test]
-    fn a_panel_with_no_room_left_over_floats_the_bars() {
-        let area = area(900.0, 200.0);
-        let picture = picture_rect(area, vec2(1920.0, 1080.0));
-        assert!(area.height() < rail_height_needed());
-        assert_eq!(dock(area, picture, false), Dock::Overlay);
-    }
-
-    /// The readout splits into one line per fact, so a narrow rail can show it
-    /// without truncating "超清 · 60 FPS" into "超清 · 6…".
-    #[test]
-    fn the_readout_splits_into_lines_for_a_narrow_rail() {
-        let view = Picture {
-            texture: None,
-            size: egui::Vec2::ZERO,
-            connecting: false,
-            status: "",
-            summary: "超清 · 60 FPS",
-            limit: "上限 原画",
-            held: Tier::High,
-            error: "",
-            chrome: true,
-            alias: String::new(),
-            control: Control::default(),
-            cursor: None,
-            latched: &[],
-        };
-        let lines: Vec<&str> = readout_lines(&view)
-            .into_iter()
-            .map(|(text, _)| text)
-            .collect();
-        assert_eq!(lines, ["超清", "60 FPS", "上限 原画"]);
-    }
-
-    /// Why control is unavailable goes into the readout: a toggle that says
-    /// "控制" and does nothing is worse than a sentence.
-    #[test]
-    fn a_refusal_reaches_the_readout() {
-        let view = Picture {
-            texture: None,
-            size: egui::Vec2::ZERO,
-            connecting: false,
-            status: "",
-            summary: "超清",
-            limit: "",
-            held: Tier::High,
-            error: "",
-            chrome: true,
-            alias: String::new(),
-            control: Control {
-                state: ControlState::Viewing,
-                granted: true,
-                held_by: Some("客厅 正在控制".to_owned()),
-                mode: gesture::Mode::Direct,
-            },
-            cursor: None,
-            latched: &[],
-        };
-        assert_eq!(view.control.blocked(), Some("客厅 正在控制"));
-        let lines: Vec<&str> = readout_lines(&view).into_iter().map(|(text, _)| text).collect();
-        assert!(lines.contains(&"客厅 正在控制"));
-
-        // A device that was never shared for control says so, whichever way
-        // the rest of the state reads.
-        let unshared = Control {
-            granted: false,
-            ..Control::default()
-        };
-        assert_eq!(unshared.blocked(), Some("这台设备没有共享键鼠控制"));
-        // And a plain watching viewer has nothing to explain.
-        assert_eq!(Control::default().blocked(), None);
-    }
-
-    /// A finger that lands where a control is does not also reach the host:
-    /// the blocks are exactly the pieces the HUD draws.
-    #[test]
-    fn the_hud_marks_the_places_a_finger_must_not_reach_through() {
-        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(891.0, 411.0));
-        let picture = picture_rect(area, vec2(1920.0, 1080.0));
-        let chrome = Chrome::layout(area, picture, true);
-        let blocked = chrome.blocked();
-        // Sideways: both pillars, and the key row that lies along the bottom.
-        assert!(chrome.left.is_some() && chrome.right.is_some());
-        for rect in [chrome.left.unwrap(), chrome.right.unwrap()] {
-            assert!(blocked.iter().any(|b| b.contains(rect.center())));
+    fn normal_landscape_and_portrait_keep_the_rail_off_the_desktop() {
+        for screen in [area(891.0, 411.0), area(411.0, 891.0), area(360.0, 540.0)] {
+            let target = picture_rect(screen, vec2(1920.0, 1080.0));
+            for count in [0, 3, 4] {
+                let hud = Hud::layout(screen, target, count, None, count == 4);
+                assert_eq!(hud.rail.right(), screen.right());
+                assert_eq!(hud.rail.intersect(target).area(), 0.0);
+                for index in 0..count {
+                    let cell = hud.tool(index);
+                    assert!(cell.height() >= 40.0 && cell.width() >= 40.0);
+                    assert!(hud.contains(cell.center()));
+                }
+            }
         }
-        let keys = chrome.keys.expect("the key row has a place");
-        assert!(blocked.iter().any(|b| b.contains(keys.center())));
-        // The middle of the picture is still the desktop.
-        assert!(!blocked.iter().any(|b| b.contains(picture.center())));
-        // Upright there are no pillars, and the keys live in the strip.
-        let upright = Rect::from_min_size(pos2(0.0, 0.0), vec2(411.0, 891.0));
-        let tall = picture_rect(upright, vec2(1920.0, 1080.0));
-        let chrome = Chrome::layout(upright, tall, true);
-        assert!(chrome.left.is_none() && chrome.right.is_none());
-        assert!(chrome.keys.is_none());
-        assert!(chrome.blocked().iter().any(|b| b.contains(tall.center())) == false);
+    }
+
+    #[test]
+    fn only_drawn_controls_block_the_desktop() {
+        let screen = area(640.0, 360.0);
+        let mut hud = Hud::layout(screen, screen, 4, Some(Drawer::Operations), true);
+        hud.stats = Some(area(80.0, 60.0));
+        let panel = hud.panel.unwrap();
+        let tool = hud.tool(0).center();
+        assert!(
+            hud.contains(tool) && hud.contains(panel.center()) && hud.contains(pos2(20.0, 25.0))
+        );
+        assert!(!hud.contains(screen.center_top()));
+        assert!(!hud.contains(screen.center_bottom()));
+        let folded = Hud::layout(screen, screen, 0, None, true);
+        assert!(folded.contains(folded.rail.center()));
+        assert!(
+            !folded.contains(tool)
+                && !folded.contains(panel.center())
+                && !folded.contains(pos2(20.0, 25.0))
+        );
+    }
+
+    fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn wheel(x: f32, y: f32) -> Event {
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(x, y),
+            phase: TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn a_physical_mouse_uses_absolute_coordinates_even_in_trackpad_mode() {
+        let mut gesture = Gesture::default();
+        gesture.set_mode(gesture::Mode::Trackpad);
+        let screen = area(800.0, 360.0);
+        let target = picture_rect(screen, vec2(640.0, 360.0));
+        let hud = Hud::layout(screen, target, 4, None, true);
+        let mut mouse = Mouse::default();
+        let at = pos2(240.0, 180.0);
+        let moved = Action::Move { x: 0.25, y: 0.5 };
+        assert_eq!(
+            drive(
+                &[Event::PointerMoved(at)],
+                &mut gesture,
+                &mut mouse,
+                target,
+                &hud
+            ),
+            [moved]
+        );
+        assert_eq!(gesture.cursor(), pos2(0.25, 0.5));
+        assert_eq!(
+            drive(&[wheel(0.5, -1.0)], &mut gesture, &mut mouse, target, &hud),
+            [Action::Wheel { dx: 60, dy: -120 }]
+        );
+        for (key, mask) in [
+            (PointerButton::Primary, 1),
+            (PointerButton::Secondary, 2),
+            (PointerButton::Middle, 16),
+            (PointerButton::Extra1, 32),
+            (PointerButton::Extra2, 64),
+        ] {
+            assert_eq!(
+                drive(
+                    &[button(at, key, true)],
+                    &mut gesture,
+                    &mut mouse,
+                    target,
+                    &hud
+                ),
+                [
+                    moved,
+                    Action::Button {
+                        button: mask,
+                        down: true
+                    }
+                ]
+            );
+            let outside = pos2(799.0, 180.0);
+            assert_eq!(
+                drive(
+                    &[Event::PointerMoved(outside), button(outside, key, false)],
+                    &mut gesture,
+                    &mut mouse,
+                    target,
+                    &hud
+                ),
+                [
+                    Action::Move { x: 1.0, y: 0.5 },
+                    Action::Button {
+                        button: mask,
+                        down: false
+                    }
+                ]
+            );
+            assert_eq!(mouse.held, 0);
+        }
+    }
+
+    #[test]
+    fn local_clicks_and_wheels_do_not_leak_and_lost_capture_releases_buttons() {
+        let mut gesture = Gesture::default();
+        let mut mouse = Mouse::default();
+        let target = area(640.0, 360.0);
+        let hud = Hud::layout(target, target, 4, Some(Drawer::Shortcuts), true);
+        let local = hud.panel.unwrap().center();
+        let remote = pos2(120.0, 120.0);
+        let key = PointerButton::Primary;
+        let local_drag = [
+            Event::PointerMoved(local),
+            wheel(1.0, 1.0),
+            button(local, key, true),
+            Event::PointerMoved(remote),
+            button(remote, key, false),
+        ];
+        assert!(drive(&local_drag, &mut gesture, &mut mouse, target, &hud).is_empty());
+        for lost in [Event::PointerGone, Event::WindowFocused(false)] {
+            drive(
+                &[
+                    button(remote, key, true),
+                    button(remote, PointerButton::Middle, true),
+                ],
+                &mut gesture,
+                &mut mouse,
+                target,
+                &hud,
+            );
+            assert_eq!(
+                drive(
+                    &[lost, wheel(0.0, 2.0)],
+                    &mut gesture,
+                    &mut mouse,
+                    target,
+                    &hud
+                ),
+                [
+                    Action::Button {
+                        button: 1,
+                        down: false
+                    },
+                    Action::Button {
+                        button: 16,
+                        down: false
+                    }
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn touch_emulation_does_not_duplicate_a_tap_or_turn_a_hud_press_into_a_click() {
+        let target = area(640.0, 360.0);
+        let hud = Hud::layout(target, target, 4, None, true);
+        let mut gesture = Gesture::default();
+        let mut mouse = Mouse::default();
+        let tap = |pos| {
+            let touch = |phase| Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: None,
+            };
+            [
+                touch(TouchPhase::Start),
+                Event::PointerMoved(pos),
+                button(pos, PointerButton::Primary, true),
+                touch(TouchPhase::End),
+                button(pos, PointerButton::Primary, false),
+                Event::PointerGone,
+            ]
+        };
+        assert!(
+            drive(
+                &tap(hud.rail.center()),
+                &mut gesture,
+                &mut mouse,
+                target,
+                &hud
+            )
+            .is_empty()
+        );
+        let out = drive(
+            &tap(target.center()),
+            &mut gesture,
+            &mut mouse,
+            target,
+            &hud,
+        );
+        assert_eq!(out.len(), 4);
+        assert_eq!(
+            out[1],
+            Action::Button {
+                button: 1,
+                down: true
+            }
+        );
+        assert_eq!(
+            out[3],
+            Action::Button {
+                button: 1,
+                down: false
+            }
+        );
+    }
+
+    #[test]
+    fn drawer_dismissal_and_keyboard_are_local_even_without_letterboxing() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "desktop",
+            egui::ColorImage::filled([16, 9], Color32::GRAY),
+            Default::default(),
+        );
+        let screen = area(640.0, 360.0);
+        let rail = Hud::layout(screen, screen, 4, None, true);
+        let at = pos2(120.0, 110.0);
+        let mut gesture = Gesture::default();
+        let mut tick = |events: Vec<Event>, chrome: bool| {
+            let mut out = Vec::new();
+            let mut action = ViewerAction::default();
+            let mut tapped = false;
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut rendered = ctx.run_ui(input, |ui| {
+                picture(
+                    ui,
+                    Picture {
+                        texture: Some(&texture),
+                        size: screen.size(),
+                        connecting: false,
+                        status: "",
+                        stats: "P2P · UDP",
+                        summary: "超清",
+                        limit: "",
+                        held: Tier::High,
+                        error: "",
+                        chrome,
+                        alias: "test".to_owned(),
+                        control: Control {
+                            state: ControlState::Holding,
+                            ..Default::default()
+                        },
+                        cursor: None,
+                        latched: &[],
+                    },
+                    &mut action,
+                    &mut tapped,
+                    Some(&mut gesture),
+                    &mut |events| out.extend_from_slice(events),
+                );
+            });
+            rendered.textures_delta.clear();
+            (action, tapped, out)
+        };
+        let press = |p| {
+            vec![
+                Event::PointerMoved(p),
+                button(p, PointerButton::Primary, true),
+            ]
+        };
+        let lift = |p| vec![button(p, PointerButton::Primary, false)];
+        let operations = rail.tool(0).center();
+        let keyboard = rail.tool(1).center();
+        tick(vec![], true);
+        assert!(tick(press(operations), true).2.is_empty());
+        assert!(tick(lift(operations), true).0.interacting);
+        assert!(tick(vec![], true).0.interacting);
+        assert!(tick(press(at), true).2.is_empty());
+        let (_, tapped, out) = tick(lift(at), true);
+        assert!(!tapped && out.is_empty());
+        assert!(!tick(vec![], true).0.interacting);
+        assert!(tick(press(at), true).2.contains(&Action::Button {
+            button: 1,
+            down: true
+        }));
+        assert!(tick(lift(at), true).2.contains(&Action::Button {
+            button: 1,
+            down: false
+        }));
+        // A real finger on the picture can be held while another input
+        // asks for the keyboard. The outstanding press must be released.
+        let touch = Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(3),
+            phase: TouchPhase::Start,
+            pos: at,
+            force: None,
+        };
+        assert!(tick(vec![touch], true).2.contains(&Action::Button {
+            button: 1,
+            down: true
+        }));
+        assert!(tick(press(keyboard), true).2.is_empty());
+        let (action, tapped, out) = tick(lift(keyboard), true);
+        assert!(action.keyboard && !tapped);
+        assert_eq!(
+            out,
+            [Action::Button {
+                button: 1,
+                down: false
+            }]
+        );
+        let handle = Hud::layout(screen, screen, 0, None, true).rail.center();
+        tick(vec![], false);
+        assert!(tick(press(handle), false).2.is_empty());
+        let (_, tapped, out) = tick(lift(handle), false);
+        assert!(tapped && out.is_empty());
+        assert!(tick(press(operations), false).2.contains(&Action::Button {
+            button: 1,
+            down: true
+        }));
+        assert!(
+            tick(vec![Event::WindowFocused(false)], false)
+                .2
+                .contains(&Action::Button {
+                    button: 1,
+                    down: false
+                })
+        );
     }
 }

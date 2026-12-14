@@ -17,12 +17,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+#[cfg(target_os = "android")]
+mod android_input;
+mod clipboard;
 mod control;
 mod deeplink;
+mod editor;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod input;
-mod latched;
 mod intent;
+mod keyboard;
+mod latched;
 #[cfg(target_os = "android")]
 mod media_codec;
 mod net;
@@ -30,6 +35,7 @@ mod pages;
 mod prefs;
 mod session;
 mod ui;
+mod video_output;
 mod video_receive;
 mod yuv;
 
@@ -53,12 +59,22 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 enum Screen {
     SignIn,
     Devices,
-    /// One device's facts and its "watch" action.
+    /// One device's facts, and the choice to watch it or control it.
     Device,
     /// The remote picture, full screen.
     Viewer,
     /// The viewing settings of the open device.
     ViewingSettings,
+}
+
+/// The two ways a device can be used. The device page picks one when it
+/// starts a session; watching and controlling are separate connections, and a
+/// session does not switch between them. Both send the same stream.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum SessionMode {
+    #[default]
+    Watch,
+    Control,
 }
 
 /// The results of the background work the app started, and the state a
@@ -100,6 +116,12 @@ struct ControllerApp {
     session_status: String,
     session_result: Option<std::sync::mpsc::Receiver<Result<net::ControllerSessionInfo, String>>>,
     session_task: Option<tokio::task::JoinHandle<()>>,
+    /// Which use of the device this session was started for.
+    session_mode: SessionMode,
+    /// A control session asks for the token once the host's capabilities
+    /// arrive. Cleared once that one request has been made, or when the
+    /// session ends; it is never toggled from inside a running viewer.
+    pending_control: bool,
     /// What the session reports and how to change it. Kept apart from the
     /// video receiver so the settings page can reach it.
     transport: Option<Arc<net::TransportChannel>>,
@@ -110,13 +132,17 @@ struct ControllerApp {
     gesture: ui::gesture::Gesture,
     /// Modifiers latched by the key bar: a chord is Alt, then Tab.
     latched: latched::Latched,
+    editor: Option<editor::Editor>,
+    #[cfg(target_os = "android")]
+    viewer_input: android_input::Shared,
+    input_error: String,
     /// The screen in physical pixels, as the offer reports it.
     display: (u32, u32),
-    video: Option<std::sync::mpsc::Receiver<net::VideoFrame>>,
+    video: Option<video_output::Receiver>,
     counters: Option<Arc<net::ReceiverCounters>>,
     video_texture: Option<egui::TextureHandle>,
     video_size: egui::Vec2,
-    /// The JVM and Activity, for the two platform calls this app makes.
+    /// JVM and Activity borrowed from NativeActivity.
     native: intent::Native,
     /// Said under the settings page after the link was put on the clipboard, or
     /// why it could not be.
@@ -129,8 +155,7 @@ struct ControllerApp {
     /// and a second tap puts them away.
     chrome: ui::hud::Hud,
     /// Arrival-to-texture waits of the last second, for the latency log.
-    latency: Vec<std::time::Duration>,
-    latency_at: std::time::Instant,
+    latency: video_output::Latency,
 }
 
 impl ControllerApp {
@@ -165,10 +190,16 @@ impl ControllerApp {
             session_status: String::new(),
             session_result: None,
             session_task: None,
+            session_mode: SessionMode::Watch,
+            pending_control: false,
             transport: None,
             control: None,
             gesture: ui::gesture::Gesture::default(),
             latched: latched::Latched::default(),
+            editor: None,
+            #[cfg(target_os = "android")]
+            viewer_input: Default::default(),
+            input_error: String::new(),
             // Filled in from the first frame: the context still reports a
             // placeholder rect here, before the window exists.
             display: (0, 0),
@@ -180,8 +211,7 @@ impl ControllerApp {
             copy_note: String::new(),
             pending_link: None,
             chrome: ui::hud::Hud::showing(),
-            latency: Vec::new(),
-            latency_at: std::time::Instant::now(),
+            latency: video_output::Latency::default(),
         }
     }
 
@@ -238,14 +268,17 @@ impl ControllerApp {
 
     /// Abort the session and forget everything it owned.
     fn close_session(&mut self) {
-        if let Some(task) = self.session_task.take() {
-            task.abort();
-        }
+        self.editor = None;
+        self.input_error.clear();
+        self.session_result = None;
         self.transport = None;
         // Anything held stays held on the host otherwise: the fingers that
         // held it are gone with the session.
         if let Some(control) = self.control.take() {
             control.release();
+        }
+        if let Some(task) = self.session_task.take() {
+            task.abort();
         }
         self.gesture.release();
         self.latched.clear();
@@ -254,8 +287,10 @@ impl ControllerApp {
         self.video_size = egui::Vec2::ZERO;
         self.counters = None;
         self.connecting = false;
+        self.session_mode = SessionMode::Watch;
+        self.pending_control = false;
         self.session_status.clear();
-        self.latency.clear();
+        self.latency = video_output::Latency::default();
     }
 
     /// Check the saved session before showing the sign-in card: a phone that
@@ -330,8 +365,9 @@ impl ControllerApp {
             .unwrap_or(self.preferences.stream)
     }
 
-    /// Open the viewer for the device on its page.
-    fn start_connect(&mut self) {
+    /// Open the viewer for the device on its page: watching only, or watching
+    /// and controlling. The mode is fixed for the life of the session.
+    fn start_connect(&mut self, mode: SessionMode) {
         let Some(device_id) = self.open.clone() else {
             return;
         };
@@ -339,6 +375,8 @@ impl ControllerApp {
             return;
         }
         self.close_session();
+        self.session_mode = mode;
+        self.pending_control = mode == SessionMode::Control;
         self.connecting = true;
         self.session_status = "正在连接…".to_owned();
         self.screen = Screen::Viewer;
@@ -355,6 +393,25 @@ impl ControllerApp {
         self.session_task = Some(runtime().spawn(net::controller_connect(
             server, token, data_dir, device_id, display, stream, sender,
         )));
+    }
+
+    /// A control session takes the token as soon as the host has reported what
+    /// it grants. The request belongs to the connection, not to a tap inside
+    /// the viewer: watching and controlling do not switch mid-session.
+    fn ask_pending_control(&mut self) {
+        if !self.pending_control {
+            return;
+        }
+        let Some(control) = self.control.as_ref() else {
+            return;
+        };
+        if !control.permissions_known() {
+            return;
+        }
+        self.pending_control = false;
+        if control.granted() {
+            control.take();
+        }
     }
 
     fn start_login(&mut self) {
@@ -508,13 +565,18 @@ impl ControllerApp {
                 Err(error) => self.list_error = format!("刷新设备列表失败：{error}"),
             }
         }
+        // A control connection takes the token once the host's capabilities
+        // are known; a watch-only connection never asks.
+        self.ask_pending_control();
     }
 
     /// A `farwing://` link: choose the device and the stream it names.
     ///
     /// A link is applied like a tap would be — the stream it states is saved
     /// for the device, and the viewer opens when it asked to watch — so the
-    /// link and the settings page have the same effect.
+    /// link and the settings page have the same effect. A link starts a
+    /// watch-only session: taking control is an explicit choice on the device
+    /// page, not something a link does on its own.
     fn apply_link(&mut self, text: &str) {
         let link = match deeplink::parse(text) {
             Ok(link) => link,
@@ -558,7 +620,7 @@ impl ControllerApp {
         }
         self.screen = Screen::Device;
         if link.watch && known {
-            self.start_connect();
+            self.start_connect(SessionMode::Watch);
         }
     }
 
@@ -629,7 +691,11 @@ fn install_cjk_font(ctx: &egui::Context) {
         .insert("android-cjk".to_owned(), data.into());
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         if let Some(fonts) = fonts.families.get_mut(&family) {
-            fonts.insert(0, "android-cjk".to_owned());
+            if family == egui::FontFamily::Monospace {
+                fonts.push("android-cjk".to_owned());
+            } else {
+                fonts.insert(0, "android-cjk".to_owned());
+            }
         }
     }
     ctx.set_fonts(fonts);
@@ -644,11 +710,16 @@ impl ControllerApp {
     /// on top; with nothing open it does nothing, so the platform decides
     /// whether the gesture leaves the app.
     fn handle_back(&mut self, ctx: &egui::Context) {
-        let pressed = ctx.input_mut(|input| {
-            input.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)
-                || input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-        });
-        if !pressed {
+        #[cfg(target_os = "android")]
+        let back = std::mem::take(&mut self.viewer_input.borrow_mut().back);
+        #[cfg(not(target_os = "android"))]
+        let back = false;
+        let pressed = back
+            || ctx.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)
+                    || input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+            });
+        if !pressed || self.editor.is_some() {
             return;
         }
         match self.screen {
@@ -685,30 +756,17 @@ impl ControllerApp {
         let Some(receiver) = self.video.as_ref() else {
             return;
         };
-        let mut latest = None;
-        loop {
-            match receiver.try_recv() {
-                Ok(frame) => latest = Some(frame),
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.video = None;
-                    self.video_texture = None;
-                    self.video_size = egui::Vec2::ZERO;
-                    self.counters = None;
-                    self.session_status = "画面已结束".to_owned();
-                    // The picture is gone: the reason has to be on screen, not
-                    // tucked behind a HUD that hid itself.
-                    self.show_chrome();
-                    return;
-                }
-            }
-        }
-        let Some(frame) = latest else {
+        let Some(latest) = receiver.upgrade() else {
+            self.close_session();
+            self.session_status = "画面已结束".to_owned();
+            self.show_chrome();
             return;
         };
-        let image =
-            egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
-        self.video_size = egui::vec2(frame.width as f32, frame.height as f32);
+        let Some(frame) = latest.take(ctx) else {
+            return;
+        };
+        let image = frame.image;
+        self.video_size = image.source_size;
         if let Some(texture) = &mut self.video_texture {
             texture.set(image, egui::TextureOptions::LINEAR);
         } else {
@@ -718,27 +776,10 @@ impl ControllerApp {
         if let Some(counters) = self.counters.as_ref() {
             counters.rendered();
         }
-        // Measure from access-unit assembly to texture upload, not network RTT.
-        if let Some(arrived) = frame.arrived {
-            self.latency.push(arrived.elapsed());
+        // This ends at texture submission, before GPU presentation.
+        if let Some(timing) = frame.timing {
+            self.latency.record(timing, std::time::Instant::now());
         }
-        if self.latency_at.elapsed() >= std::time::Duration::from_secs(1) {
-            let samples = &mut self.latency;
-            samples.sort_unstable();
-            if let Some(middle) = samples.get(samples.len() / 2) {
-                log::info!(
-                    "video latency: {} ms (worst {} ms, {} frames)",
-                    middle.as_millis(),
-                    samples.last().map_or(0, |last| last.as_millis()),
-                    samples.len()
-                );
-            }
-            self.latency.clear();
-            self.latency_at = std::time::Instant::now();
-        }
-        // The picture is the only thing that has to be smooth; the viewer
-        // asks for a frame only while one is actually arriving.
-        ctx.request_repaint();
     }
 }
 
@@ -754,16 +795,27 @@ impl eframe::App for ControllerApp {
         // host keeps encoding for it: a phone turned mid-stream would go on
         // receiving the shape it was held in. Turning it is the one moment
         // worth starting over for.
-        if turned && (self.video.is_some() || self.connecting) {
+        if turned && self.editor.is_none() && (self.video.is_some() || self.connecting) {
             log::info!("the panel turned; asking the host for the new shape");
-            self.start_connect();
+            let mode = self.session_mode;
+            self.start_connect(mode);
         }
         self.poll();
         // Upload the newest frame before the viewer draws it, so the picture
         // on screen is this frame rather than the previous one.
         self.pump_video(ui.ctx());
         self.handle_back(ui.ctx());
+        if ui.input(|i| i.pointer.any_down()) {
+            self.chrome.hold();
+        }
         self.chrome.settle(std::time::Instant::now());
+        if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(false))) {
+            self.gesture.release();
+            self.latched.clear();
+            if let Some(control) = &self.control {
+                control.release_inputs();
+            }
+        }
         match self.screen {
             Screen::SignIn => self.sign_in_screen(ui),
             Screen::Devices => self.devices_screen(ui),
@@ -771,15 +823,29 @@ impl eframe::App for ControllerApp {
             Screen::Viewer => self.viewer_screen(ui),
             Screen::ViewingSettings => self.settings_screen(ui),
         }
+        #[cfg(target_os = "android")]
+        {
+            let mut route = self.viewer_input.borrow_mut();
+            let active =
+                self.screen == Screen::Viewer && self.editor.is_none() && ui.input(|i| i.focused);
+            route.window = _frame.winit_window().filter(|_| active).map(|w| w.id());
+            route.control = self
+                .control
+                .as_ref()
+                .filter(|_| active && self.video_texture.is_some())
+                .map(Arc::downgrade)
+                .unwrap_or_default();
+        }
         // Presence connects on a background task; keep the status line fresh
         // without waiting for the next pointer event. A viewer repaints on
         // arrival instead, and its HUD asks for one frame at the moment it is
         // due to hide rather than for sixty a second until then.
         let interval = if self.screen == Screen::Viewer {
-            match self.chrome.hides_at() {
-                Some(at) => at.saturating_duration_since(std::time::Instant::now()),
-                None => std::time::Duration::from_millis(250),
-            }
+            let idle = std::time::Duration::from_millis(if self.connecting { 50 } else { 250 });
+            self.chrome.hides_at().map_or(idle, |at| {
+                at.saturating_duration_since(std::time::Instant::now())
+                    .min(idle)
+            })
         } else if self.video.is_some() {
             std::time::Duration::from_millis(16)
         } else {
@@ -810,9 +876,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     log::info!("Farwing Android controller starting");
     init_keyring();
 
-    // A remote desktop on a phone is read, not touched: keep the screen on
-    // while the viewer is up, and draw behind the status bar so the picture
-    // uses the whole panel.
+    // Watching a stream does not require periodic touches to stay awake.
     app.set_window_flags(
         WindowManagerFlags::KEEP_SCREEN_ON,
         WindowManagerFlags::empty(),
@@ -822,22 +886,36 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let native = intent::Native::new(app.vm_as_ptr(), app.activity_as_ptr());
     let link = native.launch_link();
 
+    use winit::platform::android::EventLoopBuilderExtAndroid as _;
+    let event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event()
+        .with_android_app(app)
+        .build()
+        .expect("Android event loop");
     let options = eframe::NativeOptions {
-        android_app: Some(app),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    eframe::run_native(
+    let viewer = android_input::Shared::default();
+    let route = viewer.clone();
+    let app = eframe::create_native(
         "Farwing",
         options,
         Box::new(move |cc| {
             let mut app = ControllerApp::new(cc, data_dir.clone());
             app.native = native;
+            app.viewer_input = route;
             app.start_with_link(link.clone());
             Ok(Box::new(app))
         }),
-    )
-    .expect("eframe Android event loop");
+        &event_loop,
+    );
+    event_loop
+        .run_app(&mut android_input::Events {
+            app,
+            viewer,
+            buttons: 0,
+        })
+        .expect("eframe Android event loop");
 }
 
 #[cfg(test)]

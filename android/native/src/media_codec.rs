@@ -1,11 +1,13 @@
 //! Android MediaCodec H.264 decoder (ByteBuffer output).
-use crate::net::{DecodeCommand, VideoFrame};
+use crate::net::DecodeCommand;
+use crate::video_output::{Frame, Latest, Timing};
 use crate::yuv::{i420_to_rgba, nv12_to_rgba};
 use ndk::media::media_codec::{
     DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
 };
 use ndk::media::media_format::MediaFormat;
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// `OMX_COLOR_FormatYUV420Planar`: I420.
@@ -20,7 +22,7 @@ const MAX_INPUT_SIZE: i32 = crate::video_receive::MAX_ACCESS_UNIT_BYTES as i32;
 
 pub(crate) fn spawn(
     commands: Receiver<DecodeCommand>,
-    frames: SyncSender<VideoFrame>,
+    frames: Arc<Latest>,
     counters: std::sync::Arc<crate::net::ReceiverCounters>,
     display: (u32, u32),
 ) {
@@ -31,7 +33,7 @@ pub(crate) fn spawn(
 
 fn run(
     commands: Receiver<DecodeCommand>,
-    frames: SyncSender<VideoFrame>,
+    frames: Arc<Latest>,
     counters: std::sync::Arc<crate::net::ReceiverCounters>,
     display: (u32, u32),
 ) {
@@ -54,6 +56,9 @@ fn run(
     format.set_i32("width", geometry.0);
     format.set_i32("height", geometry.1);
     format.set_i32("max-input-size", MAX_INPUT_SIZE);
+    // Real-time priority; decoders predating API 30 ignore low-latency.
+    format.set_i32("priority", 0);
+    format.set_i32("low-latency", 1);
     if let Err(error) = codec.configure(&format, None, MediaCodecDirection::Decoder) {
         log::error!("MediaCodec configure failed: {error:?}");
         return;
@@ -63,86 +68,61 @@ fn run(
         return;
     }
     log::info!(
-        "MediaCodec H.264 decoder started ({}x{})",
+        "MediaCodec H.264 decoder {} started ({}x{})",
+        codec.name().unwrap_or_default(),
         geometry.0,
         geometry.1
     );
 
     let mut pts = 0_u64;
     let mut pending: Option<DecodeCommand> = None;
-    let mut color_logged = false;
+    let mut layout = None;
     let mut awaiting_keyframe = false;
     // Match the output PTS to its picture, not to the oldest input. Codec
     // configuration buffers need not produce an output.
     let mut queued: std::collections::VecDeque<(i64, Instant, Instant)> =
         std::collections::VecDeque::new();
     loop {
-        // Drain every decoded frame before feeding more input.
+        // Once decoded, pictures are independent. If the codec already has
+        // a newer one, release the old buffer before paying for RGB conversion.
+        let mut latest = None;
         loop {
             match codec.dequeue_output_buffer(Duration::ZERO) {
                 Ok(DequeuedOutputBufferInfoResult::Buffer(output)) => {
                     let info = *output.info();
-                    let out_format = codec.output_format();
-                    let (width, height, stride, slice, color) = output_geometry(&out_format);
-                    if !color_logged {
-                        color_logged = true;
-                        log::info!(
-                            "MediaCodec output {width}x{height} stride={stride} slice={slice} color={color}"
-                        );
+                    if info.size() <= 0 || info.flags() & BUFFER_FLAG_CODEC_CONFIG != 0 {
+                        let _ = codec.release_output_buffer(output, false);
+                        continue;
                     }
-                    let offset = info.offset().max(0) as usize;
-                    let size = info.size().max(0) as usize;
-                    let slice_data = output.buffer();
-                    if size > 0
-                        && info.flags() & BUFFER_FLAG_CODEC_CONFIG == 0
-                        && offset + size <= slice_data.len()
-                        && width > 0
-                        && height > 0
-                    {
-                        let data = &slice_data[offset..offset + size];
-                        // Every semi-planar and flexible layout a decoder
-                        // reports here is NV12; planar I420 is the only other
-                        // one, so an unknown code is treated as NV12 rather
-                        // than dropped.
-                        let rgba = if color == COLOR_FORMAT_YUV420_PLANAR {
-                            i420_to_rgba(data, width, height, stride, slice)
-                        } else {
-                            if !COLOR_FORMAT_YUV420_SEMI_PLANAR.contains(&color) {
-                                log::warn!(
-                                    "unexpected MediaCodec color format {color}; reading NV12"
-                                );
-                            }
-                            nv12_to_rgba(data, width, height, stride, slice)
-                        };
-                        let timing = queued
-                            .iter()
-                            .position(|(pts, ..)| *pts == info.presentation_time_us())
-                            .and_then(|index| queued.remove(index));
-                        counters.decoded(
-                            timing.map_or(Duration::ZERO, |(_, submitted, _)| submitted.elapsed()),
-                        );
-                        let arrived = timing.map(|(_, _, arrived)| arrived);
-                        if frames
-                            .try_send(VideoFrame {
-                                width,
-                                height,
-                                rgba,
-                                arrived,
-                            })
-                            .is_err()
-                        {
-                            // The UI could not take this frame; count it as
-                            // dropped instead of pretending it was shown.
-                            counters.dropped();
-                        }
+                    let decoded = Instant::now();
+                    let timing = queued
+                        .iter()
+                        .position(|(pts, ..)| *pts == info.presentation_time_us())
+                        .and_then(|index| queued.remove(index));
+                    counters.decoded(
+                        timing.map_or(Duration::ZERO, |(_, submitted, _)| decoded - submitted),
+                    );
+                    let geometry =
+                        *layout.get_or_insert_with(|| output_geometry(&codec.output_format()));
+                    if let Some((older, ..)) = latest.replace((output, geometry, timing, decoded)) {
+                        let _ = codec.release_output_buffer(older, false);
+                        counters.dropped();
                     }
-                    let _ = codec.release_output_buffer(output, false);
                 }
                 Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
-                    let out_format = codec.output_format();
-                    let geometry = output_geometry(&out_format);
-                    log::info!("MediaCodec output format: {out_format:?}");
-                    log::info!("MediaCodec decodes {}x{}", geometry.0, geometry.1);
+                    let geometry = output_geometry(&codec.output_format());
+                    log::info!(
+                        "MediaCodec output (width, height, stride, slice, color): {geometry:?}"
+                    );
+                    if geometry.4 != COLOR_FORMAT_YUV420_PLANAR
+                        && !COLOR_FORMAT_YUV420_SEMI_PLANAR.contains(&geometry.4)
+                    {
+                        log::warn!(
+                            "unexpected MediaCodec color format {}; reading NV12",
+                            geometry.4
+                        );
+                    }
+                    layout = Some(geometry);
                 }
                 Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
                 Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
@@ -151,6 +131,35 @@ fn run(
                     return;
                 }
             }
+        }
+        if let Some((output, (width, height, stride, slice, color), timing, decoded)) = latest {
+            let info = output.info();
+            let offset = info.offset().max(0) as usize;
+            let end = offset + info.size() as usize;
+            if width > 0
+                && height > 0
+                && width <= stride
+                && height <= slice
+                && let Some(data) = output.buffer().get(offset..end)
+            {
+                let image = if color == COLOR_FORMAT_YUV420_PLANAR {
+                    i420_to_rgba(data, width, height, stride, slice)
+                } else {
+                    nv12_to_rgba(data, width, height, stride, slice)
+                };
+                let timing = timing.map(|(_, submitted, assembled)| Timing {
+                    assembled,
+                    submitted,
+                    decoded,
+                    converted: Instant::now(),
+                });
+                if frames.publish(Frame { image, timing }) {
+                    counters.dropped();
+                }
+            } else {
+                counters.dropped();
+            }
+            let _ = codec.release_output_buffer(output, false);
         }
 
         let command = if let Some(command) = pending.take() {
@@ -259,8 +268,14 @@ fn output_geometry(format: &MediaFormat) -> (usize, usize, usize, usize, i32) {
         .or_else(|| format.i32("height"))
         .unwrap_or(0)
         .max(0) as usize;
-    let stride = format.i32("stride").unwrap_or(width as i32).max(0) as usize;
-    let slice = format.i32("slice-height").unwrap_or(height as i32).max(0) as usize;
+    let stride = format
+        .i32("stride")
+        .filter(|v| *v > 0)
+        .map_or(width, |v| v as usize);
+    let slice = format
+        .i32("slice-height")
+        .filter(|v| *v > 0)
+        .map_or(height, |v| v as usize);
     let color = format.i32("color-format").unwrap_or(0);
     (width, height, stride, slice, color)
 }

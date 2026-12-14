@@ -7,6 +7,7 @@
 
 use crate::control::ControlChannel;
 use crate::ui::devices::DeviceRow;
+use crate::video_output;
 use anyhow::{Context, Result, bail};
 use farwing_protocol::crypto::{self, DeviceKey};
 use farwing_protocol::{Platform, api};
@@ -826,9 +827,18 @@ pub struct ReceiverCounters {
     rendered: std::sync::atomic::AtomicU32,
     dropped: std::sync::atomic::AtomicU32,
     decode_micros: std::sync::atomic::AtomicU64,
+    hud: std::sync::Mutex<String>,
 }
 
 impl ReceiverCounters {
+    pub fn hud(&self, local: &crate::video_output::Latency) -> String {
+        let label = self.hud.lock().unwrap();
+        if label.is_empty() {
+            return String::new();
+        }
+        format!("{label}\n本机 {}", local.label())
+    }
+
     pub(crate) fn received(&self) {
         self.received
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -851,20 +861,12 @@ impl ReceiverCounters {
     }
 }
 
-pub struct VideoFrame {
-    pub width: usize,
-    pub height: usize,
-    pub rgba: Vec<u8>,
-    /// When the access unit was assembled, if it could be matched to this output.
-    pub arrived: Option<std::time::Instant>,
-}
-
 pub struct ControllerSessionInfo {
     pub session_id: String,
     pub host_public_key: String,
     pub target_alias: String,
     pub attempt_id: String,
-    pub video: Option<std::sync::mpsc::Receiver<VideoFrame>>,
+    pub video: Option<video_output::Receiver>,
     /// This controller's receive counters, so the UI can report the frames it
     /// actually shows.
     pub counters: std::sync::Arc<ReceiverCounters>,
@@ -952,11 +954,11 @@ impl TransportChannel {
         let Some(outgoing) = outgoing.as_ref() else {
             return false;
         };
-        // One sequence space per session: 1, 2, 3, … (0 means "a push").
+        // Even IDs for stream requests, odd for control turns on the same channel.
         let sequence = self
             .sequence
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
+            .fetch_add(2, std::sync::atomic::Ordering::Relaxed)
+            + 2;
         let frame = crate::session::request(
             sequence,
             crate::session::SessionBody::StreamRequest(request),
@@ -1009,6 +1011,9 @@ impl TransportChannel {
         let Some(received) = crate::session::decode(bytes) else {
             return;
         };
+        if received.request_id % 2 != 0 {
+            return;
+        }
         if let Some(error) = received.error {
             self.settled(Some(error));
             return;
@@ -1136,7 +1141,7 @@ fn setting_engine() -> webrtc::api::setting_engine::SettingEngine {
 fn controller_features() -> std::collections::BTreeMap<String, u32> {
     // NACK/PLI are baseline RTP feedback, not Farwing's opt-in LTR/RFI.
     // The host composites the cursor; we do not render participant pointers.
-    std::collections::BTreeMap::new()
+    std::collections::BTreeMap::from([(farwing_protocol::peer::feature::CLIPBOARD.to_owned(), 1)])
 }
 
 fn ice_policy(
@@ -1179,7 +1184,7 @@ async fn controller_session(
     tokio::sync::mpsc::UnboundedReceiver<webrtc::ice_transport::ice_candidate::RTCIceCandidateInit>,
     Vec<std::sync::Arc<webrtc::data_channel::RTCDataChannel>>,
     std::sync::mpsc::SyncSender<DecodeCommand>,
-    std::sync::mpsc::Receiver<VideoFrame>,
+    video_output::Receiver,
     std::sync::Arc<ControlChannel>,
 )> {
     use farwing_protocol::realtime::{Envelope, SessionStart, types};
@@ -1327,9 +1332,15 @@ async fn controller_session(
         );
     }
 
+    let control = std::sync::Arc::new(ControlChannel::new());
     for channel in &data_channels {
+        if channel.label() != farwing_protocol::peer::channel::CONTROL {
+            continue;
+        }
+        let handshake = std::sync::Arc::downgrade(&control);
         let reply_channel = std::sync::Arc::downgrade(channel);
         channel.on_message(Box::new(move |message| {
+            let handshake = handshake.upgrade();
             let reply_channel = reply_channel.upgrade();
             Box::pin(async move {
                 let Some(reply_channel) = reply_channel else {
@@ -1351,6 +1362,11 @@ async fn controller_session(
                     log::warn!("decode peer HELLO failed");
                     return;
                 };
+                if let Some(handshake) = handshake {
+                    handshake.set_clipboard_support(
+                        hello.compatible() && hello.has(farwing_protocol::peer::feature::CLIPBOARD),
+                    );
+                }
                 log::info!(
                     "peer HELLO response={} protocol={} features={:?}",
                     header.is_response(),
@@ -1415,7 +1431,6 @@ async fn controller_session(
     // Keyboard and mouse: the control-token requests go on the session
     // channel, the `INPUT` frames on the control channel, and the answers and
     // the participant list come back on the session channel.
-    let control = std::sync::Arc::new(ControlChannel::new());
     if let Some(control_channel) = data_channels
         .iter()
         .find(|channel| channel.label() == farwing_protocol::peer::channel::CONTROL)
@@ -1438,9 +1453,9 @@ async fn controller_session(
     {
         spawn_stats_reporter(
             std::sync::Arc::clone(&session_channel),
+            std::sync::Arc::downgrade(pc),
             std::sync::Arc::clone(&counters),
         );
-        control.bind_session(transport.sender());
         // The host starts holding what the offer said, which is the settings as
         // they go on the wire (自动 resolved), not the stored zero.
         spawn_transport(
@@ -1449,6 +1464,9 @@ async fn controller_session(
             std::sync::Arc::clone(&control),
             crate::prefs::for_host(stream),
         );
+        // `spawn_transport` is what binds the session queue, so the control
+        // token takes it only after that.
+        control.bind_session(transport.sender());
     }
     let keyframe_pc = std::sync::Arc::downgrade(pc);
     let video_counters = std::sync::Arc::clone(&counters);
@@ -1689,21 +1707,21 @@ pub async fn controller_connect(
         video_frames,
         control,
     ) = match controller_session(
-            &server,
-            &token,
-            data_dir,
-            &target_device_id,
-            display,
-            stream,
-        )
-        .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                let _ = sender.send(Err(format!("{error:#}")));
-                return;
-            }
-        };
+        &server,
+        &token,
+        data_dir,
+        &target_device_id,
+        display,
+        stream,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = sender.send(Err(format!("{error:#}")));
+            return;
+        }
+    };
     let pc = &peer.0;
     let session_id = info.session_id.clone();
     let attempt_id = info.attempt_id.clone();
@@ -1901,15 +1919,18 @@ fn spawn_transport(
     // handler: the stream's answers and the control token's are both here.
     // The token also reads `PERMISSIONS` and `PARTICIPANTS`, which are
     // pushes, not session bodies at all.
+    let transport = std::sync::Arc::downgrade(&transport);
+    let control = std::sync::Arc::downgrade(&control);
     channel.on_message(Box::new(move |message| {
-        let transport = std::sync::Arc::downgrade(&transport);
-        let control = std::sync::Arc::clone(&control);
+        let transport = transport.upgrade();
+        let control = control.upgrade();
         Box::pin(async move {
-            control.absorb(&message.data);
-            let Some(transport) = transport.upgrade() else {
-                return;
-            };
-            transport.absorb_frame(&message.data);
+            if let Some(control) = control {
+                control.absorb(&message.data);
+            }
+            if let Some(transport) = transport {
+                transport.absorb_frame(&message.data);
+            }
         })
     }));
 }
@@ -1940,6 +1961,7 @@ fn spawn_control_channel(
 /// encoding frames the receiver cannot show.
 fn spawn_stats_reporter(
     channel: std::sync::Arc<webrtc::data_channel::RTCDataChannel>,
+    peer: std::sync::Weak<webrtc::peer_connection::RTCPeerConnection>,
     counters: std::sync::Arc<ReceiverCounters>,
 ) {
     let channel = std::sync::Arc::downgrade(&channel);
@@ -1957,7 +1979,14 @@ fn spawn_stats_reporter(
                 RTCDataChannelState::Open => {}
                 _ => break,
             }
-            let Some(stats) = counters.snapshot() else {
+            let Some(pc) = peer.upgrade() else {
+                break;
+            };
+            let stats = counters.snapshot();
+            let network = selected_network(&pc).await;
+            let fps = stats.map_or(0.0, |s| s.render_fps);
+            *counters.hud.lock().unwrap() = format!("{network}\n显示 {fps:.0} fps");
+            let Some(stats) = stats else {
                 continue;
             };
             let frame = receiver_stats_frame(&stats);
@@ -1966,6 +1995,43 @@ fn spawn_stats_reporter(
             }
         }
     });
+}
+
+/// Look up the selected pair only. A relay candidate gathered but never
+/// used is not a relay route. ICE reports seconds, not milliseconds.
+async fn selected_network(pc: &webrtc::peer_connection::RTCPeerConnection) -> String {
+    use webrtc::{
+        ice_transport::ice_candidate_type::RTCIceCandidateType::Relay, stats::StatsReportType,
+    };
+    let Some(pair) = pc
+        .sctp()
+        .transport()
+        .ice_transport()
+        .get_selected_candidate_pair()
+        .await
+    else {
+        return "连接中\nRTT —".into();
+    };
+    let route = if pair.local.typ == Relay || pair.remote.typ == Relay {
+        "TURN".to_owned()
+    } else {
+        format!("P2P · {}", pair.local.protocol.to_string().to_uppercase())
+    };
+    for item in pc.get_stats().await.reports.into_values() {
+        if let StatsReportType::CandidatePair(stats) = item
+            && stats.local_candidate_id == pair.local.stats_id
+            && stats.remote_candidate_id == pair.remote.stats_id
+            && stats.responses_received != 0
+            && stats.current_round_trip_time.is_finite()
+            && stats.current_round_trip_time >= 0.0
+        {
+            return format!(
+                "{route}\nRTT {:.0} ms",
+                stats.current_round_trip_time * 1000.0
+            );
+        }
+    }
+    format!("{route}\nRTT —")
 }
 
 impl ReceiverCounters {
@@ -2047,10 +2113,10 @@ fn spawn_h264_decoder(
     counters: std::sync::Arc<ReceiverCounters>,
 ) -> (
     std::sync::mpsc::SyncSender<DecodeCommand>,
-    std::sync::mpsc::Receiver<VideoFrame>,
+    video_output::Receiver,
 ) {
     let (sender, receiver) = std::sync::mpsc::sync_channel::<DecodeCommand>(4);
-    let (frame_sender, frame_receiver) = std::sync::mpsc::sync_channel::<VideoFrame>(2);
+    let (frame_sender, frame_receiver) = video_output::channel();
     #[cfg(target_os = "android")]
     crate::media_codec::spawn(receiver, frame_sender, counters, display);
     #[cfg(not(target_os = "android"))]
@@ -2092,22 +2158,24 @@ fn spawn_h264_decoder(
                                             continue;
                                         }
                                         counters.decoded(started.elapsed());
-                                        let rgba = crate::yuv::nv12_to_rgba(
+                                        let decoded = std::time::Instant::now();
+                                        let image = crate::yuv::nv12_to_rgba(
                                             &packed,
                                             crop.width,
                                             crop.height,
                                             crop.width,
                                             crop.height,
                                         );
-                                        if frame_sender
-                                            .try_send(VideoFrame {
-                                                width: crop.width,
-                                                height: crop.height,
-                                                rgba,
-                                                arrived: Some(arrived),
-                                            })
-                                            .is_err()
-                                        {
+                                        let timing = video_output::Timing {
+                                            assembled: arrived,
+                                            submitted: started,
+                                            decoded,
+                                            converted: std::time::Instant::now(),
+                                        };
+                                        if frame_sender.publish(video_output::Frame {
+                                            image,
+                                            timing: Some(timing),
+                                        }) {
                                             counters.dropped();
                                         }
                                     }

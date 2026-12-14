@@ -293,8 +293,10 @@ pub struct DetailAction {
 /// What the detail page's body asked for.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct DetailPage {
-    /// Open the viewer for this device.
+    /// Start watching this device: the picture only, no keyboard or mouse.
     pub watch: bool,
+    /// Connect and take the keyboard and mouse control of this device.
+    pub control: bool,
     /// Open this device's viewing settings.
     pub settings: bool,
 }
@@ -326,8 +328,9 @@ pub fn detail_header(ui: &mut egui::Ui, refreshing: bool) -> DetailAction {
     action
 }
 
-/// A device's page: the facts, then the two things the page is for — watch it,
-/// or say how to watch it.
+/// A device's page: the facts, then the two ways the device can be used —
+/// watch it or control it — and its viewing settings. The two uses are
+/// separate connections; the viewer does not switch between them.
 pub fn detail_body(
     ui: &mut egui::Ui,
     device: &DeviceRow,
@@ -346,19 +349,46 @@ pub fn detail_body(
     facts(ui, device, online);
     ui.add_space(14.0);
     if !device.current {
-        // Watching a device needs it to be reachable. The settings are local
-        // and stay reachable when it is not, so a session can be set up
-        // before the host comes back.
-        if controls::submit_row(ui, "观看", connecting, online).clicked() {
-            page.watch = true;
-        }
+        // Watching and controlling are separate uses of the device, so the
+        // page offers both before a connection starts. Both need the device
+        // to be reachable; the settings are local and stay reachable when it
+        // is not, so a session can be set up before the host comes back.
+        let gap = ui.spacing().item_spacing.x;
+        let width = ((ui.available_width() - gap) / 2.0).max(1.0);
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(width, CONTROL_HEIGHT),
+                egui::Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(width);
+                    if controls::submit_row(ui, "控制", connecting, online).clicked() {
+                        page.control = true;
+                    }
+                },
+            );
+            ui.allocate_ui_with_layout(
+                vec2(width, CONTROL_HEIGHT),
+                egui::Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(width);
+                    if controls::secondary_row(ui, "观看").clicked() {
+                        page.watch = true;
+                    }
+                },
+            );
+        });
         ui.add_space(8.0);
         if controls::secondary_row(ui, "观看设置").clicked() {
             page.settings = true;
         }
     } else {
         ui.add(
-            egui::Label::new(RichText::new("本机不能观看自己。").size(SMALL).color(MUTED)).wrap(),
+            egui::Label::new(
+                RichText::new("本机不能观看或控制自己。")
+                    .size(SMALL)
+                    .color(MUTED),
+            )
+            .wrap(),
         );
     }
     if !session_status.is_empty() {

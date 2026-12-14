@@ -1,16 +1,12 @@
 //! The keys the viewer's bar offers, as HID usages.
 //!
-//! A phone has no keyboard, and the remote desktop is full of moments that
+//! Without a hardware keyboard the remote desktop is full of moments that
 //! need one: Esc to leave full screen, Tab to move fields, Win to reach the
 //! start menu, the arrows to walk a list. The bar sends those as single taps,
 //! and the modifier chips latch on so a chord can be built out of taps —
 //! Alt, then Tab, is Alt+Tab.
 //!
-//! Free text is *not* here. The app runs on winit's Android backend, which
-//! drops the input method's committed text (`TextEvent` in `android-activity`
-//! never reaches `egui`), so a soft keyboard would show and type into nothing.
-//! Rather than ship a field that swallows what is typed into it, the bar stops
-//! at keys.
+//! Free text goes through the Android editor, not these shortcut chips.
 //!
 //! Usages are `(page << 16) | id` from the HID keyboard page, the same numbers
 //! the desktop's key table and the browser's controller use.
@@ -69,8 +65,8 @@ pub const BAR: &[Chip] = &[
     plain("↑", usage::ARROW_UP),
     plain("↓", usage::ARROW_DOWN),
     plain("→", usage::ARROW_RIGHT),
-    plain("⏎", usage::ENTER),
-    plain("⌫", usage::BACKSPACE),
+    plain("回车", usage::ENTER),
+    plain("退格", usage::BACKSPACE),
     plain("Del", usage::DELETE),
     plain("PrtSc", usage::PRINT_SCREEN),
     plain("右键", usage::CONTEXT_MENU),

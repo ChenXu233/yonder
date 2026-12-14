@@ -27,6 +27,11 @@ pub enum Icon {
     Sliders,
     /// A monitor with a play mark: watch this device.
     Play,
+    Keyboard,
+    Shortcuts,
+    Mouse,
+    Collapse,
+    Expand,
 }
 
 /// Paint `icon` centred in `rect`, scaled to the box's smaller side.
@@ -142,6 +147,42 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 vec![q(-4.0, -6.0), q(6.0, 0.0), q(-4.0, 6.0)],
                 s,
             ));
+        }
+        Icon::Keyboard => {
+            p.rect_stroke(
+                rect.shrink2(vec2(0.5, 3.5) * k),
+                2.5 * k,
+                s,
+                StrokeKind::Inside,
+            );
+            for y in [-3.0, 0.0] {
+                for x in [-6.0, -2.0, 2.0, 6.0] {
+                    p.circle_filled(q(x, y), k, color);
+                }
+            }
+            p.line_segment([q(-4.0, 3.5), q(4.0, 3.5)], s);
+        }
+        Icon::Shortcuts => {
+            for x in [-1.0, 1.0] {
+                for y in [-1.0, 1.0] {
+                    p.circle_stroke(q(6.0 * x, 6.0 * y), 3.0 * k, s);
+                }
+                p.line_segment([q(3.0 * x, -6.0), q(3.0 * x, 6.0)], s);
+                p.line_segment([q(-6.0, 3.0 * x), q(6.0, 3.0 * x)], s);
+            }
+        }
+        Icon::Mouse => {
+            p.rect_stroke(
+                rect.shrink2(vec2(4.0, 1.0) * k),
+                7.0 * k,
+                s,
+                StrokeKind::Inside,
+            );
+            p.line_segment([q(0.0, -5.0), q(0.0, -1.5)], s);
+        }
+        Icon::Collapse | Icon::Expand => {
+            let x = if icon == Icon::Collapse { 3.0 } else { -3.0 };
+            p.add(Shape::line(vec![q(-x, -6.0), q(x, 0.0), q(-x, 6.0)], s));
         }
     }
 }

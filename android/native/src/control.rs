@@ -12,7 +12,7 @@
 //! say why a take would not work before it is attempted.
 
 use prost::Message as _;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::session;
@@ -76,7 +76,9 @@ pub struct ControlChannel {
     /// settings use.
     session: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
     /// The last `PERMISSIONS` the host sent.
-    grants: Mutex<Vec<String>>,
+    grants: Mutex<Option<Vec<String>>>,
+    clipboard_support: AtomicBool,
+    text: Mutex<crate::clipboard::TextOffer>,
     /// The token holder and this controller's own participant id, from the
     /// last `PARTICIPANTS`.
     holder: Mutex<(u64, u64)>,
@@ -106,7 +108,9 @@ impl ControlChannel {
         Self {
             input: Mutex::new(None),
             session: Mutex::new(None),
-            grants: Mutex::new(Vec::new()),
+            grants: Mutex::new(None),
+            clipboard_support: AtomicBool::new(false),
+            text: Mutex::default(),
             holder: Mutex::new((0, 0)),
             holder_name: Mutex::new(String::new()),
             state: Mutex::new(State::Viewing),
@@ -119,7 +123,10 @@ impl ControlChannel {
     }
 
     pub fn state(&self) -> State {
-        self.state.lock().map(|state| state.clone()).unwrap_or(State::Viewing)
+        self.state
+            .lock()
+            .map(|state| state.clone())
+            .unwrap_or(State::Viewing)
     }
 
     /// Whether the host granted `control` in this session. Until the first
@@ -127,8 +134,83 @@ impl ControlChannel {
     /// after the handshake, and the toggle stays usable so a tap that came
     /// first is not lost.
     pub fn granted(&self) -> bool {
-        let grants = self.grants.lock().map(|grants| grants.clone()).unwrap_or_default();
-        grants.is_empty() || grants.iter().any(|cap| cap == farwing_protocol::caps::CONTROL)
+        self.grants.lock().is_ok_and(|grants| {
+            grants
+                .as_ref()
+                .is_none_or(|g| g.iter().any(|cap| cap == farwing_protocol::caps::CONTROL))
+        })
+    }
+
+    /// Whether the host has sent its capabilities for this session. The
+    /// viewer's automatic control request waits for this: sending it earlier
+    /// would race the peer handshake, and the host has not yet said whether
+    /// control is granted.
+    pub fn permissions_known(&self) -> bool {
+        self.grants.lock().is_ok_and(|grants| grants.is_some())
+    }
+
+    pub fn set_clipboard_support(&self, enabled: bool) {
+        self.clipboard_support.store(enabled, Ordering::Relaxed);
+        if !enabled && let Ok(mut offer) = self.text.lock() {
+            offer.clear();
+        }
+    }
+
+    pub fn can_paste(&self) -> bool {
+        self.state() == State::Holding
+            && self.clipboard_support.load(Ordering::Relaxed)
+            && self.grants.lock().is_ok_and(|grants| {
+                grants
+                    .as_ref()
+                    .is_some_and(|g| g.iter().any(|cap| cap == farwing_protocol::caps::CLIPBOARD))
+            })
+    }
+
+    /// Only explicit submissions from the native editor reach this point.
+    pub fn submit(&self, text: &str) -> Result<(), &'static str> {
+        use crate::ui::keys::usage;
+        if self.state() != State::Holding {
+            return Err("没有键鼠控制权");
+        }
+        if let Some(strokes) = crate::keyboard::strokes(text) {
+            for (usage, shift) in strokes {
+                self.tap_key(usage, if shift { &[usage::SHIFT_LEFT] } else { &[] });
+            }
+            return Ok(());
+        }
+        if !self.can_paste() {
+            return Err("中文及长文本需要远端剪贴板权限");
+        }
+        let mut offer = self.text.lock().map_err(|_| "无法发送文字")?;
+        let frame = offer
+            .offer(text, std::time::Instant::now())
+            .ok_or("文本过长或包含无效字符")?;
+        if !self.send_session(frame) {
+            offer.clear();
+            return Err("会话已断开，文字没有发送");
+        }
+        Ok(())
+    }
+
+    /// Keep submissions in order across the session and input channels.
+    pub fn pasting(&self) -> bool {
+        if !self.can_paste() {
+            return false;
+        }
+        let Ok(mut offer) = self.text.lock() else {
+            return false;
+        };
+        if offer.paste_due(std::time::Instant::now()) {
+            drop(offer);
+            if self.can_paste() {
+                self.tap_key(
+                    crate::ui::keys::key(0x19),
+                    &[crate::ui::keys::usage::CTRL_LEFT],
+                );
+            }
+            return true;
+        }
+        offer.pending()
     }
 
     /// Who holds the token, when it is not this controller: the sentence the
@@ -164,7 +246,13 @@ impl ControlChannel {
     /// arrives later as a new [`State`], and so does silence: a take that is
     /// never answered stops being "asking" once [`TURN_WAIT`] has passed.
     pub fn take(&self) -> bool {
+        if !self.granted() {
+            return false;
+        }
         if let Ok(mut state) = self.state.lock() {
+            if matches!(*state, State::Asking | State::Holding) {
+                return false;
+            }
             *state = State::Asking;
         }
         let sequence = self.next_sequence();
@@ -176,11 +264,12 @@ impl ControlChannel {
                 ask: false,
             }),
         );
-        let sent = self.send_session(frame);
-        if sent
-            && let Ok(mut pending) = self.pending_take.lock()
-        {
+        if let Ok(mut pending) = self.pending_take.lock() {
             *pending = Some((sequence, std::time::Instant::now()));
+        }
+        let sent = self.send_session(frame);
+        if !sent {
+            self.stop_sending("会话已断开".to_owned());
         }
         sent
     }
@@ -210,8 +299,9 @@ impl ControlChannel {
     /// injects what it is told, and a key released after the hand-over would
     /// be applied for whoever holds it next (or for nobody).
     pub fn release(&self) {
-        for frame in self.let_go() {
-            self.send_input(frame);
+        self.release_inputs();
+        if let Ok(mut offer) = self.text.lock() {
+            offer.clear();
         }
         let sequence = self.next_sequence();
         let frame = session::request(
@@ -242,7 +332,25 @@ impl ControlChannel {
                 if let Ok(permissions) = Permissions::decode(body)
                     && let Ok(mut grants) = self.grants.lock()
                 {
-                    *grants = farwing_protocol::caps::normalize(&permissions.grants);
+                    *grants = Some(farwing_protocol::caps::normalize(&permissions.grants));
+                    drop(grants);
+                    if !self.granted() && matches!(self.state(), State::Holding | State::Asking) {
+                        self.stop_sending("被控端收回了键鼠权限".to_owned());
+                    }
+                    if !self.can_paste()
+                        && let Ok(mut offer) = self.text.lock()
+                    {
+                        offer.clear();
+                    }
+                }
+            }
+            Some(farwing_protocol::peer::FrameType::Clipboard)
+                if header.flags == 0 && self.can_paste() =>
+            {
+                if let Ok(mut offer) = self.text.lock()
+                    && let Some(reply) = offer.receive(header.request_id, body)
+                {
+                    self.send_session(reply);
                 }
             }
             Some(farwing_protocol::peer::FrameType::Participants) => {
@@ -273,11 +381,14 @@ impl ControlChannel {
                     self.stop_sending(if list.controlling == 0 {
                         "被控端收回了键鼠控制权".to_owned()
                     } else {
-                        self.held_by().unwrap_or_else(|| "其他参与者正在控制".to_owned())
+                        self.held_by()
+                            .unwrap_or_else(|| "其他参与者正在控制".to_owned())
                     });
                 }
             }
-            Some(farwing_protocol::peer::FrameType::Session) => self.absorb_session(bytes),
+            Some(farwing_protocol::peer::FrameType::Session) if header.is_response() => {
+                self.absorb_session(bytes)
+            }
             _ => {}
         }
     }
@@ -292,7 +403,10 @@ impl ControlChannel {
             .lock()
             .ok()
             .and_then(|pending| pending.map(|(sequence, _)| sequence));
-        if received.request_id == 0 || Some(i64::from(received.request_id)) != pending {
+        if received.request_id == 0
+            || Some(received.request_id) != pending.map(session::request_id)
+            || received.body.is_some()
+        {
             return;
         }
         if let Ok(mut pending) = self.pending_take.lock() {
@@ -301,15 +415,10 @@ impl ControlChannel {
         match received.error {
             Some(error) => {
                 let text = refusal_text(&error);
-                self.stop_sending(text.clone());
-                if let Ok(mut state) = self.state.lock() {
-                    *state = State::Refused(text);
-                }
+                self.stop_sending(text);
             }
             None => {
-                // A take of a token somebody else holds is not refused: the
-                // host answers every take, and the participant list is what
-                // says who got it. Confirm from our own bookkeeping.
+                // An empty successful ControlTurn reply grants the turn.
                 if let Ok(mut state) = self.state.lock()
                     && matches!(*state, State::Asking)
                 {
@@ -321,17 +430,62 @@ impl ControlChannel {
 
     /// Stop sending and release what was held, saying why.
     fn stop_sending(&self, why: String) {
-        for frame in self.let_go() {
-            self.send_input(frame);
-        }
         if let Ok(mut state) = self.state.lock() {
             *state = State::Refused(why);
         }
+        if let Ok(mut pending) = self.pending_take.lock() {
+            *pending = None;
+        }
+        if let Ok(mut offer) = self.text.lock() {
+            offer.clear();
+        }
+        self.release_inputs();
+    }
+
+    pub fn release_inputs(&self) {
+        for frame in self.let_go() {
+            self.send_input(frame);
+        }
+    }
+
+    /// Android sends independent transitions for left/right modifiers and
+    /// auto-repeat. Never start a held key with an orphaned repeat.
+    pub fn physical_key(&self, usage: u32, down: bool, repeat: bool) {
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        if *state != State::Holding {
+            return;
+        }
+        let Ok(mut held) = self.held_keys.lock() else {
+            return;
+        };
+        let pressed = held.contains(&usage);
+        if down {
+            if repeat != pressed {
+                return;
+            }
+            if !pressed {
+                if held.len() >= MAX_HELD {
+                    return;
+                }
+                held.push(usage);
+            }
+        } else {
+            if !pressed {
+                return;
+            }
+            held.retain(|key| *key != usage);
+        }
+        self.send_input(crate::input::key_press(usage, down, down && repeat));
     }
 
     /// One gesture's worth of actions, as `INPUT` frames.
     pub fn send_actions(&self, actions: &[crate::ui::gesture::Action]) {
-        if self.state() != State::Holding {
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        if *state != State::Holding {
             return;
         }
         for action in actions {
@@ -357,15 +511,25 @@ impl ControlChannel {
 
     /// A key from the key bar, with `modifiers` held around it.
     pub fn tap_key(&self, usage: u32, modifiers: &[u32]) {
-        if self.state() != State::Holding {
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        if *state != State::Holding {
             return;
         }
-        for modifier in modifiers {
+        let Ok(held) = self.held_keys.lock() else {
+            return;
+        };
+        if held.contains(&usage) {
+            return;
+        }
+        let modifiers = modifiers.iter().filter(|m| !held.contains(m));
+        for modifier in modifiers.clone() {
             self.send_input(crate::input::key_press(*modifier, true, false));
         }
         self.send_input(crate::input::key_press(usage, true, false));
         self.send_input(crate::input::key_press(usage, false, false));
-        for modifier in modifiers.iter().rev() {
+        for modifier in modifiers.rev() {
             self.send_input(crate::input::key_press(*modifier, false, false));
         }
     }
@@ -388,7 +552,7 @@ impl ControlChannel {
             .lock()
             .map(|mut held| std::mem::take(&mut *held))
             .unwrap_or_default();
-        for usage in keys {
+        for usage in keys.into_iter().rev() {
             frames.push(crate::input::key_press(usage, false, false));
         }
         frames
@@ -452,7 +616,8 @@ impl ControlChannel {
     }
 
     fn next_sequence(&self) -> i64 {
-        self.sequence.fetch_add(1, Ordering::Relaxed) + 1
+        // Stream requests use even IDs on the shared SESSION channel.
+        self.sequence.fetch_add(2, Ordering::Relaxed) + 1
     }
 }
 
@@ -497,7 +662,10 @@ mod tests {
     /// The control channel with both of its queues wired, the way a session
     /// wires them; the session queue is dropped here, which is what a closed
     /// session looks like.
-    fn channel() -> (Arc<ControlChannel>, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+    fn channel() -> (
+        Arc<ControlChannel>,
+        tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
         let (input, received) = tokio::sync::mpsc::unbounded_channel();
         let (session, requests) = tokio::sync::mpsc::unbounded_channel();
         let control = Arc::new(ControlChannel::new());
@@ -570,7 +738,93 @@ mod tests {
             down: true,
         }]);
         control.tap_key(crate::ui::keys::usage::ENTER, &[]);
+        control.physical_key(crate::ui::keys::usage::CTRL_LEFT, true, false);
+        assert!(control.submit("text").is_err());
+        assert!(control.submit("中文").is_err());
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn keys_are_deduplicated_repeated_and_released_on_focus_loss() {
+        use crate::ui::keys::{key, usage::CTRL_LEFT};
+        let (c, mut input, _session) = channel_with_requests();
+        c.take();
+        // The response to a concurrent stream change is not a grant.
+        c.absorb(&session_answer(2, None));
+        assert_eq!(c.state(), State::Asking);
+        c.absorb(&session_answer(1, None));
+        c.physical_key(CTRL_LEFT, true, false);
+        c.physical_key(CTRL_LEFT, true, false);
+        c.tap_key(key(6), &[CTRL_LEFT]);
+        c.physical_key(key(4), true, false);
+        c.physical_key(key(4), true, true);
+        c.release_inputs();
+        c.physical_key(key(4), false, false);
+        c.physical_key(key(4), true, true);
+        for (usage, down, repeat) in [
+            (CTRL_LEFT, true, false),
+            (key(6), true, false),
+            (key(6), false, false),
+            (key(4), true, false),
+            (key(4), true, true),
+            (key(4), false, false),
+            (CTRL_LEFT, false, false),
+        ] {
+            assert_eq!(
+                input.try_recv().unwrap(),
+                crate::input::key_press(usage, down, repeat)
+            );
+        }
+        assert!(input.try_recv().is_err());
+        assert_eq!(c.state(), State::Holding);
+    }
+
+    #[test]
+    fn ime_respects_negotiation_and_revocation_including_an_empty_grant() {
+        let (c, mut input, mut session) = channel_with_requests();
+        assert!(c.take());
+        session.try_recv().unwrap();
+        c.absorb(&session_answer(1, None));
+        c.submit("a").unwrap();
+        assert_eq!(
+            input.try_recv().unwrap(),
+            crate::input::key_press(0x70004, true, false)
+        );
+        assert_eq!(
+            input.try_recv().unwrap(),
+            crate::input::key_press(0x70004, false, false)
+        );
+        assert!(c.submit("中文").is_err());
+        c.absorb(&permissions(&["control", "clipboard"]));
+        assert!(c.submit("中文").is_err());
+        c.set_clipboard_support(true);
+        c.submit("中文").unwrap();
+        let offer = session.try_recv().unwrap();
+        assert_eq!(
+            farwing_protocol::peer::decode(&offer)
+                .unwrap()
+                .0
+                .frame_type(),
+            Some(farwing_protocol::peer::FrameType::Clipboard)
+        );
+        assert!(c.pasting());
+        c.absorb(&permissions(&["control"]));
+        assert!(!c.pasting());
+        assert!(c.submit("中文").is_err());
+        c.physical_key(0x70004, true, false);
+        c.absorb(&permissions(&[]));
+        assert!(!c.granted() && !c.take());
+        assert!(c.submit("a").is_err());
+        assert_eq!(
+            input.try_recv().unwrap(),
+            crate::input::key_press(0x70004, true, false)
+        );
+        assert_eq!(
+            input.try_recv().unwrap(),
+            crate::input::key_press(0x70004, false, false)
+        );
+        assert!(input.try_recv().is_err());
+        assert!(session.try_recv().is_err());
     }
 
     /// The capability the host granted decides whether a take is offered at
@@ -643,7 +897,10 @@ mod tests {
         control.absorb(&participants(7, 42));
         let _ = control.take();
         control.absorb(&session_answer(1, Some("busy")));
-        assert_eq!(control.state(), State::Refused("其他参与者正在控制".to_owned()));
+        assert_eq!(
+            control.state(),
+            State::Refused("其他参与者正在控制".to_owned())
+        );
     }
 
     /// A held button is let go before the token is given back.

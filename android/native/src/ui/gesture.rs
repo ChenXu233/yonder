@@ -165,6 +165,11 @@ impl Gesture {
         self.cursor
     }
 
+    /// A physical mouse moved the same pointer used by the trackpad.
+    pub fn set_cursor(&mut self, at: Pos2) {
+        self.cursor = at;
+    }
+
     pub fn active(&self) -> bool {
         !self.fingers.is_empty()
     }

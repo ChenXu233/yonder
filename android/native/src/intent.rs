@@ -1,15 +1,14 @@
 //! The Intent the activity was launched with, for `farwing://` links.
 //!
-//! Nothing above this file knows about JNI: it hands over the activity's
-//! pointer and the JVM's, and gets back the link text (or nothing). The link
-//! itself is parsed in [`crate::deeplink`].
+//! The link itself is parsed in [`crate::deeplink`]. The system text editor
+//! also borrows these activity references (see [`crate::editor`]).
 
 /// The JVM and Activity this app runs in, for the platform calls that need
 /// them (the launch Intent, the clipboard). Empty off device.
 #[derive(Clone, Copy, Default)]
 pub struct Native {
-    vm: *mut std::ffi::c_void,
-    activity: *mut std::ffi::c_void,
+    pub(crate) vm: *mut std::ffi::c_void,
+    pub(crate) activity: *mut std::ffi::c_void,
 }
 
 impl Native {

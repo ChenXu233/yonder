@@ -112,8 +112,11 @@ impl crate::ControllerApp {
                 if action.refresh {
                     self.start_refresh();
                 }
+                if page.control {
+                    self.start_connect(crate::SessionMode::Control);
+                }
                 if page.watch {
-                    self.start_connect();
+                    self.start_connect(crate::SessionMode::Watch);
                 }
                 if page.settings {
                     self.screen = crate::Screen::ViewingSettings;
@@ -130,7 +133,7 @@ impl crate::ControllerApp {
                 let mut action = ui::viewer::ViewerAction::default();
                 let transport = self.transport.clone();
                 let state = transport.as_ref().and_then(|transport| transport.state());
-                let error = transport
+                let mut error = transport
                     .as_ref()
                     .map(|transport| transport.error())
                     .unwrap_or_default();
@@ -144,12 +147,21 @@ impl crate::ControllerApp {
                     .as_ref()
                     .and_then(|state| state.settings)
                     .map(|settings| tier_view(settings.quality_of()))
-                    .unwrap_or(Tier::Auto);
+                    .unwrap_or_else(|| tier_view(self.stream_for_open_device().quality));
                 let alias = self
                     .open_device()
                     .map(|device| device.alias)
                     .unwrap_or_default();
                 let token = self.control.clone();
+                if let Some(control) = &token {
+                    control.settle_turn();
+                    if control.state() == crate::control::State::Holding {
+                        self.poll_editor(ui.ctx(), control);
+                    } else {
+                        self.editor = None;
+                        self.latched.clear();
+                    }
+                }
                 let refusal = token
                     .as_ref()
                     .map(|control| match control.state() {
@@ -157,12 +169,17 @@ impl crate::ControllerApp {
                         _ => String::new(),
                     })
                     .unwrap_or_default();
+                if !refusal.is_empty() {
+                    error = refusal;
+                }
+                if !self.input_error.is_empty() {
+                    error = self.input_error.clone();
+                }
                 let control = ui::viewer::Control {
                     state: token
                         .as_ref()
                         .map(|control| match control.state() {
-                            crate::control::State::Viewing
-                            | crate::control::State::Refused(_) => {
+                            crate::control::State::Viewing | crate::control::State::Refused(_) => {
                                 ui::viewer::ControlState::Viewing
                             }
                             crate::control::State::Asking => ui::viewer::ControlState::Asking,
@@ -170,22 +187,20 @@ impl crate::ControllerApp {
                         })
                         .unwrap_or(ui::viewer::ControlState::Viewing),
                     granted: token.as_ref().is_none_or(|control| control.granted()),
-                    held_by: token
-                        .as_ref()
-                        .and_then(|control| control.held_by())
-                        .or_else(|| (!refusal.is_empty()).then_some(refusal)),
+                    held_by: token.as_ref().and_then(|control| control.held_by()),
                     mode: self.gesture.mode(),
                 };
                 let cursor = (control.state == ui::viewer::ControlState::Holding
                     && control.mode == ui::gesture::Mode::Trackpad)
                     .then(|| self.gesture.cursor());
                 let mut tapped = false;
-                // The gesture state and the token channel are two pieces of
-                // the app that the picture writes to while it draws, and the
-                // picture closure already borrows the app; they travel
-                // together for the length of the call.
+                let stats = self
+                    .counters
+                    .as_ref()
+                    .filter(|_| self.chrome.visible())
+                    .map(|counters| counters.hud(&self.latency))
+                    .unwrap_or_default();
                 let latched = self.latched.usages();
-                let mut gesture = std::mem::take(&mut self.gesture);
                 {
                     let mut send = |actions: &[ui::gesture::Action]| {
                         if let Some(control) = token.as_ref() {
@@ -199,6 +214,7 @@ impl crate::ControllerApp {
                             size: self.video_size,
                             connecting: self.connecting,
                             status: &self.session_status,
+                            stats: &stats,
                             summary: &summary,
                             limit: &limit,
                             held,
@@ -211,45 +227,50 @@ impl crate::ControllerApp {
                         },
                         &mut action,
                         &mut tapped,
-                        Some(&mut gesture),
+                        Some(&mut self.gesture),
                         &mut send,
                     );
                 }
-                self.gesture = gesture;
                 // A tap on the picture shows the controls, or puts them away
                 // again: the HUD hides itself after a few seconds, and this is
                 // how the user beats it to it.
                 if tapped {
                     self.chrome.toggle();
                 }
-                // A take the host never answered stops being "asking" here,
-                // where a frame is drawn anyway.
-                if let Some(control) = self.control.clone() {
-                    control.settle_turn();
-                }
-                if action.toggle_control
-                    && let Some(control) = self.control.clone()
-                {
-                    match control.state() {
-                        crate::control::State::Holding => {
-                            let released = self.gesture.release();
-                            control.send_actions(&released);
-                            control.release();
-                        }
-                        _ => {
-                            control.take();
-                        }
-                    }
+                if action.interacting || self.editor.is_some() {
                     self.chrome.hold();
                 }
-                if action.toggle_mode {
-                    let mode = self.gesture.mode().other();
-                    // Releasing here means the host does not keep a button
-                    // held by a finger that changed the rules under it.
-                    let released = self.gesture.set_mode(mode);
-                    if let Some(control) = self.control.clone() {
-                        control.send_actions(&released);
+                if action.close {
+                    self.close_session();
+                    self.screen = crate::Screen::Device;
+                    return;
+                }
+                if action.reconnect {
+                    let mode = self.session_mode;
+                    self.start_connect(mode);
+                    return;
+                }
+                if action.settings {
+                    self.stop_input();
+                    self.screen = crate::Screen::ViewingSettings;
+                    return;
+                }
+                if action.keyboard
+                    && let Some(control) = token.as_ref()
+                    && control.state() == crate::control::State::Holding
+                {
+                    self.stop_input();
+                    self.editor = crate::editor::Editor::open(self.native, control.can_paste());
+                    if self.editor.is_none() {
+                        self.input_error = "无法打开系统输入法".to_owned();
                     }
+                    self.chrome.show();
+                    ui.ctx().request_repaint();
+                }
+                if action.toggle_mode {
+                    self.stop_input();
+                    let mode = self.gesture.mode().other();
+                    self.gesture.set_mode(mode);
                     self.preferences.trackpad = mode.code();
                     self.save_preferences();
                     self.chrome.hold();
@@ -261,17 +282,55 @@ impl crate::ControllerApp {
                 if let Some(usage) = action.key
                     && let Some(control) = self.control.clone()
                 {
-                    control.tap_key(usage, &self.latched.usages());
+                    control.tap_key(usage, &self.latched.take());
                     self.chrome.hold();
                 }
-                if action.toggle_cursor
+                if (action.toggle_cursor || action.quality.is_some())
                     && let Some(transport) = self.transport.clone()
                 {
                     let mut stream = self.stream_for_open_device();
-                    stream.cursor = !stream.cursor;
+                    if action.toggle_cursor {
+                        stream.cursor = !stream.cursor;
+                    }
+                    if let Some(tier) = action.quality {
+                        stream.quality = tier_of(tier);
+                        stream.bitrate_kbps = 0;
+                    }
                     self.apply_stream(&transport, stream);
                 }
             });
+    }
+
+    fn stop_input(&mut self) {
+        self.editor = None;
+        self.input_error.clear();
+        self.latched.clear();
+        self.gesture.release();
+        if let Some(control) = &self.control {
+            control.release_inputs();
+        }
+    }
+
+    /// The dialog has its own Android window, so IME events cannot click
+    /// the remote desktop. Never forward composition fragments or drafts.
+    fn poll_editor(&mut self, ctx: &egui::Context, control: &crate::control::ControlChannel) {
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(25));
+        if control.pasting() {
+            return;
+        }
+        if let Some(text) = editor.poll() {
+            if text.is_empty() {
+                self.editor = None;
+                self.chrome.show();
+            } else if let Err(error) = control.submit(&text) {
+                self.input_error = error.to_owned();
+            } else {
+                self.input_error.clear();
+            }
+        }
     }
 
     /// Send `stream` to the running session and remember it for this device.

@@ -13,6 +13,12 @@ use egui::{Color32, ColorImage, Pos2, Rect, Vec2};
 #[path = "../../../src/ui/mod.rs"]
 mod ui;
 
+// The settings UI only needs this ceiling; do not pull the app or protocol
+// dependencies into the standalone renderer.
+mod prefs {
+    pub const MAX_CUSTOM_MBPS: u32 = 500;
+}
+
 /// How many frames a shot is laid out over. More than the two a static page
 /// needs, so a state that animates in or out settles before it is saved.
 const PASSES: usize = 6;
@@ -50,7 +56,8 @@ fn main() {
     let desktop = fake_desktop(&ctx);
 
     let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
-    let shots: [(&str, fn(&mut State)); 10] = [
+    type Shot = (&'static str, fn(&mut State));
+    let shots: [Shot; 13] = [
         ("1-sign-in", |s| {
             s.form.server = "farwing.example.com:8443".into()
         }),
@@ -95,13 +102,13 @@ fn main() {
             s.open = Some("m4rf7w2qk6dt5nxe".into());
             s.chrome = false;
         }),
-        // Driving the host: the key bar, the mode chip, and the pointer the
-        // trackpad mode has to draw.
-        ("10-viewer-control", |s| {
-            s.screen = Screen::Viewer;
-            s.online = true;
-            s.open = Some("m4rf7w2qk6dt5nxe".into());
-            s.controlling = true;
+        // Exercise the actual edge buttons, not a separate preview layout.
+        ("10-viewer-control", |s| s.control_shot(None)),
+        ("11-viewer-operations", |s| s.control_shot(Some("操作"))),
+        ("12-viewer-shortcuts", |s| s.control_shot(Some("快捷键"))),
+        ("13-viewer-control-clean", |s| {
+            s.control_shot(None);
+            s.chrome = false;
         }),
         ("8-viewing-settings", |s| {
             s.screen = Screen::ViewingSettings;
@@ -114,7 +121,13 @@ fn main() {
     for (name, setup) in shots {
         let mut state = State::default();
         setup(&mut state);
+        if state.screen != Screen::Viewer
+            && std::env::var_os("FARWING_PREVIEW_VIEWER_ONLY").is_some()
+        {
+            continue;
+        }
         if state.screen == Screen::Viewer {
+            ctx.data_mut(|data| data.clear());
             state.desktop = Some(desktop.clone());
         }
         let image = render(&ctx, &mut state, &mut textures);
@@ -150,9 +163,19 @@ struct State {
     /// Whether the viewer's HUD is up. It hides itself after a few seconds, so
     /// both states are worth a look.
     chrome: bool,
-    /// Whether the control token is held: the key bar, the mode chip and the
-    /// trackpad pointer only exist then.
     controlling: bool,
+    click_tool: Option<&'static str>,
+    click_at: Option<Pos2>,
+}
+
+impl State {
+    fn control_shot(&mut self, tool: Option<&'static str>) {
+        self.screen = Screen::Viewer;
+        self.online = true;
+        self.open = Some("m4rf7w2qk6dt5nxe".into());
+        self.controlling = true;
+        self.click_tool = tool;
+    }
 }
 
 impl Default for State {
@@ -170,6 +193,8 @@ impl Default for State {
             desktop: None,
             chrome: true,
             controlling: false,
+            click_tool: None,
+            click_at: None,
         }
     }
 }
@@ -272,11 +297,24 @@ fn render(
     );
 
     // A few passes: the first measures the content, the rest lay it out. The
-    // clock advances between them, so anything that animates — the viewer's
-    // HUD fading out, for one — is drawn at rest rather than caught mid-move.
+    // clock advances between them, leaving time to press and release an edge tool.
     let mut output = None;
     for pass in 0..PASSES {
         input.time = Some(pass as f64 * 0.1);
+        input.events.clear();
+        if let Some(pos) = state.click_at {
+            if pass == 1 || pass == 2 {
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: pass == 1,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            } else if pass == 3 {
+                input.events.push(egui::Event::PointerGone);
+            }
+        }
         let mut frame = ctx.run_ui(input.clone(), |ui| draw(ui, state));
         for (id, deltas) in &frame.textures_delta.set {
             for delta in deltas {
@@ -374,7 +412,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
             let mut action = ui::viewer::ViewerAction::default();
             let mut tapped = false;
             let mut gesture = ui::gesture::Gesture::default();
-            let latched: Vec<u32> = if state.controlling {
+            let latched: Vec<u32> = if state.click_tool == Some("快捷键") {
                 vec![ui::keys::usage::ALT_LEFT]
             } else {
                 Vec::new()
@@ -400,6 +438,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                     },
                     connecting: false,
                     status: "远端画面独占面板、等比留边，点一下调出控制条。",
+                    stats: "P2P · UDP\nRTT 12 ms\n显示 50 fps\n本机 24 ms",
                     summary: "超清 · 60 FPS",
                     limit: "上限 原画",
                     held: ui::transport::Tier::High,
@@ -415,6 +454,13 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                 Some(&mut gesture),
                 &mut |_| {},
             );
+            if let Some(label) = state.click_tool {
+                let response = ui
+                    .ctx()
+                    .read_response(ui.id().with(("tool", label)))
+                    .expect("viewer tool");
+                state.click_at = Some(response.rect.center());
+            }
         }
         Screen::ViewingSettings => {
             let devices = sample_devices();
@@ -432,7 +478,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                             device: &device,
                             effective: Some(ui::transport::Tier::High),
                             effective_fps: Some(60),
-                            max_mbps: 500,
+                            max_mbps: prefs::MAX_CUSTOM_MBPS,
                             error: String::new(),
                             link: "farwing://watch/m4rf7w2qk6dt5nxe?quality=custom&fps=60&weak=frame&cursor=1&bitrate=20".to_owned(),
                             copy_note: String::new(),
@@ -810,8 +856,13 @@ fn fill(
 
 /// The same CJK font the APK loads from the platform, when the host has one.
 fn install_cjk_font(ctx: &egui::Context) {
-    let path = std::env::var("FARWING_PREVIEW_FONT")
-        .unwrap_or_else(|_| "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc".to_owned());
+    let path = std::env::var("FARWING_PREVIEW_FONT").unwrap_or_else(|_| {
+        if cfg!(windows) {
+            "C:/Windows/Fonts/msyh.ttc".to_owned()
+        } else {
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc".to_owned()
+        }
+    });
     let Ok(bytes) = std::fs::read(&path) else {
         eprintln!("no CJK font at {path}; Chinese text will render as boxes");
         return;
@@ -824,7 +875,11 @@ fn install_cjk_font(ctx: &egui::Context) {
         .insert("preview-cjk".to_owned(), data.into());
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         if let Some(families) = fonts.families.get_mut(&family) {
-            families.insert(0, "preview-cjk".to_owned());
+            if family == egui::FontFamily::Monospace {
+                families.push("preview-cjk".to_owned());
+            } else {
+                families.insert(0, "preview-cjk".to_owned());
+            }
         }
     }
     ctx.set_fonts(fonts);
