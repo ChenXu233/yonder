@@ -85,6 +85,13 @@ enum Commands {
         parent: u32,
     },
     #[command(hide = true)]
+    DisplayAgent {
+        #[arg(long)]
+        job: String,
+        #[arg(long)]
+        parent: u32,
+    },
+    #[command(hide = true)]
     Component {
         #[arg(value_enum)]
         component: farwing::application::ComponentKind,
@@ -96,6 +103,11 @@ enum Commands {
         owner: Option<String>,
         #[command(flatten)]
         removal: farwing::application::RemovalOptions,
+        /// Wait for the updating process's signal before installing.
+        #[arg(long, requires = "parent")]
+        wait: Option<String>,
+        #[arg(long, requires = "wait")]
+        parent: Option<u32>,
     },
     #[command(hide = true)]
     DisplayRecovery { token: String },
@@ -589,6 +601,7 @@ pub(super) fn main() -> Result<()> {
                     | Commands::HostResident { .. }
                     | Commands::InputAgent { .. }
                     | Commands::CaptureAgent { .. }
+                    | Commands::DisplayAgent { .. }
             )
         )
     }) {
@@ -679,6 +692,8 @@ pub(super) fn main() -> Result<()> {
         allow_sas,
         owner,
         removal,
+        wait,
+        parent,
     } = command
     {
         let result = farwing::application::component_operation(
@@ -687,6 +702,7 @@ pub(super) fn main() -> Result<()> {
             allow_sas,
             owner.as_deref(),
             removal,
+            wait.as_deref().zip(parent),
         );
         let reboot = match result {
             Ok(reboot) => reboot,
@@ -719,6 +735,13 @@ pub(super) fn main() -> Result<()> {
         Commands::InputAgent { pipe, parent } => farwing::application::input_agent(&pipe, parent),
         Commands::CaptureAgent { pipe, parent } => {
             farwing::application::capture_agent(&pipe, parent)
+        }
+        Commands::DisplayAgent { job, parent: _ } => {
+            let code = farwing::application::display_agent(&job);
+            if code != 0 {
+                std::process::exit(code as i32);
+            }
+            Ok(())
         }
         Commands::DisplayRecovery { token } => farwing::application::display_recovery(&token),
         Commands::PluginVideoHost => farwing::plugins::video::host(),

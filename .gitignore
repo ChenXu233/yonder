@@ -23,6 +23,8 @@ captures/
 !/crates/codec/kernels/h264/README.md
 !/crates/codec/kernels/av1/README.md
 !/drivers/README.md
+# Resolved upstream-sync files, copied back verbatim by the sync ledger.
+!/.cnb/upstream/resolutions/*.md
 !/drivers/display/UPSTREAM.md
 !/drivers/audio/UPSTREAM.md
 !**/LICENSE*.md

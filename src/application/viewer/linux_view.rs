@@ -544,6 +544,8 @@ impl Pane {
                 }
                 Action::Close => return true,
                 Action::Performance => toggle_performance = !toggle_performance,
+                // The mini window is Windows only; the binding stays inert here.
+                Action::MiniWindow => {}
             }
         }
         let screen = streams.screen(self.screen);
