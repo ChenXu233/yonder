@@ -40,6 +40,7 @@ pub(crate) enum ViewerCaptionIcon {
     Plugins,
     Annotation,
     OneToOne,
+    MiniWindow,
     Mouse,
     #[cfg(target_os = "linux")]
     AskControl,
@@ -235,6 +236,22 @@ fn paint_caption_icon(
                 0.0,
                 stroke,
                 egui::StrokeKind::Inside,
+            );
+        }
+        ViewerCaptionIcon::MiniWindow => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center, egui::vec2(16.0, 12.0)),
+                1.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    center + egui::vec2(0.5, 0.5),
+                    center + egui::vec2(5.5, 3.5),
+                ),
+                0.5,
+                color,
             );
         }
         ViewerCaptionIcon::Mouse => paint_mouse(painter, center, stroke),
