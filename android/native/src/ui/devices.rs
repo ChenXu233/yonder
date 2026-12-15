@@ -47,6 +47,26 @@ pub struct ListAction {
     pub sign_out: bool,
 }
 
+/// A disconnected presence link leaves the last report intact.
+fn status_label(status: &str, server_online: bool) -> &'static str {
+    match (status, server_online) {
+        ("online", true) => "在线",
+        ("offline", true) => "离线",
+        ("online", false) => "上次在线",
+        ("offline", false) => "上次离线",
+        _ => "状态未知",
+    }
+}
+
+fn device_status_dot(ui: &mut egui::Ui, device: &DeviceRow, server_online: bool) {
+    let color = if server_online {
+        controls::status_color(&device.status)
+    } else {
+        MUTED
+    };
+    status_dot(ui, status_label(&device.status, server_online), color);
+}
+
 /// The wallpaper-like tile at the start of a row: a tinted panel with the
 /// system's mark, and a small corner badge for a shared device.
 fn paint_tile(ui: &mut egui::Ui, rect: Rect, row: &DeviceRow) {
@@ -107,9 +127,15 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
         StrokeKind::Inside,
     );
 
+    // Leave eleven body ems for the name, status and badge. On a small
+    // phone the wallpaper can narrow to a square without shrinking the icon.
+    let compact = rect.width() < 320.0;
+    let inset = if compact { 10.0 } else { 14.0 };
+    let tile_width =
+        (rect.width() - 3.0 * inset - 11.0 * theme::BODY).clamp(TILE_SIZE.y, TILE_SIZE.x);
     let tile = Rect::from_min_size(
-        egui::pos2(rect.left() + 14.0, rect.center().y - TILE_SIZE.y / 2.0),
-        TILE_SIZE,
+        egui::pos2(rect.left() + inset, rect.center().y - TILE_SIZE.y / 2.0),
+        vec2(tile_width, TILE_SIZE.y),
     );
     paint_tile(ui, tile, row);
 
@@ -123,8 +149,8 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
             + fonts.row_height(&egui::FontId::proportional(SMALL))
     });
     let text_top = rect.center().y - lines / 2.0;
-    let text_left = tile.right() + 14.0;
-    let text_right = rect.right() - 14.0;
+    let text_left = tile.right() + inset;
+    let text_right = rect.right() - inset;
     let mut text = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(
@@ -140,22 +166,24 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
     text.spacing_mut().interact_size.y = 0.0;
     text.spacing_mut().item_spacing.y = line_gap;
     text.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.add(egui::Label::new(RichText::new(&row.alias).strong()).truncate())
-            .on_hover_text(&row.alias);
-        let online = controls::is_online(&row.status);
-        status_dot(
-            ui,
-            if online { "在线" } else { "离线" },
-            if stale {
-                MUTED
-            } else {
-                controls::status_color(&row.status)
-            },
-        );
-        if row.current {
-            chip(ui, "本机", theme::ACCENT);
-        }
+        let gap = if compact { 6.0 } else { 8.0 };
+        ui.spacing_mut().item_spacing.x = gap;
+        let badges = |ui: &mut egui::Ui| {
+            device_status_dot(ui, row, !stale);
+            if row.current {
+                chip(ui, "本机", theme::ACCENT);
+            }
+        };
+        // Measure the same widgets with the installed font. A short name
+        // uses only its own width, so the dot still follows it immediately.
+        let mut measure = ui.new_child(egui::UiBuilder::new().sizing_pass().invisible());
+        badges(&mut measure);
+        let alias_width = (ui.available_width() - measure.min_size().x - gap).max(1.0);
+        ui.allocate_ui(vec2(alias_width, 0.0), |ui| {
+            ui.add(egui::Label::new(RichText::new(&row.alias).strong()).truncate())
+                .on_hover_text(&row.alias);
+        });
+        badges(ui);
     });
     let detail = if row.version.is_empty() {
         format!("{} · {}", row.platform, short_id(&row.device_id))
@@ -328,6 +356,27 @@ pub fn detail_header(ui: &mut egui::Ui, refreshing: bool) -> DetailAction {
     action
 }
 
+/// The reason neither connection mode can start, shared with the caller.
+pub fn connection_blocked(
+    device: &DeviceRow,
+    server_online: bool,
+    connecting: bool,
+) -> Option<&'static str> {
+    if device.current {
+        Some("本机不能观看或控制自己。")
+    } else if !server_online {
+        Some("服务器未连接，暂时无法观看或控制。")
+    } else if connecting {
+        Some("正在连接…")
+    } else {
+        match device.status.as_str() {
+            "online" => None,
+            "offline" => Some("设备离线，暂时无法观看或控制。"),
+            _ => Some("设备状态未知，请刷新后重试。"),
+        }
+    }
+}
+
 /// A device's page: the facts, then the two ways the device can be used —
 /// watch it or control it — and its viewing settings. The two uses are
 /// separate connections; the viewer does not switch between them.
@@ -348,50 +397,24 @@ pub fn detail_body(
     ui.add_space(14.0);
     facts(ui, device, online);
     ui.add_space(14.0);
+    let blocked = connection_blocked(device, online, connecting);
+    if let Some(reason) = blocked {
+        ui.add(egui::Label::new(RichText::new(reason).size(SMALL).color(MUTED)).wrap());
+    }
     if !device.current {
-        // Watching and controlling are separate uses of the device, so the
-        // page offers both before a connection starts. Both need the device
-        // to be reachable; the settings are local and stay reachable when it
-        // is not, so a session can be set up before the host comes back.
-        let gap = ui.spacing().item_spacing.x;
-        let width = ((ui.available_width() - gap) / 2.0).max(1.0);
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                vec2(width, CONTROL_HEIGHT),
-                egui::Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_width(width);
-                    if controls::submit_row(ui, "控制", connecting, online).clicked() {
-                        page.control = true;
-                    }
-                },
-            );
-            ui.allocate_ui_with_layout(
-                vec2(width, CONTROL_HEIGHT),
-                egui::Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_width(width);
-                    if controls::secondary_row(ui, "观看").clicked() {
-                        page.watch = true;
-                    }
-                },
-            );
+        // Both modes need a live host. Viewing settings are local.
+        ui.add_enabled_ui(blocked.is_none(), |ui| {
+            ui.columns_const(|[control, watch]| {
+                page.control = controls::submit_row(control, "控制", false, true).clicked();
+                page.watch = controls::secondary_row(watch, "观看").clicked();
+            });
         });
         ui.add_space(8.0);
         if controls::secondary_row(ui, "观看设置").clicked() {
             page.settings = true;
         }
-    } else {
-        ui.add(
-            egui::Label::new(
-                RichText::new("本机不能观看或控制自己。")
-                    .size(SMALL)
-                    .color(MUTED),
-            )
-            .wrap(),
-        );
     }
-    if !session_status.is_empty() {
+    if !session_status.is_empty() && blocked != Some(session_status) {
         ui.add_space(10.0);
         ui.add(egui::Label::new(RichText::new(session_status).size(SMALL).color(MUTED)).wrap());
     }
@@ -424,19 +447,7 @@ fn hero(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
                 .on_hover_text(&device.alias);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    controls::status_dot(
-                        ui,
-                        if controls::is_online(&device.status) {
-                            "在线"
-                        } else {
-                            "离线"
-                        },
-                        if online {
-                            controls::status_color(&device.status)
-                        } else {
-                            MUTED
-                        },
-                    );
+                    device_status_dot(ui, device, online);
                     if device.current {
                         chip(ui, "本机", ACCENT);
                     }
@@ -473,15 +484,7 @@ fn facts(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
                 &device.platform
             },
         );
-        controls::detail_row(
-            ui,
-            "状态",
-            match (controls::is_online(&device.status), online) {
-                (true, true) => "在线",
-                (true, false) => "在线（上次同步）",
-                _ => "离线",
-            },
-        );
+        controls::detail_row(ui, "状态", status_label(&device.status, online));
         if !device.version.is_empty() {
             controls::detail_row(ui, "版本", &device.version);
         }
@@ -495,7 +498,247 @@ fn facts(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::epaint::Shape;
+    use egui::epaint::{Shape, TextShape};
+    use egui::{Event, FullOutput, PointerButton};
+
+    fn frame(
+        ctx: &egui::Context,
+        events: Vec<Event>,
+        draw: impl FnMut(&mut egui::Ui),
+    ) -> FullOutput {
+        frame_at(ctx, vec2(411.0, 891.0), events, draw)
+    }
+
+    fn frame_at(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<Event>,
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) -> FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(controls::page_frame(ui.available_width()))
+                .show(ui, &mut draw);
+        });
+        // Tests do not upload textures. Clear the delta before dropping it.
+        output.textures_delta.clear();
+        output
+    }
+
+    fn text_shape<'a>(output: &'a FullOutput, wanted: &str) -> Option<&'a TextShape> {
+        fn find<'a>(shape: &'a Shape, wanted: &str) -> Option<&'a TextShape> {
+            match shape {
+                Shape::Text(text) if text.galley.job.text == wanted => Some(text),
+                Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, wanted)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| find(&clipped.shape, wanted))
+    }
+
+    fn text_rect(output: &FullOutput, wanted: &str) -> Option<Rect> {
+        let text = text_shape(output, wanted)?;
+        Some(Rect::from_min_size(text.pos, text.galley.size()))
+    }
+
+    #[test]
+    fn both_connection_buttons_require_a_reachable_device() {
+        for (status, server_online, connecting, reason) in [
+            ("online", true, false, None),
+            (
+                "online",
+                false,
+                false,
+                Some("服务器未连接，暂时无法观看或控制。"),
+            ),
+            (
+                "offline",
+                true,
+                false,
+                Some("设备离线，暂时无法观看或控制。"),
+            ),
+            ("unknown", true, false, Some("设备状态未知，请刷新后重试。")),
+            ("online", true, true, Some("正在连接…")),
+        ] {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            let device = DeviceRow {
+                alias: "Workstation".to_owned(),
+                status: status.to_owned(),
+                ..Default::default()
+            };
+            assert_eq!(
+                connection_blocked(&device, server_online, connecting),
+                reason
+            );
+            let tick = |events| {
+                let mut page = DetailPage::default();
+                let output = frame(&ctx, events, |ui| {
+                    page = detail_body(ui, &device, server_online, "", "", connecting);
+                });
+                (page, output)
+            };
+            // Lay out first. The reason can move both buttons down a line.
+            tick(vec![]);
+            let (_, output) = tick(vec![]);
+            if let Some(message) = reason {
+                assert!(text_rect(&output, message).is_some(), "missing {message}");
+            }
+            let click = |label: &str| {
+                let pos = text_rect(&output, label)
+                    .unwrap_or_else(|| panic!("missing button {label}"))
+                    .center();
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let (down, _) = tick(vec![Event::PointerMoved(pos), button(true)]);
+                assert_eq!(down, DetailPage::default());
+                tick(vec![button(false)]).0
+            };
+            let enabled = reason.is_none();
+            assert_eq!(
+                click("控制"),
+                DetailPage {
+                    control: enabled,
+                    ..Default::default()
+                },
+                "{reason:?}"
+            );
+            assert_eq!(
+                click("观看"),
+                DetailPage {
+                    watch: enabled,
+                    ..Default::default()
+                },
+                "{reason:?}"
+            );
+            assert_eq!(
+                click("观看设置"),
+                DetailPage {
+                    settings: true,
+                    ..Default::default()
+                },
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn this_device_has_no_connection_buttons() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let device = DeviceRow {
+            current: true,
+            status: "online".to_owned(),
+            ..Default::default()
+        };
+        let reason = connection_blocked(&device, true, false).expect("cannot connect to self");
+        let draw = |ui: &mut egui::Ui| {
+            assert_eq!(
+                detail_body(ui, &device, true, "", "", false),
+                DetailPage::default()
+            );
+        };
+        frame(&ctx, vec![], draw);
+        let output = frame(&ctx, vec![], draw);
+        assert!(text_rect(&output, reason).is_some());
+        assert!(text_rect(&output, "控制").is_none());
+        assert!(text_rect(&output, "观看").is_none());
+    }
+
+    #[test]
+    fn stale_rows_show_the_last_report() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        for (status, expected) in [
+            ("online", "上次在线"),
+            ("offline", "上次离线"),
+            ("", "状态未知"),
+        ] {
+            let device = DeviceRow {
+                status: status.to_owned(),
+                ..Default::default()
+            };
+            let draw = |ui: &mut egui::Ui| {
+                row(ui, &device, true);
+            };
+            frame(&ctx, vec![], draw);
+            let output = frame(&ctx, vec![], draw);
+            assert!(text_rect(&output, expected).is_some(), "missing {expected}");
+            assert!(text_rect(&output, "在线").is_none());
+            assert!(text_rect(&output, "离线").is_none());
+        }
+    }
+
+    #[test]
+    fn narrow_rows_keep_status_and_current_badge_inside_the_card() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let size = vec2(320.0, 640.0);
+        let long = "Workstation with a name wider than the entire phone screen";
+        for stale in [false, true] {
+            for (alias, current) in [("Pixel 8", true), (long, true), (long, false)] {
+                let device = DeviceRow {
+                    alias: alias.to_owned(),
+                    platform: "Android".to_owned(),
+                    status: "online".to_owned(),
+                    version: "0.1.0-preview.20261215".to_owned(),
+                    device_id: "lztcza37enak3u76".to_owned(),
+                    current,
+                    ..Default::default()
+                };
+                let mut card = Rect::NOTHING;
+                let mut draw = |ui: &mut egui::Ui| {
+                    card = Rect::from_min_size(
+                        ui.cursor().min,
+                        vec2(ui.available_width(), ROW_HEIGHT),
+                    );
+                    row(ui, &device, stale);
+                };
+                frame_at(&ctx, size, vec![], &mut draw);
+                let output = frame_at(&ctx, size, vec![], draw);
+                let inside = card.shrink(8.0);
+                let check = |label: &str, elided: bool| {
+                    let text =
+                        text_shape(&output, label).unwrap_or_else(|| panic!("missing {label}"));
+                    assert_eq!(text.galley.elided, elided, "{label}");
+                    assert_eq!(text.galley.rows.len(), 1, "{label}");
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(
+                        inside.contains_rect(rect),
+                        "{label} {rect:?} outside {inside:?}"
+                    );
+                    rect
+                };
+                let name = check(alias, alias == long);
+                let status = check(if stale { "上次在线" } else { "在线" }, false);
+                assert!(
+                    name.right() + 8.0 <= status.left(),
+                    "leave room for the dot"
+                );
+                if current {
+                    let badge = check("本机", false).expand2(vec2(8.0, 4.0));
+                    assert!(status.right() < badge.left() && inside.contains_rect(badge));
+                }
+                let detail = check(
+                    "Android · 0.1.0-preview.20261215 · lztc za37 enak 3u76",
+                    true,
+                );
+                assert!(detail.top() > name.bottom());
+            }
+        }
+    }
 
     /// The row's detail line has to end inside the row.
     ///
@@ -516,46 +759,17 @@ mod tests {
             current: true,
             ..DeviceRow::default()
         };
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(411.0, 891.0))),
-            ..Default::default()
-        };
         let mut row_top = f32::NAN;
-        let mut output = None;
-        // Two passes: the fonts are laid out on the first, the shapes come back
-        // on the second.
-        for _ in 0..2 {
-            let mut top = f32::NAN;
-            let mut frame = ctx.run_ui(input.clone(), |ui| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 20)))
-                    .show(ui, |ui| {
-                        top = ui.cursor().top();
-                        row(ui, &device, false);
-                    });
-            });
-            row_top = top;
-            // A test never uploads textures, and epaint panics on a delta
-            // that is dropped unapplied. There is nothing to show here.
-            frame.textures_delta.clear();
-            output = Some(frame);
-        }
-        let output = output.expect("a frame");
-
-        fn text_bottom(shape: &Shape, wanted: &str) -> Option<f32> {
-            match shape {
-                Shape::Text(text) if text.galley.job.text.starts_with(wanted) => {
-                    Some(text.pos.y + text.galley.size().y)
-                }
-                Shape::Vec(shapes) => shapes.iter().find_map(|s| text_bottom(s, wanted)),
-                _ => None,
-            }
-        }
-        let detail_bottom = output
-            .shapes
-            .iter()
-            .find_map(|clipped| text_bottom(&clipped.shape, "Android ·"));
-        let detail_bottom = detail_bottom.expect("the detail line was drawn");
+        let mut draw = |ui: &mut egui::Ui| {
+            row_top = ui.cursor().top();
+            row(ui, &device, false);
+        };
+        frame(&ctx, vec![], &mut draw);
+        let output = frame(&ctx, vec![], draw);
+        let detail = format!("Android · {}", short_id(&device.device_id));
+        let detail_bottom = text_rect(&output, &detail)
+            .expect("the detail line was drawn")
+            .bottom();
         let row_bottom = row_top + ROW_HEIGHT;
         assert!(
             detail_bottom <= row_bottom - 8.0,

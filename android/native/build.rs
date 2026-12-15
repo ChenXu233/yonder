@@ -40,6 +40,19 @@ fn main() {
         status.success(),
         "compile Android editor (install Android SDK platform 35)"
     );
+    let mut classes = std::fs::read_dir(out.join("cool/cnb/farwing"))
+        .expect("read compiled Android editor classes")
+        .map(|entry| entry.expect("read Android editor class").path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "class")
+        })
+        .collect::<Vec<_>>();
+    classes.sort();
+    assert!(
+        !classes.is_empty(),
+        "Android editor has no compiled classes"
+    );
     let status = java("java")
         .arg("-cp")
         .arg(d8)
@@ -47,7 +60,7 @@ fn main() {
         .arg(android)
         .arg("--output")
         .arg(&out)
-        .arg(out.join("cool/cnb/farwing/RemoteEditor.class"))
+        .args(classes)
         .status()
         .expect("run D8");
     assert!(status.success(), "dex Android editor");

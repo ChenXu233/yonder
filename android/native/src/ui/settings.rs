@@ -13,6 +13,7 @@ use super::controls;
 use super::icons::Icon;
 use super::theme::{self, MUTED, SMALL, TEXT};
 use super::transport::{Model, Tier, Weak};
+use crate::prefs::FOLLOW_SCREEN_FPS;
 
 /// What the page asked for.
 #[derive(Default, PartialEq, Eq)]
@@ -22,14 +23,8 @@ pub struct SettingsAction {
     pub copy_link: bool,
 }
 
-/// The frame rates a viewer picks between; 0 is "follow the screen".
-const FRAME_RATES: [(u32, &str); 5] = [
-    (0, "自动"),
-    (30, "30"),
-    (60, "60"),
-    (90, "90"),
-    (144, "144"),
-];
+/// Frame rate shortcuts. Only zero means "follow the screen".
+const FRAME_RATES: [u32; 5] = [0, 30, 60, 90, 144];
 
 /// The custom bitrates the page shows: coarse enough to tap, all values the
 /// desktop's menu offers (Mbps).
@@ -107,6 +102,82 @@ fn grid<T: Copy + PartialEq>(ui: &mut egui::Ui, options: &[(T, &str)], chosen: T
     tapped
 }
 
+/// A tap opens the editor, leaving swipes to the surrounding scroll area.
+/// Only committed changes are saved and sent to the host.
+fn rate_editor(
+    ui: &mut egui::Ui,
+    value: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+    unit: &'static str,
+) {
+    let (min, max) = (*range.start(), *range.end());
+    ui.horizontal(|ui| {
+        let side = theme::CONTROL_HEIGHT;
+        let width = (ui.available_width() - 2.0 * (side + ui.spacing().item_spacing.x)).max(side);
+        ui.spacing_mut().button_padding.x = 8.0;
+        let step = |label: &'static str| egui::Button::new(label).min_size(egui::Vec2::splat(side));
+        let less = ui.add_enabled(*value > min, step("−")).clicked();
+
+        let id = ui.make_persistent_id(unit);
+        let label = if min == 0 && *value == 0 {
+            "跟随屏幕".to_owned()
+        } else {
+            format!("{value}{unit}")
+        };
+        if let Some(mut draft) = ui.data_mut(|data| data.remove_temp::<String>(id)) {
+            let field = controls::field(&mut draft, &label)
+                .id(id)
+                .horizontal_align(egui::Align::Center);
+            let response = ui.add_sized([width, side], field);
+            if ui.memory(|memory| memory.has_focus(id)) {
+                ui.data_mut(|data| data.insert_temp(id, draft));
+            } else if response.lost_focus()
+                && let Ok(number) = draft.trim().parse::<u32>()
+            {
+                *value = number.clamp(min, max);
+            }
+        } else if ui
+            .add_sized([width, side], egui::Button::new(label))
+            .clicked()
+        {
+            ui.data_mut(|data| data.insert_temp(id, String::new()));
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
+        let more = ui.add_enabled(*value < max, step("+")).clicked();
+        if less || more {
+            *value = value
+                .saturating_add_signed(if less { -1 } else { 1 })
+                .clamp(min, max);
+        }
+    });
+}
+
+fn rate_presets(ui: &mut egui::Ui, value: &mut u32, choices: &[u32], max: u32) {
+    ui.horizontal_wrapped(|ui| {
+        let gap = 6.0;
+        ui.spacing_mut().item_spacing.x = gap;
+        let available = ui.available_width() + gap;
+        let columns = if available >= choices.len() as f32 * (theme::CONTROL_HEIGHT + gap) {
+            choices.len()
+        } else {
+            3
+        };
+        let width = (available / columns as f32 - gap)
+            .floor()
+            .max(theme::CONTROL_HEIGHT);
+        for &preset in choices.iter().filter(|&&preset| preset <= max) {
+            let label = if preset == 0 {
+                "自动".to_owned()
+            } else {
+                preset.to_string()
+            };
+            if choice_cell(ui, width, &label, preset == *value).clicked() {
+                *value = preset;
+            }
+        }
+    });
+}
+
 /// What the page shows that it does not edit: the device the choices are saved
 /// for, what the host reports it is actually sending, and the link this setup
 /// becomes.
@@ -144,7 +215,7 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
         link,
         copy_note,
     } = view;
-    let (effective, effective_fps, max_mbps) = (*effective, *effective_fps, *max_mbps);
+    let (effective, effective_fps, max_mbps) = (*effective, *effective_fps, (*max_mbps).max(1));
     if !error.is_empty() {
         controls::banner(ui, Icon::Alert, error, theme::RED);
         ui.add_space(10.0);
@@ -168,7 +239,7 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
             // A custom tier needs a bitrate; leaving it drops the old one, or
             // the host keeps a ceiling the user did not ask for.
             model.mbps = if tier == Tier::Custom {
-                model.mbps.max(20)
+                model.mbps.max(20).min(max_mbps)
             } else {
                 0
             };
@@ -176,46 +247,25 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
     });
 
     if model.tier == Tier::Custom {
-        // The chosen rate is the button that is lit; the ceiling is the one
-        // number the card cannot show, so it goes beside the heading.
-        let bitrate_note = format!("上限 {max_mbps} Mbps");
-        controls::section(ui, "码率上限", &bitrate_note, |ui| {
-            let current = model.mbps.max(1);
-            let choices = bitrate_shortlist();
-            let nearest = choices
-                .iter()
-                .copied()
-                .min_by_key(|value| value.abs_diff(current))
-                .unwrap_or(20);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let gap = ui.spacing().item_spacing.x;
-                let width = ((ui.available_width() - gap * 2.0) / 3.0).max(1.0);
-                for value in choices {
-                    if choice_cell(ui, width, &value.to_string(), value == nearest).clicked() {
-                        model.mbps = value;
-                    }
-                }
-            });
+        let title = format!("码率上限 · {} Mbps", model.mbps);
+        let bitrate_note = format!("最高 {max_mbps} Mbps");
+        controls::section(ui, &title, &bitrate_note, |ui| {
+            rate_editor(ui, &mut model.mbps, 1..=max_mbps, " Mbps");
+            rate_presets(ui, &mut model.mbps, &bitrate_shortlist(), max_mbps);
         });
     }
 
-    // A rate off the list reads as 自动: 0 is the only stored value that means
-    // "follow the screen", and a saved 144 on a 90 Hz phone is not one of the
-    // levels the page offers.
-    let shown = if FRAME_RATES.iter().any(|(fps, _)| *fps == model.fps) {
-        model.fps
+    let fps_title = if model.fps == 0 {
+        "帧率 · 自动".to_owned()
     } else {
-        0
+        format!("帧率 · {} FPS", model.fps)
     };
     let fps_note = effective_fps
         .map(|fps| format!("被控端在发 {fps} FPS"))
         .unwrap_or_default();
-    controls::section(ui, "帧率", &fps_note, |ui| {
-        let options: Vec<_> = FRAME_RATES.to_vec();
-        if let Some(fps) = grid(ui, &options, shown) {
-            model.fps = fps;
-        }
+    controls::section(ui, &fps_title, &fps_note, |ui| {
+        rate_editor(ui, &mut model.fps, 0..=FOLLOW_SCREEN_FPS, " FPS");
+        rate_presets(ui, &mut model.fps, &FRAME_RATES, FOLLOW_SCREEN_FPS);
     });
 
     controls::section(ui, "弱网时优先保证", "", |ui| {
@@ -279,48 +329,276 @@ mod tests {
     /// "自动" is 0, not a made-up number.
     #[test]
     fn the_frame_rates_include_following_the_screen() {
-        assert_eq!(FRAME_RATES[0], (0, "自动"));
-        assert!(FRAME_RATES.iter().any(|(fps, _)| *fps == 60));
-        assert!(FRAME_RATES.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert_eq!(FRAME_RATES[0], 0);
+        assert!(FRAME_RATES.contains(&60));
+        assert!(FRAME_RATES.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(FRAME_RATES.iter().all(|fps| *fps <= FOLLOW_SCREEN_FPS));
     }
 }
 
 #[cfg(test)]
-mod height_tests {
+mod page_tests {
     use super::*;
+    use egui::{Event, Modifiers, Pos2, Shape};
 
-    /// Lays the page out at phone width and reports how tall it came out.
-    fn page_height(model: &mut Model, view: &Context<'_>) -> f32 {
-        let ctx = egui::Context::default();
-        theme::configure(&ctx);
-        let input = egui::RawInput {
+    #[derive(Default)]
+    struct Page {
+        height: f32,
+        scroll: f32,
+        labels: Vec<(String, Pos2)>,
+        selected: Vec<egui::Rect>,
+    }
+
+    impl Page {
+        fn record(&mut self, shape: &Shape) {
+            match shape {
+                Shape::Vec(shapes) => shapes.iter().for_each(|s| self.record(s)),
+                Shape::Text(text) => self.labels.push((
+                    text.galley.job.text.clone(),
+                    text.pos + text.galley.rect.center().to_vec2(),
+                )),
+                Shape::Rect(rect) if rect.fill == theme::ACCENT => self.selected.push(rect.rect),
+                _ => {}
+            }
+        }
+
+        // Presets follow their editor. The FPS 自动 also follows the quality 自动.
+        fn center(&self, label: &str) -> Pos2 {
+            self.labels
+                .iter()
+                .rev()
+                .find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("missing {label} in {:?}", self.labels))
+                .1
+        }
+
+        fn picked(&self, label: &str) -> bool {
+            let center = self.center(label);
+            self.selected.iter().any(|rect| rect.contains(center))
+        }
+    }
+
+    fn render(
+        ctx: &egui::Context,
+        model: &mut Model,
+        view: &Context<'_>,
+        events: Vec<Event>,
+    ) -> Page {
+        let mut input = egui::RawInput {
+            focused: !events
+                .iter()
+                .any(|e| matches!(e, Event::WindowFocused(false))),
+            events,
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(411.0, 2400.0),
+                egui::vec2(411.0, 891.0),
             )),
             ..Default::default()
         };
-        let mut height = f32::NAN;
-        // Two passes: the fonts come back on the first, the sizes on the second.
-        for _ in 0..2 {
+        let mut page = Page::default();
+        // Paint the settled state after the input has been processed once.
+        for pass in 0..2 {
             let mut frame = ctx.run_ui(input.clone(), |ui| {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                        left: theme::PAGE_MARGIN as i8,
-                        right: theme::PAGE_MARGIN as i8,
-                        top: 20,
-                        bottom: 0,
-                    }))
+                    .frame(controls::page_frame(ui.available_width()))
                     .show(ui, |ui| {
-                        let before = ui.cursor().top();
-                        body(ui, model, view);
-                        height = ui.cursor().top() - before;
+                        let area = controls::page_scroll("viewing-settings").show(ui, |ui| {
+                            let before = ui.cursor().top();
+                            body(ui, model, view);
+                            page.height = ui.cursor().top() - before;
+                        });
+                        page.scroll = area.state.offset.y;
                     });
             });
+            input.events.clear();
             // A test uploads no textures, and epaint panics on a dropped delta.
             frame.textures_delta.clear();
+            if pass == 1 {
+                for clipped in &frame.shapes {
+                    page.record(&clipped.shape);
+                }
+            }
         }
-        height
+        page
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn tap(pos: Pos2) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ]
+    }
+
+    #[test]
+    fn custom_rates_show_the_saved_values_and_only_exact_presets_light_up() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let view = Context {
+            max_mbps: crate::prefs::MAX_CUSTOM_MBPS,
+            effective_fps: Some(60),
+            ..Context::default()
+        };
+        let mut model = Model {
+            tier: Tier::Custom,
+            mbps: 35,
+            fps: 75,
+            ..Model::default()
+        };
+        let saved = model;
+        let page = render(&ctx, &mut model, &view, vec![]);
+        assert_eq!(model, saved);
+        page.center("码率上限 · 35 Mbps");
+        page.center("帧率 · 75 FPS");
+        page.center("被控端在发 60 FPS");
+        for label in [
+            "5", "10", "20", "50", "100", "200", "自动", "30", "60", "90", "144",
+        ] {
+            assert!(!page.picked(label), "unexpected highlight on {label}");
+        }
+
+        let page = render(&ctx, &mut model, &view, tap(page.center("20")));
+        assert_eq!((model.mbps, model.fps), (20, 75));
+        assert!(page.picked("20"));
+        let page = render(&ctx, &mut model, &view, tap(page.center("60")));
+        assert_eq!(model.fps, 60);
+        assert!(page.picked("60"));
+        let page = render(&ctx, &mut model, &view, tap(page.center("自动")));
+        assert_eq!(model.fps, 0);
+        assert!(page.picked("自动"));
+        assert!(!page.picked("60"));
+        page.center("帧率 · 自动");
+
+        let page = render(&ctx, &mut model, &view, tap(page.center("+")));
+        assert_eq!(model.fps, 1);
+        let page = render(&ctx, &mut model, &view, tap(page.center("−")));
+        assert_eq!(model.fps, 0);
+        assert!(page.picked("自动"));
+    }
+
+    #[test]
+    fn swiping_over_a_rate_scrolls_without_editing() {
+        use egui::TouchPhase;
+        let touch = |pos, phase| Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let view = Context {
+            max_mbps: 42,
+            ..Context::default()
+        };
+        let mut model = Model {
+            tier: Tier::Custom,
+            mbps: 35,
+            fps: FOLLOW_SCREEN_FPS + 1,
+            ..Model::default()
+        };
+        let saved = model;
+        // Let egui detect the touchscreen before it registers the scroll area.
+        let page = render(
+            &ctx,
+            &mut model,
+            &view,
+            vec![
+                touch(Pos2::ZERO, TouchPhase::Start),
+                touch(Pos2::ZERO, TouchPhase::End),
+            ],
+        );
+        let start = page.center("35 Mbps");
+        let end = start - egui::vec2(0.0, 80.0);
+        render(
+            &ctx,
+            &mut model,
+            &view,
+            vec![
+                touch(start, TouchPhase::Start),
+                Event::PointerMoved(start),
+                button(start, true),
+            ],
+        );
+        render(
+            &ctx,
+            &mut model,
+            &view,
+            vec![touch(end, TouchPhase::Move), Event::PointerMoved(end)],
+        );
+        let page = render(
+            &ctx,
+            &mut model,
+            &view,
+            vec![
+                touch(end, TouchPhase::End),
+                button(end, false),
+                Event::PointerGone,
+            ],
+        );
+        assert!(page.scroll > 0.0);
+        assert_eq!(model, saved);
+        assert!(ctx.memory(|m| m.focused().is_none()));
+    }
+
+    #[test]
+    fn number_entry_commits_once_and_obeys_each_limit() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let view = Context {
+            max_mbps: 42,
+            ..Context::default()
+        };
+        let mut model = Model {
+            tier: Tier::Custom,
+            mbps: 35,
+            fps: 75,
+            ..Model::default()
+        };
+        let mut page = render(&ctx, &mut model, &view, vec![]);
+        for (label, typed, expected) in [
+            ("35 Mbps", "0", (1, 75)),
+            ("1 Mbps", "999", (42, 75)),
+            ("75 FPS", "999", (42, FOLLOW_SCREEN_FPS)),
+            ("240 FPS", "0", (42, 0)),
+            ("跟随屏幕", "75", (42, 75)),
+            ("42 Mbps", "35", (35, 75)),
+        ] {
+            let saved = model;
+            render(&ctx, &mut model, &view, tap(page.center(label)));
+            render(&ctx, &mut model, &view, vec![Event::Text(typed.to_owned())]);
+            assert_eq!(model, saved, "a draft was sent before confirmation");
+            let enter = |pressed| Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            page = render(&ctx, &mut model, &view, vec![enter(true), enter(false)]);
+            assert_eq!(
+                (model.mbps, model.fps),
+                expected,
+                "entered {typed} over {label}"
+            );
+        }
+
+        render(&ctx, &mut model, &view, tap(page.center("75 FPS")));
+        render(&ctx, &mut model, &view, vec![Event::Text("72".into())]);
+        assert_eq!(model.fps, 75);
+        ctx.memory_mut(|m| m.surrender_focus(m.focused().expect("focused rate")));
+        render(&ctx, &mut model, &view, vec![]);
+        assert_eq!(model.fps, 72);
     }
 
     /// The page stays the height of its choices.
@@ -345,7 +623,9 @@ mod height_tests {
             max_mbps: 500,
             ..Context::default()
         };
-        let height = page_height(&mut model, &view);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let height = render(&ctx, &mut model, &view, vec![]).height;
         // The same page, with a paragraph under each card, came to 1419 pt in
         // the preview: the sentences cost more than the controls they explain.
         // The readouts beside the headings bring it under 1150; this keeps it
@@ -390,5 +670,27 @@ mod height_tests {
             height < theme::CONTROL_HEIGHT,
             "the heading row came out {height} pt tall: it grew to a control's height"
         );
+    }
+    #[test]
+    fn a_window_focus_change_preserves_the_numeric_draft() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let view = Context {
+            max_mbps: 500,
+            ..Default::default()
+        };
+        let mut model = Model {
+            fps: 75,
+            ..Default::default()
+        };
+        let page = render(&ctx, &mut model, &view, vec![]);
+        render(&ctx, &mut model, &view, tap(page.center("75 FPS")));
+        render(&ctx, &mut model, &view, vec![Event::Text("72".into())]);
+        render(&ctx, &mut model, &view, vec![Event::WindowFocused(false)]);
+        render(&ctx, &mut model, &view, vec![Event::WindowFocused(true)]);
+        assert_eq!(model.fps, 75);
+        ctx.memory_mut(|memory| memory.surrender_focus(memory.focused().unwrap()));
+        render(&ctx, &mut model, &view, vec![]);
+        assert_eq!(model.fps, 72);
     }
 }

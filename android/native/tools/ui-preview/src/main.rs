@@ -13,10 +13,10 @@ use egui::{Color32, ColorImage, Pos2, Rect, Vec2};
 #[path = "../../../src/ui/mod.rs"]
 mod ui;
 
-// The settings UI only needs this ceiling; do not pull the app or protocol
-// dependencies into the standalone renderer.
+// Keep the standalone renderer independent of protocol and app dependencies.
 mod prefs {
     pub const MAX_CUSTOM_MBPS: u32 = 500;
+    pub const FOLLOW_SCREEN_FPS: u32 = 240;
 }
 
 /// How many frames a shot is laid out over. More than the two a static page
@@ -57,7 +57,7 @@ fn main() {
 
     let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
     type Shot = (&'static str, fn(&mut State));
-    let shots: [Shot; 14] = [
+    let shots: &[Shot] = &[
         ("1-sign-in", |s| {
             s.form.server = "farwing.example.com:8443".into()
         }),
@@ -114,10 +114,19 @@ fn main() {
             s.screen = Screen::ViewingSettings;
             s.open = Some("m4rf7w2qk6dt5nxe".into());
             s.stream.tier = ui::transport::Tier::Custom;
-            s.stream.mbps = 20;
+            s.stream.mbps = 35;
+            s.stream.fps = 75;
         }),
-        // Watching, not controlling: the sheet offers the stream's own
-        // choices and keeps the places only a control token could fill dim.
+        ("15-device-offline", |s| {
+            s.screen = Screen::Device;
+            s.online = true;
+            s.open = Some("qk6b2xr4tz7nm5wd".into());
+        }),
+        ("16-device-disconnected", |s| {
+            s.screen = Screen::Device;
+            s.open = Some("m4rf7w2qk6dt5nxe".into());
+        }),
+        // A watch-only session exposes display and connection controls.
         ("14-viewer-watch-operations", |s| {
             s.screen = Screen::Viewer;
             s.online = true;
@@ -171,6 +180,7 @@ struct State {
     /// Whether the viewer's HUD is up. It hides itself after a few seconds, so
     /// both states are worth a look.
     chrome: bool,
+    viewer: ui::viewer::ViewerState,
     controlling: bool,
     click_tool: Option<&'static str>,
     click_at: Option<Pos2>,
@@ -200,6 +210,7 @@ impl Default for State {
             stream: ui::transport::Model::default(),
             desktop: None,
             chrome: true,
+            viewer: Default::default(),
             controlling: false,
             click_tool: None,
             click_at: None,
@@ -438,6 +449,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
             let cursor = state.controlling.then(|| egui::pos2(0.62, 0.44));
             ui::viewer::picture(
                 ui,
+                &mut state.viewer,
                 ui::viewer::Picture {
                     texture: state.desktop.as_ref(),
                     size: match state.desktop {
@@ -490,7 +502,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                             effective_fps: Some(60),
                             max_mbps: prefs::MAX_CUSTOM_MBPS,
                             error: String::new(),
-                            link: "farwing://watch/m4rf7w2qk6dt5nxe?quality=custom&fps=60&weak=frame&cursor=1&bitrate=20".to_owned(),
+                            link: format!("farwing://watch/m4rf7w2qk6dt5nxe?quality=custom&fps={}&weak=frame&cursor=1&bitrate={}", state.stream.fps, state.stream.mbps),
                             copy_note: String::new(),
                         },
                     );

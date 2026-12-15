@@ -123,12 +123,6 @@ pub struct Layout {
     /// The readout drawn over the picture (the connection's own numbers). Not
     /// a control, but a tap on it must not reach the desktop behind it.
     pub readout: Option<Rect>,
-    /// The region that answers to the controls rather than to the desktop:
-    /// the controls themselves, and the gaps between them.
-    pub hud: Rect,
-    /// The controls, each on its own. Nothing here may cover the picture's
-    /// middle, and this is what a test reads to say so.
-    pub parts: [Rect; 3],
 }
 
 impl Layout {
@@ -146,15 +140,12 @@ impl Layout {
             handle: None,
             sheet: None,
             readout: None,
-            hud: Rect::NOTHING,
-            parts: [Rect::NOTHING; 3],
         };
         if !input.area.is_positive() {
             return layout;
         }
         if !input.chrome || input.tools == 0 {
             layout.handle = Some(layout.handle_rect());
-            layout.finish();
             return layout;
         }
         layout.bar = layout.bar_rect();
@@ -163,32 +154,19 @@ impl Layout {
             .map(|bar| Rect::from_min_size(bar.min, vec2(BAR, bar.height())));
         layout.rail = Some(layout.rail_rect(input.tools));
         layout.sheet = layout.sheet_rect(input.sheet, input.sheet_height);
-        layout.finish();
         layout
     }
 
-    fn finish(&mut self) {
-        let mut hud = Rect::NOTHING;
-        let mut taken = 0;
-        for rect in [self.bar, self.rail, self.handle, self.sheet]
+    /// The rectangles currently drawn by the viewer.
+    fn regions(&self) -> impl Iterator<Item = Rect> {
+        [self.bar, self.rail, self.handle, self.sheet, self.readout]
             .into_iter()
             .flatten()
-        {
-            hud = hud.union(rect);
-            if taken < self.parts.len() {
-                self.parts[taken] = rect;
-                taken += 1;
-            }
-        }
-        self.hud = hud;
     }
 
-    /// Whether any control covers the given rect. Everything a viewer draws
-    /// must leave the middle of the picture alone; a tool may stand in the
-    /// band the picture leaves free, never on the desktop itself.
+    /// Whether any visible control overlaps the given rectangle.
     pub fn covers(&self, rect: Rect) -> bool {
-        self.parts
-            .iter()
+        self.regions()
             .any(|part| part.is_positive() && part.intersect(rect).area() > 0.5)
     }
 
@@ -227,14 +205,17 @@ impl Layout {
     fn rail_rect(&self, tools: usize) -> Rect {
         let length = (CELL * tools as f32).min(self.area.height());
         let band = self.area.bottom() - self.target.bottom();
-        let hold = band >= CELL.min(length);
+        let hold = band >= length;
         let center = if hold && !self.style.is_strip() {
             self.target.bottom() + band * 0.5
         } else {
             self.area.center().y
         };
         Rect::from_min_size(
-            pos2(self.area.right() - RAIL, center - length * 0.5),
+            pos2(
+                self.area.right() - RAIL,
+                (center - length * 0.5).clamp(self.area.top(), self.area.bottom() - length),
+            ),
             vec2(RAIL, length),
         )
     }
@@ -257,14 +238,7 @@ impl Layout {
 
     /// Whether a finger at `pos` lands on the controls instead of the desktop.
     pub fn contains(&self, pos: Pos2) -> bool {
-        self.hud.contains(pos)
-    }
-
-    /// Take in a rectangle the viewer decided to draw late — the readout of the
-    /// connection's own numbers — so a tap on it stops at the viewer instead of
-    /// falling through to the desktop behind it.
-    pub fn absorb(&mut self, rect: Rect) {
-        self.hud = self.hud.union(rect);
+        self.regions().any(|rect| rect.contains(pos))
     }
 
     /// The `index`th tool of the rail.
@@ -440,6 +414,30 @@ mod tests {
         assert!(rail.width() >= TOOL_MIN);
         for index in 0..4 {
             assert!(layout.tool(index, 4).height() >= TOOL_MIN);
+        }
+    }
+    #[test]
+    fn the_whole_rail_fits_even_when_the_lower_band_is_short() {
+        for area in [area(360., 800.), area(320., 640.), area(640., 360.)] {
+            for size in [vec2(1080., 1920.), vec2(1920., 1080.)] {
+                let layout = build(area, size, true, 4);
+                assert!(area.contains_rect(layout.rail.unwrap()));
+                for index in 0..4 {
+                    assert!(area.contains_rect(layout.tool(index, 4)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn readouts_and_rails_only_block_their_own_rectangles() {
+        for panel in [area(411., 891.), area(891., 411.)] {
+            let mut layout = build(panel, vec2(1920., 1080.), true, 4);
+            let info = Rect::from_min_size(panel.min, vec2(90., 60.));
+            layout.readout = Some(info);
+            assert!(layout.contains(info.center()));
+            assert!(layout.contains(layout.rail.unwrap().center()));
+            assert!(!layout.contains(layout.target.center()));
         }
     }
 }

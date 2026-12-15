@@ -66,6 +66,7 @@ impl crate::ControllerApp {
                     list = ui::devices::list(ui, &self.devices, online, &self.list_error);
                 });
                 if let Some(id) = list.open {
+                    self.pending_link = None;
                     self.open = Some(id);
                     self.screen = crate::Screen::Device;
                 }
@@ -106,6 +107,7 @@ impl crate::ControllerApp {
                     );
                 });
                 if action.back {
+                    self.pending_link = None;
                     self.open = None;
                     self.screen = crate::Screen::Devices;
                 }
@@ -175,6 +177,9 @@ impl crate::ControllerApp {
                 if !self.input_error.is_empty() {
                     error = self.input_error.clone();
                 }
+                if let Some(reason) = self.connection_notice {
+                    error = reason.to_owned();
+                }
                 let typing = ui::panels::Typing::of(self.preferences.direct_typing);
                 let control = ui::viewer::Control {
                     state: token
@@ -202,6 +207,7 @@ impl crate::ControllerApp {
                     .map(|counters| counters.hud(&self.latency))
                     .unwrap_or_default();
                 let latched = self.latched.usages();
+                let cursor_on = self.stream_for_open_device().cursor;
                 {
                     let mut send = |actions: &[ui::gesture::Action]| {
                         if let Some(control) = token.as_ref() {
@@ -210,6 +216,7 @@ impl crate::ControllerApp {
                     };
                     ui::viewer::picture(
                         ui,
+                        &mut self.viewer,
                         ui::viewer::Picture {
                             texture: self.video_texture.as_ref(),
                             size: self.video_size,
@@ -219,7 +226,7 @@ impl crate::ControllerApp {
                             summary: &summary,
                             limit: &limit,
                             held,
-                            cursor_on: self.stream_for_open_device().cursor,
+                            cursor_on,
                             typing,
                             error: &error,
                             chrome: self.chrome.visible(),
@@ -428,6 +435,7 @@ impl crate::ControllerApp {
     }
 
     pub(crate) fn settings_screen(&mut self, ui: &mut egui::Ui) {
+        self.pending_link = None;
         let device = self
             .open_device()
             .map(|device| device.alias)
@@ -458,6 +466,10 @@ impl crate::ControllerApp {
                     .unwrap_or_default();
                 let link =
                     crate::deeplink::format(&device_id, self.preferences.stream_for(&device_id));
+                if self.last_copied_link != link {
+                    self.copy_note.clear();
+                    self.last_copied_link.clear();
+                }
                 let mut copy_link = false;
                 ui::controls::page_scroll("viewing-settings").show(ui, |ui| {
                     let action = ui::settings::body(
@@ -475,31 +487,34 @@ impl crate::ControllerApp {
                     );
                     copy_link = action.copy_link;
                 });
-                if copy_link {
-                    // The platform clipboard, not egui's: on Android egui's is
-                    // a string inside the app that nothing else can paste.
-                    let copied = self.native.copy_text(&link);
-                    if !copied {
-                        ui.ctx().copy_text(link.clone());
-                    }
-                    self.copy_note = if copied {
-                        "链接已复制。".to_owned()
-                    } else {
-                        "无法写入系统剪贴板，链接已放在下面的框里供手动选取。".to_owned()
-                    };
-                }
                 let stream = prefs::sane(stream_of(model));
                 let before =
                     prefs::sane(stream_of(model_of(self.preferences.stream_for(&device_id))));
                 if stream != before {
-                    // A change takes effect immediately when a session is up,
-                    // and is saved either way so the next connect starts here.
+                    self.copy_note.clear();
+                    self.last_copied_link.clear();
                     if let Some(transport) = self.transport.clone() {
                         self.apply_stream(&transport, stream);
                     } else {
                         self.preferences.set_stream_for(&device_id, stream);
                         self.save_preferences();
                     }
+                }
+                if copy_link {
+                    let link = crate::deeplink::format(
+                        &device_id,
+                        self.preferences.stream_for(&device_id),
+                    );
+                    let copied = self.native.copy_text(&link);
+                    if !copied {
+                        ui.ctx().copy_text(link.clone());
+                    }
+                    self.last_copied_link = link;
+                    self.copy_note = if copied {
+                        "链接已复制。".to_owned()
+                    } else {
+                        "无法写入系统剪贴板，请重试。".to_owned()
+                    };
                 }
                 if action.back {
                     self.screen = if self.video.is_some() || self.connecting {

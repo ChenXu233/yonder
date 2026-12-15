@@ -115,6 +115,7 @@ struct ControllerApp {
     restore_result: Option<std::sync::mpsc::Receiver<Restored>>,
     connecting: bool,
     session_status: String,
+    connection_notice: Option<&'static str>,
     session_result: Option<std::sync::mpsc::Receiver<Result<net::ControllerSessionInfo, String>>>,
     session_task: Option<tokio::task::JoinHandle<()>>,
     /// Which use of the device this session was started for.
@@ -142,6 +143,8 @@ struct ControllerApp {
     input_error: String,
     /// The screen in physical pixels, as the offer reports it.
     display: (u32, u32),
+    /// Size sent on the most recent offer; it may differ while editing settings.
+    session_display: (u32, u32),
     video: Option<video_output::Receiver>,
     counters: Option<Arc<net::ReceiverCounters>>,
     video_texture: Option<egui::TextureHandle>,
@@ -151,6 +154,7 @@ struct ControllerApp {
     /// Said under the settings page after the link was put on the clipboard, or
     /// why it could not be.
     copy_note: String,
+    last_copied_link: String,
     /// The `farwing://` link this launch came from, applied once the device
     /// list can honour it.
     pending_link: Option<String>,
@@ -158,6 +162,7 @@ struct ControllerApp {
     /// themselves. The picture owns the screen; a tap brings the controls back
     /// and a second tap puts them away.
     chrome: ui::hud::Hud,
+    viewer: ui::viewer::ViewerState,
     /// Arrival-to-texture waits of the last second, for the latency log.
     latency: video_output::Latency,
 }
@@ -166,6 +171,10 @@ impl ControllerApp {
     fn new(cc: &eframe::CreationContext<'_>, data_dir: Option<PathBuf>) -> Self {
         install_cjk_font(&cc.egui_ctx);
         ui::theme::configure(&cc.egui_ctx);
+        Self::load(data_dir)
+    }
+
+    fn load(data_dir: Option<PathBuf>) -> Self {
         let store = data_dir.as_deref().map(prefs::Store::new);
         let preferences = store.as_ref().map(prefs::Store::load).unwrap_or_default();
         Self {
@@ -192,6 +201,7 @@ impl ControllerApp {
             restore_result: None,
             connecting: false,
             session_status: String::new(),
+            connection_notice: None,
             session_result: None,
             session_task: None,
             session_mode: SessionMode::Watch,
@@ -208,14 +218,17 @@ impl ControllerApp {
             // Filled in from the first frame: the context still reports a
             // placeholder rect here, before the window exists.
             display: (0, 0),
+            session_display: (0, 0),
             video: None,
             counters: None,
             video_texture: None,
             video_size: egui::Vec2::ZERO,
             native: intent::Native::default(),
             copy_note: String::new(),
+            last_copied_link: String::new(),
             pending_link: None,
             chrome: ui::hud::Hud::showing(),
+            viewer: ui::viewer::ViewerState::default(),
             latency: video_output::Latency::default(),
         }
     }
@@ -262,6 +275,7 @@ impl ControllerApp {
 
     /// Sign out for real: the saved session goes too, the transport stays.
     fn sign_out(&mut self) {
+        self.pending_link = None;
         self.sign_out_keeping_transport();
         if let Some(session) = &self.preferences.session {
             self.form.server = session.server.clone();
@@ -288,12 +302,14 @@ impl ControllerApp {
         }
         self.gesture.release();
         self.latched.clear();
+        self.viewer = ui::viewer::ViewerState::default();
         self.video = None;
         self.video_texture = None;
         self.video_size = egui::Vec2::ZERO;
         self.counters = None;
         self.connecting = false;
         self.session_mode = SessionMode::Watch;
+        self.connection_notice = None;
         self.pending_control = false;
         self.session_status.clear();
         self.latency = video_output::Latency::default();
@@ -380,6 +396,23 @@ impl ControllerApp {
         if self.connecting || self.token.is_empty() {
             return;
         }
+        let Some(device) = self.open_device() else {
+            self.connection_notice = Some("设备状态未知，请刷新后重试。");
+            self.session_status = "设备状态未知，请刷新后重试。".to_owned();
+            self.show_chrome();
+            return;
+        };
+        if let Some(reason) = ui::devices::connection_blocked(
+            &device,
+            self.online.load(Ordering::Relaxed),
+            self.connecting,
+        ) {
+            self.connection_notice = Some(reason);
+            self.session_status = reason.to_owned();
+            self.show_chrome();
+            return;
+        }
+        self.pending_link = None;
         self.close_session();
         self.session_mode = mode;
         self.pending_control = mode == SessionMode::Control;
@@ -395,6 +428,7 @@ impl ControllerApp {
         let token = self.token.clone();
         let data_dir = self.data_dir.clone();
         let display = self.display;
+        self.session_display = display;
         let stream = self.stream_for_open_device();
         self.session_task = Some(runtime().spawn(net::controller_connect(
             server, token, data_dir, device_id, display, stream, sender,
@@ -574,6 +608,42 @@ impl ControllerApp {
         // A control connection takes the token once the host's capabilities
         // are known; a watch-only connection never asks.
         self.ask_pending_control();
+        self.refresh_connection_notice();
+        if self.screen == Screen::Device
+            && self.online.load(Ordering::Relaxed)
+            && let Some(link) = self.pending_link.take()
+        {
+            self.apply_link(&link);
+        }
+    }
+
+    fn refresh_connection_notice(&mut self) {
+        let Some(reason) = self.connection_notice else {
+            return;
+        };
+        let current = self.open_device().map_or(
+            Some("设备状态未知，请刷新后重试。"),
+            |device| {
+                ui::devices::connection_blocked(
+                    &device,
+                    self.online.load(Ordering::Relaxed),
+                    self.connecting,
+                )
+            },
+        );
+        match current {
+            None => {
+                self.connection_notice = None;
+                if self.session_status == reason {
+                    self.session_status.clear();
+                }
+            }
+            Some(current) if current != reason => {
+                self.connection_notice = Some(current);
+                self.session_status = current.to_owned();
+            }
+            _ => {}
+        }
     }
 
     /// A `farwing://` link: choose the device and the stream it names.
@@ -601,6 +671,7 @@ impl ControllerApp {
             link.watch,
             link.stream.is_some()
         );
+        self.pending_link = None;
         if link.device_id.is_empty() {
             // No device: the link only changes the default every device
             // starts at.
@@ -626,7 +697,11 @@ impl ControllerApp {
         }
         self.screen = Screen::Device;
         if link.watch && known {
-            self.start_connect(SessionMode::Watch);
+            if self.online.load(Ordering::Relaxed) {
+                self.start_connect(SessionMode::Watch);
+            } else {
+                self.pending_link = Some(format!("farwing://watch/{}", link.device_id));
+            }
         }
     }
 
@@ -729,16 +804,27 @@ impl ControllerApp {
             return;
         }
         match self.screen {
-            // A viewer shows its controls first: the gesture is the way back
-            // to them without reaching for the screen.
-            Screen::Viewer if !self.chrome.visible() => self.show_chrome(),
             Screen::Viewer => {
-                self.close_session();
-                self.screen = Screen::Device;
+                if self.video_texture.is_some() && self.viewer.back(&mut self.chrome) {
+                    self.latched.clear();
+                    self.gesture.release();
+                    if let Some(control) = &self.control {
+                        control.release_inputs();
+                    }
+                    ctx.request_repaint();
+                } else {
+                    self.close_session();
+                    self.screen = Screen::Device;
+                }
             }
             // Back to where the settings were opened from, as the page's own
             // back button does.
             Screen::ViewingSettings => {
+                if let Some(id) = ctx.memory(|memory| memory.focused()) {
+                    ctx.memory_mut(|memory| memory.surrender_focus(id));
+                    ctx.request_repaint();
+                    return;
+                }
                 self.screen = if self.video.is_some() || self.connecting {
                     Screen::Viewer
                 } else {
@@ -746,6 +832,7 @@ impl ControllerApp {
                 };
             }
             Screen::Device => {
+                self.pending_link = None;
                 self.open = None;
                 self.screen = Screen::Devices;
             }
@@ -758,12 +845,23 @@ impl ControllerApp {
         self.chrome.show();
     }
 
+    fn needs_display_update(&self) -> bool {
+        self.screen == Screen::Viewer
+            && self.editor.is_none()
+            && self.video.is_some()
+            && !self.connecting
+            && self.connection_notice.is_none()
+            && turned_over(self.session_display, self.display)
+    }
+
     fn pump_video(&mut self, ctx: &egui::Context) {
         let Some(receiver) = self.video.as_ref() else {
             return;
         };
         let Some(latest) = receiver.upgrade() else {
+            let mode = self.session_mode;
             self.close_session();
+            self.session_mode = mode;
             self.session_status = "画面已结束".to_owned();
             self.show_chrome();
             return;
@@ -795,13 +893,12 @@ impl eframe::App for ControllerApp {
         // Android, so the panel size is read here rather than at construction:
         // the offer must state the screen the session will actually draw on.
         let display = display_pixels(ui.ctx());
-        let turned = turned_over(self.display, display);
         self.display = display;
         // The offer states the size once, when the session starts, and the
         // host keeps encoding for it: a phone turned mid-stream would go on
         // receiving the shape it was held in. Turning it is the one moment
         // worth starting over for.
-        if turned && self.editor.is_none() && (self.video.is_some() || self.connecting) {
+        if self.needs_display_update() {
             log::info!("the panel turned; asking the host for the new shape");
             let mode = self.session_mode;
             self.start_connect(mode);
@@ -926,7 +1023,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
 
 #[cfg(test)]
 mod tests {
-    use super::turned_over;
+    use super::*;
 
     /// A turn is a change of shape, in either direction.
     #[test]
@@ -940,5 +1037,304 @@ mod tests {
         // Before the first frame the panel has no size at all.
         assert!(!turned_over((0, 0), (2400, 1080)));
         assert!(!turned_over((1080, 2400), (0, 0)));
+    }
+    fn app_with_device(status: &str, online: bool) -> ControllerApp {
+        let mut app = ControllerApp::load(None);
+        let id = "a2b3c4d5e6f7g2h3";
+        app.token = "test-token".into();
+        app.screen = Screen::Device;
+        app.open = Some(id.into());
+        app.devices = vec![DeviceRow {
+            device_id: id.into(),
+            status: status.into(),
+            ..Default::default()
+        }];
+        app.online.store(online, Ordering::Relaxed);
+        app
+    }
+
+    #[test]
+    fn every_connection_entry_checks_reachability() {
+        for mode in [SessionMode::Watch, SessionMode::Control] {
+            for (status, online, current) in [
+                ("offline", true, false),
+                ("online", false, false),
+                ("unknown", true, false),
+                ("online", true, true),
+            ] {
+                let mut app = app_with_device(status, online);
+                app.devices[0].current = current;
+                let reason =
+                    ui::devices::connection_blocked(&app.devices[0], online, false).unwrap();
+                app.start_connect(mode);
+                assert_eq!(app.session_status, reason);
+                assert!(!app.connecting && app.session_task.is_none());
+                assert_eq!(app.screen, Screen::Device);
+            }
+        }
+    }
+
+    #[test]
+    fn a_watch_link_waits_for_presence_and_rechecks_the_device_once() {
+        let mut app = app_with_device("online", false);
+        let link = "farwing://watch/a2b3c4d5e6f7g2h3?quality=custom&fps=75&bitrate=35";
+        app.apply_link(link);
+        assert_eq!(
+            app.pending_link.as_deref(),
+            Some("farwing://watch/a2b3c4d5e6f7g2h3")
+        );
+        assert!(!app.connecting);
+        app.devices[0].status = "offline".into();
+        app.online.store(true, Ordering::Relaxed);
+        app.poll();
+        assert!(app.pending_link.is_none());
+        assert!(app.session_status.contains("设备离线"));
+        assert_eq!(app.preferences.stream_for("a2b3c4d5e6f7g2h3").fps, 75);
+        assert!(!app.connecting && app.session_task.is_none());
+        app.poll();
+        assert!(app.pending_link.is_none());
+    }
+
+    fn press_back(app: &mut ControllerApp, ctx: &egui::Context) {
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::BrowserBack,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut frame = ctx.run_ui(input, |ui| app.handle_back(ui.ctx()));
+        frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn system_back_hides_tools_before_it_disconnects() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_device("online", true);
+        app.screen = Screen::Viewer;
+        app.video_texture = Some(ctx.load_texture(
+            "frame",
+            egui::ColorImage::filled([16, 9], egui::Color32::GRAY),
+            Default::default(),
+        ));
+        app.latched.toggle(ui::keys::usage::ALT_LEFT);
+        press_back(&mut app, &ctx);
+        assert_eq!(app.screen, Screen::Viewer);
+        assert!(app.video_texture.is_some());
+        assert!(!app.chrome.visible());
+        assert!(app.latched.usages().is_empty());
+        press_back(&mut app, &ctx);
+        assert_eq!(app.screen, Screen::Device);
+        assert!(app.video_texture.is_none());
+    }
+
+    #[test]
+    fn leaving_the_device_cancels_its_deferred_link() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_device("online", false);
+        app.apply_link("farwing://watch/a2b3c4d5e6f7g2h3");
+        assert!(app.pending_link.is_some());
+        press_back(&mut app, &ctx);
+        assert_eq!(app.screen, Screen::Devices);
+        assert!(app.pending_link.is_none());
+        app.online.store(true, Ordering::Relaxed);
+        app.poll();
+        assert_eq!(app.screen, Screen::Devices);
+        assert!(!app.connecting);
+    }
+
+    #[test]
+    fn connecting_can_be_cancelled_with_one_back() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_device("online", true);
+        app.screen = Screen::Viewer;
+        app.connecting = true;
+        press_back(&mut app, &ctx);
+        assert_eq!(app.screen, Screen::Device);
+        assert!(!app.connecting);
+    }
+
+    #[test]
+    fn video_shutdown_preserves_the_mode_for_reconnect() {
+        let ctx = egui::Context::default();
+        for mode in [SessionMode::Watch, SessionMode::Control] {
+            let mut app = app_with_device("online", true);
+            let (sender, receiver) = video_output::channel();
+            app.video = Some(receiver);
+            app.screen = Screen::Viewer;
+            app.session_mode = mode;
+            drop(sender);
+            app.pump_video(&ctx);
+            assert_eq!(app.session_mode, mode);
+            assert_eq!(app.screen, Screen::Viewer);
+            assert_eq!(app.session_status, "画面已结束");
+            assert!(app.chrome.visible());
+            assert!(app.video.is_none());
+        }
+    }
+
+    #[test]
+    fn blocked_reconnect_keeps_the_picture_and_clears_its_notice_when_online() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_device("online", false);
+        app.screen = Screen::Viewer;
+        app.session_mode = SessionMode::Control;
+        app.video_texture = Some(ctx.load_texture(
+            "frame",
+            egui::ColorImage::filled([16, 9], egui::Color32::GRAY),
+            Default::default(),
+        ));
+        app.start_connect(SessionMode::Control);
+        assert!(app.connection_notice.unwrap().contains("服务器未连接"));
+        assert!(app.video_texture.is_some());
+        app.devices[0].status = "offline".into();
+        app.online.store(true, Ordering::Relaxed);
+        app.poll();
+        assert!(app.connection_notice.unwrap().contains("设备离线"));
+        app.devices[0].status = "online".into();
+        app.poll();
+        assert!(app.connection_notice.is_none());
+        assert!(app.session_status.is_empty());
+        assert_eq!(app.session_mode, SessionMode::Control);
+    }
+
+    fn settings_frame(
+        app: &mut ControllerApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(411., 2400.),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut frame = ctx.run_ui(input, |ui| {
+            app.handle_back(ui.ctx());
+            if app.screen == Screen::ViewingSettings {
+                app.settings_screen(ui);
+            }
+        });
+        frame.textures_delta.clear();
+        frame
+    }
+
+    fn text_center(frame: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        frame
+            .shapes
+            .iter()
+            .find_map(|clipped| find(&clipped.shape, label))
+            .unwrap_or_else(|| panic!("missing {label}"))
+    }
+
+    fn settings_tap(
+        app: &mut ControllerApp,
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+    ) -> egui::FullOutput {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        settings_frame(app, ctx, vec![egui::Event::PointerMoved(pos), button(true)]);
+        settings_frame(app, ctx, vec![button(false)])
+    }
+
+    fn editable_settings() -> (ControllerApp, egui::Context) {
+        let ctx = egui::Context::default();
+        ui::theme::configure(&ctx);
+        let mut app = app_with_device("online", false);
+        app.apply_link("farwing://watch/a2b3c4d5e6f7g2h3?quality=custom&fps=75&bitrate=35");
+        app.screen = Screen::ViewingSettings;
+        settings_frame(&mut app, &ctx, vec![]);
+        (app, ctx)
+    }
+
+    #[test]
+    fn back_commits_the_numeric_draft_before_leaving_settings() {
+        let (mut app, ctx) = editable_settings();
+        assert!(app.pending_link.is_none());
+        let frame = settings_frame(&mut app, &ctx, vec![]);
+        settings_tap(&mut app, &ctx, text_center(&frame, "75 FPS"));
+        settings_frame(&mut app, &ctx, vec![egui::Event::Text("30".into())]);
+        assert_eq!(app.stream_for_open_device().fps, 75);
+        let back = egui::Event::Key {
+            key: egui::Key::BrowserBack,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        settings_frame(&mut app, &ctx, vec![back.clone()]);
+        assert_eq!(app.screen, Screen::ViewingSettings);
+        assert_eq!(app.stream_for_open_device().fps, 30);
+        settings_frame(&mut app, &ctx, vec![back]);
+        assert_eq!(app.screen, Screen::Device);
+    }
+
+    #[test]
+    fn copying_a_link_commits_the_current_draft_and_clears_stale_feedback() {
+        let (mut app, ctx) = editable_settings();
+        let frame = settings_frame(&mut app, &ctx, vec![]);
+        settings_tap(&mut app, &ctx, text_center(&frame, "75 FPS"));
+        let frame = settings_frame(&mut app, &ctx, vec![egui::Event::Text("30".into())]);
+        let frame = settings_tap(&mut app, &ctx, text_center(&frame, "复制链接"));
+        assert_eq!(app.stream_for_open_device().fps, 30);
+        let copied = frame
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    Some(text)
+                } else {
+                    None
+                }
+            })
+            .expect("queued link");
+        assert!(copied.contains("fps=30"), "{copied}");
+        assert_eq!(&app.last_copied_link, copied);
+        let mut stream = app.stream_for_open_device();
+        stream.fps = 60;
+        app.preferences.set_stream_for("a2b3c4d5e6f7g2h3", stream);
+        settings_frame(&mut app, &ctx, vec![]);
+        assert!(app.copy_note.is_empty() && app.last_copied_link.is_empty());
+    }
+    #[test]
+    fn rotation_waits_for_settings_and_uses_the_last_offered_shape() {
+        let mut app = app_with_device("online", true);
+        let (_sender, receiver) = video_output::channel();
+        app.video = Some(receiver);
+        app.session_display = (1080, 2400);
+        app.display = (2400, 1080);
+        app.screen = Screen::ViewingSettings;
+        assert!(!app.needs_display_update());
+        app.screen = Screen::Viewer;
+        assert!(app.needs_display_update());
+        app.connecting = true;
+        assert!(!app.needs_display_update());
+        app.connecting = false;
+        app.connection_notice = Some("已断线");
+        assert!(!app.needs_display_update());
+        app.connection_notice = None;
+        app.session_display = app.display;
+        assert!(!app.needs_display_update());
     }
 }

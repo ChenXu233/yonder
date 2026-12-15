@@ -117,7 +117,7 @@ struct Scroll {
     last: Pos2,
     rest: Vec2,
     start: Pos2,
-    moved: bool,
+    can_tap: bool,
     at: Instant,
 }
 
@@ -203,38 +203,26 @@ impl Gesture {
         );
         let mut out = Vec::new();
         match self.fingers.len() {
-            1 => match self.mode {
-                Mode::Direct => {
+            1 => {
+                // Aim immediately, but wait for a tap or drag before pressing.
+                if self.mode == Mode::Direct {
                     let (x, y) = unit(at, size);
                     out.push(Action::Move { x, y });
-                    out.push(Action::Button {
-                        button: LEFT,
-                        down: true,
-                    });
-                    self.press = Some(Press {
-                        id,
-                        at: now,
-                        dragging: false,
-                        left_down: true,
-                        spent: false,
-                    });
                 }
-                Mode::Trackpad => {
-                    self.press = Some(Press {
-                        id,
-                        at: now,
-                        dragging: false,
-                        left_down: false,
-                        spent: false,
-                    });
-                }
-            },
+                self.press = Some(Press {
+                    id,
+                    at: now,
+                    dragging: false,
+                    left_down: false,
+                    spent: false,
+                });
+            }
             2 => {
-                // A second finger turns the gesture into a scroll, so the drag
-                // the first one started is let go rather than dragged sideways.
-                if let Some(press) = self.press.take()
-                    && press.left_down
-                {
+                // A drag or long press has already used the first contact.
+                let press = self.press.take();
+                let can_tap = self.mode == Mode::Trackpad
+                    || press.as_ref().is_some_and(|p| !p.left_down && !p.spent);
+                if press.is_some_and(|p| p.left_down) {
                     out.push(Action::Button {
                         button: LEFT,
                         down: false,
@@ -245,7 +233,7 @@ impl Gesture {
                         last: middle,
                         rest: Vec2::ZERO,
                         start: middle,
-                        moved: false,
+                        can_tap,
                         at: now,
                     });
                 }
@@ -268,14 +256,20 @@ impl Gesture {
         let middle = self.middle();
         let mut out = Vec::new();
         if let Some(scroll) = self.scroll.as_mut() {
+            if self.mode == Mode::Direct && self.fingers.len() < 2 {
+                return out;
+            }
             let Some(middle) = middle else {
                 return out;
             };
+            if scroll.start.distance(middle) > TAP_SLOP {
+                scroll.can_tap = false;
+            } else if self.mode == Mode::Direct && scroll.can_tap {
+                // Keep the full delta until a tap can no longer become a right click.
+                return out;
+            }
             let delta = middle - scroll.last;
             scroll.last = middle;
-            if scroll.start.distance(middle) > TAP_SLOP {
-                scroll.moved = true;
-            }
             // Fingers carry the page with them, the way a touch screen scrolls:
             // dragging up reveals what is below, which is a wheel turned down.
             scroll.rest += delta * WHEEL_UNITS_PER_POINT;
@@ -290,11 +284,21 @@ impl Gesture {
             }
             return out;
         }
-        if moved
-            && let Some(press) = self.press.as_mut()
+        if let Some(press) = self.press.as_mut()
             && press.id == id
         {
-            press.dragging = true;
+            press.dragging = moved;
+            if self.mode == Mode::Direct && !press.spent && !press.left_down {
+                // Keep the drag anchored where the finger landed despite jitter.
+                if !moved {
+                    return out;
+                }
+                press.left_down = true;
+                out.push(Action::Button {
+                    button: LEFT,
+                    down: true,
+                });
+            }
         }
         match self.mode {
             Mode::Direct => {
@@ -324,7 +328,7 @@ impl Gesture {
             if self.fingers.is_empty() {
                 let scroll = self.scroll.take().expect("a scroll was just seen");
                 self.press = None;
-                if !scroll.moved && now.duration_since(scroll.at) < LONG_PRESS {
+                if scroll.can_tap && now.duration_since(scroll.at) < LONG_PRESS {
                     let (x, y) = match self.mode {
                         Mode::Direct => unit(scroll.start, size),
                         Mode::Trackpad => (f64::from(self.cursor.x), f64::from(self.cursor.y)),
@@ -345,13 +349,19 @@ impl Gesture {
         let quick = !finger.moved && now.duration_since(press.at) < LONG_PRESS;
         match self.mode {
             Mode::Direct => {
+                if press.spent {
+                    return out;
+                }
+                let (x, y) = unit(at, size);
+                out.push(Action::Move { x, y });
                 if press.left_down {
-                    let (x, y) = unit(at, size);
-                    out.push(Action::Move { x, y });
                     out.push(Action::Button {
                         button: LEFT,
                         down: false,
                     });
+                } else {
+                    // The lift can arrive before the frame that ticks the long press.
+                    out.extend(click(if quick { LEFT } else { RIGHT }));
                 }
             }
             Mode::Trackpad => {
@@ -388,6 +398,11 @@ impl Gesture {
         }
         if self.fingers.is_empty() {
             self.scroll = None;
+        } else if self.mode == Mode::Direct
+            && let Some(scroll) = self.scroll.as_mut()
+        {
+            // The surviving finger must not finish a cancelled two-finger tap.
+            scroll.can_tap = false;
         }
         out
     }
@@ -405,16 +420,7 @@ impl Gesture {
         press.spent = true;
         let mut out = Vec::new();
         match self.mode {
-            Mode::Direct => {
-                if press.left_down {
-                    press.left_down = false;
-                    out.push(Action::Button {
-                        button: LEFT,
-                        down: false,
-                    });
-                }
-                out.extend(click(RIGHT));
-            }
+            Mode::Direct => out.extend(click(RIGHT)),
             Mode::Trackpad => {
                 if !press.left_down {
                     press.left_down = true;
@@ -453,7 +459,10 @@ impl Gesture {
 fn click(button: u32) -> [Action; 2] {
     [
         Action::Button { button, down: true },
-        Action::Button { button, down: false },
+        Action::Button {
+            button,
+            down: false,
+        },
     ]
 }
 
@@ -484,87 +493,101 @@ mod tests {
         Pos2::new(x, y)
     }
 
-    /// 直接触控: the finger down is a click *there*, so the pointer has to
-    /// arrive before the button does — the host clicks where the pointer is.
+    const LEFT_DOWN: Action = Action::Button {
+        button: LEFT,
+        down: true,
+    };
+    const LEFT_UP: Action = Action::Button {
+        button: LEFT,
+        down: false,
+    };
+    const RIGHT_CLICK: [Action; 2] = [
+        Action::Button {
+            button: RIGHT,
+            down: true,
+        },
+        Action::Button {
+            button: RIGHT,
+            down: false,
+        },
+    ];
+
     #[test]
-    fn direct_touch_moves_the_pointer_before_it_presses() {
+    fn direct_touch_moves_immediately_and_clicks_once_on_lift() {
         let mut g = Gesture::default();
-        let out = g.down(1, point(100.0, 150.0), SIZE, at(0));
-        assert_eq!(
-            out,
-            vec![
-                Action::Move {
-                    x: 0.25,
-                    y: 0.5
-                },
-                Action::Button {
-                    button: LEFT,
-                    down: true
-                },
-            ]
-        );
-        let out = g.up(1, point(100.0, 150.0), SIZE, at(80));
-        assert_eq!(
-            out,
-            vec![
-                Action::Move {
-                    x: 0.25,
-                    y: 0.5
-                },
-                Action::Button {
-                    button: LEFT,
-                    down: false
-                },
-            ]
-        );
+        let pos = point(100.0, 150.0);
+        let aim = Action::Move { x: 0.25, y: 0.5 };
+        assert_eq!(g.down(1, pos, SIZE, at(0)), [aim]);
+        assert_eq!(g.up(1, pos, SIZE, at(80)), [aim, LEFT_DOWN, LEFT_UP]);
+        assert!(g.release().is_empty());
     }
 
-    /// A drag is the same button, held while the pointer travels.
     #[test]
     fn direct_touch_drags_with_the_left_button_held() {
         let mut g = Gesture::default();
-        g.down(1, point(50.0, 50.0), SIZE, at(0));
+        let start = point(50.0, 50.0);
+        assert!(matches!(
+            g.down(1, start, SIZE, at(0)).as_slice(),
+            [Action::Move { .. }]
+        ));
+        // Stay on the original target until the finger crosses the threshold.
+        assert!(
+            g.moved(1, start + Vec2::new(TAP_SLOP, 0.0), SIZE, at(10))
+                .is_empty()
+        );
         let out = g.moved(1, point(200.0, 100.0), SIZE, at(30));
-        let Action::Move { x, y } = out[0] else {
-            panic!("a move, got {:?}", out[0]);
+        let [LEFT_DOWN, Action::Move { x, y }] = out.as_slice() else {
+            panic!("expected a single press before moving, got {out:?}");
         };
         assert!((x - 0.5).abs() < 1e-6 && (y - 1.0 / 3.0).abs() < 1e-6);
-        // Nothing was pressed a second time: a drag is one hold, not many.
         assert!(g.press.as_ref().is_some_and(|press| press.left_down));
+        assert!(g.tick(at(500)).is_empty());
+        let end = point(300.0, 150.0);
+        let aim = Action::Move { x: 0.75, y: 0.5 };
+        assert_eq!(g.moved(1, end, SIZE, at(510)), [aim]);
+        assert_eq!(g.up(1, end, SIZE, at(520)), [aim, LEFT_UP]);
+        assert!(g.release().is_empty());
     }
 
-    /// 长按不动 in 直接触控 is a right click, and the release does not also
-    /// click left.
     #[test]
     fn a_long_press_right_clicks_in_direct_touch() {
         let mut g = Gesture::default();
+        let start = at(0);
+        let pos = point(100.0, 150.0);
         assert_eq!(
-            g.down(1, point(100.0, 100.0), SIZE, at(0)).len(),
-            2,
-            "the pointer arrives and the left button goes down"
+            g.down(1, pos, SIZE, start),
+            [Action::Move { x: 0.25, y: 0.5 }]
         );
-        assert!(g.tick(at((LONG_PRESS / 2).as_millis() as u64)).is_empty(), "not yet");
-        let out = g.tick(at(LONG_PRESS.as_millis() as u64));
-        assert_eq!(
-            out,
-            vec![
-                Action::Button {
-                    button: LEFT,
-                    down: false
-                },
-                Action::Button {
-                    button: RIGHT,
-                    down: true
-                },
-                Action::Button {
-                    button: RIGHT,
-                    down: false
-                },
-            ]
-        );
-        assert!(g.up(1, point(100.0, 100.0), SIZE, at(600)).is_empty());
-        // Asking again does not click a second time.
+        assert!(g.tick(start + LONG_PRESS / 2).is_empty());
+        assert_eq!(g.tick(start + LONG_PRESS), RIGHT_CLICK);
+        assert!(g.tick(at(500)).is_empty());
+        assert!(g.up(1, pos, SIZE, at(600)).is_empty());
         assert!(g.tick(at(2000)).is_empty());
+    }
+
+    #[test]
+    fn moving_after_a_direct_long_press_cannot_start_a_drag() {
+        let mut g = Gesture::default();
+        g.down(1, point(100.0, 150.0), SIZE, at(0));
+        assert_eq!(g.tick(at(500)), RIGHT_CLICK);
+        let end = point(200.0, 150.0);
+        assert_eq!(
+            g.moved(1, end, SIZE, at(550)),
+            [Action::Move { x: 0.5, y: 0.5 }]
+        );
+        assert!(g.up(1, end, SIZE, at(600)).is_empty());
+    }
+
+    #[test]
+    fn direct_long_press_can_end_before_the_next_tick() {
+        let mut g = Gesture::default();
+        let start = at(0);
+        let pos = point(100.0, 150.0);
+        g.down(1, pos, SIZE, start);
+        let out = g.up(1, pos, SIZE, start + LONG_PRESS);
+        assert_eq!(out[0], Action::Move { x: 0.25, y: 0.5 });
+        assert_eq!(&out[1..], RIGHT_CLICK);
+        assert!(g.tick(start + LONG_PRESS).is_empty());
     }
 
     /// 触控板: the finger never clicks on the way down; a tap is a click and a
@@ -644,21 +667,45 @@ mod tests {
         );
     }
 
-    /// Two fingers scroll instead of dragging, and let go of anything the
-    /// first finger was holding.
     #[test]
-    fn two_fingers_scroll_and_drop_the_drag() {
+    fn a_second_finger_releases_a_confirmed_drag_before_scrolling() {
         let mut g = Gesture::default();
-        g.down(1, point(100.0, 100.0), SIZE, at(0));
-        let out = g.down(2, point(200.0, 200.0), SIZE, at(20));
+        g.down(1, point(50.0, 150.0), SIZE, at(0));
         assert_eq!(
-            out,
-            vec![Action::Button {
-                button: LEFT,
-                down: false
-            }],
-            "the left button is let go before the wheel starts turning"
+            g.moved(1, point(100.0, 150.0), SIZE, at(10)),
+            [LEFT_DOWN, Action::Move { x: 0.25, y: 0.5 }]
         );
+        assert_eq!(g.down(2, point(200.0, 200.0), SIZE, at(20)), [LEFT_UP]);
+        assert_eq!(
+            g.moved(2, point(200.0, 140.0), SIZE, at(40)),
+            [Action::Wheel { dx: 0, dy: -90 }]
+        );
+        assert!(g.up(1, point(100.0, 150.0), SIZE, at(60)).is_empty());
+        assert!(g.up(2, point(200.0, 140.0), SIZE, at(80)).is_empty());
+        assert!(g.release().is_empty());
+    }
+
+    #[test]
+    fn adding_a_second_finger_to_a_drag_cannot_turn_it_into_a_tap() {
+        let mut g = Gesture::default();
+        let first = point(100.0, 150.0);
+        let second = point(200.0, 150.0);
+        g.down(1, point(50.0, 150.0), SIZE, at(0));
+        g.moved(1, first, SIZE, at(10));
+        assert_eq!(g.down(2, second, SIZE, at(20)), [LEFT_UP]);
+        assert!(g.up(2, second, SIZE, at(30)).is_empty());
+        assert!(g.up(1, first, SIZE, at(40)).is_empty());
+    }
+
+    #[test]
+    fn two_fingers_scroll_without_pressing_a_button() {
+        let mut g = Gesture::default();
+        assert!(matches!(
+            g.down(1, point(100.0, 100.0), SIZE, at(0)).as_slice(),
+            [Action::Move { .. }]
+        ));
+        assert!(g.down(2, point(200.0, 200.0), SIZE, at(20)).is_empty());
+        assert!(g.moved(2, point(200.0, 196.0), SIZE, at(30)).is_empty());
         // One finger of the two moved 60 points, so their middle moved 30: at
         // three wheel units a point that is 90 units, or three quarters of a
         // notch. The host keeps the fraction, so fine scrolling survives.
@@ -679,27 +726,19 @@ mod tests {
     #[test]
     fn a_two_finger_tap_right_clicks() {
         let mut g = Gesture::default();
-        g.down(1, point(100.0, 100.0), SIZE, at(0));
-        g.down(2, point(120.0, 100.0), SIZE, at(20));
-        g.up(1, point(100.0, 100.0), SIZE, at(60));
+        assert!(matches!(
+            g.down(1, point(100.0, 100.0), SIZE, at(0)).as_slice(),
+            [Action::Move { .. }]
+        ));
+        assert!(g.down(2, point(120.0, 100.0), SIZE, at(20)).is_empty());
+        assert!(g.moved(1, point(100.0, 103.0), SIZE, at(40)).is_empty());
+        assert!(g.up(1, point(100.0, 100.0), SIZE, at(60)).is_empty());
         let out = g.up(2, point(120.0, 100.0), SIZE, at(70));
         let Action::Move { x, y } = out[0] else {
             panic!("a move, got {:?}", out[0]);
         };
         assert!((x - 0.275).abs() < 1e-6 && (y - 1.0 / 3.0).abs() < 1e-6);
-        assert_eq!(
-            &out[1..],
-            [
-                Action::Button {
-                    button: RIGHT,
-                    down: true
-                },
-                Action::Button {
-                    button: RIGHT,
-                    down: false
-                },
-            ]
-        );
+        assert_eq!(&out[1..], RIGHT_CLICK);
     }
 
     /// Switching modes mid-gesture releases what was held: the host must not be
@@ -708,30 +747,53 @@ mod tests {
     fn switching_mode_lets_go_of_everything() {
         let mut g = Gesture::default();
         g.down(1, point(100.0, 100.0), SIZE, at(0));
-        assert_eq!(
-            g.set_mode(Mode::Trackpad),
-            vec![Action::Button {
-                button: LEFT,
-                down: false
-            }]
-        );
+        g.moved(1, point(150.0, 100.0), SIZE, at(30));
+        assert_eq!(g.set_mode(Mode::Trackpad), [LEFT_UP]);
         assert!(!g.active());
-        assert!(!g.tick(at(5000)).iter().any(Action::holds_left));
+        assert!(g.tick(at(5000)).is_empty());
     }
 
-    /// A cancelled contact (the system took the gesture away) releases the
-    /// button it holds.
     #[test]
-    fn a_cancelled_touch_releases_the_button() {
+    fn cancelling_or_releasing_a_pending_tap_never_clicks() {
+        let mut g = Gesture::default();
+        let pos = point(100.0, 150.0);
+        for cancel in [true, false] {
+            assert_eq!(
+                g.down(1, pos, SIZE, at(0)),
+                [Action::Move { x: 0.25, y: 0.5 }]
+            );
+            let out = if cancel { g.cancel(1) } else { g.release() };
+            assert!(out.is_empty());
+            assert!(!g.active());
+            assert!(g.up(1, pos, SIZE, at(30)).is_empty());
+            assert!(g.tick(at(500)).is_empty());
+        }
+    }
+
+    #[test]
+    fn cancelling_or_releasing_a_drag_releases_the_button_once() {
+        let mut g = Gesture::default();
+        for cancel in [true, false] {
+            g.down(1, point(100.0, 100.0), SIZE, at(0));
+            assert_eq!(
+                g.moved(1, point(100.0, 150.0), SIZE, at(10)),
+                [LEFT_DOWN, Action::Move { x: 0.25, y: 0.5 }]
+            );
+            let out = if cancel { g.cancel(1) } else { g.release() };
+            assert_eq!(out, [LEFT_UP]);
+            assert!(!g.active());
+            assert!(g.release().is_empty());
+        }
+    }
+
+    #[test]
+    fn cancelling_one_contact_invalidates_the_two_finger_tap() {
         let mut g = Gesture::default();
         g.down(1, point(100.0, 100.0), SIZE, at(0));
-        assert_eq!(
-            g.cancel(1),
-            vec![Action::Button {
-                button: LEFT,
-                down: false
-            }]
-        );
+        g.down(2, point(120.0, 100.0), SIZE, at(20));
+        assert!(g.cancel(1).is_empty());
+        assert!(g.moved(2, point(120.0, 102.0), SIZE, at(40)).is_empty());
+        assert!(g.up(2, point(120.0, 100.0), SIZE, at(70)).is_empty());
         assert!(!g.active());
     }
 
@@ -746,11 +808,5 @@ mod tests {
         assert_eq!(g.cursor(), Pos2::new(1.0, 1.0));
         g.moved(1, point(-4000.0, -3000.0), SIZE, at(60));
         assert_eq!(g.cursor(), Pos2::new(0.0, 0.0));
-    }
-
-    impl Action {
-        fn holds_left(&self) -> bool {
-            matches!(self, Action::Button { button: LEFT, down: true })
-        }
     }
 }
