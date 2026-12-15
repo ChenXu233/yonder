@@ -283,28 +283,20 @@ fn sheet_height(sheet: Sheet, view: &Picture<'_>) -> f32 {
         Sheet::Operations => {
             let sections = panels::operations(view.control.holding());
             let mut height = 0.0;
-            for (index, section) in sections.iter().enumerate() {
-                if index > 0 {
-                    height += layout::GAP * 2.0;
-                }
-                height += layout::CAPTION * 2.0 + layout::GAP;
-                for (row, chips) in section.rows.iter().enumerate() {
-                    if row > 0 {
-                        height += layout::GAP;
-                    }
-                    // A chip is at least as wide as the word on it, and no
-                    // wider than its share of the sheet; the row's height is
-                    // the same whatever it holds.
-                    let _ = chips;
-                    height += layout::ROW;
+            for section in sections {
+                height += layout::GAP; // the space after the previous section
+                height += layout::CAPTION; // the heading
+                height += layout::GAP; // between the heading and the first row
+                for _row in section.rows {
+                    height += layout::ROW + layout::GAP;
                 }
             }
             height
         }
         Sheet::Shortcuts => {
-            // Four modifier chips and eleven keys, five to a row.
-            let rows = 3.0;
-            layout::CAPTION * 2.0 + layout::ROW * rows + layout::GAP * 4.0
+            // A heading, then the four modifiers and eleven keys, five to a row.
+            let rows = keys::BAR.len().div_ceil(5).max(1) as f32;
+            layout::CAPTION + layout::GAP + rows * (layout::ROW + layout::GAP)
         }
     }
 }
@@ -334,13 +326,11 @@ pub fn picture(
         .data(|data| data.get_temp::<ViewerState>(state_id))
         .unwrap_or_default();
     if !view.chrome || !holding {
-        // A sheet that only a held token can fill is put away with the token.
+        // The shortcut sheet is only a key pad for a held token: put it away
+        // with the token. The operations sheet stays, because the stream's own
+        // choices live there too and watching has them.
         if state.sheet == Some(Sheet::Shortcuts) {
             state.sheet = None;
-        }
-        if !holding && state.sheet == Some(Sheet::Operations) {
-            // The operations sheet is still worth showing while watching: it
-            // is where the stream's own choices live.
         }
     }
     let tools: &[(Icon, &str)] = if view.texture.is_none() {
@@ -924,6 +914,7 @@ struct RowRects {
     stride: f32,
     width: f32,
     index: usize,
+    count: usize,
 }
 
 impl RowRects {
@@ -937,16 +928,23 @@ impl RowRects {
             vec2(ui.available_width(), layout::ROW),
             Sense::hover(),
         );
-        let stride = (rect.width() + layout::GAP) / count.max(1) as f32;
+        let count = count.max(1);
+        let stride = (rect.width() + layout::GAP) / count as f32;
         Self {
             origin: rect.min,
             stride,
             width: (stride - layout::GAP).max(1.0),
             index: 0,
+            count,
         }
     }
 
+    /// The next chip of the row, or `None` once the row is full: a row never
+    /// hands out more chips than it was sized for.
     fn next(&mut self) -> Option<Rect> {
+        if self.index >= self.count {
+            return None;
+        }
         let rect = Rect::from_min_size(
             self.origin + vec2(self.index as f32 * self.stride, 0.0),
             vec2(self.width, layout::ROW),
@@ -1316,6 +1314,7 @@ mod tests {
         assert!(!tapped, "closing a sheet must not also toggle the controls");
     }
 
+
     /// A picture that fills the viewer leaves the tools on its edge, and a
     /// finger that starts on a tool never reaches the remote desktop.
     #[test]
@@ -1335,4 +1334,76 @@ mod tests {
             assert!(!layout.covers(layout.target), "{layout:?}");
         }
     }
+
+
+    /// The sheet's height is what its content actually takes, to the last
+    /// point: a pane sized short would put the last row of chips under the
+    /// fold, and one sized long wastes the picture it covers.
+    #[test]
+    fn the_sheet_is_as_tall_as_its_chips() {
+        for holding in [false, true] {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            let view = viewer(Control {
+                state: if holding {
+                    ControlState::Holding
+                } else {
+                    ControlState::Viewing
+                },
+                ..Default::default()
+            });
+            for sheet in [Sheet::Operations, Sheet::Shortcuts] {
+                if sheet == Sheet::Shortcuts && !holding {
+                    continue;
+                }
+                let measured = measure_sheet(&ctx, sheet, &view, holding);
+                let wanted = sheet_height(sheet, &view);
+                assert!(
+                    (measured - wanted).abs() <= 0.5,
+                    "{sheet:?} holding={holding}: the content is {measured} pt, the sheet {wanted} pt"
+                );
+            }
+        }
+    }
+
+    /// Lays a sheet's body out at the pane's own width and spacing, and says
+    /// how tall it came out.
+    fn measure_sheet(ctx: &egui::Context, sheet: Sheet, view: &Picture<'_>, holding: bool) -> f32 {
+        let width = layout::SHEET_MAX - 2.0 * layout::PAD;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 4000.0))),
+            ..Default::default()
+        };
+        let mut measured = f32::NAN;
+        // Two passes: the fonts come back on the first, the sizes on the second.
+        for _ in 0..2 {
+            let mut action = ViewerAction::default();
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(layout::GAP);
+                let before = ui.cursor().top();
+                match sheet {
+                    Sheet::Operations => {
+                        for piece in panels::operations(holding) {
+                            section(ui, piece, view, &mut action);
+                        }
+                    }
+                    Sheet::Shortcuts => {
+                        caption(ui, "快捷键", "点亮修饰键以组合", MUTED);
+                        let all: Vec<_> = keys::MODIFIERS.iter().chain(keys::BAR).collect();
+                        let mut rects = RowRects::new(ui);
+                        for (index, _key) in all.iter().enumerate() {
+                            if index > 0 && index % 5 == 0 {
+                                rects = RowRects::new(ui);
+                            }
+                            rects.next();
+                        }
+                    }
+                }
+                measured = ui.cursor().top() - before;
+            });
+            frame.textures_delta.clear();
+        }
+        measured
+    }
 }
+
