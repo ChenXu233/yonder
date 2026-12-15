@@ -330,28 +330,74 @@ impl crate::ControllerApp {
     /// arrives here is what the keyboard committed, in whichever style the
     /// viewer is set to.
     fn poll_editor(&mut self, ctx: &egui::Context, control: &crate::control::ControlChannel) {
-        let Some(editor) = &self.editor else {
-            return;
-        };
         ctx.request_repaint_after(std::time::Duration::from_millis(25));
         if control.pasting() {
             return;
         }
-        let direct = ui::panels::Typing::of(self.preferences.direct_typing) == ui::panels::Typing::Direct;
-        let Some(message) = editor.poll() else {
-            return;
-        };
-        match crate::ime::chunk(&message, direct) {
-            crate::ime::Chunk::Closed => {
-                self.editor = None;
-                self.chrome.show();
+        // Take what the keyboard committed before touching the app: the poll
+        // borrows the editor, and the work below moves the session's state.
+        let queued: Vec<String> = match &self.editor {
+            Some(editor) => {
+                let mut messages = Vec::new();
+                while let Some(message) = editor.poll() {
+                    messages.push(message);
+                }
+                messages
             }
-            crate::ime::Chunk::Backspace => self.type_editor_key(control, crate::ui::keys::usage::BACKSPACE),
-            crate::ime::Chunk::Enter => self.type_editor_key(control, crate::ui::keys::usage::ENTER),
-            crate::ime::Chunk::Text(text) => match control.submit(&text) {
-                Ok(()) => self.input_error.clear(),
-                Err(error) => self.input_error = error.to_owned(),
-            },
+            None => return,
+        };
+        let direct =
+            ui::panels::Typing::of(self.preferences.direct_typing) == ui::panels::Typing::Direct;
+        let now = std::time::Instant::now();
+        for message in queued {
+            match crate::ime::chunk(&message, direct) {
+                crate::ime::Chunk::Closed => {
+                    // Whatever the keyboard left waiting leaves first: text a
+                    // user typed must not go with the keyboard that typed it.
+                    self.flush_typing(control);
+                    self.editor = None;
+                    self.chrome.show();
+                    return;
+                }
+                crate::ime::Chunk::Backspace => {
+                    self.flush_typing(control);
+                    self.type_editor_key(control, crate::ui::keys::usage::BACKSPACE);
+                }
+                crate::ime::Chunk::Enter => {
+                    self.flush_typing(control);
+                    self.type_editor_key(control, crate::ui::keys::usage::ENTER);
+                }
+                crate::ime::Chunk::Text(text) => {
+                    if direct {
+                        // Direct typing keeps a word that needs a paste for a
+                        // moment, so a Chinese sentence is one paste and not
+                        // one per character.
+                        if let Some(ready) = self.typing.push(&text, now) {
+                            self.send_typing(control, &ready);
+                        }
+                    } else {
+                        self.send_typing(control, &text);
+                    }
+                }
+            }
+        }
+        if let Some(ready) = self.typing.due(now) {
+            self.send_typing(control, &ready);
+        }
+    }
+
+    /// Send whatever the direct style is still holding. Called before a key or
+    /// a dismissal, so the order the user typed in is the order the host sees.
+    fn flush_typing(&mut self, control: &crate::control::ControlChannel) {
+        if let Some(ready) = self.typing.take() {
+            self.send_typing(control, &ready);
+        }
+    }
+
+    fn send_typing(&mut self, control: &crate::control::ControlChannel, text: &str) {
+        match control.submit(text) {
+            Ok(()) => self.input_error.clear(),
+            Err(error) => self.input_error = error.to_owned(),
         }
     }
 

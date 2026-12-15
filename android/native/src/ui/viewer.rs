@@ -402,7 +402,10 @@ pub fn picture(
     }
     let opened = state.sheet;
     if view.chrome {
-        hud.readout = readout(ui, &hud, &view);
+        if let Some(rect) = readout(ui, &hud, &view) {
+            hud.readout = Some(rect);
+            hud.absorb(rect);
+        }
         if let Some(bar) = hud.bar {
             bar_tools(ui, bar, hud.back, &view, action);
         }

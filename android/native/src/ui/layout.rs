@@ -249,6 +249,13 @@ impl Layout {
         self.hud.contains(pos)
     }
 
+    /// Take in a rectangle the viewer decided to draw late — the readout of the
+    /// connection's own numbers — so a tap on it stops at the viewer instead of
+    /// falling through to the desktop behind it.
+    pub fn absorb(&mut self, rect: Rect) {
+        self.hud = self.hud.union(rect);
+    }
+
     /// The `index`th tool of the rail.
     pub fn tool(&self, index: usize, tools: usize) -> Rect {
         let Some(rail) = self.rail else {
