@@ -42,6 +42,30 @@ pub(crate) fn logged_on(session: u32) -> bool {
     }
 }
 
+/// Whether this process runs in a Remote Desktop session. Its screens are
+/// the ones the remote user sees; Windows shows virtual (indirect) displays
+/// only in the console session, never in a remote one.
+pub(crate) fn remote_session() -> bool {
+    let Ok(session) = session(std::process::id()) else {
+        return false;
+    };
+    unsafe {
+        let mut data = PWSTR::null();
+        let mut bytes = 0;
+        if WTSQuerySessionInformationW(None, session, WTSClientProtocolType, &mut data, &mut bytes)
+            .is_err()
+        {
+            return false;
+        }
+        // USHORT: 0 console, 1 legacy, 2 Remote Desktop.
+        let remote = !data.is_null() && bytes >= 2 && data.0.cast::<u16>().read_unaligned() != 0;
+        if !data.is_null() {
+            WTSFreeMemory(data.0.cast());
+        }
+        remote
+    }
+}
+
 pub(crate) fn active_session() -> u32 {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, u32)>>> =
         std::sync::OnceLock::new();
@@ -59,28 +83,12 @@ pub(crate) fn active_session() -> u32 {
     session
 }
 fn query_active_session() -> u32 {
-    unsafe {
-        let console = WTSGetActiveConsoleSessionId();
-        let mut sessions = std::ptr::null_mut();
-        let mut count = 0;
-        if WTSEnumerateSessionsW(None, 0, 1, &mut sessions, &mut count).is_err() {
-            return console;
-        }
-        let selected = if !sessions.is_null() && count <= 4096 {
-            let rows = std::slice::from_raw_parts(sessions, count as usize);
-            rows.iter()
-                .find(|s| s.State == WTSActive && s.SessionId == console)
-                .or_else(|| rows.iter().find(|s| s.State == WTSActive))
-                .map(|s| s.SessionId)
-                .unwrap_or(console)
-        } else {
-            console
-        };
-        if !sessions.is_null() {
-            WTSFreeMemory(sessions.cast());
-        }
-        selected
-    }
+    // The session on this computer's own screens, also while it shows the
+    // lock or sign-in screen because its user works over Remote Desktop:
+    // that user's remote session gets no picture while its window is in the
+    // background, and signing in here brings the session back.
+    // `u32::MAX` while Windows attaches the console to another session.
+    unsafe { WTSGetActiveConsoleSessionId() }
 }
 pub(crate) fn image(pid: u32) -> Result<std::path::PathBuf> {
     let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? });
@@ -191,6 +199,28 @@ impl Agent {
     }
     pub fn start_capture(session: u32, pipe: &str) -> Result<Self> {
         Self::start_role(session, pipe, "capture-agent")
+    }
+    /// One display change on the shown desktop (`display::secure`).
+    pub fn start_display(session: u32, job: &str) -> Result<Self> {
+        ensure!(
+            job.len() < 24_000 && job.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "{}",
+            t().system.service_invalid_arguments
+        );
+        Self::start_role(session, job, "display-agent")
+    }
+    /// The exit code; the agent is ended after `timeout`.
+    pub fn wait(&self, timeout: Duration) -> Result<u32> {
+        unsafe {
+            ensure!(
+                WaitForSingleObject(self.process.0, timeout.as_millis() as u32) == WAIT_OBJECT_0,
+                "{}",
+                t().system.display_secure_timeout
+            );
+            let mut code = 0;
+            GetExitCodeProcess(self.process.0, &mut code)?;
+            Ok(code)
+        }
     }
     /// The background host: LocalService with the service's own SID
     /// (`as_service`), or SYSTEM.
@@ -308,10 +338,10 @@ impl Agent {
         } else {
             None
         };
-        let arguments = if matches!(role, "host-resident" | "display-agent" | "desktop-access") {
-            String::new()
-        } else {
-            format!(" --pipe \"{pipe}\"")
+        let arguments = match role {
+            "host-resident" | "desktop-access" => String::new(),
+            "display-agent" => format!(" --job \"{pipe}\""),
+            _ => format!(" --pipe \"{pipe}\""),
         };
         let mut command: Vec<u16> = if role == "user-background" {
             format!("\"{exe}\" gui --background")

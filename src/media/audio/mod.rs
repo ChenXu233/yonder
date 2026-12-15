@@ -82,6 +82,10 @@ struct Shared {
     receiving: AtomicBool,
     output_thread: OnceLock<std::thread::Thread>,
     status: Mutex<(String, Option<String>)>,
+    /// The last output failure while the output is being brought back: a
+    /// device switch (headphones out) fails for a moment and recovers, so it
+    /// is shown only once the output stays lost (`OUTPUT_GRACE`).
+    lost: Mutex<Option<String>>,
     output_samples: AtomicU64,
     concealed: AtomicU64,
     callbacks: AtomicU64,
@@ -207,6 +211,7 @@ impl AudioPlayback {
                 receiving: AtomicBool::new(false),
                 output_thread: OnceLock::new(),
                 status: Mutex::new((String::new(), None)),
+                lost: Mutex::new(None),
                 output_samples: AtomicU64::new(0),
                 concealed: AtomicU64::new(0),
                 callbacks: AtomicU64::new(0),
@@ -796,7 +801,7 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
             },
             move |error| {
                 // Only an actual endpoint/stream error triggers rebuild; video is unaffected.
-                lock(&errors.status).1 = Some((crate::i18n::t().session.audio_output_interrupted)(&error.to_string()));
+                *lock(&errors.lost) = Some((crate::i18n::t().session.audio_output_interrupted)(&error.to_string()));
                 errors.clear_levels();
                 failed.store(true, Ordering::Release);
                 errors.notify_output();
@@ -842,6 +847,7 @@ fn open_output(
 
 /// This process's default audio session on output `id` (the one its streams
 /// join): named for the volume mixer, and its volume control.
+#[cfg(windows)]
 fn mixer_session(id: &str) -> Option<windows::Win32::Media::Audio::ISimpleAudioVolume> {
     use windows::Win32::Media::Audio::{IAudioSessionManager, IMMDeviceEnumerator, MMDeviceEnumerator};
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
@@ -862,6 +868,7 @@ fn mixer_session(id: &str) -> Option<windows::Win32::Media::Audio::ISimpleAudioV
 }
 
 /// Sets this process's mixer volume and mute on output `id` (`dev call-sound`).
+#[cfg(windows)]
 pub(crate) fn set_mixer(id: &str, volume: f32, mute: bool) {
     // SAFETY: COM for the calling thread.
     unsafe {
@@ -876,12 +883,18 @@ pub(crate) fn set_mixer(id: &str, volume: f32, mute: bool) {
     }
 }
 
+/// How long the output may stay lost before its failure is shown.
+const OUTPUT_GRACE: Duration = Duration::from_secs(3);
+/// After three failed openings, how often the output is tried again.
+const OUTPUT_RETRY: Duration = Duration::from_secs(5);
+
 fn output_worker(shared: Arc<Shared>) {
     // CPAL's WASAPI default-device monitor delivers StreamInvalidated /
     // DeviceNotAvailable to the error callback. Wake this owner immediately;
     // the periodic check is only a fallback while no stream can report events.
     let _ = shared.output_thread.set(std::thread::current());
     // SAFETY: COM for this thread (the session's volume below).
+    #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     }
@@ -890,13 +903,19 @@ fn output_worker(shared: Arc<Shared>) {
     let mut stream = None;
     // This process's session on the open output, as the volume mixer sets
     // it, and the slider last seen.
+    #[cfg(windows)]
     let mut session: Option<windows::Win32::Media::Audio::ISimpleAudioVolume> = None;
+    #[cfg(windows)]
     let mut slider: Option<f32> = None;
     let mut current_id = None;
     let mut current_selection = None;
     let mut current_generation = 0;
     let mut failures = 0;
     let mut next_check = Instant::now();
+    // Since when sound is coming but no output plays it, and when the next
+    // opening is due once three in a row failed.
+    let mut lost_since: Option<Instant> = None;
+    let mut next_attempt = Instant::now();
     while !shared.stopped.load(Ordering::Acquire) {
         while let Some((generation, event)) = shared.audit.pop() {
             if generation != shared.generation.load(Ordering::Acquire) {
@@ -973,11 +992,13 @@ fn output_worker(shared: Arc<Shared>) {
                 stream = None;
                 shared.clear_levels();
                 failures += 1;
-                lock(&shared.status)
-                    .1
+                lock(&shared.lost)
                     .get_or_insert_with(|| crate::i18n::t().session.audio_processing_failed.into());
             }
-            if stream.is_none() && failures < 3 && shared.receiving.load(Ordering::Acquire) {
+            if stream.is_none()
+                && (failures < 3 || Instant::now() >= next_attempt)
+                && shared.receiving.load(Ordering::Acquire)
+            {
                 // Old audio collected while no output was available must not be replayed.
                 while shared.packets.pop().is_some() {}
                 match device.as_ref().map_or_else(
@@ -1000,48 +1021,73 @@ fn output_worker(shared: Arc<Shared>) {
                         // limit is local to device reselection.
                         failures = 0;
                         stream = Some(output);
-                        session = device
-                            .as_ref()
-                            .and_then(|d| d.id().ok())
-                            .and_then(|id| mixer_session(id.id()));
+                        #[cfg(windows)]
+                        {
+                            session = device
+                                .as_ref()
+                                .and_then(|d| d.id().ok())
+                                .and_then(|id| mixer_session(id.id()));
+                        }
                         let name = device
                             .as_ref()
                             .and_then(|device| device.description().ok())
                             .map(|description| description.name().to_owned())
                             .unwrap_or_default();
                         *lock(&shared.status) = (name.clone(), None);
+                        lock(&shared.lost).take();
                         tracing::info!(device = %name, "native Opus audio output started");
                     }
                     Err(error) => {
-                        lock(&shared.status).1 = Some(error.to_string());
+                        tracing::debug!(%error, failures, "audio output not opened");
+                        *lock(&shared.lost) = Some(error.to_string());
                         failures += 1;
+                        if failures >= 3 {
+                            next_attempt = Instant::now() + OUTPUT_RETRY;
+                        }
                     }
                 }
             }
             next_check = Instant::now() + Duration::from_secs(1);
         }
-        if stream.is_none() {
-            session = None;
-            slider = None;
-        }
-        if let Some(volume) = &session {
-            // SAFETY: plain queries of the session's volume.
-            let (muted, level) = unsafe {
-                (volume.GetMute().is_ok_and(|m| m.as_bool()), volume.GetMasterVolume().ok())
-            };
-            shared.session_muted.store(muted, Ordering::Relaxed);
-            // The slider's curve is the mixer's own: a move is told, and
-            // the loopback's canceller learns the new gain.
-            if level.is_some() && slider.is_some_and(|s| level.is_some_and(|l| (l - s).abs() > 0.001)) {
-                if shared.call.load(Ordering::Relaxed)
-                    && let Some(writer) = crate::platform::windows::call_sound::writer()
-                {
-                    writer.mixer_moved();
+        if stream.is_none() && shared.receiving.load(Ordering::Acquire) {
+            let since = *lost_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= OUTPUT_GRACE
+                && let Some(error) = lock(&shared.lost).clone()
+            {
+                let mut status = lock(&shared.status);
+                if status.1.as_ref() != Some(&error) {
+                    tracing::warn!(%error, "audio output stays lost");
+                    status.1 = Some(error);
                 }
             }
-            slider = level.or(slider);
         } else {
-            shared.session_muted.store(false, Ordering::Relaxed);
+            lost_since = None;
+        }
+        #[cfg(windows)]
+        {
+            if stream.is_none() {
+                session = None;
+                slider = None;
+            }
+            if let Some(volume) = &session {
+                // SAFETY: plain queries of the session's volume.
+                let (muted, level) = unsafe {
+                    (volume.GetMute().is_ok_and(|m| m.as_bool()), volume.GetMasterVolume().ok())
+                };
+                shared.session_muted.store(muted, Ordering::Relaxed);
+                // The slider's curve is the mixer's own: a move is told, and
+                // the loopback's canceller learns the new gain.
+                if level.is_some() && slider.is_some_and(|s| level.is_some_and(|l| (l - s).abs() > 0.001)) {
+                    if shared.call.load(Ordering::Relaxed)
+                        && let Some(writer) = crate::platform::windows::call_sound::writer()
+                    {
+                        writer.mixer_moved();
+                    }
+                }
+                slider = level.or(slider);
+            } else {
+                shared.session_muted.store(false, Ordering::Relaxed);
+            }
         }
         // A call follows the mixer closely (a mute within 20 ms): its sound
         // is taken out of the loopback by what was played.

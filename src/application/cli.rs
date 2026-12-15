@@ -732,7 +732,7 @@ pub async fn assist(
             }
             Err(error) => return Err(error),
         };
-        let preflight = client.assist_join(&request.target, Vec::new()).await;
+        let preflight = client.assist_join(&request.target, Vec::new(), false).await;
         if let Ok(pending) = &preflight
             && !pending.trusted
             && pending.mode.needs_password()
@@ -877,6 +877,7 @@ pub fn dev_quality(quality: &str) -> Result<()> {
         "high" => StreamQuality::High,
         "clear" => StreamQuality::Clear,
         "fast" => StreamQuality::Fast,
+        "lossless" => StreamQuality::Lossless,
         other => anyhow::bail!("unknown quality {other}"),
     };
     crate::features::stream_control::set_dev_quality(quality);

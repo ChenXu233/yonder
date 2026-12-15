@@ -1411,11 +1411,8 @@ impl ServerApi {
         .map(|_| ())
     }
 
-    pub(crate) async fn upload_wallpaper(
-        &self,
-        image: Bytes,
-        content_type: &'static str,
-    ) -> Result<String> {
+    /// Uploads both WebP sizes (`farwing_protocol::wallpaper`).
+    pub(crate) async fn upload_wallpaper(&self, image: Bytes) -> Result<String> {
         anyhow::ensure!(
             !image.is_empty() && image.len() <= farwing_protocol::limits::MAX_WALLPAPER_BYTES,
             "{}",
@@ -1425,7 +1422,7 @@ impl ServerApi {
             .call(
                 Method::PUT,
                 path::SELF_WALLPAPER,
-                Body::Raw(image, content_type),
+                Body::Raw(image, "image/webp"),
                 REQUEST_TIMEOUT,
                 Auth::Session,
             )
@@ -1609,24 +1606,29 @@ impl ServerApi {
     // ------------------------------------------------- assistance: controller
 
     /// Ask a host (by short number or device ID) to admit this device.
-    /// `pake` holds the controller SPAKE2 messages (empty without a code).
+    /// `pake` holds the controller SPAKE2 messages (empty without a code);
+    /// `ask` (without a code) has the host's user decide.
     /// The host answers: trusted, or its half of the exchange.
     pub(crate) async fn assist_join(
         &self,
         target: &str,
         pake: Vec<String>,
+        ask: bool,
     ) -> Result<wire::AssistPending> {
         let target = crate::account::assist::normalize_target(target)?;
+        let ask = ask && pake.is_empty();
         let request = if crate::account::assist::is_short_number(&target) {
             wire::AssistJoinRequest {
                 connect_id: target,
                 pake,
+                ask,
                 ..Default::default()
             }
         } else {
             wire::AssistJoinRequest {
                 device_id: target,
                 pake,
+                ask,
                 ..Default::default()
             }
         };

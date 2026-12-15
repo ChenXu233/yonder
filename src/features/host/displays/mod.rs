@@ -421,7 +421,7 @@ impl Session {
             .await
     }
     pub(crate) async fn quit_super(&self) -> Result<()> {
-        self.run(|state, _| state.quit_super(true)).await
+        self.run(|state, _| state.quit_super()).await
     }
     pub(crate) async fn set_resolution(
         &self,
@@ -660,9 +660,6 @@ impl State {
                 return Err(error);
             }
         };
-        self.preferences.super_enabled = true;
-        self.preferences.super_dpi = screen.dpi_scale.unwrap_or(dpi);
-        self.save_preferences()?;
         Ok(screen)
     }
     fn begin(&mut self) -> Result<()> {
@@ -706,9 +703,6 @@ impl State {
             .filter(|o| o.kind == 1)
             .cloned()
             .collect();
-        if let Some(super_screen) = self.journal.owned.iter().find(|o| o.kind == 2) {
-            self.preferences.super_dpi = super_screen.dpi;
-        }
         self.save_preferences()
     }
     fn applied(&mut self) -> Result<()> {
@@ -854,17 +848,30 @@ impl State {
         lease: &Lease,
         super_screen: bool,
     ) -> Result<capture::Screen> {
+        // Windows refuses layout changes on a lock or sign-in screen to this
+        // process; the background host has its service make them there.
+        // Elsewhere the monitor would be added but never arranged (a black
+        // screen beside the lock screen), so nothing is added.
+        ensure!(
+            crate::features::host::clipboard::agent::desktop_available()
+                || crate::platform::windows::host_service::resident::is_owner(),
+            "{}",
+            t().system.display_desktop_unavailable
+        );
         let before = Topology::query(true)?.snapshot()?;
         let dpi = current_dpi()?;
         let preferences = self.preferences.clone();
         let guid = spec.guid.clone();
         let result = self.create_inner(spec, lease, super_screen);
         if result.is_err() && self.journal.owned.iter().any(|o| o.guid == guid) {
-            let recovery = (|| -> Result<()> {
-                if !before.targets.is_empty() {
-                    before.apply()?;
-                    restore_dpi(&dpi)?;
-                }
+            // The added monitor goes even when the old layout can't come back
+            // (Windows rearranges what is left); the first failure is kept.
+            let layout = if before.targets.is_empty() {
+                Ok(())
+            } else {
+                before.apply().and_then(|_| restore_dpi(&dpi))
+            };
+            let removal = (|| -> Result<()> {
                 let driver = self.driver()?.driver.clone();
                 remove_owned(&lock(&driver), &guid)?;
                 self.journal.owned.retain(|o| o.guid != guid);
@@ -872,7 +879,7 @@ impl State {
                 self.save_preferences()?;
                 self.applied()
             })();
-            if let Err(error) = recovery {
+            if let Err(error) = removal.and(layout) {
                 tracing::error!(%error,"virtual display creation rollback remains pending");
             }
         }
@@ -1171,7 +1178,7 @@ impl State {
         layout.apply()?;
         Ok(())
     }
-    fn quit_super(&mut self, explicit: bool) -> Result<()> {
+    fn quit_super(&mut self) -> Result<()> {
         if let Some(layout) = self.journal.super_baseline.clone() {
             if !layout.targets.is_empty() {
                 let restored = self.restore_layout(&layout, &self.journal.super_dpi, true)?;
@@ -1207,10 +1214,6 @@ impl State {
             self.journal.super_dpi.clear();
             self.applied()?;
         }
-        if explicit {
-            self.preferences.super_enabled = false;
-            self.save_preferences()?;
-        }
         Ok(())
     }
     fn cleanup(&mut self) -> Result<()> {
@@ -1218,7 +1221,25 @@ impl State {
             self.driver.take();
             return Ok(());
         }
-        self.restore_layout(&self.journal.baseline, &self.journal.dpi, false)?;
+        let layout = self.restore_layout(&self.journal.baseline, &self.journal.dpi, false);
+        if layout.is_err() && !crate::features::host::clipboard::agent::desktop_available() {
+            // A lock or sign-in screen: Windows refuses the layout, but the
+            // virtual screens still go (Windows then shows the monitors left).
+            // The layout comes back once the desktop does: the record stays.
+            if !self.journal.owned.is_empty() {
+                let driver = self.driver()?.driver.clone();
+                for owned in &self.journal.owned {
+                    if let Err(error) = remove_owned(&lock(&driver), &owned.guid) {
+                        tracing::warn!(%error, "virtual screen not removed on the lock screen");
+                    }
+                }
+                self.journal.owned.clear();
+                self.journal.super_baseline = None;
+                self.save()?;
+            }
+            return layout.map(|_| ());
+        }
+        layout?;
         if !self.journal.owned.is_empty() && self.fallback_pin.is_some() {
             let leaving: Vec<_> = self
                 .journal

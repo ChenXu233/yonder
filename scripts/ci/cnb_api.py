@@ -43,7 +43,7 @@ def api(method: str, path: str, body: dict | None = None) -> tuple[int, object]:
         method=method,
         headers={
             "Authorization": "Bearer " + token,
-            "Accept": "application/vnd.cnb.api+json, application/json",
+            "Accept": "application/vnd.cnb.api+json",
             "Content-Type": "application/json",
         },
     )

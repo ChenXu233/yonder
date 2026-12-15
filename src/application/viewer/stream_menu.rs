@@ -630,6 +630,11 @@ pub(super) fn show_stream_control_window(
             .then_some(t().viewer.reading_output_devices),
     );
     let audio_error = audio.snapshot().error;
+    // The output came back (another device, or the same one again): its
+    // failure no longer stands.
+    if audio_error.is_none() {
+        crate::ui::controls::clear_notice(ctx, "audio-output-error");
+    }
     if crate::ui::controls::observe_notice_action(
         ctx,
         "audio-output-error",
@@ -885,8 +890,17 @@ pub(super) fn show_stream_control_window(
                                 let rows = if locked {
                                     vec![auto, clear, smooth]
                                 } else {
-                                    vec![
-                                        auto,
+                                    let mut rows = vec![auto];
+                                    // The lossless picture where the host and this
+                                    // viewer can make it; usable on a LAN only.
+                                    if snapshot.lossless_supported {
+                                        rows.push((
+                                            StreamQuality::Lossless,
+                                            t().viewer.quality_lossless,
+                                            t().viewer.lan_only.to_owned(),
+                                        ));
+                                    }
+                                    rows.extend([
                                         (StreamQuality::Original, t().viewer.quality_original, ceiling(StreamQuality::Original)),
                                         (StreamQuality::High, t().viewer.quality_very_high, ceiling(StreamQuality::High)),
                                         clear,
@@ -896,7 +910,8 @@ pub(super) fn show_stream_control_window(
                                             t().viewer.custom_bitrate,
                                             format!("{} Mbps", settings.custom_bitrate_mbps),
                                         ),
-                                    ]
+                                    ]);
+                                    rows
                                 };
                                 let shown = match settings.quality {
                                     StreamQuality::Auto | StreamQuality::Clear | StreamQuality::Fast => settings.quality,
@@ -905,8 +920,10 @@ pub(super) fn show_stream_control_window(
                                 };
                                 for (quality, label, detail) in rows {
                                     let more = matches!(quality, StreamQuality::Custom);
+                                    let off_lan = quality == StreamQuality::Lossless && !snapshot.lan;
                                     let enabled = snapshot.ready
-                                        && (!more || snapshot.custom_bitrate_supported);
+                                        && (!more || snapshot.custom_bitrate_supported)
+                                        && !off_lan;
                                     let response = menu_row(
                                         ui,
                                         label,
@@ -932,6 +949,8 @@ pub(super) fn show_stream_control_window(
                                     }
                                     if more && !snapshot.custom_bitrate_supported {
                                         response.on_hover_text(t().viewer.not_supported_by_remote);
+                                    } else if off_lan {
+                                        response.on_hover_text(t().viewer.lossless_lan_only);
                                     }
                                 }
                                 ui.add_space(crate::ui::theme::MENU_GROUP_GAP);
@@ -1317,11 +1336,20 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                         }
                                     }
                                 }
-                                let can_send = snapshot.ready
-                                    && !snapshot.mouse_pending
-                                    && snapshot.mouse_mode != MouseMode::View
-                                    && handle.mouse().supports_system_commands()
-                                    && !handle.mouse().waiting_for_neutral();
+                                // Why the commands can't be sent now, shown on them.
+                                let blocked = if !snapshot.ready {
+                                    Some(t().features.remote_input_control_not_ready)
+                                } else if !handle.mouse().supports_system_commands() {
+                                    Some(t().features.remote_input_system_command_windows_only)
+                                } else if snapshot.mouse_pending
+                                    || snapshot.mouse_mode == MouseMode::View
+                                    || handle.mouse().waiting_for_neutral()
+                                {
+                                    Some(t().features.remote_input_control_off_or_keys_held)
+                                } else {
+                                    None
+                                };
+                                let can_send = blocked.is_none();
                                 section_separator(ui);
                                 use crate::features::remote_input::SystemCommand;
                                 for (label, command) in [
@@ -1331,7 +1359,17 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                     (t().viewer.show_desktop, SystemCommand::ShowDesktop),
                                     (t().viewer.task_view, SystemCommand::TaskView),
                                 ] {
-                                    if menu_row(ui, label, "", None, can_send, false).clicked() {
+                                    // Ctrl+Alt+Del only where the host can send it.
+                                    let unavailable = command == SystemCommand::Sas
+                                        && !handle.peer_supports(crate::protocol::peer::feature::INPUT_SAS);
+                                    if menu_row(ui, label, "", None, can_send && !unavailable, false)
+                                        .on_disabled_hover_text(if unavailable {
+                                            t().viewer.ctrl_alt_del_unavailable
+                                        } else {
+                                            blocked.unwrap_or_default()
+                                        })
+                                        .clicked()
+                                    {
                                         view.system_command = Some(command);
                                     }
                                 }

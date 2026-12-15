@@ -372,6 +372,7 @@ pub enum Quality {
     High = 3,
     Ultra = 4,
     Custom = 5,
+    Lossless = 6,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
@@ -457,6 +458,10 @@ pub(crate) struct StreamLimits {
     /// The highest tier a decoder and an encoder share.
     #[prost(enumeration = "Quality", tag = "4")]
     pub(crate) max_quality: i32,
+    /// The lossless picture is possible (NVENC, a hardware decoder of HEVC
+    /// 4:4:4); it is sent only over a direct LAN path.
+    #[prost(bool, tag = "5")]
+    pub(crate) lossless: bool,
 }
 
 /// One video track as it is sent.
@@ -520,6 +525,7 @@ impl Quality {
             Q::High => Self::High,
             Q::Ultra => Self::Ultra,
             Q::Custom => Self::Custom,
+            Q::Lossless => Self::Lossless,
         }
     }
     pub(crate) fn session(self) -> farwing_protocol::session::Quality {
@@ -531,6 +537,7 @@ impl Quality {
             Self::High => Q::High,
             Self::Ultra => Q::Ultra,
             Self::Custom => Q::Custom,
+            Self::Lossless => Q::Lossless,
         }
     }
 }
@@ -713,6 +720,10 @@ pub(crate) struct Display {
     /// Then rotated clockwise by this many quarter turns (cameras).
     #[prost(uint32, tag = "17")]
     pub(crate) quarter_turns: u32,
+    /// HDR is available: the display outputs HDR10, or it is one of the
+    /// host's own virtual screens, which it switches to HDR when asked.
+    #[prost(bool, tag = "18")]
+    pub(crate) hdr_available: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]

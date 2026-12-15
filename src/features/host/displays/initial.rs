@@ -62,17 +62,15 @@ impl State {
         }
         let mut screens = capture::screens()?;
         tracing::info!(screens = screens.len(), "host initial display selection");
-        // A screen the host creates (fallback, super screen) takes the
-        // controller's display size.
+        // The fallback screen the host creates takes the controller's
+        // display size.
         let virtual_size = options
             .display
             .filter(|d| d.width > 0 && d.height > 0)
             .map_or((1920, 1080), |d| (d.width, d.height));
         let mut automatic = None;
         let targets = Topology::query(true)?.metadata()?;
-        if !self.preferences.super_enabled
-            && !targets.iter().any(|t| t.available && !t.foreign())
-        {
+        if !targets.iter().any(|t| t.available && !t.foreign()) {
             automatic = fallback::ensure(
                 self.fallback_driver()?,
                 virtual_size.0,
@@ -82,10 +80,6 @@ impl State {
             )?;
             screens = capture::screens()?;
         }
-        if self.preferences.super_enabled {
-            let dpi = self.preferences.super_dpi;
-            return self.enter_super(virtual_size.0, virtual_size.1, dpi, lease);
-        }
         let saved = self.preferences.manual.clone();
         ensure!(
             saved.len() <= 3 && saved.len() + screens.len() <= 5,
@@ -93,6 +87,17 @@ impl State {
             t().features.screen_saved_layout_too_many
         );
         self.restoring = true;
+        // On a lock or sign-in screen they come back with the next
+        // connection after sign-in; this one starts on what is there.
+        let saved = if saved.is_empty()
+            || crate::features::host::clipboard::agent::desktop_available()
+            || crate::platform::windows::host_service::resident::is_owner()
+        {
+            saved
+        } else {
+            tracing::info!(count = saved.len(), "saved virtual screens wait for the desktop");
+            Vec::new()
+        };
         let restore = (|| -> Result<()> {
             for mut spec in saved {
                 validate_modes(&[(spec.width, spec.height)])?;

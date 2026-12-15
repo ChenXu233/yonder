@@ -1,6 +1,6 @@
 [package]
 name = "farwing"
-version = "0.1.1"
+version = "0.1.11"
 edition = "2024"
 description = "Farwing Client — self-hosted remote desktop and streaming"
 license = "AGPL-3.0-only"
@@ -41,6 +41,7 @@ sonora = "0.3"
 realfft = "3.5"
 hyper = { version = "1.11.1", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "gif", "webp"] }
+webp = { version = "0.3.1", default-features = false }
 keyring = "4.1.6"
 keyring-core = "=1.0.0"
 kcp = { path = "vendor/kcp" }
