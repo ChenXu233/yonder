@@ -9,6 +9,7 @@ pub mod gesture;
 pub mod hud;
 pub mod icons;
 pub mod keys;
+pub mod layout;
 pub mod login;
 pub mod settings;
 pub mod theme;
