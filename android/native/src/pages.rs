@@ -350,7 +350,7 @@ impl crate::ControllerApp {
             ui::panels::Typing::of(self.preferences.direct_typing) == ui::panels::Typing::Direct;
         let now = std::time::Instant::now();
         for message in queued {
-            match crate::ime::chunk(&message, direct) {
+            match crate::ime::chunk(&message) {
                 crate::ime::Chunk::Closed => {
                     // Whatever the keyboard left waiting leaves first: text a
                     // user typed must not go with the keyboard that typed it.
