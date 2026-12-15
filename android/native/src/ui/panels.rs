@@ -46,7 +46,11 @@ impl Typing {
     }
 
     pub fn of(code: bool) -> Typing {
-        if code { Typing::Direct } else { Typing::Segment }
+        if code {
+            Typing::Direct
+        } else {
+            Typing::Segment
+        }
     }
 }
 
@@ -186,7 +190,10 @@ pub const HOLDING: &[Section] = &[
     Section {
         title: "输入",
         readout: Readout::Typing,
-        rows: &[row(&[Slot::Typing(Typing::Direct), Slot::Typing(Typing::Segment)])],
+        rows: &[row(&[
+            Slot::Typing(Typing::Direct),
+            Slot::Typing(Typing::Segment),
+        ])],
     },
     Section {
         title: "显示",
@@ -333,7 +340,10 @@ mod tests {
                 }
             }
         }
-        assert!(reserved >= 4, "the sheet keeps places for {reserved} entries");
+        assert!(
+            reserved >= 4,
+            "the sheet keeps places for {reserved} entries"
+        );
     }
 
     /// Both keyboard styles are offered while controlling, and the sheet says

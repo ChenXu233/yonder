@@ -162,8 +162,14 @@ mod tests {
         let now = std::time::Instant::now();
         let mut coalesce = Coalesce::new();
         assert_eq!(coalesce.push("中", now), None);
-        assert_eq!(coalesce.push("文", now + std::time::Duration::from_millis(10)), None);
-        assert_eq!(coalesce.due(now + std::time::Duration::from_millis(30)), None);
+        assert_eq!(
+            coalesce.push("文", now + std::time::Duration::from_millis(10)),
+            None
+        );
+        assert_eq!(
+            coalesce.due(now + std::time::Duration::from_millis(30)),
+            None
+        );
         assert_eq!(
             coalesce.due(now + COALESCE),
             Some("中文".to_owned()),
@@ -181,10 +187,7 @@ mod tests {
         let mut coalesce = Coalesce::new();
         assert_eq!(coalesce.push("a", now), Some("a".to_owned()));
         assert_eq!(coalesce.push("中文", now), None);
-        assert_eq!(
-            coalesce.due(now + COALESCE),
-            Some("中文".to_owned())
-        );
+        assert_eq!(coalesce.due(now + COALESCE), Some("中文".to_owned()));
     }
 
     /// Text the user typed is never dropped: a dismissed keyboard or a closed

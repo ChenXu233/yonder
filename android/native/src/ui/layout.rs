@@ -158,7 +158,9 @@ impl Layout {
             return layout;
         }
         layout.bar = layout.bar_rect();
-        layout.back = layout.bar.map(|bar| Rect::from_min_size(bar.min, vec2(BAR, bar.height())));
+        layout.back = layout
+            .bar
+            .map(|bar| Rect::from_min_size(bar.min, vec2(BAR, bar.height())));
         layout.rail = Some(layout.rail_rect(input.tools));
         layout.sheet = layout.sheet_rect(input.sheet, input.sheet_height);
         layout.finish();
@@ -195,7 +197,10 @@ impl Layout {
     fn handle_rect(&self) -> Rect {
         let (width, height) = (26.0, 60.0);
         Rect::from_min_size(
-            pos2(self.area.right() - width, self.area.center().y - height * 0.5),
+            pos2(
+                self.area.right() - width,
+                self.area.center().y - height * 0.5,
+            ),
             vec2(width, height),
         )
     }
@@ -205,7 +210,10 @@ impl Layout {
     /// and a bar across the top would sit on the remote window's title bar.
     fn bar_rect(&self) -> Option<Rect> {
         (self.target.top() - self.area.top() >= BAR).then(|| {
-            Rect::from_min_max(self.area.left_top(), pos2(self.area.right(), self.area.top() + BAR))
+            Rect::from_min_max(
+                self.area.left_top(),
+                pos2(self.area.right(), self.area.top() + BAR),
+            )
         })
     }
 
@@ -241,7 +249,10 @@ impl Layout {
         let top = (self.area.center().y - height * 0.5)
             .min(self.area.bottom() - height)
             .max(self.area.top());
-        Some(Rect::from_min_size(pos2(right - width, top), vec2(width, height)))
+        Some(Rect::from_min_size(
+            pos2(right - width, top),
+            vec2(width, height),
+        ))
     }
 
     /// Whether a finger at `pos` lands on the controls instead of the desktop.
@@ -348,7 +359,10 @@ mod tests {
     fn a_panel_on_its_side_keeps_the_tools_in_the_side_band() {
         let panel = area(891.0, 411.0);
         let layout = build(panel, vec2(1920.0, 1080.0), true, 4);
-        assert!(layout.bar.is_none(), "no band above the picture on its side");
+        assert!(
+            layout.bar.is_none(),
+            "no band above the picture on its side"
+        );
         assert!(!layout.covers(layout.target), "{layout:?}");
         let rail = layout.rail.expect("rail");
         assert!(rail.left() >= layout.target.right());

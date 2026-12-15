@@ -413,7 +413,7 @@ pub fn picture(
             match kind {
                 Sheet::Operations => operations_sheet(ui, pane, &view, action),
                 Sheet::Shortcuts => shortcuts(ui, pane, &view, action),
-                }
+            }
         }
         if let Some(rail) = hud.rail {
             edge(ui, rail);
@@ -573,7 +573,8 @@ fn edge(ui: &egui::Ui, rect: Rect) {
         ne: 0,
         se: 0,
     };
-    ui.painter().rect(rect, corners, WASH, OUTLINE, StrokeKind::Inside);
+    ui.painter()
+        .rect(rect, corners, WASH, OUTLINE, StrokeKind::Inside);
 }
 
 fn tool(ui: &egui::Ui, rect: Rect, icon: Icon, label: &str, selected: bool, marked: bool) -> bool {
@@ -629,7 +630,13 @@ fn tool(ui: &egui::Ui, rect: Rect, icon: Icon, label: &str, selected: bool, mark
 /// The bar above the picture, when the screen has a band for one: the way
 /// out, what this stream is, and what the host has granted. It is where a
 /// console puts them, and it is the one place a tap cannot reach the desktop.
-fn bar_tools(ui: &mut egui::Ui, bar: Rect, back: Option<Rect>, view: &Picture<'_>, action: &mut ViewerAction) {
+fn bar_tools(
+    ui: &mut egui::Ui,
+    bar: Rect,
+    back: Option<Rect>,
+    view: &Picture<'_>,
+    action: &mut ViewerAction,
+) {
     let p = ui.painter();
     p.rect(
         bar,
@@ -927,10 +934,8 @@ impl RowRects {
 
     /// A row of `count` chips sized to fill the sheet's width.
     fn of(ui: &mut egui::Ui, count: usize) -> Self {
-        let (rect, _) = ui.allocate_exact_size(
-            vec2(ui.available_width(), layout::ROW),
-            Sense::hover(),
-        );
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), layout::ROW), Sense::hover());
         let count = count.max(1);
         let stride = (rect.width() + layout::GAP) / count as f32;
         Self {
@@ -976,10 +981,8 @@ impl Iterator for RectIter {
 }
 
 fn caption(ui: &mut egui::Ui, title: &str, note: &str, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), layout::CAPTION),
-        Sense::hover(),
-    );
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), layout::CAPTION), Sense::hover());
     let p = ui.painter();
     let note = p.text(
         rect.right_center(),
@@ -993,8 +996,9 @@ fn caption(ui: &mut egui::Ui, title: &str, note: &str, color: Color32) {
         FontId::proportional(SMALL),
         TEXT,
     );
-    job.wrap =
-        egui::text::TextWrapping::truncate_at_width((note.left() - rect.left() - layout::GAP).max(1.0));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(
+        (note.left() - rect.left() - layout::GAP).max(1.0),
+    );
     let galley = p.layout_job(job);
     p.galley(
         rect.left_center() - vec2(0.0, galley.size().y * 0.5),
@@ -1080,7 +1084,13 @@ mod tests {
         let at = pos2(240.0, 180.0);
         let moved = Action::Move { x: 0.25, y: 0.5 };
         assert_eq!(
-            drive(&[Event::PointerMoved(at)], &mut gesture, &mut mouse, target, &hud),
+            drive(
+                &[Event::PointerMoved(at)],
+                &mut gesture,
+                &mut mouse,
+                target,
+                &hud
+            ),
             [moved]
         );
         assert_eq!(gesture.cursor(), pos2(0.25, 0.5));
@@ -1096,7 +1106,13 @@ mod tests {
             (PointerButton::Extra2, 64),
         ] {
             assert_eq!(
-                drive(&[button(at, key, true)], &mut gesture, &mut mouse, target, &hud),
+                drive(
+                    &[button(at, key, true)],
+                    &mut gesture,
+                    &mut mouse,
+                    target,
+                    &hud
+                ),
                 [
                     moved,
                     Action::Button {
@@ -1162,7 +1178,13 @@ mod tests {
                 &hud,
             );
             assert_eq!(
-                drive(&[lost, wheel(0.0, 2.0)], &mut gesture, &mut mouse, target, &hud),
+                drive(
+                    &[lost, wheel(0.0, 2.0)],
+                    &mut gesture,
+                    &mut mouse,
+                    target,
+                    &hud
+                ),
                 [
                     Action::Button {
                         button: 1,
@@ -1209,10 +1231,28 @@ mod tests {
         };
         let rail = hud.rail.expect("rail");
         assert!(drive(&tap(rail.center()), &mut gesture, &mut mouse, target, &hud).is_empty());
-        let out = drive(&tap(target.center()), &mut gesture, &mut mouse, target, &hud);
+        let out = drive(
+            &tap(target.center()),
+            &mut gesture,
+            &mut mouse,
+            target,
+            &hud,
+        );
         assert_eq!(out.len(), 4);
-        assert_eq!(out[1], Action::Button { button: 1, down: true });
-        assert_eq!(out[3], Action::Button { button: 1, down: false });
+        assert_eq!(
+            out[1],
+            Action::Button {
+                button: 1,
+                down: true
+            }
+        );
+        assert_eq!(
+            out[3],
+            Action::Button {
+                button: 1,
+                down: false
+            }
+        );
     }
 
     fn viewer(control: Control) -> Picture<'static> {
@@ -1267,9 +1307,8 @@ mod tests {
                 view.size = screen.size();
                 let state_id = ui.id().with("viewer");
                 ui.data_mut(|data| {
-                    let mut state: ViewerState = data
-                        .get_temp::<ViewerState>(state_id)
-                        .unwrap_or_default();
+                    let mut state: ViewerState =
+                        data.get_temp::<ViewerState>(state_id).unwrap_or_default();
                     state.sheet = open;
                     data.insert_temp(state_id, state);
                 });
@@ -1296,7 +1335,10 @@ mod tests {
         });
         at = layout.tool(0, 4).center();
         let (action, tapped) = tick(lift(at), Some(Sheet::Operations));
-        assert!(!action.close && !tapped, "tapping 操作 must not close the viewer");
+        assert!(
+            !action.close && !tapped,
+            "tapping 操作 must not close the viewer"
+        );
         let sheet = Layout::new(layout::Input {
             area: screen,
             size: screen.size(),
@@ -1317,7 +1359,6 @@ mod tests {
         assert!(!tapped, "closing a sheet must not also toggle the controls");
     }
 
-
     /// A picture that fills the viewer leaves the tools on its edge, and a
     /// finger that starts on a tool never reaches the remote desktop.
     #[test]
@@ -1337,7 +1378,6 @@ mod tests {
             assert!(!layout.covers(layout.target), "{layout:?}");
         }
     }
-
 
     /// The sheet's height is what its content actually takes, to the last
     /// point: a pane sized short would put the last row of chips under the
@@ -1409,4 +1449,3 @@ mod tests {
         measured
     }
 }
-
