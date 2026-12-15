@@ -23,6 +23,7 @@ mod clipboard;
 mod control;
 mod deeplink;
 mod editor;
+mod ime;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod input;
 mod intent;
@@ -133,6 +134,9 @@ struct ControllerApp {
     /// Modifiers latched by the key bar: a chord is Alt, then Tab.
     latched: latched::Latched,
     editor: Option<editor::Editor>,
+    /// Text the direct style has taken from the keyboard and not sent yet: a
+    /// word that needs a paste waits a moment so it leaves as one string.
+    typing: ime::Coalesce,
     #[cfg(target_os = "android")]
     viewer_input: android_input::Shared,
     input_error: String,
@@ -197,6 +201,7 @@ impl ControllerApp {
             gesture: ui::gesture::Gesture::default(),
             latched: latched::Latched::default(),
             editor: None,
+            typing: ime::Coalesce::new(),
             #[cfg(target_os = "android")]
             viewer_input: Default::default(),
             input_error: String::new(),
@@ -269,6 +274,7 @@ impl ControllerApp {
     /// Abort the session and forget everything it owned.
     fn close_session(&mut self) {
         self.editor = None;
+        self.typing.take();
         self.input_error.clear();
         self.session_result = None;
         self.transport = None;

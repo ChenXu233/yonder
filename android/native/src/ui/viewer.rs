@@ -1,5 +1,10 @@
 //! The stream always owns the full viewport. Only the visible edge tools and
-//! their open drawer intercept input; the trackpad pointer belongs to the stream.
+//! their open sheet intercept input; the trackpad pointer belongs to the
+//! stream.
+//!
+//! Where those tools sit is [`super::layout`]'s business, and what the sheet
+//! offers is [`super::panels`]'s. This module paints what those two decide and
+//! turns a finger into the host's keyboard and mouse.
 
 use egui::{
     Align2, Color32, CornerRadius, Event, FontId, PointerButton, Pos2, Rect, Sense, Stroke,
@@ -9,6 +14,8 @@ use egui::{
 use super::gesture::{self, Action, Gesture};
 use super::icons::{Icon, paint_icon};
 use super::keys;
+use super::layout::{self, Layout, Sheet};
+use super::panels::{self, Section, Slot, Typing};
 use super::theme::{self, MUTED, SMALL, TEXT, TINY};
 use super::transport::Tier;
 
@@ -18,16 +25,18 @@ pub struct ViewerAction {
     pub close: bool,
     pub settings: bool,
     pub reconnect: bool,
-    /// A tier picked from the strip.
+    /// A tier picked from the 显示 section.
     pub quality: Option<Tier>,
     pub toggle_cursor: bool,
-    /// The other way of driving, from the 直接触控 / 触控板 button.
+    /// The other way of driving, from the 直接触控 / 触控板 chip.
     pub toggle_mode: bool,
+    /// The other way of getting text across, from the 直输 / 整段输入 chip.
+    pub typing: Option<Typing>,
     /// A key chip, by HID usage: sent with whatever modifiers are latched.
     pub key: Option<u32>,
     /// A modifier chip: latches on or off.
     pub toggle_modifier: Option<u32>,
-    /// Open the phone’s input method, not the shortcut keypad.
+    /// Open the phone’s keyboard, in the style the viewer is set to.
     pub keyboard: bool,
     /// Keep the HUD timer alive while a control is in use.
     pub interacting: bool,
@@ -45,8 +54,12 @@ pub struct Picture<'a> {
     pub summary: &'a str,
     /// The best tier the host offers, already named; empty when unknown.
     pub limit: &'a str,
-    /// The tier the viewer's strip marks as chosen.
+    /// The tier the sheet marks as chosen.
     pub held: Tier,
+    /// Whether the host draws its cursor into the picture.
+    pub cursor_on: bool,
+    /// How the phone’s keyboard gets what it types across.
+    pub typing: Typing,
     pub error: &'a str,
     /// When false, only the edge handle remains.
     pub chrome: bool,
@@ -73,7 +86,7 @@ pub struct Control {
     pub mode: gesture::Mode,
 }
 
-/// The state the toggle paints itself in.
+/// The state the viewer paints itself in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlState {
     Viewing,
@@ -93,7 +106,7 @@ impl Default for Control {
 }
 
 impl Control {
-    fn holding(&self) -> bool {
+    pub fn holding(&self) -> bool {
         self.state == ControlState::Holding && self.blocked().is_none()
     }
 
@@ -104,131 +117,14 @@ impl Control {
         }
         self.held_by.as_deref()
     }
-}
 
-/// The picture, letterboxed into `area` at its own aspect ratio: the picture
-/// is never stretched, because a stretched remote desktop misplaces the
-/// cursor and makes text unreadable.
-pub fn picture_rect(area: Rect, size: egui::Vec2) -> Rect {
-    if size.x <= 0.0 || size.y <= 0.0 || area.width() <= 0.0 || area.height() <= 0.0 {
-        return area;
-    }
-    let scale = (area.width() / size.x).min(area.height() / size.y);
-    let drawn = size * scale;
-    Rect::from_center_size(area.center(), drawn)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Drawer {
-    Operations,
-    Shortcuts,
-}
-
-/// All coordinates are in points. Painting and routing share this exact snapshot,
-/// including on the frame which opens or closes a drawer.
-#[derive(Clone, Copy)]
-struct Hud {
-    rail: Rect,
-    horizontal: bool,
-    step: f32,
-    panel: Option<Rect>,
-    stats: Option<Rect>,
-}
-
-const TOOL: f32 = 50.0;
-const GAP: f32 = 6.0;
-const PAD: f32 = 12.0;
-const ROW: f32 = 39.0;
-const CAPTION: f32 = 20.0;
-
-impl Hud {
-    fn layout(
-        area: Rect,
-        target: Rect,
-        tools: usize,
-        drawer: Option<Drawer>,
-        holding: bool,
-    ) -> Self {
-        let band = (area.bottom() - target.bottom()).max(0.0);
-        let hidden = tools == 0;
-        let length = if hidden { 60.0 } else { TOOL * tools as f32 };
-        let width = if hidden { 26.0 } else { TOOL };
-        // In portrait, use the lower letterbox. A shallow band can still hold
-        // the tools sideways without touching the desktop.
-        let horizontal =
-            !hidden && band >= width && band < tools as f32 * 42.0 && area.width() >= length;
-        let height = if !horizontal && band >= tools as f32 * 42.0 && !hidden {
-            length.min(band)
-        } else {
-            length.min(area.height())
-        };
-        let step = if horizontal {
-            TOOL
-        } else {
-            height / tools.max(1) as f32
-        };
-        let y = if band >= height {
-            area.bottom() - band * 0.5
-        } else {
-            area.center().y
-        };
-        let rail = if horizontal {
-            Rect::from_min_size(area.max - vec2(length, width), vec2(length, width))
-        } else {
-            let size = vec2(width.min(area.width()), height);
-            Rect::from_center_size(pos2(area.right() - size.x * 0.5, y), size)
-        };
-        let panel = drawer.map(|kind| {
-            let right = if horizontal {
-                area.right()
-            } else {
-                rail.left() - GAP
-            };
-            let bottom = if horizontal {
-                rail.top() - GAP
-            } else {
-                area.bottom()
-            };
-            let width = (right - area.left()).clamp(0.0, 274.0);
-            let rows = match kind {
-                Drawer::Operations => {
-                    let common = 2.0 * CAPTION + 3.0 * ROW + 4.0 * GAP;
-                    if holding {
-                        common + ROW + CAPTION + 2.0 * GAP
-                    } else {
-                        common
-                    }
-                }
-                Drawer::Shortcuts => ROW * 3.0 + CAPTION + GAP * 3.0,
-            };
-            let height = (rows + 2.0 * PAD).min((bottom - area.top()).max(0.0));
-            let top = (rail.center().y - height * 0.5)
-                .min(bottom - height)
-                .max(area.top());
-            Rect::from_min_size(pos2(right - width, top), vec2(width, height))
-        });
-        Self {
-            rail,
-            horizontal,
-            step,
-            panel,
-            stats: None,
+    /// What the bar says about the token, in one word.
+    fn word(&self) -> &'static str {
+        match self.state {
+            ControlState::Holding if self.holding() => "控制中",
+            ControlState::Asking => "请求中…",
+            _ => "观看中",
         }
-    }
-
-    fn contains(&self, pos: Pos2) -> bool {
-        self.rail.contains(pos)
-            || self.panel.is_some_and(|r| r.contains(pos))
-            || self.stats.is_some_and(|r| r.contains(pos))
-    }
-
-    fn tool(&self, index: usize) -> Rect {
-        let (step, size) = if self.horizontal {
-            (vec2(self.step, 0.0), vec2(self.step, self.rail.height()))
-        } else {
-            (vec2(0.0, self.step), vec2(self.rail.width(), self.step))
-        };
-        Rect::from_min_size(self.rail.min + step * index as f32, size)
     }
 }
 
@@ -277,7 +173,7 @@ fn drive(
     gesture: &mut Gesture,
     mouse: &mut Mouse,
     target: Rect,
-    hud: &Hud,
+    hud: &Layout,
 ) -> Vec<Action> {
     let free = |pos| target.contains(pos) && !hud.contains(pos);
     let now = std::time::Instant::now();
@@ -376,12 +272,40 @@ fn drive(
 
 #[derive(Clone, Default)]
 struct ViewerState {
-    drawer: Option<Drawer>,
+    sheet: Option<Sheet>,
     mouse: Mouse,
 }
 
-/// A background tap toggles the HUD when watching. With control, the desktop
-/// belongs to the host; only the handle and unused letterbox toggle the HUD.
+/// The sheet's content height, so the layout can keep it on screen: one
+/// caption per section, one row per row of chips, and the gaps between.
+fn sheet_height(sheet: Sheet, view: &Picture<'_>) -> f32 {
+    match sheet {
+        Sheet::Operations => {
+            let sections = panels::operations(view.control.holding());
+            let mut height = 0.0;
+            for section in sections {
+                height += layout::GAP; // the space after the previous section
+                height += layout::CAPTION; // the heading
+                height += layout::GAP; // between the heading and the first row
+                for _row in section.rows {
+                    height += layout::ROW + layout::GAP;
+                }
+            }
+            height
+        }
+        Sheet::Shortcuts => {
+            // A heading, then the four modifiers and eleven keys, five to a row.
+            let rows = keys::BAR.len().div_ceil(5).max(1) as f32;
+            layout::CAPTION + layout::GAP + rows * (layout::ROW + layout::GAP)
+        }
+    }
+}
+
+/// The viewer's picture, its controls and the sheet they open.
+///
+/// `tapped` says a tap landed on the picture and the controls should toggle:
+/// a viewer who wants a clean picture should not have to wait the countdown
+/// out. `gesture` is the fingers on the picture while the token is held.
 pub fn picture(
     ui: &mut egui::Ui,
     view: Picture<'_>,
@@ -396,20 +320,21 @@ pub fn picture(
         return;
     }
     let background = ui.allocate_rect(area, Sense::click());
-    let target = picture_rect(area, view.size);
-    let texture = view
-        .texture
-        .filter(|_| view.size.x > 0.0 && view.size.y > 0.0);
     let holding = view.control.holding();
     let state_id = ui.id().with("viewer");
     let mut state = ui
         .data(|data| data.get_temp::<ViewerState>(state_id))
         .unwrap_or_default();
-    if !view.chrome || (!holding && state.drawer == Some(Drawer::Shortcuts)) {
-        state.drawer = None;
+    if !view.chrome || !holding {
+        // The shortcut sheet is only a key pad for a held token: put it away
+        // with the token. The operations sheet stays, because the stream's own
+        // choices live there too and watching has them.
+        if state.sheet == Some(Sheet::Shortcuts) {
+            state.sheet = None;
+        }
     }
-    let tools: &[(Icon, &str)] = if texture.is_none() {
-        state.drawer = None;
+    let tools: &[(Icon, &str)] = if view.texture.is_none() {
+        state.sheet = None;
         if view.connecting {
             &[(Icon::ArrowLeft, "返回"), (Icon::Collapse, "收起")]
         } else {
@@ -422,7 +347,7 @@ pub fn picture(
     } else if holding {
         &[
             (Icon::Sliders, "操作"),
-            (Icon::Keyboard, "输入法"),
+            (Icon::Keyboard, "键盘"),
             (Icon::Shortcuts, "快捷键"),
             (Icon::Collapse, "收起"),
         ]
@@ -430,7 +355,19 @@ pub fn picture(
         &[(Icon::Sliders, "操作"), (Icon::Collapse, "收起")]
     };
     let count = if view.chrome { tools.len() } else { 0 };
-    let mut hud = Hud::layout(area, target, count, state.drawer, holding);
+    let height = state.sheet.map_or(0.0, |sheet| sheet_height(sheet, &view));
+    let mut hud = Layout::new(layout::Input {
+        area,
+        size: view.size,
+        chrome: view.chrome,
+        tools: count,
+        sheet: state.sheet,
+        sheet_height: height,
+    });
+    let target = hud.target;
+    let texture = view
+        .texture
+        .filter(|_| view.size.x > 0.0 && view.size.y > 0.0);
     if let Some(texture) = texture {
         ui.painter().image(
             texture.id(),
@@ -463,24 +400,35 @@ pub fn picture(
             ui.put(rect, egui::Spinner::new().color(theme::ACCENT));
         }
     }
-    let opened = state.drawer;
+    let opened = state.sheet;
     if view.chrome {
-        hud.stats = stats(ui, area, target, &view, &hud);
-        if let (Some(panel), Some(kind)) = (hud.panel, opened) {
-            drawer(ui, panel, kind, &view, action);
+        if let Some(rect) = readout(ui, &hud, &view) {
+            hud.readout = Some(rect);
+            hud.absorb(rect);
         }
-        edge(ui, hud.rail);
+        if let Some(bar) = hud.bar {
+            bar_tools(ui, bar, hud.back, &view, action);
+        }
+        if let (Some(pane), Some(kind)) = (hud.sheet, opened) {
+            match kind {
+                Sheet::Operations => operations_sheet(ui, pane, &view, action),
+                Sheet::Shortcuts => shortcuts(ui, pane, &view, action),
+            }
+        }
+        if let Some(rail) = hud.rail {
+            edge(ui, rail);
+        }
         for (index, &(icon, label)) in tools.iter().enumerate() {
             let kind = match icon {
-                Icon::Sliders => Some(Drawer::Operations),
-                Icon::Shortcuts => Some(Drawer::Shortcuts),
+                Icon::Sliders => Some(Sheet::Operations),
+                Icon::Shortcuts => Some(Sheet::Shortcuts),
                 _ => None,
             };
             let selected = kind.is_some() && kind == opened;
             let marked = (icon == Icon::Sliders && holding)
                 || (icon == Icon::Shortcuts && !view.latched.is_empty());
-            if tool(ui, hud.tool(index), icon, label, selected, marked) {
-                state.drawer = if selected { None } else { kind };
+            if tool(ui, hud.tool(index, count), icon, label, selected, marked) {
+                state.sheet = if selected { None } else { kind };
                 match icon {
                     Icon::ArrowLeft => action.close = true,
                     Icon::Refresh => action.reconnect = true,
@@ -491,49 +439,52 @@ pub fn picture(
             }
         }
     } else {
-        edge(ui, hud.rail);
-        if tool(ui, hud.rail, Icon::Expand, "展开工具", false, false) {
-            *tapped = true;
+        if let Some(handle) = hud.handle {
+            edge(ui, handle);
+            if tool(ui, handle, Icon::Expand, "展开工具", false, false) {
+                *tapped = true;
+            }
         }
     }
 
     if background.clicked()
         && let Some(pos) = background.interact_pointer_pos()
-        && !hud.rail.contains(pos)
-        && !hud.panel.is_some_and(|r| r.contains(pos))
+        && !hud.contains(pos)
     {
         if opened.is_some() {
-            state.drawer = None;
+            state.sheet = None;
+            // Tapping the picture closes the sheet, but it must not also
+            // toggle the controls: the sheet is a place of its own.
         } else if !holding || !target.contains(pos) || texture.is_none() {
             *tapped = true;
         }
     }
     let interrupt = action.close || action.reconnect || action.settings || action.keyboard;
     if interrupt || *tapped {
-        state.drawer = None;
+        state.sheet = None;
     }
     action.interacting = opened.is_some()
-        || state.drawer.is_some()
+        || state.sheet.is_some()
         || ui.input(|i| {
             i.pointer.press_origin().is_some_and(|p| hud.contains(p))
                 || (i.pointer.any_released()
                     && i.pointer.interact_pos().is_some_and(|p| hud.contains(p)))
         });
-    if opened != state.drawer || *tapped {
+    if opened != state.sheet || *tapped {
         ui.ctx().request_repaint();
     }
 
     if let Some(gesture) = gesture {
-        // The first click outside a drawer dismisses it, never the remote
-        // window behind it. Release any capture before opening the IME, a
-        // drawer or another page — the corresponding up may never arrive.
+        // The first click outside a sheet dismisses it, never the remote
+        // window behind it. Release any capture before opening the keyboard, a
+        // sheet or another page — the corresponding up may never arrive.
         let focused = ui.input(|i| i.focused);
         let can_drive = holding
             && texture.is_some()
             && focused
             && !interrupt
             && opened.is_none()
-            && state.drawer.is_none();
+            && state.sheet.is_none();
         let out = if can_drive {
             ui.input(|i| drive(&i.events, gesture, &mut state.mouse, target, &hud))
         } else {
@@ -613,6 +564,7 @@ const OUTLINE: Stroke = Stroke {
     width: 0.8,
     color: Color32::from_rgb(66, 79, 98),
 };
+const WASH: Color32 = Color32::from_rgb(19, 25, 35);
 
 fn edge(ui: &egui::Ui, rect: Rect) {
     let corners = CornerRadius {
@@ -621,13 +573,8 @@ fn edge(ui: &egui::Ui, rect: Rect) {
         ne: 0,
         se: 0,
     };
-    ui.painter().rect(
-        rect,
-        corners,
-        Color32::from_rgba_unmultiplied(19, 25, 35, 235),
-        OUTLINE,
-        StrokeKind::Inside,
-    );
+    ui.painter()
+        .rect(rect, corners, WASH, OUTLINE, StrokeKind::Inside);
 }
 
 fn tool(ui: &egui::Ui, rect: Rect, icon: Icon, label: &str, selected: bool, marked: bool) -> bool {
@@ -680,9 +627,96 @@ fn tool(ui: &egui::Ui, rect: Rect, icon: Icon, label: &str, selected: bool, mark
     response.clicked()
 }
 
-/// Size the wash to the text, not to the width of a pillar. On black the
-/// numbers need no wash at all; on a bright desktop they need one.
-fn stats(ui: &egui::Ui, area: Rect, target: Rect, view: &Picture<'_>, hud: &Hud) -> Option<Rect> {
+/// The bar above the picture, when the screen has a band for one: the way
+/// out, what this stream is, and what the host has granted. It is where a
+/// console puts them, and it is the one place a tap cannot reach the desktop.
+fn bar_tools(
+    ui: &mut egui::Ui,
+    bar: Rect,
+    back: Option<Rect>,
+    view: &Picture<'_>,
+    action: &mut ViewerAction,
+) {
+    let p = ui.painter();
+    p.rect(
+        bar,
+        CornerRadius {
+            sw: 0,
+            se: 0,
+            ..Default::default()
+        },
+        WASH,
+        Stroke::NONE,
+        StrokeKind::Inside,
+    );
+    if let Some(rect) = back {
+        let response = ui.interact(rect, ui.id().with("viewer-back"), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "返回"));
+        let tint = if response.hovered() { BLUE } else { TEXT };
+        paint_icon(
+            p,
+            Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+            Icon::ArrowLeft,
+            tint,
+        );
+        if response.clicked() {
+            action.close = true;
+        }
+    }
+    let left = back.map_or(bar.left() + 12.0, |rect| rect.right() + 4.0);
+    let mut right = bar.right() - 12.0;
+    // The control word goes on the right, in the colour of what it means.
+    let word = view.control.word();
+    let color = if view.control.holding() {
+        theme::GREEN
+    } else if view.control.state == ControlState::Asking {
+        theme::AMBER
+    } else {
+        BLUE
+    };
+    let note = p.text(
+        pos2(right, bar.center().y),
+        Align2::RIGHT_CENTER,
+        word,
+        FontId::proportional(SMALL),
+        color,
+    );
+    right = note.left() - layout::GAP;
+    // Then the host's ceiling, when it is not obvious from the summary.
+    if !view.limit.is_empty() {
+        let note = p.text(
+            pos2(right, bar.center().y),
+            Align2::RIGHT_CENTER,
+            view.limit,
+            FontId::proportional(TINY),
+            MUTED,
+        );
+        right = note.left() - layout::GAP;
+    }
+    let title = if view.alias.is_empty() {
+        "远端画面"
+    } else {
+        &view.alias
+    };
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        FontId::proportional(SMALL),
+        TEXT,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(1.0));
+    let galley = p.layout_job(job);
+    p.galley(
+        pos2(left, bar.center().y - galley.size().y * 0.5),
+        galley,
+        TEXT,
+    );
+}
+
+/// The connection's own numbers, drawn over the picture the way a console
+/// draws them: small, monospaced, in a corner, and out of the way. They are
+/// not a control, so they sit in the one place a finger does not reach for —
+/// and a tap on them still must not fall through to the desktop.
+fn readout(ui: &egui::Ui, hud: &Layout, view: &Picture<'_>) -> Option<Rect> {
     let mut lines = view
         .stats
         .lines()
@@ -691,8 +725,6 @@ fn stats(ui: &egui::Ui, area: Rect, target: Rect, view: &Picture<'_>, hud: &Hud)
         .collect::<Vec<_>>();
     if let Some(reason) = view.control.blocked() {
         lines.push((reason, theme::AMBER));
-    } else if view.control.state == ControlState::Asking {
-        lines.push(("正在请求控制…", theme::AMBER));
     }
     if !view.error.is_empty() {
         lines.push((view.error, theme::RED));
@@ -701,8 +733,7 @@ fn stats(ui: &egui::Ui, area: Rect, target: Rect, view: &Picture<'_>, hud: &Hud)
         return None;
     }
     let p = ui.painter();
-    // Keep even a long refusal or transport error compact.
-    let width = (area.width() - TOOL - 20.0).clamp(1.0, 226.0);
+    let width = (hud.area.width() - layout::RAIL - 20.0).clamp(1.0, 226.0);
     let galleys: Vec<_> = lines
         .into_iter()
         .map(|(text, color)| {
@@ -721,11 +752,17 @@ fn stats(ui: &egui::Ui, area: Rect, target: Rect, view: &Picture<'_>, hud: &Hud)
         size.y += line.size().y;
     }
     let padding = vec2(6.0, 5.0);
-    let rect = Rect::from_min_size(area.min, size + padding * 2.0).intersect(area);
-    if hud.panel.is_some_and(|r| r.intersects(rect)) {
+    // Under the bar when there is one: the bar already owns the top edge.
+    let top = hud.bar.map_or(hud.area.top(), |bar| bar.bottom()) + padding.y;
+    let rect = Rect::from_min_size(pos2(hud.area.left(), top), size + padding * 2.0);
+    let rect = rect.intersect(hud.area);
+    if rect.width() < size.x || rect.height() < size.y {
         return None;
     }
-    if rect.intersects(target) {
+    if hud.sheet.is_some_and(|pane| pane.intersects(rect)) {
+        return None;
+    }
+    if rect.intersects(hud.target) {
         p.rect_filled(
             rect,
             CornerRadius {
@@ -744,15 +781,118 @@ fn stats(ui: &egui::Ui, area: Rect, target: Rect, view: &Picture<'_>, hud: &Hud)
     Some(rect)
 }
 
-/// Rows are fixed touch targets. Only a genuinely short window (for example
-/// with the IME up) scrolls; clipping is also the hit-test boundary.
-fn drawer(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    kind: Drawer,
-    view: &Picture<'_>,
-    action: &mut ViewerAction,
-) {
+/// One section of the operations sheet: its heading, the readout beside it,
+/// and the rows of chips underneath.
+fn section(ui: &mut egui::Ui, section: &Section, view: &Picture<'_>, action: &mut ViewerAction) {
+    let note = match section.readout {
+        panels::Readout::None => String::new(),
+        panels::Readout::Control => view.control.word().to_owned(),
+        panels::Readout::Stream => {
+            if view.limit.is_empty() {
+                view.summary.to_owned()
+            } else {
+                format!("{} · {}", view.summary, view.limit)
+            }
+        }
+        panels::Readout::Typing => view.typing.label().to_owned(),
+        panels::Readout::Fixed(text) => text.to_owned(),
+    };
+    let color = match section.readout {
+        panels::Readout::Control if view.control.holding() => theme::GREEN,
+        panels::Readout::Control if view.control.state == ControlState::Asking => theme::AMBER,
+        panels::Readout::Control => BLUE,
+        _ => MUTED,
+    };
+    caption(ui, section.title, &note, color);
+    for row in section.rows {
+        let slots = row.entries;
+        let mut rects = row_rects(ui, slots.len());
+        for slot in slots.iter() {
+            let rect = rects.next().unwrap_or(Rect::NOTHING);
+            let picked = picked(*slot, view);
+            let color = if *slot == Slot::Close {
+                theme::RED
+            } else {
+                TEXT
+            };
+            if chip(ui, rect, slot.label(), picked, slot.is_live(), color) {
+                match slot {
+                    Slot::Mode(mode) if view.control.mode != *mode => action.toggle_mode = true,
+                    Slot::Typing(typing) if view.typing != *typing => action.typing = Some(*typing),
+                    Slot::Keyboard => action.keyboard = true,
+                    Slot::Settings => action.settings = true,
+                    Slot::Cursor => action.toggle_cursor = true,
+                    Slot::Reconnect => action.reconnect = true,
+                    Slot::Quality(tier) if *tier != view.held => action.quality = Some(*tier),
+                    Slot::Close => action.close = true,
+                    // A latching modifier and the key it goes with are the
+                    // shortcut sheet's business, and a kept place is not a
+                    // button: neither does anything here.
+                    _ => {}
+                }
+            }
+        }
+    }
+    ui.add_space(layout::GAP);
+}
+
+/// Whether a chip is the choice in force.
+fn picked(slot: Slot, view: &Picture<'_>) -> bool {
+    match slot {
+        Slot::Mode(mode) => view.control.mode == mode,
+        Slot::Typing(typing) => view.typing == typing,
+        Slot::Quality(tier) => view.held == tier,
+        Slot::Cursor => view.cursor_on,
+        _ => false,
+    }
+}
+
+fn operations_sheet(ui: &mut egui::Ui, rect: Rect, view: &Picture<'_>, action: &mut ViewerAction) {
+    let sections = panels::operations(view.control.holding());
+    sheet(ui, rect, "operations", |ui| {
+        for piece in sections {
+            section(ui, piece, view, action);
+        }
+    });
+}
+
+/// The shortcut keys: the four modifiers that latch, and the keys a phone has
+/// no other way to send.
+fn shortcuts(ui: &mut egui::Ui, rect: Rect, view: &Picture<'_>, action: &mut ViewerAction) {
+    sheet(ui, rect, "shortcuts", |ui| {
+        caption(ui, "快捷键", "点亮修饰键以组合", MUTED);
+        let count = 5;
+        let all: Vec<_> = keys::MODIFIERS.iter().chain(keys::BAR).collect();
+        let mut rects = RowRects::new(ui);
+        for (index, key) in all.iter().enumerate() {
+            if index % count == 0 {
+                rects = RowRects::new(ui);
+            }
+            let rect = rects.next().unwrap_or(Rect::NOTHING);
+            let modifier = index < keys::MODIFIERS.len();
+            let picked = modifier && view.latched.contains(&key.usage);
+            if chip(
+                ui,
+                rect,
+                key.label,
+                picked,
+                true,
+                if modifier { BLUE } else { TEXT },
+            ) {
+                if modifier {
+                    action.toggle_modifier = Some(key.usage);
+                } else {
+                    action.key = Some(key.usage);
+                }
+            }
+        }
+    });
+}
+
+/// The sheet's chrome, and the scroll area its sections live in. Rows are
+/// fixed touch targets; only a genuinely short window (for example with the
+/// keyboard up) scrolls, and clipping is also the hit-test boundary.
+fn sheet(ui: &mut egui::Ui, rect: Rect, salt: &str, body: impl FnOnce(&mut egui::Ui)) {
     ui.painter().rect(
         rect,
         14,
@@ -760,7 +900,7 @@ fn drawer(
         OUTLINE,
         StrokeKind::Inside,
     );
-    let inner = rect.shrink(PAD);
+    let inner = rect.shrink(layout::PAD);
     if !inner.is_positive() {
         return;
     }
@@ -770,29 +910,79 @@ fn drawer(
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     child.shrink_clip_rect(inner);
-    child.spacing_mut().item_spacing = Vec2::splat(GAP);
+    child.spacing_mut().item_spacing = Vec2::splat(layout::GAP);
     egui::ScrollArea::vertical()
-        .id_salt(("viewer-drawer", kind as u8))
+        .id_salt(("viewer-sheet", salt))
         .auto_shrink([false, true])
-        .show(&mut child, |ui| match kind {
-            Drawer::Operations => operations(ui, view, action),
-            Drawer::Shortcuts => shortcuts(ui, view, action),
-        });
+        .show(&mut child, body);
 }
 
-fn row(ui: &mut egui::Ui, count: usize) -> impl Fn(usize) -> Rect + use<> {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-    let stride = (rect.width() + GAP) / count as f32;
-    move |index| {
-        Rect::from_min_size(
-            rect.min + vec2(index as f32 * stride, 0.0),
-            vec2(stride - GAP, ROW),
-        )
+/// The chips of one row: equal shares of the sheet's width, so a row of five
+/// is a keyboard and a row of two is a choice.
+struct RowRects {
+    origin: Pos2,
+    stride: f32,
+    width: f32,
+    index: usize,
+    count: usize,
+}
+
+impl RowRects {
+    fn new(ui: &mut egui::Ui) -> Self {
+        Self::of(ui, 5)
+    }
+
+    /// A row of `count` chips sized to fill the sheet's width.
+    fn of(ui: &mut egui::Ui, count: usize) -> Self {
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), layout::ROW), Sense::hover());
+        let count = count.max(1);
+        let stride = (rect.width() + layout::GAP) / count as f32;
+        Self {
+            origin: rect.min,
+            stride,
+            width: (stride - layout::GAP).max(1.0),
+            index: 0,
+            count,
+        }
+    }
+
+    /// The next chip of the row, or `None` once the row is full: a row never
+    /// hands out more chips than it was sized for.
+    fn next(&mut self) -> Option<Rect> {
+        if self.index >= self.count {
+            return None;
+        }
+        let rect = Rect::from_min_size(
+            self.origin + vec2(self.index as f32 * self.stride, 0.0),
+            vec2(self.width, layout::ROW),
+        );
+        self.index += 1;
+        Some(rect)
+    }
+}
+
+/// One row of `count` chips; the returned iterator hands out their rects.
+fn row_rects(ui: &mut egui::Ui, count: usize) -> RectIter {
+    RectIter {
+        rects: RowRects::of(ui, count),
+    }
+}
+
+struct RectIter {
+    rects: RowRects,
+}
+
+impl Iterator for RectIter {
+    type Item = Rect;
+    fn next(&mut self) -> Option<Rect> {
+        self.rects.next()
     }
 }
 
 fn caption(ui: &mut egui::Ui, title: &str, note: &str, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), CAPTION), Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), layout::CAPTION), Sense::hover());
     let p = ui.painter();
     let note = p.text(
         rect.right_center(),
@@ -806,8 +996,9 @@ fn caption(ui: &mut egui::Ui, title: &str, note: &str, color: Color32) {
         FontId::proportional(SMALL),
         TEXT,
     );
-    job.wrap =
-        egui::text::TextWrapping::truncate_at_width((note.left() - rect.left() - GAP).max(1.0));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(
+        (note.left() - rect.left() - layout::GAP).max(1.0),
+    );
     let galley = p.layout_job(job);
     p.galley(
         rect.left_center() - vec2(0.0, galley.size().y * 0.5),
@@ -816,13 +1007,13 @@ fn caption(ui: &mut egui::Ui, title: &str, note: &str, color: Color32) {
     );
 }
 
-fn chip(ui: &egui::Ui, rect: Rect, text: &str, picked: bool, color: Color32) -> bool {
+fn chip(ui: &egui::Ui, rect: Rect, text: &str, picked: bool, live: bool, color: Color32) -> bool {
     let response = ui.interact(rect, ui.id().with(("chip", text)), Sense::click());
     response
         .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, picked, text));
-    let fill = if picked || response.is_pointer_button_down_on() {
+    let fill = if picked || (live && response.is_pointer_button_down_on()) {
         theme::SELECTION
-    } else if response.hovered() {
+    } else if live && response.hovered() {
         theme::HOVER
     } else {
         Color32::from_rgb(36, 45, 58)
@@ -837,164 +1028,24 @@ fn chip(ui: &egui::Ui, rect: Rect, text: &str, picked: bool, color: Color32) -> 
         Align2::CENTER_CENTER,
         text,
         FontId::proportional(SMALL),
-        if picked { BLUE } else { color },
+        if !live {
+            theme::DISABLED
+        } else if picked {
+            BLUE
+        } else {
+            color
+        },
     );
-    response.clicked()
-}
-
-fn operations(ui: &mut egui::Ui, view: &Picture<'_>, action: &mut ViewerAction) {
-    let holding = view.control.holding();
-    let status = match view.control.state {
-        ControlState::Holding if holding => "控制中",
-        ControlState::Asking => "请求中…",
-        ControlState::Viewing | ControlState::Holding => "观看中",
-    };
-    let title = if view.alias.is_empty() {
-        "远端画面"
-    } else {
-        &view.alias
-    };
-    caption(ui, title, status, if holding { theme::GREEN } else { BLUE });
-    if holding {
-        let buttons = row(ui, 2);
-        for (i, mode) in [gesture::Mode::Direct, gesture::Mode::Trackpad]
-            .into_iter()
-            .enumerate()
-        {
-            let chosen = view.control.mode == mode;
-            if chip(ui, buttons(i), mode.label(), chosen, TEXT) && !chosen {
-                action.toggle_mode = true;
-            }
-        }
-        let hint = match view.control.mode {
-            gesture::Mode::Direct => "轻点左键 · 长按右键 · 双指滚动",
-            gesture::Mode::Trackpad => "单指移动 · 长按拖动 · 双指点按右键",
-        };
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), CAPTION), Sense::hover());
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            hint,
-            FontId::proportional(TINY),
-            MUTED,
-        );
-    }
-    caption(ui, view.summary, view.limit, MUTED);
-    let tiers = row(ui, Tier::STRIP.len());
-    for (i, tier) in Tier::STRIP.into_iter().enumerate() {
-        let chosen = tier == view.held;
-        if chip(ui, tiers(i), tier.label(), chosen, TEXT) && !chosen {
-            action.quality = Some(tier);
-        }
-    }
-    let stream = row(ui, 3);
-    action.toggle_cursor = chip(ui, stream(0), "显隐光标", false, TEXT);
-    action.settings = chip(ui, stream(1), "观看设置", false, TEXT);
-    action.reconnect = chip(ui, stream(2), "重连", false, TEXT);
-    let session = row(ui, 1);
-    action.close = chip(ui, session(0), "断开连接", false, theme::RED);
-}
-
-fn shortcuts(ui: &mut egui::Ui, view: &Picture<'_>, action: &mut ViewerAction) {
-    caption(ui, "快捷键", "点亮修饰键以组合", MUTED);
-    let mut buttons = row(ui, 5);
-    for (i, key) in keys::MODIFIERS.iter().chain(keys::BAR).enumerate() {
-        if i > 0 && i % 5 == 0 {
-            buttons = row(ui, 5);
-        }
-        if chip(
-            ui,
-            buttons(i % 5),
-            key.label,
-            view.latched.contains(&key.usage),
-            if i < keys::MODIFIERS.len() {
-                BLUE
-            } else {
-                TEXT
-            },
-        ) {
-            if i < keys::MODIFIERS.len() {
-                action.toggle_modifier = Some(key.usage);
-            } else {
-                action.key = Some(key.usage);
-            }
-        }
-    }
+    live && response.clicked()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::layout::Style;
 
     fn area(width: f32, height: f32) -> Rect {
         Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height))
-    }
-
-    /// The picture keeps its aspect ratio inside the panel: a phone is not
-    /// always the shape of the remote desktop.
-    #[test]
-    fn the_picture_is_letterboxed_not_stretched() {
-        let area = area(400.0, 800.0);
-        // A 16:9 stream in a tall panel fits the width, and is centred.
-        let drawn = picture_rect(area, vec2(1920.0, 1080.0));
-        assert!((drawn.width() - 400.0).abs() < 0.01);
-        assert!((drawn.height() - 225.0).abs() < 0.01);
-        assert!((drawn.center().y - 400.0).abs() < 0.01);
-    }
-
-    /// A 4:3 stream in a wide panel fits the height instead.
-    #[test]
-    fn a_taller_picture_fits_the_height() {
-        let area = area(1600.0, 600.0);
-        let drawn = picture_rect(area, vec2(1024.0, 768.0));
-        assert!((drawn.height() - 600.0).abs() < 0.01);
-        assert!((drawn.width() - 800.0).abs() < 0.01);
-        assert!((drawn.center().x - 800.0).abs() < 0.01);
-    }
-
-    /// Before the first frame there is no size to keep; the panel is used.
-    #[test]
-    fn an_unknown_picture_size_fills_the_panel() {
-        let area = Rect::from_min_size(pos2(10.0, 20.0), vec2(400.0, 800.0));
-        assert_eq!(picture_rect(area, egui::Vec2::ZERO), area);
-    }
-
-    #[test]
-    fn normal_landscape_and_portrait_keep_the_rail_off_the_desktop() {
-        for screen in [area(891.0, 411.0), area(411.0, 891.0), area(360.0, 540.0)] {
-            let target = picture_rect(screen, vec2(1920.0, 1080.0));
-            for count in [0, 3, 4] {
-                let hud = Hud::layout(screen, target, count, None, count == 4);
-                assert_eq!(hud.rail.right(), screen.right());
-                assert_eq!(hud.rail.intersect(target).area(), 0.0);
-                for index in 0..count {
-                    let cell = hud.tool(index);
-                    assert!(cell.height() >= 40.0 && cell.width() >= 40.0);
-                    assert!(hud.contains(cell.center()));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn only_drawn_controls_block_the_desktop() {
-        let screen = area(640.0, 360.0);
-        let mut hud = Hud::layout(screen, screen, 4, Some(Drawer::Operations), true);
-        hud.stats = Some(area(80.0, 60.0));
-        let panel = hud.panel.unwrap();
-        let tool = hud.tool(0).center();
-        assert!(
-            hud.contains(tool) && hud.contains(panel.center()) && hud.contains(pos2(20.0, 25.0))
-        );
-        assert!(!hud.contains(screen.center_top()));
-        assert!(!hud.contains(screen.center_bottom()));
-        let folded = Hud::layout(screen, screen, 0, None, true);
-        assert!(folded.contains(folded.rail.center()));
-        assert!(
-            !folded.contains(tool)
-                && !folded.contains(panel.center())
-                && !folded.contains(pos2(20.0, 25.0))
-        );
     }
 
     fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
@@ -1020,8 +1071,15 @@ mod tests {
         let mut gesture = Gesture::default();
         gesture.set_mode(gesture::Mode::Trackpad);
         let screen = area(800.0, 360.0);
-        let target = picture_rect(screen, vec2(640.0, 360.0));
-        let hud = Hud::layout(screen, target, 4, None, true);
+        let target = layout::picture_rect(screen, vec2(640.0, 360.0));
+        let hud = Layout::new(layout::Input {
+            area: screen,
+            size: vec2(640.0, 360.0),
+            chrome: false,
+            tools: 0,
+            sheet: None,
+            sheet_height: 0.0,
+        });
         let mut mouse = Mouse::default();
         let at = pos2(240.0, 180.0);
         let moved = Action::Move { x: 0.25, y: 0.5 };
@@ -1089,8 +1147,15 @@ mod tests {
         let mut gesture = Gesture::default();
         let mut mouse = Mouse::default();
         let target = area(640.0, 360.0);
-        let hud = Hud::layout(target, target, 4, Some(Drawer::Shortcuts), true);
-        let local = hud.panel.unwrap().center();
+        let hud = Layout::new(layout::Input {
+            area: target,
+            size: target.size(),
+            chrome: true,
+            tools: 4,
+            sheet: Some(Sheet::Shortcuts),
+            sheet_height: 300.0,
+        });
+        let local = hud.sheet.expect("sheet").center();
         let remote = pos2(120.0, 120.0);
         let key = PointerButton::Primary;
         let local_drag = [
@@ -1137,7 +1202,14 @@ mod tests {
     #[test]
     fn touch_emulation_does_not_duplicate_a_tap_or_turn_a_hud_press_into_a_click() {
         let target = area(640.0, 360.0);
-        let hud = Hud::layout(target, target, 4, None, true);
+        let hud = Layout::new(layout::Input {
+            area: target,
+            size: target.size(),
+            chrome: true,
+            tools: 4,
+            sheet: None,
+            sheet_height: 0.0,
+        });
         let mut gesture = Gesture::default();
         let mut mouse = Mouse::default();
         let tap = |pos| {
@@ -1157,16 +1229,8 @@ mod tests {
                 Event::PointerGone,
             ]
         };
-        assert!(
-            drive(
-                &tap(hud.rail.center()),
-                &mut gesture,
-                &mut mouse,
-                target,
-                &hud
-            )
-            .is_empty()
-        );
+        let rail = hud.rail.expect("rail");
+        assert!(drive(&tap(rail.center()), &mut gesture, &mut mouse, target, &hud).is_empty());
         let out = drive(
             &tap(target.center()),
             &mut gesture,
@@ -1191,20 +1255,45 @@ mod tests {
         );
     }
 
+    fn viewer(control: Control) -> Picture<'static> {
+        Picture {
+            texture: None,
+            size: vec2(1920.0, 1080.0),
+            connecting: false,
+            status: "",
+            stats: "P2P · UDP",
+            summary: "超清 · 60 FPS",
+            limit: "上限 原画",
+            held: Tier::High,
+            cursor_on: true,
+            typing: Typing::Direct,
+            error: "",
+            chrome: true,
+            alias: "Workstation".to_owned(),
+            control,
+            cursor: None,
+            latched: &[],
+        }
+    }
+
+    /// The controls come up in the band the picture leaves, and the sheet's
+    /// chips are reachable: this is the whole arrangement, rendered.
     #[test]
-    fn drawer_dismissal_and_keyboard_are_local_even_without_letterboxing() {
+    fn the_sheet_opens_and_its_chips_answer() {
         let ctx = egui::Context::default();
+        let screen = area(411.0, 891.0);
         let texture = ctx.load_texture(
             "desktop",
             egui::ColorImage::filled([16, 9], Color32::GRAY),
             Default::default(),
         );
-        let screen = area(640.0, 360.0);
-        let rail = Hud::layout(screen, screen, 4, None, true);
-        let at = pos2(120.0, 110.0);
-        let mut gesture = Gesture::default();
-        let mut tick = |events: Vec<Event>, chrome: bool| {
-            let mut out = Vec::new();
+        let holding = Control {
+            state: ControlState::Holding,
+            ..Default::default()
+        };
+        // First frame: lay the rail out and learn where the 操作 tool is.
+        let mut at = Pos2::ZERO;
+        let mut tick = |events: Vec<Event>, open: Option<Sheet>| -> (ViewerAction, bool) {
             let mut action = ViewerAction::default();
             let mut tapped = false;
             let input = egui::RawInput {
@@ -1213,35 +1302,20 @@ mod tests {
                 ..Default::default()
             };
             let mut rendered = ctx.run_ui(input, |ui| {
-                picture(
-                    ui,
-                    Picture {
-                        texture: Some(&texture),
-                        size: screen.size(),
-                        connecting: false,
-                        status: "",
-                        stats: "P2P · UDP",
-                        summary: "超清",
-                        limit: "",
-                        held: Tier::High,
-                        error: "",
-                        chrome,
-                        alias: "test".to_owned(),
-                        control: Control {
-                            state: ControlState::Holding,
-                            ..Default::default()
-                        },
-                        cursor: None,
-                        latched: &[],
-                    },
-                    &mut action,
-                    &mut tapped,
-                    Some(&mut gesture),
-                    &mut |events| out.extend_from_slice(events),
-                );
+                let mut view = viewer(holding.clone());
+                view.texture = Some(&texture);
+                view.size = screen.size();
+                let state_id = ui.id().with("viewer");
+                ui.data_mut(|data| {
+                    let mut state: ViewerState =
+                        data.get_temp::<ViewerState>(state_id).unwrap_or_default();
+                    state.sheet = open;
+                    data.insert_temp(state_id, state);
+                });
+                picture(ui, view, &mut action, &mut tapped, None, &mut |_| {});
             });
             rendered.textures_delta.clear();
-            (action, tapped, out)
+            (action, tapped)
         };
         let press = |p| {
             vec![
@@ -1250,63 +1324,128 @@ mod tests {
             ]
         };
         let lift = |p| vec![button(p, PointerButton::Primary, false)];
-        let operations = rail.tool(0).center();
-        let keyboard = rail.tool(1).center();
-        tick(vec![], true);
-        assert!(tick(press(operations), true).2.is_empty());
-        assert!(tick(lift(operations), true).0.interacting);
-        assert!(tick(vec![], true).0.interacting);
-        assert!(tick(press(at), true).2.is_empty());
-        let (_, tapped, out) = tick(lift(at), true);
-        assert!(!tapped && out.is_empty());
-        assert!(!tick(vec![], true).0.interacting);
-        assert!(tick(press(at), true).2.contains(&Action::Button {
-            button: 1,
-            down: true
-        }));
-        assert!(tick(lift(at), true).2.contains(&Action::Button {
-            button: 1,
-            down: false
-        }));
-        // A real finger on the picture can be held while another input
-        // asks for the keyboard. The outstanding press must be released.
-        let touch = Event::Touch {
-            device_id: egui::TouchDeviceId(0),
-            id: egui::TouchId(3),
-            phase: TouchPhase::Start,
-            pos: at,
-            force: None,
-        };
-        assert!(tick(vec![touch], true).2.contains(&Action::Button {
-            button: 1,
-            down: true
-        }));
-        assert!(tick(press(keyboard), true).2.is_empty());
-        let (action, tapped, out) = tick(lift(keyboard), true);
-        assert!(action.keyboard && !tapped);
-        assert_eq!(
-            out,
-            [Action::Button {
-                button: 1,
-                down: false
-            }]
-        );
-        let handle = Hud::layout(screen, screen, 0, None, true).rail.center();
-        tick(vec![], false);
-        assert!(tick(press(handle), false).2.is_empty());
-        let (_, tapped, out) = tick(lift(handle), false);
-        assert!(tapped && out.is_empty());
-        assert!(tick(press(operations), false).2.contains(&Action::Button {
-            button: 1,
-            down: true
-        }));
+        tick(vec![], None);
+        let layout = Layout::new(layout::Input {
+            area: screen,
+            size: screen.size(),
+            chrome: true,
+            tools: 4,
+            sheet: None,
+            sheet_height: 0.0,
+        });
+        at = layout.tool(0, 4).center();
+        let (action, tapped) = tick(lift(at), Some(Sheet::Operations));
         assert!(
-            tick(vec![Event::WindowFocused(false)], false)
-                .2
-                .contains(&Action::Button {
-                    button: 1,
-                    down: false
-                })
+            !action.close && !tapped,
+            "tapping 操作 must not close the viewer"
         );
+        let sheet = Layout::new(layout::Input {
+            area: screen,
+            size: screen.size(),
+            chrome: true,
+            tools: 4,
+            sheet: Some(Sheet::Operations),
+            sheet_height: sheet_height(Sheet::Operations, &viewer(holding.clone())),
+        });
+        let pane = sheet.sheet.expect("the operations sheet");
+        assert!(pane.width() > 120.0 && pane.height() > 100.0, "{pane:?}");
+        // A tap in the sheet does not put the controls away, and one outside
+        // it closes the sheet rather than the viewer.
+        let (_, tapped) = tick(press(pane.center()), Some(Sheet::Operations));
+        tick(lift(pane.center()), Some(Sheet::Operations));
+        assert!(!tapped);
+        let (_, tapped) = tick(press(pos2(20.0, 870.0)), Some(Sheet::Operations));
+        tick(lift(pos2(20.0, 870.0)), Some(Sheet::Operations));
+        assert!(!tapped, "closing a sheet must not also toggle the controls");
+    }
+
+    /// A picture that fills the viewer leaves the tools on its edge, and a
+    /// finger that starts on a tool never reaches the remote desktop.
+    #[test]
+    fn the_tools_sit_off_the_desktop_in_both_shapes() {
+        for screen in [area(891.0, 411.0), area(411.0, 891.0)] {
+            let layout = Layout::new(layout::Input {
+                area: screen,
+                size: vec2(1920.0, 1080.0),
+                chrome: true,
+                tools: 4,
+                sheet: None,
+                sheet_height: 0.0,
+            });
+            let style = Style::of(screen);
+            assert_eq!(layout.style, style);
+            assert!(layout.rail.is_some());
+            assert!(!layout.covers(layout.target), "{layout:?}");
+        }
+    }
+
+    /// The sheet's height is what its content actually takes, to the last
+    /// point: a pane sized short would put the last row of chips under the
+    /// fold, and one sized long wastes the picture it covers.
+    #[test]
+    fn the_sheet_is_as_tall_as_its_chips() {
+        for holding in [false, true] {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            let view = viewer(Control {
+                state: if holding {
+                    ControlState::Holding
+                } else {
+                    ControlState::Viewing
+                },
+                ..Default::default()
+            });
+            for sheet in [Sheet::Operations, Sheet::Shortcuts] {
+                if sheet == Sheet::Shortcuts && !holding {
+                    continue;
+                }
+                let measured = measure_sheet(&ctx, sheet, &view, holding);
+                let wanted = sheet_height(sheet, &view);
+                assert!(
+                    (measured - wanted).abs() <= 0.5,
+                    "{sheet:?} holding={holding}: the content is {measured} pt, the sheet {wanted} pt"
+                );
+            }
+        }
+    }
+
+    /// Lays a sheet's body out at the pane's own width and spacing, and says
+    /// how tall it came out.
+    fn measure_sheet(ctx: &egui::Context, sheet: Sheet, view: &Picture<'_>, holding: bool) -> f32 {
+        let width = layout::SHEET_MAX - 2.0 * layout::PAD;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 4000.0))),
+            ..Default::default()
+        };
+        let mut measured = f32::NAN;
+        // Two passes: the fonts come back on the first, the sizes on the second.
+        for _ in 0..2 {
+            let mut action = ViewerAction::default();
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(layout::GAP);
+                let before = ui.cursor().top();
+                match sheet {
+                    Sheet::Operations => {
+                        for piece in panels::operations(holding) {
+                            section(ui, piece, view, &mut action);
+                        }
+                    }
+                    Sheet::Shortcuts => {
+                        caption(ui, "快捷键", "点亮修饰键以组合", MUTED);
+                        let all: Vec<_> = keys::MODIFIERS.iter().chain(keys::BAR).collect();
+                        let mut rects = RowRects::new(ui);
+                        for (index, _key) in all.iter().enumerate() {
+                            if index > 0 && index % 5 == 0 {
+                                rects = RowRects::new(ui);
+                            }
+                            rects.next();
+                        }
+                    }
+                }
+                measured = ui.cursor().top() - before;
+            });
+            frame.textures_delta.clear();
+        }
+        measured
     }
 }

@@ -57,7 +57,7 @@ fn main() {
 
     let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
     type Shot = (&'static str, fn(&mut State));
-    let shots: [Shot; 13] = [
+    let shots: [Shot; 14] = [
         ("1-sign-in", |s| {
             s.form.server = "farwing.example.com:8443".into()
         }),
@@ -115,6 +115,14 @@ fn main() {
             s.open = Some("m4rf7w2qk6dt5nxe".into());
             s.stream.tier = ui::transport::Tier::Custom;
             s.stream.mbps = 20;
+        }),
+        // Watching, not controlling: the sheet offers the stream's own
+        // choices and keeps the places only a control token could fill dim.
+        ("14-viewer-watch-operations", |s| {
+            s.screen = Screen::Viewer;
+            s.online = true;
+            s.open = Some("m4rf7w2qk6dt5nxe".into());
+            s.click_tool = Some("操作");
         }),
     ];
 
@@ -442,6 +450,8 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                     summary: "超清 · 60 FPS",
                     limit: "上限 原画",
                     held: ui::transport::Tier::High,
+                    cursor_on: true,
+                    typing: ui::panels::Typing::Direct,
                     error: "",
                     chrome: state.chrome,
                     alias,

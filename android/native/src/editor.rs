@@ -1,5 +1,10 @@
 //! The system IME needs a real Android editor. NativeActivity has no editable
 //! view; open a separate, bottom-aligned window only on the user’s request.
+//!
+//! That window comes in the two styles the controller offers (see
+//! [`crate::ui::panels::Typing`]): a field that collects a whole string and
+//! sends it, and a connection with no field at all, where what the keyboard
+//! commits goes straight to the host.
 use crate::intent::Native;
 
 #[cfg(target_os = "android")]
@@ -18,7 +23,7 @@ pub struct Editor {
 
 #[cfg(target_os = "android")]
 impl Editor {
-    pub fn open(native: Native, clipboard: bool) -> Option<Self> {
+    pub fn open(native: Native, clipboard: bool, direct: bool) -> Option<Self> {
         if native.vm.is_null() || native.activity.is_null() {
             return None;
         }
@@ -66,8 +71,12 @@ impl Editor {
                 let class = env.cast_local::<JClass>(class)?;
                 let editor = env.new_object(
                     &class,
-                    jni_sig!("(Landroid/app/Activity;Z)V"),
-                    &[JValue::Object(&activity), JValue::Bool(clipboard.into())],
+                    jni_sig!("(Landroid/app/Activity;ZZ)V"),
+                    &[
+                        JValue::Object(&activity),
+                        JValue::Bool(clipboard.into()),
+                        JValue::Bool(direct.into()),
+                    ],
                 )?;
                 env.new_global_ref(editor)
             })
@@ -76,7 +85,9 @@ impl Editor {
         Some(Self { vm, object })
     }
 
-    /// None: idle, empty: dismissed, otherwise explicitly submitted text.
+    /// None: idle, empty: dismissed, otherwise text for the host. A whole
+    /// submission in the segment style, one committed character at a time in
+    /// the direct style.
     pub fn poll(&self) -> Option<String> {
         self.vm
             .attach_current_thread(|env| -> jni::errors::Result<_> {
@@ -116,7 +127,7 @@ impl Drop for Editor {
 
 #[cfg(not(target_os = "android"))]
 impl Editor {
-    pub fn open(_: Native, _: bool) -> Option<Self> {
+    pub fn open(_: Native, _: bool, _: bool) -> Option<Self> {
         None
     }
     pub fn poll(&self) -> Option<String> {

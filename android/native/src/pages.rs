@@ -175,6 +175,7 @@ impl crate::ControllerApp {
                 if !self.input_error.is_empty() {
                     error = self.input_error.clone();
                 }
+                let typing = ui::panels::Typing::of(self.preferences.direct_typing);
                 let control = ui::viewer::Control {
                     state: token
                         .as_ref()
@@ -218,6 +219,8 @@ impl crate::ControllerApp {
                             summary: &summary,
                             limit: &limit,
                             held,
+                            cursor_on: self.stream_for_open_device().cursor,
+                            typing,
                             error: &error,
                             chrome: self.chrome.visible(),
                             alias,
@@ -255,12 +258,23 @@ impl crate::ControllerApp {
                     self.screen = crate::Screen::ViewingSettings;
                     return;
                 }
+                if let Some(style) = action.typing {
+                    self.stop_input();
+                    self.preferences.direct_typing = style.code();
+                    self.save_preferences();
+                    self.chrome.hold();
+                }
                 if action.keyboard
                     && let Some(control) = token.as_ref()
                     && control.state() == crate::control::State::Holding
                 {
                     self.stop_input();
-                    self.editor = crate::editor::Editor::open(self.native, control.can_paste());
+                    let typing = ui::panels::Typing::of(self.preferences.direct_typing);
+                    self.editor = crate::editor::Editor::open(
+                        self.native,
+                        control.can_paste(),
+                        typing == ui::panels::Typing::Direct,
+                    );
                     if self.editor.is_none() {
                         self.input_error = "无法打开系统输入法".to_owned();
                     }
@@ -312,25 +326,87 @@ impl crate::ControllerApp {
     }
 
     /// The dialog has its own Android window, so IME events cannot click
-    /// the remote desktop. Never forward composition fragments or drafts.
+    /// the remote desktop. Never forward composition fragments or drafts: what
+    /// arrives here is what the keyboard committed, in whichever style the
+    /// viewer is set to.
     fn poll_editor(&mut self, ctx: &egui::Context, control: &crate::control::ControlChannel) {
-        let Some(editor) = &self.editor else {
-            return;
-        };
         ctx.request_repaint_after(std::time::Duration::from_millis(25));
         if control.pasting() {
             return;
         }
-        if let Some(text) = editor.poll() {
-            if text.is_empty() {
-                self.editor = None;
-                self.chrome.show();
-            } else if let Err(error) = control.submit(&text) {
-                self.input_error = error.to_owned();
-            } else {
-                self.input_error.clear();
+        // Take what the keyboard committed before touching the app: the poll
+        // borrows the editor, and the work below moves the session's state.
+        let queued: Vec<String> = match &self.editor {
+            Some(editor) => {
+                let mut messages = Vec::new();
+                while let Some(message) = editor.poll() {
+                    messages.push(message);
+                }
+                messages
+            }
+            None => return,
+        };
+        let direct =
+            ui::panels::Typing::of(self.preferences.direct_typing) == ui::panels::Typing::Direct;
+        let now = std::time::Instant::now();
+        for message in queued {
+            match crate::ime::chunk(&message) {
+                crate::ime::Chunk::Closed => {
+                    // Whatever the keyboard left waiting leaves first: text a
+                    // user typed must not go with the keyboard that typed it.
+                    self.flush_typing(control);
+                    self.editor = None;
+                    self.chrome.show();
+                    return;
+                }
+                crate::ime::Chunk::Backspace => {
+                    self.flush_typing(control);
+                    self.type_editor_key(control, crate::ui::keys::usage::BACKSPACE);
+                }
+                crate::ime::Chunk::Enter => {
+                    self.flush_typing(control);
+                    self.type_editor_key(control, crate::ui::keys::usage::ENTER);
+                }
+                crate::ime::Chunk::Text(text) => {
+                    if direct {
+                        // Direct typing keeps a word that needs a paste for a
+                        // moment, so a Chinese sentence is one paste and not
+                        // one per character.
+                        if let Some(ready) = self.typing.push(&text, now) {
+                            self.send_typing(control, &ready);
+                        }
+                    } else {
+                        self.send_typing(control, &text);
+                    }
+                }
             }
         }
+        if let Some(ready) = self.typing.due(now) {
+            self.send_typing(control, &ready);
+        }
+    }
+
+    /// Send whatever the direct style is still holding. Called before a key or
+    /// a dismissal, so the order the user typed in is the order the host sees.
+    fn flush_typing(&mut self, control: &crate::control::ControlChannel) {
+        if let Some(ready) = self.typing.take() {
+            self.send_typing(control, &ready);
+        }
+    }
+
+    fn send_typing(&mut self, control: &crate::control::ControlChannel, text: &str) {
+        match control.submit(text) {
+            Ok(()) => self.input_error.clear(),
+            Err(error) => self.input_error = error.to_owned(),
+        }
+    }
+
+    /// One key the keyboard's own delete or return asked for. The direct style
+    /// has no field to take it, so it goes to the host as a key the way a
+    /// physical one does.
+    fn type_editor_key(&mut self, control: &crate::control::ControlChannel, usage: u32) {
+        control.tap_key(usage, &[]);
+        self.input_error.clear();
     }
 
     /// Send `stream` to the running session and remember it for this device.
