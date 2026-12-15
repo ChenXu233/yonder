@@ -40,7 +40,7 @@
 - fork 自有（现有）：FORK.md、AGENTS.md、docs/distro/。
 - fork 自有（计划，尚未建立）：docs/decisions/（ADR）。
 - fork 核心（现有与计划）：src/platform/linux/（Linux 被控，feat/linux-host 分支）；
-  Android 工程（计划中，目录尚未建立）；crates/client-core 只在跨端复用确有必要时建立，
+  android/（Android 主控端）；crates/client-core 只在跨端复用确有必要时建立，
   优先用 src/platform 别名，不把新 crate 当目标本身。
 - 发行层改动落进上游文件的例外：src/product.rs、assets/、README.md 的定位段。
   这类改动必须登记，并尽量集中，减少同步冲突。
