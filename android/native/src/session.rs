@@ -19,6 +19,7 @@ pub enum Quality {
     High = 3,
     Ultra = 4,
     Custom = 5,
+    Lossless = 6,
 }
 
 /// Video codecs (0: the host chooses).
@@ -49,6 +50,7 @@ impl Quality {
             Q::High => Self::High,
             Q::Ultra => Self::Ultra,
             Q::Custom => Self::Custom,
+            Q::Lossless => Self::Lossless,
         }
     }
     fn protocol(self) -> farwing_protocol::session::Quality {
@@ -60,6 +62,7 @@ impl Quality {
             Self::High => Q::High,
             Self::Ultra => Q::Ultra,
             Self::Custom => Q::Custom,
+            Self::Lossless => Q::Lossless,
         }
     }
 }
@@ -530,6 +533,20 @@ mod tests {
             state.limits.as_ref().map(StreamLimits::best_quality),
             Some(farwing_protocol::session::Quality::Ultra)
         );
+    }
+
+    /// A newer host can report Lossless; the wire enum keeps its value so the
+    /// message still decodes, and the UI decides how to present it.
+    #[test]
+    fn the_lossless_tier_travels_through_the_proto_enum() {
+        use farwing_protocol::session::Quality as Q;
+        let mut settings = crate::prefs::default_stream();
+        settings.quality = Q::Lossless;
+        let wire = StreamSettings::of(settings);
+        assert_eq!(wire.quality, Quality::Lossless as i32);
+        assert_eq!(wire.quality, 6);
+        assert_eq!(wire.quality_of(), Q::Lossless);
+        assert_eq!(wire.into_protocol().quality, Q::Lossless);
     }
 
     /// A request is answered with the same non-zero request ID.

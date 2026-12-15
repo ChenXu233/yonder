@@ -218,6 +218,11 @@ pub fn sane(stream: StreamSettings) -> StreamSettings {
         0 => 0,
         fps => fps.min(FOLLOW_SCREEN_FPS),
     };
+    if stream.quality == Quality::Lossless {
+        // This controller advertises no 4:4:4 / 10-bit decoder; the host
+        // would serve the original picture (Ultra) instead.
+        stream.quality = Quality::Ultra;
+    }
     if stream.quality == Quality::Custom {
         stream.bitrate_kbps = stream
             .bitrate_kbps
@@ -352,6 +357,16 @@ mod tests {
         assert_eq!(sane(stream).bitrate_kbps, MAX_CUSTOM_MBPS * 1_000);
 
         stream.quality = Quality::High;
+        assert_eq!(sane(stream).bitrate_kbps, 0);
+    }
+
+    /// Android cannot decode the lossless picture, so a saved lossless tier
+    /// falls back to the best tier this decoder can show.
+    #[test]
+    fn a_lossless_tier_falls_back_to_the_original_picture() {
+        let mut stream = default_stream();
+        stream.quality = Quality::Lossless;
+        assert_eq!(sane(stream).quality, Quality::Ultra);
         assert_eq!(sane(stream).bitrate_kbps, 0);
     }
 

@@ -572,6 +572,9 @@ pub(crate) fn tier_view(quality: Quality) -> Tier {
         Quality::High => 3,
         Quality::Ultra => 4,
         Quality::Custom => 5,
+        // Only an 8-bit 4:2:0 decoder is offered to the host, so a lossless
+        // stream is served as 原画 (Ultra) here.
+        Quality::Lossless => 4,
     })
 }
 

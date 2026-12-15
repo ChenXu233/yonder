@@ -138,7 +138,8 @@ cargo apk build --lib --target x86_64-linux-android --features local-test-tls
 farwing://watch/<device-id>?quality=high&fps=30&weak=frame&cursor=1&bitrate=20
 ```
 
-- `quality`：`auto` / `low` / `standard` / `high` / `ultra` / `custom`（也接受「自动」「流畅」「高清」「超清」「原画」「自定义」）
+- `quality`：`auto` / `low` / `standard` / `high` / `ultra` / `custom`（也接受「自动」「流畅」「高清」「超清」「原画」「自定义」）；
+  共享来的 `lossless`（「无损」）按 `ultra` 处理（Android 不声明 4:4:4 / 10-bit 解码能力）
 - `fps`：`0`（或不写）表示跟随屏幕刷新率，最高 240。存储值是 0，发给被控端时换成
   协议上限（被控端按所编码显示器的刷新率收窄）
 - `weak`：`frame`（优先降帧率）或 `bitrate`（优先降码率）
