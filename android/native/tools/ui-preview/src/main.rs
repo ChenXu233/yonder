@@ -442,6 +442,8 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                     summary: "超清 · 60 FPS",
                     limit: "上限 原画",
                     held: ui::transport::Tier::High,
+                    cursor_on: true,
+                    typing: ui::panels::Typing::Direct,
                     error: "",
                     chrome: state.chrome,
                     alias,

@@ -11,6 +11,7 @@ pub mod icons;
 pub mod keys;
 pub mod layout;
 pub mod login;
+pub mod panels;
 pub mod settings;
 pub mod theme;
 pub mod transport;

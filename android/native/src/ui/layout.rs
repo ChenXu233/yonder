@@ -96,8 +96,9 @@ pub struct Input {
     /// How many tools the rail carries: a connecting session has fewer.
     pub tools: usize,
     pub sheet: Option<Sheet>,
-    /// Whether the sheet needs the row only a held control token can use.
-    pub holding: bool,
+    /// How tall the open sheet's content wants to be. The layout keeps it on
+    /// screen; the sheet itself scrolls what will not fit.
+    pub sheet_height: f32,
 }
 
 /// Everything the viewer draws, in points.
@@ -119,6 +120,9 @@ pub struct Layout {
     pub handle: Option<Rect>,
     /// The open sheet.
     pub sheet: Option<Rect>,
+    /// The readout drawn over the picture (the connection's own numbers). Not
+    /// a control, but a tap on it must not reach the desktop behind it.
+    pub readout: Option<Rect>,
     /// The region that answers to the controls rather than to the desktop:
     /// the controls themselves, and the gaps between them.
     pub hud: Rect,
@@ -141,6 +145,7 @@ impl Layout {
             rail: None,
             handle: None,
             sheet: None,
+            readout: None,
             hud: Rect::NOTHING,
             parts: [Rect::NOTHING; 3],
         };
@@ -155,7 +160,7 @@ impl Layout {
         layout.bar = layout.bar_rect();
         layout.back = layout.bar.map(|bar| Rect::from_min_size(bar.min, vec2(BAR, bar.height())));
         layout.rail = Some(layout.rail_rect(input.tools));
-        layout.sheet = layout.sheet_rect(input.sheet, input.holding);
+        layout.sheet = layout.sheet_rect(input.sheet, input.sheet_height);
         layout.finish();
         layout
     }
@@ -227,23 +232,12 @@ impl Layout {
     }
 
     /// The sheet: beside the rail, never over it, and inside the panel.
-    fn sheet_rect(&self, sheet: Option<Sheet>, holding: bool) -> Option<Rect> {
-        let sheet = sheet?;
-        let rows = match sheet {
-            Sheet::Operations => {
-                let common = 2.0 * CAPTION + 3.0 * ROW + 4.0 * GAP;
-                if holding {
-                    common + ROW + CAPTION + 2.0 * GAP
-                } else {
-                    common
-                }
-            }
-            Sheet::Shortcuts => ROW * 3.0 + CAPTION + GAP * 3.0,
-        };
+    fn sheet_rect(&self, sheet: Option<Sheet>, sheet_height: f32) -> Option<Rect> {
+        sheet?;
         let rail = self.rail?;
         let right = rail.left() - GAP;
         let width = (right - self.area.left()).clamp(0.0, SHEET_MAX);
-        let height = (rows + 2.0 * PAD).min(self.area.height());
+        let height = (sheet_height + 2.0 * PAD).min(self.area.height());
         let top = (self.area.center().y - height * 0.5)
             .min(self.area.bottom() - height)
             .max(self.area.top());
@@ -289,7 +283,7 @@ mod tests {
             chrome,
             tools,
             sheet: None,
-            holding: true,
+            sheet_height: 300.0,
         })
     }
 
@@ -402,7 +396,7 @@ mod tests {
                     chrome: true,
                     tools: 4,
                     sheet: Some(sheet),
-                    holding: true,
+                    sheet_height: 300.0,
                 });
                 let pane = layout.sheet.expect("sheet");
                 let rail = layout.rail.expect("rail");

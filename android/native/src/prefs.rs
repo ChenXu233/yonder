@@ -100,6 +100,10 @@ pub struct Preferences {
     /// pointer where it was and moves it by the finger's delta. Remembered
     /// across sessions, because it is a habit, not a per-device setting.
     pub trackpad: bool,
+    /// How the phone's keyboard gets text across: true types straight into
+    /// the remote caret, false collects a string in a field and sends it
+    /// whole. Also a habit, so it is kept the same way.
+    pub direct_typing: bool,
 }
 
 /// The transport a phone starts at: automatic quality, the link decides the
@@ -124,6 +128,7 @@ impl Default for Preferences {
             stream: default_stream(),
             devices: BTreeMap::new(),
             trackpad: false,
+            direct_typing: true,
         }
     }
 }

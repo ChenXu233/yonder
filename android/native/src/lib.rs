@@ -23,6 +23,7 @@ mod clipboard;
 mod control;
 mod deeplink;
 mod editor;
+mod ime;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod input;
 mod intent;
