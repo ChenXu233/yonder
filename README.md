@@ -11,7 +11,7 @@
 
 Yonder（彼方）是基于 [Farwing](https://github.com/djkcyl/farwing) 的独立多平台发行版，提供可自建的远程控制与桌面串流体验。Farwing 提供核心与协议，Yonder 负责平台适配、打包与安装更新。
 
-本发行版由 ChenXu233 维护，与 Farwing 上游无隶属关系，也不表示获得上游背书。来源、许可与品牌边界见 [FORK.md](FORK.md)，代码归属见 [三层边界](docs/distro/layers.md)。
+本发行版由 ChenXu233 维护，与 Farwing 上游无隶属关系，也不表示获得上游背书。来源、许可与品牌边界见 [FORK.md](FORK.md)，改动归属见[《改动归属》](docs/distro/ownership.md)。
 
 当前提供 Windows 客户端、Linux 主控预览、[Android 主控](android/README.md) 和自建的 **Yonder Server**。桌面、Android 与网页端共享 **Farwing Protocol**，协议版本和能力按协商结果保持互通。
 
@@ -107,6 +107,23 @@ python -m unittest discover -s scripts/brand -p "test_*.py" -v
 
 重新生成英文轮廓字标时，额外安装 fontTools，并为生成器附加 `--font <Inter变量字体.ttf>`。普通构建和图标重采样无需字体文件。
 
+### 上游同步与补丁复核
+
+在完整克隆中使用 Python 3.11+ 和 Git。先更新要比较的引用；[补丁脚本](scripts/ci/patches.py)只读当前工作树的[登记表](docs/distro/patches.toml)和指定的 Git 提交，不会自行拉取、合并或改写状态。
+
+```sh
+python scripts/ci/patches.py --check
+git fetch upstream next
+git fetch origin
+python scripts/ci/patches.py
+python scripts/ci/patches.py --head origin/automation/upstream-sync --since origin/main --cnb
+python -m unittest scripts.ci.test_patches -v
+```
+
+CNB 在主线推送和 PR 上用 `--check` 离线核对登记、提交与来源路径。上游同步预演列出上游改动和冲突涉及的补丁；实际合并后还报告迁移、回退与清理提示。
+
+`--head` 默认 `HEAD`，`--upstream` 默认 `upstream/next`。`--since` 应是目标的祖先，用于缩小待审提交范围和追踪迁移路径。同步分支落后于主线时，先在独立工作树试合，再把 `--head` 指向试合提交。`--cnb` 需要已登录的 CNB CLI 和 Git 仓库读取权限；省略后可离线运行。`--json` 输出完整报告，`--limit` 只限制文本中的提交条数。登记错误或查询失败会返回非零；[评审提示及合并判断](docs/distro/ownership.md#同步评审)由维护者复核。
+
 ## 驱动
 
 虚拟显示、输入与虚拟声卡驱动的源码在 [`drivers/`](drivers/README.md)，其硬件 ID、设备名与接口 GUID 见 [docs/dev/identity.md](docs/dev/identity.md)。驱动需要 WDK 构建，并使用你自己的代码签名证书签名；把签名后的驱动包放入 `assets/drivers/` 后重新构建客户端即可嵌入。未嵌入驱动包的构建中，相关安装入口会提示该构建未包含驱动，其余功能不受影响。
@@ -118,6 +135,7 @@ python -m unittest discover -s scripts/brand -p "test_*.py" -v
 - [Farwing Protocol 规范](docs/protocol/farwing-protocol.md) 与 [对端消息定义](docs/protocol/peer-messages.md)；[v2 设计与决策记录](docs/protocol/v2-design.md)
 - [迁移状态与验证结果](docs/migration-status.md)
 - [系统组件身份](docs/dev/identity.md)
+- [改动归属与上游回馈](docs/distro/ownership.md) · [补丁登记表](docs/distro/patches.toml)
 
 ## 许可与来源
 

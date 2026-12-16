@@ -57,10 +57,12 @@ def api(method: str, path: str, body: dict | None = None) -> tuple[int, object]:
 
 
 def list_pulls(base: str) -> list[dict]:
-    _, payload = api(
+    status, payload = api(
         "GET",
         f"/{repo_slug()}/-/pulls?state=open&base_ref={urllib.parse.quote(base)}&page_size=100",
     )
+    if status >= 300:
+        raise RuntimeError(f"list pull requests failed: {status}")
     if isinstance(payload, list):
         return [item for item in payload if isinstance(item, dict)]
     if isinstance(payload, dict):
@@ -68,22 +70,27 @@ def list_pulls(base: str) -> list[dict]:
             value = payload.get(key)
             if isinstance(value, list):
                 return [item for item in value if isinstance(item, dict)]
-    return []
+    raise RuntimeError("unexpected pull request list format")
 
 
 def upsert_pr(head: str, base: str, title: str, body: str) -> str:
+    repo = repo_slug()
     for pull in list_pulls(base):
-        if pull.get("head", {}).get("ref") == head:
+        source = pull.get("head") or {}
+        source_repo = (source.get("repo") or {}).get("path", repo)
+        if source_repo == repo and source.get("ref", "").removeprefix("refs/heads/") == head:
             number = pull.get("number")
-            api(
+            status, _ = api(
                 "PATCH",
-                f"/{repo_slug()}/-/pulls/{number}",
+                f"/{repo}/-/pulls/{number}",
                 {"title": title, "body": body},
             )
+            if status >= 300:
+                raise RuntimeError(f"update pull request #{number} failed: {status}")
             return str(number)
     status, payload = api(
         "POST",
-        f"/{repo_slug()}/-/pulls",
+        f"/{repo}/-/pulls",
         {"head": head, "base": base, "title": title, "body": body},
     )
     if status >= 300:

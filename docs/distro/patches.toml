@@ -1,0 +1,158 @@
+# Yonder 逻辑补丁登记表。维护办法见同目录 ownership.md §5。按需登记，未列出的差异仍需评审。
+version = 1
+
+# id 跨提交稳定。layer 按归属取 upstream、fork-core 或 distro，编号前缀不决定归属。
+# source_commits 按应用顺序记录下游来源。paths 是审查入口，移植以 include、exclude 为准。
+# depends_on 为可选的前置编号数组。cnb_issue、downstream_pr、upstream_pr 只填真实链接。
+# candidate 表示候选。prepared 表示已有独立主题提交，记录 topic、base 和 topic_commits。
+# submitted 需要上游 PR 链接。accepted 或 superseded 记录上游合并或等价实现 upstream_commit。
+# rejected 记录原因，再决定撤回或 downstream-only。not-applicable 用于纯发行内容。
+# sunset 需要同步后验证与清理依据 retirement，编号保留。状态表示本地已核实的进展。
+# split_from 指向拆出本项的原编号。依赖关系另用 depends_on，未确认的链接留空或省略。
+
+[[patch]]
+id = "FW-001"
+title = "集中读取本机平台、硬件和局域网信息"
+layer = "upstream"
+status = "prepared"
+source_commits = ["f4e5fa3817d644db781ed95672d05fcc0c319abd"]
+topic = "upstream/platform-seam"
+base = "3e8bcc7f16599f1be308b0ea05e388ef3045641c"
+topic_commits = ["8aedb66f7e0ff9c5d3884f3ef71be572573943b6"]
+paths = [
+  "src/platform/mod.rs",
+  "src/platform/network.rs",
+  "src/account/hardware.rs",
+]
+include = "提取平台身份、硬件类型和本机地址查询，保留上游原有注册和直连行为。"
+exclude = "各端专属后端、Android 应用及 Yonder 打包配置。"
+verify = "对照上游目标分支复核平台字段、设备信息与地址选择。主题分支变基后重新验证。"
+
+[[patch]]
+id = "FW-002"
+title = "共享 H.264 分包解析和 RTX 恢复"
+downstream_pr = "https://cnb.cool/ChenXu233/farwing/-/pulls/21"
+layer = "upstream"
+status = "candidate"
+source_commits = ["0cda8dc02b303705b30bf65cd6bee520a346d7ec"]
+paths = [
+  "crates/rtc-wire/src/h264.rs",
+  "crates/rtc-wire/src/lib.rs",
+  "src/transport/rtc/ingress.rs",
+  "src/transport/rtc/receive.rs",
+  "src/transport/video_receiver/depacketize.rs",
+]
+include = "共享负载解析与 recover_rtx_packet，保留接收端的组帧职责。"
+exclude = "FW-007 的消息长度常量、Android 接收器和本地选项。"
+verify = "桌面接收端在单 NAL、STAP-A、FU-A 和 RTX 样本上与提取前行为一致。"
+
+[[patch]]
+id = "FW-003"
+title = "Windows 卸载保留无关的同级数据"
+layer = "upstream"
+status = "candidate"
+source_commits = ["e91858f26730a76086ddf228319ea389d5ffdff4"]
+paths = ["src/platform/windows/components/application/data.rs"]
+include = "仅取 machine、remove_machine_at 和相关清理测试。测试使用上游产品名和临时目录。"
+exclude = "同文件的用户凭据匹配改动、Yonder 固定目录名和发行版身份断言。"
+verify = "只清理自有目录，保留无关同级文件。显示或音频恢复未完成时，各目录保持原状。"
+
+[[patch]]
+id = "FW-004"
+title = "管理页面和示例使用当前协议版本"
+layer = "upstream"
+status = "candidate"
+source_commits = ["e91858f26730a76086ddf228319ea389d5ffdff4"]
+paths = [
+  "server/web/src/pages/admin/Tokens.tsx",
+  "docs/server-admin-api.md",
+]
+include = "页面从 PROTOCOL_VERSION 取值。文档只取对应的请求头版本修正，按目标分支实际版本核对。"
+exclude = "同一文档中的标题、命令名、部署地址、环境变量和实例名变更。"
+verify = "管理页面复制出的示例和文档示例使用目标分支支持的版本，保留 X-Farwing-Protocol 头名和 API 路径。"
+
+[[patch]]
+id = "FW-005"
+title = "启动器与安装程序共用安装归属标识"
+layer = "upstream"
+status = "candidate"
+source_commits = ["e91858f26730a76086ddf228319ea389d5ffdff4"]
+paths = [
+  "crates/bootstrap/src/lib.rs",
+  "packaging/src/main.rs",
+  "packaging/build.rs",
+  "src/platform/windows/components/application.rs",
+]
+include = "归属标识的读写共用 DEPLOYMENT_OWNER，版本输出解析复用 PRODUCT。保持 Farwing 原有标识值和兼容性。"
+exclude = "YONDER_PAYLOAD、缓存和事件名、版本前缀具体值、界面文案及发行文件名。"
+verify = "原版安装记录仍可识别，产品名不符的载荷被拒绝，版本读取和启动器解包通过。"
+
+[[patch]]
+id = "FW-006"
+title = "Windows 服务和自启动入口共用产品常量"
+layer = "upstream"
+status = "candidate"
+source_commits = ["e91858f26730a76086ddf228319ea389d5ffdff4"]
+paths = [
+  "src/product.rs",
+  "src/platform/windows/host_service/service.rs",
+  "src/platform/windows/host_service/startup.rs",
+]
+include = "只抽取宽字符串和读取现有服务名、产品名的调用点。上游保留原有常量值。"
+exclude = "Yonder 名字、服务标识、CLSID、通知、配置档环境变量与配色。"
+verify = "对照上游默认产品，注册和查询使用同一服务名，自启动项写入和移除使用同一键名。"
+
+[[patch]]
+id = "FW-007"
+title = "共享数据通道消息大小上限"
+downstream_pr = "https://cnb.cool/ChenXu233/farwing/-/pulls/9"
+cnb_issue = "https://cnb.cool/ChenXu233/farwing/-/issues/8"
+layer = "upstream"
+status = "candidate"
+source_commits = ["2ee821c8f14d90ab091b91d5913fe780fc440439"]
+paths = [
+  "crates/rtc-wire/src/lib.rs",
+  "src/transport/rtc/negotiation.rs",
+]
+include = "只提取 MAX_DATA_CHANNEL_MESSAGE_SIZE 和桌面端引用。"
+exclude = "同一提交中的 Android 网络接入、依赖、画质策略，以及 FW-002 的媒体包解析。"
+verify = "在不依赖 Android 工程的情况下，桌面协商与接收上限保持上游原值。"
+
+[[patch]]
+id = "YD-001"
+title = "Yonder 品牌、应用身份与发布渠道"
+layer = "distro"
+status = "not-applicable"
+source_commits = ["e91858f26730a76086ddf228319ea389d5ffdff4"]
+paths = [
+  "src/product.rs",
+  "assets/brand/yonder-mark.svg",
+  "android/native/Cargo.toml",
+  "packaging/build.rs",
+  ".cnb.yml",
+  ".github/workflows/windows-build.yml",
+]
+include = "保留 Yonder 品牌值、应用与安装身份、数据隔离、各端图标、发布名称及下游文档。"
+exclude = "FW-003 至 FW-006 的通用行为单独评审。未分类的差异仍需逐项判断。"
+verify = "各端显示选定图形和名称，发行包名称匹配，Farwing 协议和驱动身份不变。"
+
+[[patch]]
+id = "YD-002"
+title = "Android 输入方式与连续输入合并"
+downstream_pr = "https://cnb.cool/ChenXu233/farwing/-/pulls/20"
+cnb_issue = "https://cnb.cool/ChenXu233/farwing/-/issues/19"
+layer = "fork-core"
+status = "downstream-only"
+source_commits = [
+  "2dbc9c2e096c4aa67d7ef2fcb140a89e59ef4eb6",
+  "7d0a28bd797e3048d395ee32b9ea179ea787fda6",
+  "1f7036dc68f68d49d093088206a9622e152d8967",
+]
+paths = [
+  "android/native/src/ime.rs",
+  "android/native/src/pages.rs",
+]
+include = "将两种输入方式、连续文本合并及键盘栏行为修正按同一输入体验追踪。"
+exclude = "同批提交中的工具面板布局、品牌和其他平台实现。"
+reason = "依赖本仓库的 Android 编辑器与观看页。若出现独立的跨平台需求，另拆通用部分。"
+verify = "两种方式下相同的编辑动作含义一致，连续输入按各自模式发送。"

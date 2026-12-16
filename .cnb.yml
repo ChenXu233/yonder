@@ -10,6 +10,24 @@
 
 main:
   push:
+    - name: patch-review
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 2
+      docker:
+        image: python:3.12-bookworm
+      stages:
+        - name: validate patch sources and CI tools
+          timeout: 10m
+          script: |
+            set -eu
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+              git fetch --no-tags --unshallow origin
+            fi
+            python3 scripts/ci/patches.py --check
+            python3 scripts/ci/check_version.py
+            python3 -m unittest discover -s scripts/ci
+
     - name: linux-rust-checks
       runner:
         tags: cnb:arch:amd64
@@ -100,6 +118,24 @@ main:
             push_tags: true
 
   pull_request:
+    - name: patch-review
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 2
+      docker:
+        image: python:3.12-bookworm
+      stages:
+        - name: validate patch sources and CI tools
+          timeout: 10m
+          script: |
+            set -eu
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+              git fetch --no-tags --unshallow origin
+            fi
+            python3 scripts/ci/patches.py --check
+            python3 scripts/ci/check_version.py
+            python3 -m unittest discover -s scripts/ci
+
     - name: linux-rust-checks
       runner:
         tags: cnb:arch:amd64

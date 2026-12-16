@@ -34,6 +34,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "ci"))
 import cnb_api  # noqa: E402
+import patches  # noqa: E402
 
 RERERE_BRANCH = "automation/rerere"
 RERERE_ARCHIVE = "rerere-cache.tar.gz"
@@ -281,6 +282,11 @@ def build_report(
         "",
     ]
     if commits:
+        rows = patches.load_register()
+        merged = None
+        if args.merge and not args.dry_run and outcome in ("clean", "resolved"):
+            merged = git("rev-parse", "HEAD")
+        lines.extend(patches.sync_review(rows, base_sha, upstream_sha, conflicted, merged))
         lines.extend(["## Commits", "", *[f"- {item}" for item in commits[:100]], ""])
         if len(commits) > 100:
             lines.append(f"- ... and {len(commits) - 100} more")
@@ -331,7 +337,7 @@ def build_report(
             "",
             "## Checks",
             "",
-            "CNB runs protocol tests, server tests and the web checks on this pull request. Windows build is not required for a sync PR.",
+            "Check current PR results and the supported clients, including the Windows application. Portable crate tests alone are insufficient.",
             "",
         ]
     )
@@ -406,21 +412,19 @@ def merge(args: argparse.Namespace, upstream_sha: str, commits: list[str]) -> tu
     if len(parents) != 3:
         raise RuntimeError("sync commit is not a two-parent merge commit")
     changed = git("diff", "--name-only", base_sha, "HEAD").splitlines()
+    outcome = "resolved" if (conflicted or resolved) else "clean"
+    text = build_report(args, upstream_sha, base_sha, commits, outcome, conflicted, resolved, changed)
     save_rerere()
 
     if args.push:
         git(
             "push",
-            "--force",
             "origin",
             f"HEAD:refs/heads/{args.branch}",
             env=auth_env(),
         )
 
-    outcome = "resolved" if (conflicted or resolved) else "clean"
-    return 0, build_report(
-        args, upstream_sha, base_sha, commits, outcome, conflicted, resolved, changed
-    )
+    return 0, text
 
 
 def main() -> int:

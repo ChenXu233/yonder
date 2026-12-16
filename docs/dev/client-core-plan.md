@@ -10,7 +10,7 @@
 - 现在不适合直接建 `crates/client-core` 并整块搬迁；依赖环路太多，会变成一次大重构。
 - 先做 **platform seam**：把平台身份、设备资料、窗口/宿主、控制面类型从 Windows/UI 里拆出来。
 - seam 稳定后再建 `client-core` crate；它只依赖 `protocol`、`rtc-wire`、`webrtc`、`rustls` 等，不依赖 egui/winit/windows。
-- 这是 fork 核心工作，不是上游交付物；上游 PR 只在有通用 seam 时单独发，不发大抽象。
+- 这属于本仓库核心代码工作，不是上游交付物；上游 PR 只在有通用 seam 时单独发，不发大抽象。
 
 ## 2. 当前依赖盘点
 
@@ -216,7 +216,7 @@ cargo check --locked --bins
 
 - 上游没有 RFC 流程；`docs/improvement-proposals.md` 是一次性协议评审，不是模板。
 - 只有 PR 1 里的通用 seam 值得上游；一次一个小 PR，不发大抽象。
-- 上游不接受就留在 fork 核心，按 AGENTS 登记；不要维护两份。
+- 上游不接受就留在本仓库核心代码，并在 PR 描述里按 [改动归属](../distro/ownership.md) 记录；不要维护两份。
 - `crates/client-core` 是我们自己的跨端需要，不作为上游 PR 的前置条件。
 
 ## 9. 风险
