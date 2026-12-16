@@ -117,6 +117,8 @@ def merge_tree_conflicts(base: str, upstream: str) -> tuple[bool, list[str], str
     )
     if proc.returncode == 0:
         return False, [], proc.stdout
+    if proc.returncode != 1 or not proc.stdout.strip():
+        raise RuntimeError(f"git merge-tree failed: {proc.stderr.strip()}")
     return True, conflicted_paths(proc.stdout), proc.stdout
 
 
