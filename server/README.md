@@ -270,6 +270,18 @@ docker compose exec farwing-server farwing-server setup-code   # 需要新的初
 
 镜像以非 root 用户（uid 10001）运行，数据卷为 `/var/lib/farwing-server`（`FARWING_DATA_DIR`），监听地址由 `FARWING_LISTEN=0.0.0.0:8443` 固定。Compose 使用 host 网络：内置中转的端口范围直接可达，服务端也能看到客户端的真实地址（限速与网络唤醒的“同一网络”判断依赖它）。需要映射端口时改用 `ports`，并发布 8443/tcp、3478/udp+tcp、5349/tcp、3479–3481/udp 与中转端口范围；Docker 的 userland-proxy 若把来源地址改写成网桥地址，请在前面放反向代理并设置“受信任的代理”。
 
+### 发布镜像与生产部署
+
+CNB 的 `v*` tag 流水线在 `build linux servers` 之后，把上一步产出的 x86_64 静态二进制（网页端已内嵌）用 `server/Dockerfile.prebuilt` 打成 `docker.cnb.cool/chenxu233/farwing/farwing-server:<tag>`（同时更新 `:latest`），再由 `scripts/ci/deploy_server.sh` 通过 SSH 部署到腾讯云主机。生产环境的 Compose 是 `server/deploy/compose.yaml`：host 网络、容器只监听回环 `127.0.0.1:8443`（Farwing 的 `tls.mode` 为 `proxy`），公网 TLS 由宿主 Caddy 在 443 终止；镜像由 `/opt/farwing/.env` 的 `FARWING_IMAGE` 固定。部署脚本会先拉取新镜像、停服、把 `/opt/farwing/data` 打包到 `/opt/farwing/backups/`，启动后检查 `/healthz`；失败时换回上一版镜像。首次部署后运行：
+
+```sh
+cd /opt/farwing
+docker compose logs farwing-server | grep "setup code"     # 首次启动的初始化码
+docker compose exec farwing-server farwing-server setup-code   # 需要新的初始化码时
+```
+
+部署凭据（主机、SSH 密钥）来自 CNB 密钥仓库 `ChenXu233/secrets` 的 `farwing-deploy.yml`，不在仓库中保存。
+
 ## systemd
 
 `sudo sh deploy/install.sh` 一步完成下面的安装（程序取自脚本旁边的 `x86_64/` 或 `aarch64/farwing-server`，或同目录的 `farwing-server`）：监听 TCP 443（用 drop-in 授予 `CAP_NET_BIND_SERVICE`，`--port` 改端口），在运行中的 ufw / firewalld 中放行端口，启动服务并打印初始化码；再次运行即升级，沿用原端口与数据。完整包中的教程 `packaging/release/GUIDE.md` 按这个方式部署。

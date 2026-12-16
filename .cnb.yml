@@ -211,6 +211,9 @@ $:
       runner:
         tags: cnb:arch:amd64
         cpus: 8
+      # 构建并推送服务端容器镜像（docker build / docker push）。
+      services:
+        - docker
       imports:
         - https://cnb.cool/ChenXu233/secrets/-/blob/main/remote-software-gh-wrokflow-token.yml
       env:
@@ -234,6 +237,29 @@ $:
           image: rust:1.95-bookworm
           script: |
             sh scripts/ci/build_linux_server.sh
+        # 服务端镜像直接打包上一步产出的静态二进制（网页端已由 build.rs 内嵌），
+        # 不在 Docker 里再编译一次。镜像名即生产部署校验的固定路径。
+        - name: build and push server image
+          timeout: 20m
+          script: |
+            set -eu
+            IMAGE="docker.cnb.cool/chenxu233/farwing/farwing-server"
+            TAG="${CNB_BRANCH:?}"
+            CONTEXT="$(mktemp -d)"
+            trap 'rm -rf "$CONTEXT"' EXIT
+            cp server/target-linux/x86_64-unknown-linux-musl/release/farwing-server "$CONTEXT/farwing-server"
+            docker build -f server/Dockerfile.prebuilt -t "$IMAGE:$TAG" -t "$IMAGE:latest" "$CONTEXT"
+            docker login docker.cnb.cool -u cnb -p "$CNB_TOKEN"
+            docker push "$IMAGE:$TAG"
+            docker push "$IMAGE:latest"
+        # 先于 Windows 发布包构建执行：服务端更新不依赖 GitHub Actions 的耗时构建。
+        - name: deploy server
+          timeout: 15m
+          image: alpine
+          imports: https://cnb.cool/ChenXu233/secrets/-/blob/main/farwing-deploy.yml
+          script:
+            - apk add --no-cache openssh-client > /dev/null 2>&1
+            - sh scripts/ci/deploy_server.sh
         - name: fetch windows artifact
           timeout: 100m
           image: python:3.12-bookworm
