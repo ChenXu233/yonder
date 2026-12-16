@@ -25,6 +25,7 @@ pub mod stream_control {
     pub mod controller;
     #[cfg(feature = "controller")]
     pub mod display;
+    pub mod quality;
     pub mod wire;
 
     pub const MAX_CUSTOM_BITRATE_MBPS: u32 = 500;
