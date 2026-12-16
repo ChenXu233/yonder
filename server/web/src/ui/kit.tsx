@@ -1,4 +1,4 @@
-// The console's own components, styled to match the Farwing client
+// The console's own components, styled to match the Yonder client
 // (`styles.css`).
 import {
   useCallback,

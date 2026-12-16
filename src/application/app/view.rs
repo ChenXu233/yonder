@@ -3,8 +3,8 @@ use super::*;
 use crate::i18n::t;
 use crate::ui::center_icon::{Icon, paint_icon};
 use crate::ui::theme::{
-    self, ACCENT as BLUE, AMBER, BG, GREEN, LINE, LOGO_LOADING, LOGO_SIDEBAR, MUTED, RED, SIDEBAR,
-    SURFACE, TEXT,
+    self, ACCENT, ACCENT_TEXT, AMBER, BG, GREEN, LINE, LOGO_LOADING, LOGO_SIDEBAR, MUTED, RED,
+    SIDEBAR, SURFACE, TEXT,
 };
 use crate::ui::{device_list, device_visuals};
 use egui::{Align, Color32, FontId, RichText, Sense, Stroke, vec2};
@@ -205,7 +205,7 @@ fn nav_item(
         ui.painter(),
         egui::Rect::from_center_size(rect.left_center() + vec2(20.0, 0.0), vec2(22.0, 22.0)),
         icon,
-        if selected { BLUE } else { MUTED },
+        if selected { ACCENT } else { MUTED },
     );
     ui.painter().text(
         rect.left_center() + vec2(42.0, 0.0),
@@ -674,7 +674,7 @@ impl DeviceCenterApp {
                     } else {
                         text.new_version.into()
                     },
-                    BLUE,
+                    ACCENT_TEXT,
                     (text.update_available)(*prerelease, version, &current),
                     Some(url.clone()),
                 )
@@ -733,7 +733,7 @@ impl DeviceCenterApp {
                 rect.right_center() - vec2(text_size.x, text_size.y * 0.5),
                 text,
                 if enabled && response.hovered() {
-                    BLUE
+                    ACCENT_TEXT
                 } else {
                     color
                 },
@@ -1047,7 +1047,7 @@ impl DeviceCenterApp {
                     egui::ProgressBar::new(current as f32 / StartupStage::ALL.len() as f32)
                         .desired_width(width)
                         .desired_height(7.0)
-                        .fill(BLUE),
+                        .fill(ACCENT),
                 );
                 content.add_space(12.0);
                 for (index, stage) in StartupStage::ALL.iter().enumerate() {
@@ -1068,10 +1068,10 @@ impl DeviceCenterApp {
                             ui.painter().circle_stroke(
                                 mark.center(),
                                 4.0,
-                                Stroke::new(1.3, if active { BLUE } else { LINE }),
+                                Stroke::new(1.3, if active { ACCENT } else { LINE }),
                             );
                             if active {
-                                ui.painter().circle_filled(mark.center(), 2.0, BLUE);
+                                ui.painter().circle_filled(mark.center(), 2.0, ACCENT);
                             }
                         }
                         ui.label(
@@ -1096,7 +1096,7 @@ impl DeviceCenterApp {
                             ui.label(
                                 RichText::new(status)
                                     .size(crate::ui::theme::SMALL)
-                                    .color(if active { BLUE } else { MUTED }),
+                                    .color(if active { ACCENT_TEXT } else { MUTED }),
                             );
                         });
                     });
@@ -1269,7 +1269,7 @@ fn server_step(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, action: &mut
                 } else {
                     t().common.next
                 })
-                .fill(BLUE)
+                .fill(theme::PRIMARY_FILL)
                 .stroke(Stroke::NONE)
                 .min_size(vec2(half, theme::CONTROL_HEIGHT)),
             )
@@ -1380,7 +1380,7 @@ fn account_step(
                 } else {
                     t().common.sign_in
                 })
-                    .fill(BLUE)
+                    .fill(theme::PRIMARY_FILL)
                     .stroke(Stroke::NONE),
             )
         })

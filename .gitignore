@@ -14,6 +14,7 @@ captures/
 *.md
 *.markdown
 !/README.md
+!/FORK.md
 !/docs/
 !/docs/**/
 !/docs/**/*.md

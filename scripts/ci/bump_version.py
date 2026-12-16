@@ -56,8 +56,10 @@ def main() -> int:
     changed: list[str] = []
     for relative, package in (
         ("Cargo.toml", None),
+        ("packaging/Cargo.toml", None),
         ("server/Cargo.toml", None),
         ("Cargo.lock", "farwing"),
+        ("packaging/Cargo.lock", "farwing-launcher"),
         ("server/Cargo.lock", "farwing-server"),
     ):
         path = ROOT / relative

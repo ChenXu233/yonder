@@ -3,12 +3,12 @@
     python packaging/release/build.py [--out DIR]
 
 Inputs (built beforehand, newer than the last source commit):
-  target/dist/Farwing-v<version>-windows-x86_64.exe      client (packaging)
-  server/target-sig/release/farwing-server.exe           Windows server
-  server/target-linux/<arch>-unknown-linux-musl/release/farwing-server
+  target/dist/Yonder-v<version>-windows-x86_64.exe      client (packaging)
+  server/target-sig/release/yonder-server.exe           Windows server
+  server/target-linux/<arch>-unknown-linux-musl/release/yonder-server
                                                          Linux servers (cargo zigbuild)
 
-Output: temp/release/Farwing-<version>-<date>-<commit>.zip and, next to it, the
+Output: temp/release/Yonder-<version>-<date>-<commit>.zip and, next to it, the
 Linux server archive it contains.
 """
 import argparse
@@ -86,18 +86,18 @@ def main():
 
     client_src = ['src', 'crates', 'vendor', 'Cargo.lock', 'assets']
     server_src = ['server/src', 'server/web/src', 'crates', 'vendor', 'server/Cargo.lock']
-    client = built(f'target/dist/Farwing-v{VERSION}-windows-x86_64.exe', client_src)
-    windows = built('server/target-sig/release/farwing-server.exe', server_src)
-    linux = {arch: built(f'server/target-linux/{arch}-unknown-linux-musl/release/farwing-server',
+    client = built(f'target/dist/Yonder-v{VERSION}-windows-x86_64.exe', client_src)
+    windows = built('server/target-sig/release/yonder-server.exe', server_src)
+    linux = {arch: built(f'server/target-linux/{arch}-unknown-linux-musl/release/yonder-server',
                          server_src)
              for arch in ('x86_64', 'aarch64')}
 
     # The Linux server archive: modes survive in tar.
-    folder = f'farwing-server-{VERSION}-linux'
+    folder = f'yonder-server-{VERSION}-linux'
     files = [('install.sh', (root / 'server/deploy/install.sh').read_bytes(), 0o755),
-             ('farwing-server.service', (root / 'server/deploy/farwing-server.service').read_bytes(), 0o644),
+             ('yonder-server.service', (root / 'server/deploy/yonder-server.service').read_bytes(), 0o644),
              ('README.md', text('linux-README.md', commit=commit, version=VERSION), 0o644)]
-    files += [(f'{arch}/farwing-server', data, 0o755) for arch, data in linux.items()]
+    files += [(f'{arch}/yonder-server', data, 0o755) for arch, data in linux.items()]
     files.append(('SHA256SUMS.txt', sums(files), 0o644))
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode='w:gz', compresslevel=9) as tar:
@@ -116,15 +116,15 @@ def main():
     package = [
         ('README.md', text('README.md', commit=commit, date=date, version=VERSION)),
         ('GUIDE.md', text('GUIDE.md', version=VERSION)),
-        (f'client/Farwing-v{VERSION}-windows-x86_64.exe', client),
+        (f'client/Yonder-v{VERSION}-windows-x86_64.exe', client),
         ('client/收集日志.ps1', (root / 'packaging/test-kit/收集日志.ps1').read_bytes()),
         (f'server/{folder}.tar.gz', archive),
-        ('server/windows/farwing-server.exe', windows),
+        ('server/windows/yonder-server.exe', windows),
         ('docs/client-usage.md', (root / 'docs/client-usage.md').read_bytes()),
         ('测试清单.md', (root / 'docs/manual-test-checklist.md').read_bytes()),
     ]
     package.append(('SHA256SUMS.txt', sums(package)))
-    top = f'Farwing-{VERSION}'
+    top = f'Yonder-{VERSION}'
     zip_path = out / f'{top}-{time.strftime("%Y%m%d")}-{commit}.zip'
     stamp = time.localtime(now)[:6]
     with zipfile.ZipFile(zip_path, 'w') as z:

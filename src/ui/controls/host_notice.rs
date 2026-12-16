@@ -57,7 +57,7 @@ fn button(ui: &mut Ui, rect: Rect, title: &str, kind: ButtonKind, enabled: bool)
     ))
     .min_size(rect.size());
     if matches!(kind, ButtonKind::Primary) {
-        button = button.fill(theme::ACCENT).stroke(egui::Stroke::NONE);
+        button = button.fill(theme::PRIMARY_FILL).stroke(egui::Stroke::NONE);
     }
     child.add_enabled(enabled, button).clicked()
 }

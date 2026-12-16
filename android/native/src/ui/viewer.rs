@@ -16,7 +16,7 @@ use super::icons::{Icon, paint_icon};
 use super::keys;
 use super::layout::{self, Layout, Sheet};
 use super::panels::{self, Section, Slot, Typing};
-use super::theme::{self, MUTED, SMALL, TEXT, TINY};
+use super::theme::{self, ACCENT_LIGHT, MUTED, SMALL, TEXT, TINY};
 use super::transport::Tier;
 
 /// What the viewer's controls asked for.
@@ -571,7 +571,6 @@ fn draw_cursor(ui: &mut egui::Ui, target: Rect, at: egui::Pos2) {
     ));
 }
 
-const BLUE: Color32 = Color32::from_rgb(142, 194, 255);
 const OUTLINE: Stroke = Stroke {
     width: 0.8,
     color: Color32::from_rgb(66, 79, 98),
@@ -607,7 +606,7 @@ fn tool(ui: &egui::Ui, rect: Rect, icon: Icon, label: &str, selected: bool, mark
         );
     }
     let color = if selected || icon == Icon::Expand {
-        BLUE
+        ACCENT_LIGHT
     } else {
         TEXT
     };
@@ -664,7 +663,11 @@ fn bar_tools(
     if let Some(rect) = back {
         let response = ui.interact(rect, ui.id().with("viewer-back"), Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "返回"));
-        let tint = if response.hovered() { BLUE } else { TEXT };
+        let tint = if response.hovered() {
+            ACCENT_LIGHT
+        } else {
+            TEXT
+        };
         paint_icon(
             p,
             Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
@@ -684,7 +687,7 @@ fn bar_tools(
     } else if view.control.state == ControlState::Asking {
         theme::AMBER
     } else {
-        BLUE
+        ACCENT_LIGHT
     };
     let note = p.text(
         pos2(right, bar.center().y),
@@ -810,7 +813,7 @@ fn section(ui: &mut egui::Ui, section: &Section, view: &Picture<'_>, action: &mu
     let color = match section.readout {
         panels::Readout::Control if view.control.holding() => theme::GREEN,
         panels::Readout::Control if view.control.state == ControlState::Asking => theme::AMBER,
-        panels::Readout::Control => BLUE,
+        panels::Readout::Control => ACCENT_LIGHT,
         _ => MUTED,
     };
     caption(ui, section.title, &note, color);
@@ -883,7 +886,7 @@ fn shortcut_rows(ui: &mut egui::Ui, view: &Picture<'_>, action: &mut ViewerActio
                 rect,
                 key.label,
                 picked,
-                if modifier { BLUE } else { TEXT },
+                if modifier { ACCENT_LIGHT } else { TEXT },
             ) {
                 if modifier {
                     action.toggle_modifier = Some(key.usage);
@@ -979,7 +982,7 @@ fn chip(ui: &egui::Ui, rect: Rect, text: &str, picked: bool, color: Color32) -> 
         Align2::CENTER_CENTER,
         text,
         FontId::proportional(SMALL),
-        if picked { BLUE } else { color },
+        if picked { ACCENT_LIGHT } else { color },
     );
     response.clicked()
 }

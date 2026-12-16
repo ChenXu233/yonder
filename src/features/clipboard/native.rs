@@ -107,7 +107,7 @@ pub(super) fn start() -> Result<()> {
                     let result = (|| -> windows::core::Result<HWND> {
                         OleInitialize(None)?;
                         let module = GetModuleHandleW(None)?;
-                        let class = windows::core::w!("Farwing.Clipboard.STA");
+                        let class = windows::core::w!("Yonder.Clipboard.STA");
                         let wc = WNDCLASSW {
                             lpfnWndProc: Some(window_proc),
                             hInstance: module.into(),

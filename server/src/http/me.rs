@@ -310,7 +310,13 @@ pub async fn totp_setup(
             "two-step verification is for administrators",
         ));
     }
-    let issuer = format!("Farwing {}", app.cfg().instance_name);
+    let cfg = app.cfg();
+    let name = cfg.instance_name.trim();
+    let issuer = if name.eq_ignore_ascii_case(crate::PRODUCT_NAME) || name.eq_ignore_ascii_case("farwing") {
+        crate::PRODUCT_NAME.to_owned()
+    } else {
+        format!("{} {name}", crate::PRODUCT_NAME)
+    };
     Ok(Json(TotpSetup {
         uri: crate::totp::uri(&secret, &issuer, &auth.user.username),
         secret,

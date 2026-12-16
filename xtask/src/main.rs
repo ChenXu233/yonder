@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const PRODUCT: &str = "Yonder";
+
 struct Options {
     build_directory: Option<PathBuf>,
     native: bool,
@@ -40,7 +42,7 @@ fn main() -> Result<()> {
             Some("--help" | "-h") => {
                 println!(
                     "cargo dist [--build-directory PATH] [--native]\n\
-                    Builds and verifies a single-file self-extracting Windows release in target/dist.\n\
+                    Builds and verifies a single-file self-extracting {PRODUCT} Windows release in target/dist.\n\
                     --native writes only the native executable to target/dist/native."
                 );
                 return Ok(());
@@ -68,7 +70,7 @@ fn main() -> Result<()> {
     let original_hash = file_hash(&source)?;
     let original_bytes = source.metadata()?.len();
     let architecture = pe_architecture(&source)?;
-    let file_name = format!("Farwing-v{version}-windows-{architecture}.exe");
+    let file_name = format!("{PRODUCT}-v{version}-windows-{architecture}.exe");
     check_manifest(&source, &root)?;
     check_startup(&source, &root, &version)?;
 
@@ -102,14 +104,17 @@ fn main() -> Result<()> {
                 .arg(target.join("launcher"))
                 // The launcher's crates lie outside its workspace: their
                 // source paths would name this checkout in panic messages.
-                .env("RUSTFLAGS", format!("--remap-path-prefix={}=farwing", root.display()))
-                .env("FARWING_PAYLOAD", &source)
+                .env(
+                    "RUSTFLAGS",
+                    format!("--remap-path-prefix={}=yonder", root.display())
+                )
+                .env("YONDER_PAYLOAD", &source)
                 .status()?
                 .success(),
             "launcher build failed; native image retained"
         );
         fs::copy(
-            target.join("launcher/release/Farwing-launcher.exe"),
+            target.join(format!("launcher/release/{PRODUCT}-launcher.exe")),
             &candidate,
         )?;
     }
@@ -218,7 +223,7 @@ fn build(root: &Path, directory: Option<PathBuf>) -> Result<(PathBuf, String)> {
             "--release",
             "--locked",
             "--bin",
-            "Farwing",
+            PRODUCT,
             "--message-format=json",
         ])
         .arg("--target-dir")
@@ -239,7 +244,7 @@ fn build(root: &Path, directory: Option<PathBuf>) -> Result<(PathBuf, String)> {
                 eprint!("{rendered}");
             }
         } else if message["reason"] == "compiler-artifact"
-            && message["target"]["name"] == "Farwing"
+            && message["target"]["name"] == PRODUCT
             && let Some(path) = message["executable"].as_str()
         {
             executables.push((
@@ -254,7 +259,7 @@ fn build(root: &Path, directory: Option<PathBuf>) -> Result<(PathBuf, String)> {
     ensure!(output.status.success(), "Cargo release build failed");
     ensure!(
         executables.len() == 1,
-        "Cargo did not identify one Farwing executable"
+        "Cargo did not identify one {PRODUCT} executable"
     );
     let (path, package_id) = executables.pop().unwrap();
     let metadata = command(cargo)
@@ -372,7 +377,7 @@ fn check_startup(executable: &Path, root: &Path, version: &str) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("check error reader failed"))??;
     ensure!(
         status.success()
-            && String::from_utf8_lossy(&output).trim() == format!("Farwing {version}"),
+            && String::from_utf8_lossy(&output).trim() == format!("{PRODUCT} {version}"),
         "release startup check failed ({status}): stdout={} stderr={}",
         String::from_utf8_lossy(&output),
         String::from_utf8_lossy(&errors)
@@ -385,4 +390,39 @@ fn check_startup(executable: &Path, root: &Path, version: &str) -> Result<()> {
 unsafe extern "system" {
     fn GetErrorMode() -> u32;
     fn SetErrorMode(mode: u32) -> u32;
+}
+
+#[test]
+fn release_targets_match_cargo_manifests() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for (manifest, name) in [
+        ("Cargo.toml", PRODUCT.to_owned()),
+        ("packaging/Cargo.toml", format!("{PRODUCT}-launcher")),
+    ] {
+        let output = command(env!("CARGO"))
+            .current_dir(root)
+            .args([
+                "metadata",
+                "--locked",
+                "--no-deps",
+                "--format-version=1",
+                "--manifest-path",
+                manifest,
+            ])
+            .stderr(Stdio::inherit())
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "Cargo metadata failed for {manifest}"
+        );
+        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let targets = metadata["packages"][0]["targets"].as_array().unwrap();
+        assert!(
+            targets
+                .iter()
+                .any(|target| { target["name"] == name && target["kind"][0] == "bin" }),
+            "missing {name} in {manifest}"
+        );
+    }
+    Ok(())
 }

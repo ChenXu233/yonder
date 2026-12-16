@@ -591,6 +591,13 @@ fn wait_for_session(
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+static RUNTIME_KEY: crate::product::WideName = crate::product::WideName::new(|| {
+    format!(
+        r"SYSTEM\CurrentControlSet\Services\{}\Runtime",
+        crate::product::SERVICE_NAME
+    )
+});
+
 pub(crate) fn paused() -> Result<bool> {
     use windows::{
         Win32::{Foundation::ERROR_FILE_NOT_FOUND, System::Registry::*},
@@ -601,7 +608,7 @@ pub(crate) fn paused() -> Result<bool> {
     let result = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
-            w!(r"SYSTEM\CurrentControlSet\Services\FarwingHostService\Runtime"),
+            RUNTIME_KEY.pcwstr(),
             w!("Paused"),
             RRF_RT_REG_DWORD,
             None,
@@ -621,7 +628,7 @@ fn boot_pause(value: Option<bool>) -> Result<bool> {
     unsafe {
         RegCreateKeyExW(
             HKEY_LOCAL_MACHINE,
-            w!(r"SYSTEM\CurrentControlSet\Services\FarwingHostService\Runtime"),
+            RUNTIME_KEY.pcwstr(),
             None,
             None,
             REG_OPTION_VOLATILE,
@@ -1237,4 +1244,3 @@ fn serve_watchers(
         }
     }
 }
-

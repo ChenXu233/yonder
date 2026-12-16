@@ -1,6 +1,6 @@
 // The first start (no administrator yet) and the recovery of an
 // administrator, both with the one-time code from the server's console
-// (`farwing-server setup-code`).
+// (`yonder-server setup-code`).
 import { useState, type FormEvent } from 'react';
 import { useT } from '../i18n/react';
 import { call, errorText } from '../lib/api';

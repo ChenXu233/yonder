@@ -5,10 +5,12 @@ fn main() {
         std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
         Ok("x86_64")
     );
+    println!("cargo:rerun-if-env-changed=YONDER_PAYLOAD");
     println!("cargo:rerun-if-env-changed=FARWING_PAYLOAD");
     let image = PathBuf::from(
-        std::env::var_os("FARWING_PAYLOAD")
-            .expect("Set FARWING_PAYLOAD to the native release Farwing.exe"),
+        std::env::var_os("YONDER_PAYLOAD")
+            .or_else(|| std::env::var_os("FARWING_PAYLOAD"))
+            .expect("Set YONDER_PAYLOAD to the native release Yonder.exe"),
     );
     let image = std::fs::canonicalize(image).expect("native payload path");
     println!("cargo:rerun-if-changed={}", image.display());
@@ -37,8 +39,9 @@ fn main() {
     let version = String::from_utf8(version.stdout).expect("UTF-8 version");
     let version = version
         .trim()
-        .strip_prefix("Farwing ")
-        .expect("Farwing payload");
+        .strip_prefix(farwing_bootstrap::PRODUCT)
+        .and_then(|s| s.strip_prefix(' '))
+        .expect("Yonder payload");
     let manifest = farwing_bootstrap::Manifest {
         schema: 1,
         version: version.into(),

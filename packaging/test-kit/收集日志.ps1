@@ -1,27 +1,30 @@
 ﻿<#
-收集本机的 Farwing 日志，打包到桌面（Farwing-logs-<计算机名>-<时间>.zip），并摘出与连接、线路、恢复有关的关键行（key-lines.txt）。
+收集本机的 Yonder 日志，打包到桌面（Yonder-logs-<计算机名>-<时间>.zip），并摘出与连接、线路、恢复有关的关键行（key-lines.txt）。
 
 用法：右键 → 使用 PowerShell 运行；或在 PowerShell 中运行 .\收集日志.ps1
   -Days    收集最近几天的日志，默认 2。
   -OutDir  zip 放在哪里，默认桌面。
+  -LegacyFarwing  只收集 Farwing 旧安装的日志和服务状态。
 装了后台服务的电脑，以管理员身份运行才能收集服务的日志。
 #>
 param(
     [int]$Days = 2,
-    [string]$OutDir = [Environment]::GetFolderPath('Desktop')
+    [string]$OutDir = [Environment]::GetFolderPath('Desktop'),
+    [switch]$LegacyFarwing
 )
 $ErrorActionPreference = 'Continue'
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$name = "Farwing-logs-$env:COMPUTERNAME-$stamp"
+$product = if ($LegacyFarwing) { 'Farwing' } else { 'Yonder' }
+$name = "$product-logs-$env:COMPUTERNAME-$stamp"
 $work = Join-Path $env:TEMP $name
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 $since = (Get-Date).AddDays(-$Days)
 $notes = New-Object System.Collections.Generic.List[string]
 
 $sources = New-Object System.Collections.Generic.List[object]
-$sources.Add(@{ Name = 'user'; Path = Join-Path $env:LOCALAPPDATA 'Farwing\logs' })
-$sources.Add(@{ Name = 'service'; Path = Join-Path $env:ProgramData 'Farwing\host\logs' })
-Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'Farwing\profiles') -Directory -ErrorAction SilentlyContinue |
+$sources.Add(@{ Name = 'user'; Path = Join-Path $env:LOCALAPPDATA "$product\logs" })
+$sources.Add(@{ Name = 'service'; Path = Join-Path $env:ProgramData "$product\host\logs" })
+Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA "$product\profiles") -Directory -ErrorAction SilentlyContinue |
     ForEach-Object { $sources.Add(@{ Name = "profile-$($_.Name)"; Path = Join-Path $_.FullName 'logs' }) }
 
 foreach ($source in $sources) {
@@ -78,15 +81,15 @@ Get-CimInstance Win32_VideoController | ForEach-Object {
 Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | ForEach-Object {
     $environment.Add("网卡：$($_.Name)（$($_.InterfaceDescription)），$($_.LinkSpeed)")
 }
-$installed = Join-Path $env:ProgramFiles 'Farwing\Farwing.exe'
+$installed = Join-Path $env:ProgramFiles "$product\$product.exe"
 if (Test-Path -LiteralPath $installed) {
     $stream = [System.IO.File]::OpenRead($installed)
     $digest = [System.Security.Cryptography.SHA256]::Create().ComputeHash($stream)
     $stream.Dispose()
     $hash = (($digest | ForEach-Object { $_.ToString('x2') }) -join '').Substring(0, 16)
-    $environment.Add("已安装的 Farwing：$installed，SHA256 前 16 位 $hash")
+    $environment.Add("已安装的 ${product}：$installed，SHA256 前 16 位 $hash")
 }
-$service = Get-Service -Name 'FarwingHostService' -ErrorAction SilentlyContinue
+$service = Get-Service -Name "${product}HostService" -ErrorAction SilentlyContinue
 if ($service) { $environment.Add("后台服务：$($service.Status)") }
 $environment | Set-Content -LiteralPath (Join-Path $work 'environment.txt') -Encoding UTF8
 if ($notes.Count) { $notes | Set-Content -LiteralPath (Join-Path $work 'notes.txt') -Encoding UTF8 }
@@ -96,4 +99,4 @@ Compress-Archive -Path (Join-Path $work '*') -DestinationPath $zip -Force
 Remove-Item -LiteralPath $work -Recurse -Force
 Write-Host "已生成：$zip"
 foreach ($note in $notes) { Write-Host $note }
-if ($Host.Name -eq 'ConsoleHost' -and -not $env:FARWING_NO_PAUSE) { Read-Host '按回车键关闭' | Out-Null }
+if ($Host.Name -eq 'ConsoleHost' -and -not $env:YONDER_NO_PAUSE -and -not $env:FARWING_NO_PAUSE) { Read-Host '按回车键关闭' | Out-Null }

@@ -30,10 +30,11 @@ impl DeviceCenterApp {
                 ui.vertical(|ui| {
                     ui.add_space(5.0);
                     ui.label(
-                        RichText::new(crate::APP_NAME)
+                        RichText::new(crate::product::BRAND_NAME)
                             .size(crate::ui::theme::TITLE)
                             .strong(),
                     );
+                    ui.label(RichText::new(crate::product::TAGLINE).size(theme::BODY));
                     ui.label(
                         RichText::new(format!(
                             "v{}  ·  {} {}",
@@ -61,11 +62,9 @@ impl DeviceCenterApp {
                     .strong(),
             );
             ui.add_space(6.0);
-            ui.label(
-                RichText::new(text.ffmpeg_notice)
-                    .size(crate::ui::theme::COMPACT_TEXT)
-                    .color(MUTED),
-            );
+            for notice in [text.fork_notice, text.ffmpeg_notice] {
+                ui.label(RichText::new(notice).size(theme::COMPACT_TEXT).color(MUTED));
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui.link(text.license_notice).clicked() {
                     self.center_ui.legal_document = Some(LegalDocument::License);
@@ -86,7 +85,7 @@ impl DeviceCenterApp {
             LegalDocument::License => (
                 "Copyright and License Notice",
                 concat!(
-                    "Farwing is licensed under the GNU Affero General Public License v3.0 only.\n\n",
+                    "Yonder, based on Farwing, is licensed under the GNU Affero General Public License v3.0 only.\n\n",
                     include_str!("../../../../LICENSE"),
                 ),
             ),
@@ -178,7 +177,7 @@ impl DeviceCenterApp {
                 } else {
                     (text.update_found_release)(version)
                 },
-                BLUE,
+                ACCENT_TEXT,
                 Some(url.clone()),
             ),
         };

@@ -1,13 +1,13 @@
 #!/bin/sh
-# Farwing Server 安装 / 升级脚本（Linux，systemd）。
+# Yonder Server 安装 / 升级脚本（Linux，systemd）。
 #
 #   sudo sh install.sh [--port 端口] [--no-firewall]
 #
-# 安装或升级 /usr/local/bin/farwing-server 与 systemd 服务，网页与接口监听
+# 安装或升级 /usr/local/bin/yonder-server 与 systemd 服务，网页与接口监听
 # 端口（默认 443，直接对外提供 HTTPS，证书在网页初始化时选“自动申请”），
 # 在运行中的 ufw / firewalld 中放行所需端口，然后启动服务。数据保存在
 # /var/lib/farwing-server，升级时保留。程序取自本脚本旁边的
-# <架构>/farwing-server（x86_64 或 aarch64）或 farwing-server。
+# <架构>/yonder-server（x86_64 或 aarch64）或 yonder-server。
 set -eu
 
 PORT=443
@@ -39,19 +39,32 @@ case "$(uname -m)" in
   aarch64|arm64) arch=aarch64 ;;
   *) echo "不支持的架构：$(uname -m)（支持 x86_64 与 aarch64）" >&2; exit 1 ;;
 esac
-binary="$here/$arch/farwing-server"
-[ -f "$binary" ] || binary="$here/farwing-server"
-[ -f "$binary" ] || { echo "找不到 $here/$arch/farwing-server" >&2; exit 1; }
+binary="$here/$arch/yonder-server"
+[ -f "$binary" ] || binary="$here/yonder-server"
+[ -f "$binary" ] || { echo "找不到 $here/$arch/yonder-server" >&2; exit 1; }
 
-unit=/etc/systemd/system/farwing-server.service
-dropin=/etc/systemd/system/farwing-server.service.d/listen.conf
+unit=/etc/systemd/system/yonder-server.service
+dropin="$unit.d/listen.conf"
 data=/var/lib/farwing-server
+legacy=/etc/systemd/system/farwing-server.service
+if systemctl is-active --quiet farwing-server || systemctl is-enabled --quiet farwing-server; then
+  echo "请先停用旧服务（systemctl disable --now farwing-server），避免两个服务共用数据库。" >&2
+  exit 1
+fi
+
 upgrade=0
-[ -f "$unit" ] && upgrade=1
+if [ -f "$unit" ] || [ -f "$data/farwing.db" ]; then
+  upgrade=1
+fi
+previous="$dropin"
+if [ ! -f "$unit" ] && [ -f "$legacy" ]; then
+  previous="$legacy.d/listen.conf"
+fi
 
 # 升级且没有指定端口时沿用原来的端口。
-if [ "$upgrade" = 1 ] && [ "$PORT_GIVEN" = 0 ] && [ -f "$dropin" ]; then
-  kept=$(sed -n 's/^Environment=FARWING_LISTEN=.*:\([0-9][0-9]*\)$/\1/p' "$dropin")
+if [ "$upgrade" = 1 ] && [ "$PORT_GIVEN" = 0 ] && [ -f "$previous" ]; then
+  kept=$(sed -n -e 's/^Environment=FARWING_LISTEN=/Environment=YONDER_LISTEN=/' \
+    -e 's/^Environment=YONDER_LISTEN=.*:\([0-9][0-9]*\)$/\1/p' "$previous")
   [ -n "$kept" ] && PORT=$kept
 fi
 
@@ -68,16 +81,16 @@ if ! id farwing >/dev/null 2>&1; then
   useradd --system --home-dir "$data" --shell "$nologin" farwing
 fi
 
-if [ "$upgrade" = 1 ]; then
-  systemctl stop farwing-server 2>/dev/null || true
+if [ -f "$unit" ]; then
+  systemctl stop yonder-server 2>/dev/null || true
 fi
-install -m 0755 "$binary" /usr/local/bin/farwing-server
-install -m 0644 "$here/farwing-server.service" "$unit"
+install -m 0755 "$binary" /usr/local/bin/yonder-server
+install -m 0644 "$here/yonder-server.service" "$unit"
 mkdir -p "$(dirname "$dropin")"
 {
   echo "# 由 install.sh 生成：网页与接口的监听地址。"
   echo "[Service]"
-  echo "Environment=FARWING_LISTEN=0.0.0.0:$PORT"
+  echo "Environment=YONDER_LISTEN=0.0.0.0:$PORT"
   # 1024 以下的端口：443，以及证书 HTTP-01 验证用的 80。
   echo "AmbientCapabilities=CAP_NET_BIND_SERVICE"
   echo "CapabilityBoundingSet=CAP_NET_BIND_SERVICE"
@@ -102,19 +115,19 @@ if [ "$FIREWALL" = 1 ]; then
 fi
 
 systemctl daemon-reload
-systemctl enable farwing-server >/dev/null 2>&1
-systemctl restart farwing-server
+systemctl enable yonder-server >/dev/null 2>&1
+systemctl restart yonder-server
 # 等到开始监听（初始化码要在服务写入自己的之后再生成）。
 tries=0
 while [ $tries -lt 20 ]; do
   sleep 1
   tries=$((tries + 1))
-  systemctl is-active --quiet farwing-server || continue
+  systemctl is-active --quiet yonder-server || continue
   command -v ss >/dev/null 2>&1 || { sleep 2; break; }
   ss -Htln "sport = :$PORT" 2>/dev/null | grep -q . && break
 done
-if ! systemctl is-active --quiet farwing-server; then
-  echo "服务没有启动。查看日志：journalctl -u farwing-server -n 50 --no-pager" >&2
+if ! systemctl is-active --quiet yonder-server; then
+  echo "服务没有启动。查看日志：journalctl -u yonder-server -n 50 --no-pager" >&2
   exit 1
 fi
 
@@ -125,16 +138,16 @@ else
 fi
 echo
 if [ "$upgrade" = 1 ]; then
-  echo "Farwing Server 已升级并重新启动（TCP $PORT），数据与设置保留。"
+  echo "Yonder Server 已升级并重新启动（TCP $PORT），数据与设置保留。"
   echo "网页端：$address"
 else
   # 新的初始化码（取代服务启动时打印的那个），以服务的用户运行（数据库权限）。
   if command -v runuser >/dev/null 2>&1; then
-    code=$(runuser -u farwing -- /usr/local/bin/farwing-server --data-dir "$data" setup-code | sed -n 's/^Setup code: //p')
+    code=$(runuser -u farwing -- /usr/local/bin/yonder-server --data-dir "$data" setup-code | sed -n 's/^Setup code: //p')
   else
-    code=$(su -s /bin/sh farwing -c "/usr/local/bin/farwing-server --data-dir $data setup-code" | sed -n 's/^Setup code: //p')
+    code=$(su -s /bin/sh farwing -c "/usr/local/bin/yonder-server --data-dir $data setup-code" | sed -n 's/^Setup code: //p')
   fi
-  echo "Farwing Server 已安装并运行（TCP $PORT）。"
+  echo "Yonder Server 已安装并运行（TCP $PORT）。"
   echo "初始化码：$code（24 小时有效）"
   echo "用浏览器打开 $address/setup 完成初始化。"
 fi

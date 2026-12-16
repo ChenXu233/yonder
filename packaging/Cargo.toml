@@ -7,7 +7,7 @@ license = "AGPL-3.0-only"
 build = "build.rs"
 
 [[bin]]
-name = "Farwing-launcher"
+name = "Yonder-launcher"
 path = "src/main.rs"
 
 [dependencies]

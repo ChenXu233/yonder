@@ -93,6 +93,13 @@ pub fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
         LOGO_HEIGHT,
         TEXT,
     );
+    painter.text(
+        egui::pos2(card.center().x, card.top() + LOGO_BAND),
+        egui::Align2::CENTER_CENTER,
+        "心向彼方，振翅翱翔",
+        egui::FontId::proportional(SMALL),
+        MUTED,
+    );
 
     let column = Rect::from_min_max(
         egui::pos2(
@@ -155,7 +162,7 @@ pub fn form(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, error: &str) ->
         field_label(ui, Icon::Server, "服务器地址");
         ui.add_sized(
             [width, CONTROL_HEIGHT],
-            field(&mut form.server, "例如 farwing.example.com:8443"),
+            field(&mut form.server, "例如 yonder.example.com:8443"),
         );
         ui.add_space(4.0);
         field_label(ui, Icon::User, "用户名");

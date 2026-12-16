@@ -1,4 +1,4 @@
-//! Single source of Farwing product identity and the per-process profile.
+//! Single source of Yonder product identity and the per-process profile.
 //!
 //! A *profile* isolates per-user identity: data directories, credential
 //! service names, kernel object names, pipes and the window markers used for
@@ -16,21 +16,28 @@ use std::sync::OnceLock;
 #[cfg(windows)]
 use windows::core::PCWSTR;
 
-/// Brand and directory name (`%LOCALAPPDATA%\Farwing`, `Local\Farwing.*`).
-pub const PRODUCT_NAME: &str = "Farwing";
+/// Brand and directory name (`%LOCALAPPDATA%\Yonder`, `Local\Yonder.*`).
+pub const PRODUCT_NAME: &str = "Yonder";
+/// Full bilingual branding for the About page.
+pub const BRAND_NAME: &str = "Yonder · 彼方";
+pub const TAGLINE: &str = "心向彼方，振翅翱翔";
 /// Full client name for descriptive text.
-pub const CLIENT_NAME: &str = "Farwing Client";
+pub const CLIENT_NAME: &str = "Yonder Client";
 /// Lowercase identifier prefix (credential service names and similar keys).
-pub const PRODUCT_PREFIX: &str = "farwing";
-/// File name of the application image (`%ProgramFiles%\Farwing\Farwing.exe`).
-pub const EXECUTABLE_NAME: &str = "Farwing.exe";
-/// Machine-wide Windows service (default profile only). Literal copies exist
-/// where `w!` needs a string literal; keep them in sync.
-pub const SERVICE_NAME: &str = "FarwingHostService";
-pub const SERVICE_DISPLAY_NAME: &str = "Farwing Host Service";
+pub const PRODUCT_PREFIX: &str = "yonder";
+/// File name of the application image (`%ProgramFiles%\Yonder\Yonder.exe`).
+pub const EXECUTABLE_NAME: &str = "Yonder.exe";
+/// Machine-wide Windows service (default profile only).
+pub const SERVICE_NAME: &str = "YonderHostService";
+pub const SERVICE_DISPLAY_NAME: &str = "Yonder Host Service";
+/// Stable, distribution-specific CLSID of the Windows toast activator.
+#[cfg(windows)]
+pub(crate) const TOAST_ACTIVATOR: windows::core::GUID =
+    windows::core::GUID::from_u128(0x6cc732da_bdd2_4157_96ef_ee2f586454fb);
 /// Inherited by child processes so plugin hosts, agents and relaunches stay in
 /// the profile of the process that started them.
-pub const PROFILE_ENV: &str = "FARWING_PROFILE";
+pub const PROFILE_ENV: &str = "YONDER_PROFILE";
+const LEGACY_PROFILE_ENV: &str = "FARWING_PROFILE";
 /// Global command-line option selecting the profile.
 pub const PROFILE_ARG: &str = "--profile";
 pub const DEFAULT_PROFILE: &str = "default";
@@ -57,15 +64,28 @@ fn validated(name: &str, source: &str) -> Result<String> {
 }
 
 fn resolve(cli_value: Option<&str>) -> Result<String> {
+    resolve_with(cli_value, |key| std::env::var_os(key))
+}
+
+fn resolve_with(
+    cli_value: Option<&str>,
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Result<String> {
     if let Some(value) = cli_value {
         return validated(value, PROFILE_ARG);
     }
-    match std::env::var(PROFILE_ENV) {
-        Ok(value) if value.is_empty() => Ok(DEFAULT_PROFILE.to_owned()),
-        Ok(value) => validated(&value, PROFILE_ENV),
-        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_PROFILE.to_owned()),
-        Err(std::env::VarError::NotUnicode(_)) => bail!("{PROFILE_ENV} 不是有效的 Unicode 文本"),
+    for key in [PROFILE_ENV, LEGACY_PROFILE_ENV] {
+        if let Some(value) = lookup(key) {
+            let Ok(value) = value.into_string() else {
+                bail!("{key} 不是有效的 Unicode 文本");
+            };
+            if value.is_empty() {
+                break;
+            }
+            return validated(&value, key);
+        }
     }
+    Ok(DEFAULT_PROFILE.to_owned())
 }
 
 /// Extracts `--profile <NAME>` / `--profile=<NAME>` from raw process arguments
@@ -104,9 +124,9 @@ where
     Ok(found)
 }
 
-/// Resolves the process profile: CLI `--profile`, then `FARWING_PROFILE`, else
-/// `default`. The result is pinned for the process lifetime and exported as
-/// `FARWING_PROFILE` so every child process inherits it.
+/// Resolves `--profile`, then `YONDER_PROFILE`, then the legacy `FARWING_PROFILE`.
+/// An empty environment value explicitly selects `default`. Pin the result for
+/// the process lifetime and export `YONDER_PROFILE` for child processes.
 ///
 /// Call at the very beginning of `main`, before any other thread exists.
 pub fn init_profile(cli_value: Option<&str>) -> Result<()> {
@@ -137,7 +157,7 @@ pub fn is_default_profile() -> bool {
 }
 
 /// Product name for user-visible places that must tell profiles apart, such as
-/// the notification-area tooltip: `Farwing` or `Farwing (<profile>)`.
+/// the notification-area tooltip: `Yonder` or `Yonder (<profile>)`.
 pub fn display_name() -> String {
     if is_default_profile() {
         PRODUCT_NAME.to_owned()
@@ -146,8 +166,8 @@ pub fn display_name() -> String {
     }
 }
 
-/// URI scheme for toast activation: `farwing-notification` for the default
-/// profile and `farwing-<profile>-notification` otherwise.
+/// URI scheme for toast activation: `yonder-notification` for the default
+/// profile and `yonder-<profile>-notification` otherwise.
 pub fn notification_scheme() -> String {
     if is_default_profile() {
         format!("{PRODUCT_PREFIX}-notification")
@@ -156,8 +176,8 @@ pub fn notification_scheme() -> String {
     }
 }
 
-/// Application User Model ID of the toast sender: `Farwing.RemoteAccess` or
-/// `Farwing.RemoteAccess.<profile>`.
+/// Application User Model ID of the toast sender: `Yonder.RemoteAccess` or
+/// `Yonder.RemoteAccess.<profile>`.
 pub fn aumid() -> String {
     if is_default_profile() {
         format!("{PRODUCT_NAME}.RemoteAccess")
@@ -166,8 +186,8 @@ pub fn aumid() -> String {
     }
 }
 
-/// Start-menu shortcut carrying the profile's [`aumid`]: `Farwing.lnk` or
-/// `Farwing (<profile>).lnk`. One shortcut holds one AUMID, so profiles need
+/// Start-menu shortcut carrying the profile's [`aumid`]: `Yonder.lnk` or
+/// `Yonder (<profile>).lnk`. One shortcut holds one AUMID, so profiles need
 /// distinct files.
 pub fn shortcut_file_name() -> String {
     format!("{}.lnk", display_name())
@@ -212,13 +232,15 @@ pub fn local_data_dir() -> Result<PathBuf> {
     })
 }
 
-/// Machine scope `%ProgramData%\Farwing`. Owned by the machine-wide service,
+/// Machine scope `%ProgramData%\Yonder`. Owned by the machine-wide service,
 /// so it is only meaningful for the default profile.
 #[cfg(windows)]
 pub fn program_data_dir() -> Result<PathBuf> {
-    Ok(known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramData)
-        .context(crate::i18n::t().system.program_data_unknown)?
-        .join(PRODUCT_NAME))
+    Ok(
+        known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramData)
+            .context(crate::i18n::t().system.program_data_unknown)?
+            .join(PRODUCT_NAME),
+    )
 }
 
 #[cfg(windows)]
@@ -239,8 +261,8 @@ fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Profile-specific object name: `Farwing.<suffix>` (default profile) or
-/// `Farwing.<profile>.<suffix>`.
+/// Profile-specific object name: `Yonder.<suffix>` (default profile) or
+/// `Yonder.<profile>.<suffix>`.
 pub fn object_name(suffix: &str) -> String {
     if is_default_profile() {
         machine_object_name(suffix)
@@ -249,7 +271,7 @@ pub fn object_name(suffix: &str) -> String {
     }
 }
 
-/// Profile-independent object name `Farwing.<suffix>`, for machine-wide
+/// Profile-independent object name `Yonder.<suffix>`, for machine-wide
 /// components and for names whose cross-profile sharing is harmless
 /// (process-local window classes, clipboard formats).
 pub fn machine_object_name(suffix: &str) -> String {
@@ -266,18 +288,18 @@ pub fn global_object(suffix: &str) -> String {
     format!("Global\\{}", object_name(suffix))
 }
 
-/// `Global\Farwing.<suffix>` regardless of profile, for locks that guard
+/// `Global\Yonder.<suffix>` regardless of profile, for locks that guard
 /// machine-wide state such as component installation.
 pub fn machine_global_object(suffix: &str) -> String {
     format!("Global\\{}", machine_object_name(suffix))
 }
 
-/// Named pipe path `\\.\pipe\Farwing.<suffix>` / `\\.\pipe\Farwing.<profile>.<suffix>`.
+/// Named pipe path `\\.\pipe\Yonder.<suffix>` / `\\.\pipe\Yonder.<profile>.<suffix>`.
 pub fn pipe_name(suffix: &str) -> String {
     format!(r"\\.\pipe\{}", object_name(suffix))
 }
 
-/// Credential-store service name `farwing.<suffix>` / `farwing.<profile>.<suffix>`.
+/// Credential-store service name `yonder.<suffix>` / `yonder.<profile>.<suffix>`.
 pub fn keyring_service(suffix: &str) -> String {
     if is_default_profile() {
         format!("{PRODUCT_PREFIX}.{suffix}")
@@ -297,6 +319,11 @@ pub fn window_class(suffix: &str) -> String {
 pub fn instance_atom(suffix: &str) -> String {
     object_name(suffix)
 }
+
+#[cfg(windows)]
+pub(crate) static PRODUCT_NAME_WIDE: WideName = WideName::new(|| PRODUCT_NAME.to_owned());
+#[cfg(windows)]
+pub(crate) static SERVICE_NAME_WIDE: WideName = WideName::new(|| SERVICE_NAME.to_owned());
 
 /// A null-terminated UTF-16 name built once on first use and kept for the
 /// process lifetime, for Win32 APIs and structures that take `PCWSTR`.
@@ -339,12 +366,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn distribution_identity() {
+        assert_eq!(PRODUCT_NAME, "Yonder");
+        assert_eq!(CLIENT_NAME, "Yonder Client");
+        assert_eq!(PRODUCT_PREFIX, "yonder");
+        assert_eq!(EXECUTABLE_NAME, "Yonder.exe");
+        assert_eq!(crate::VIEWER_TITLE_PREFIX, "Yonder — ");
+        assert_eq!(SERVICE_NAME, "YonderHostService");
+        assert_eq!(SERVICE_DISPLAY_NAME, "Yonder Host Service");
+        assert_eq!(machine_global_object("Setup"), r"Global\Yonder.Setup");
+        #[cfg(windows)]
+        {
+            assert_eq!(farwing_bootstrap::PRODUCT, PRODUCT_NAME);
+            assert_eq!(farwing_bootstrap::IMAGE, EXECUTABLE_NAME);
+            assert_eq!(
+                farwing_bootstrap::DEPLOYMENT_OWNER,
+                "Yonder deployment v1\n"
+            );
+        }
+    }
+
+    #[test]
+    fn localized_client_labels_use_the_distribution_name() {
+        for language in crate::i18n::Language::ALL {
+            let text = crate::i18n::messages(language);
+            for label in [
+                text.controls.tray_open,
+                text.center.share_intro,
+                text.center.share_how_to,
+                text.app.uninstall_title,
+                text.app.update_title,
+                text.app.remove_data,
+            ] {
+                assert!(label.contains(PRODUCT_NAME), "{language:?}: {label}");
+            }
+            assert!(text.settings.fork_notice.contains("Farwing"));
+        }
+    }
+
+    #[test]
+    fn user_identity_is_scoped_to_the_distribution_and_profile() {
+        let mut expected = local_app_data().unwrap().join("Yonder");
+        let mut object = String::from("Yonder");
+        let mut keyring = String::from("yonder");
+        let mut scheme = String::from("yonder");
+        let mut sender = String::from("Yonder.RemoteAccess");
+        if !is_default_profile() {
+            expected = expected.join("profiles").join(profile());
+            object.push_str(&format!(".{}", profile()));
+            keyring.push_str(&format!(".{}", profile()));
+            scheme.push_str(&format!("-{}", profile()));
+            sender.push_str(&format!(".{}", profile()));
+        }
+        assert_eq!(local_data_dir().unwrap(), expected);
+        assert_eq!(pipe_name("Test"), format!(r"\\.\pipe\{object}.Test"));
+        assert_eq!(keyring_service("session"), format!("{keyring}.session"));
+        assert_eq!(notification_scheme(), format!("{scheme}-notification"));
+        assert_eq!(aumid(), sender);
+    }
+
+    #[test]
+    fn profile_precedence_and_legacy_fallback() {
+        let select = |cli: Option<&str>, current: Option<&str>, legacy: Option<&str>| {
+            resolve_with(cli, |key| {
+                match key {
+                    "YONDER_PROFILE" => current,
+                    "FARWING_PROFILE" => legacy,
+                    _ => panic!("unexpected profile key {key}"),
+                }
+                .map(OsString::from)
+            })
+        };
+        assert_eq!(select(None, None, None).unwrap(), "default");
+        assert_eq!(select(None, None, Some("legacy")).unwrap(), "legacy");
+        assert_eq!(select(None, Some(""), Some("legacy")).unwrap(), "default");
+        assert_eq!(select(None, Some("dev"), Some("legacy")).unwrap(), "dev");
+        assert_eq!(
+            select(Some("cli"), Some("dev"), Some("legacy")).unwrap(),
+            "cli"
+        );
+        assert!(select(None, Some("Invalid"), Some("legacy")).is_err());
+    }
+
+    #[test]
     fn profile_names() {
         let (longest, too_long) = ("a".repeat(32), "a".repeat(33));
         for name in ["default", "dev", "a", "0", "dev-2", "a-", longest.as_str()] {
             assert!(valid_profile(name), "{name}");
         }
-        for name in ["", "-dev", "Dev", "dev_2", "dev.2", "dev 2", "é", too_long.as_str()] {
+        for name in [
+            "",
+            "-dev",
+            "Dev",
+            "dev_2",
+            "dev.2",
+            "dev 2",
+            "é",
+            too_long.as_str(),
+        ] {
             assert!(!valid_profile(name), "{name}");
         }
     }
@@ -353,8 +472,14 @@ mod tests {
     fn profile_arguments() {
         let parse = |args: &[&str]| profile_arg(args.iter().map(OsString::from));
         assert_eq!(parse(&["gui"]).unwrap(), None);
-        assert_eq!(parse(&["--profile", "dev", "gui"]).unwrap().as_deref(), Some("dev"));
-        assert_eq!(parse(&["gui", "--profile=dev"]).unwrap().as_deref(), Some("dev"));
+        assert_eq!(
+            parse(&["--profile", "dev", "gui"]).unwrap().as_deref(),
+            Some("dev")
+        );
+        assert_eq!(
+            parse(&["gui", "--profile=dev"]).unwrap().as_deref(),
+            Some("dev")
+        );
         assert_eq!(parse(&["--", "--profile", "dev"]).unwrap(), None);
         assert!(parse(&["--profile"]).is_err());
         assert!(parse(&["--profile", "a", "--profile", "b"]).is_err());

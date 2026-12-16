@@ -714,6 +714,7 @@ pub fn configure(style: &mut egui::Style, height: f32) {
     style.visuals.extreme_bg_color = theme::SIDEBAR;
     style.visuals.override_text_color = Some(TEXT);
     style.visuals.weak_text_color = Some(MUTED);
+    style.visuals.hyperlink_color = theme::ACCENT_TEXT;
     style.visuals.selection.bg_fill = theme::SELECTION;
     style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
     for widgets in [
@@ -733,7 +734,7 @@ pub fn configure(style: &mut egui::Style, height: f32) {
     hovered.fg_stroke.color = TEXT;
     hovered.corner_radius = theme::CONTROL_RADIUS.into();
     let active = &mut style.visuals.widgets.active;
-    active.bg_fill = ACCENT;
+    active.bg_fill = theme::PRIMARY_FILL;
     active.weak_bg_fill = theme::ACTIVE;
     active.bg_stroke = Stroke::new(1.0, ACCENT);
     active.fg_stroke.color = TEXT;
@@ -780,7 +781,7 @@ pub(crate) fn release_notes(ui: &mut egui::Ui, notes: &str) {
 
 pub fn primary(label: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).color(Color32::WHITE))
-        .fill(ACCENT)
+        .fill(theme::PRIMARY_FILL)
         .stroke(Stroke::NONE)
         .min_size(vec2(64.0, HEIGHT))
 }
@@ -798,7 +799,7 @@ pub(crate) fn centered_primary(label: &str) -> egui::Button<'_> {
         egui::Atom::grow(),
     ))
     .gap(0.0)
-    .fill(ACCENT)
+    .fill(theme::PRIMARY_FILL)
     .stroke(Stroke::NONE)
     .min_size(vec2(64.0, HEIGHT))
 }

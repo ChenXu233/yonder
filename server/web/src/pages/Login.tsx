@@ -7,7 +7,7 @@ import { useAuth } from '../lib/auth';
 import { Link, navigate, useLocation } from '../lib/router';
 import { Alert, Button, Field, Input } from '../ui/kit';
 import { LangSwitch } from '../ui/LangSwitch';
-import { BrandLogo } from '../ui/BrandLogo';
+import { BrandLogo, SourceLink } from '../ui/BrandLogo';
 import { instanceText } from '../lib/format';
 
 export function AuthFrame({
@@ -28,6 +28,9 @@ export function AuthFrame({
       <div className={`auth-card ${wide ? 'wide' : ''}`}>
         <div className="auth-brand">
           <BrandLogo height={30} />
+          <div className="small muted" lang="zh-CN">
+            心向彼方，振翅翱翔
+          </div>
           {instanceText(info?.instance_name) && <div className="small muted">{instanceText(info?.instance_name)}</div>}
         </div>
         <div className="auth-panel">
@@ -35,6 +38,7 @@ export function AuthFrame({
           {children}
         </div>
         {foot && <div className="auth-foot">{foot}</div>}
+        <SourceLink />
       </div>
     </div>
   );

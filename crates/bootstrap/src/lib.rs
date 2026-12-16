@@ -21,12 +21,14 @@ pub use cache::{Runtime, collect};
 
 /// Product directory name below `%LOCALAPPDATA%`. This crate cannot depend on
 /// the application crate, so it mirrors `farwing::product::PRODUCT_NAME`.
-pub const PRODUCT: &str = "Farwing";
-pub const READY_ENV: &str = "FARWING_BOOT_READY";
-pub const ORIGIN_ENV: &str = "FARWING_BOOT_ORIGIN";
-/// Launcher handoff events are `Local\Farwing.Boot.<pid>-<uuid>`.
-pub const BOOT_EVENT_PREFIX: &str = "Local\\Farwing.Boot.";
-pub const IMAGE: &str = "Farwing.exe";
+pub const PRODUCT: &str = "Yonder";
+pub const IMAGE: &str = "Yonder.exe";
+/// Shared by the native installer and the launcher when reusing an installation.
+pub const DEPLOYMENT_OWNER: &str = "Yonder deployment v1\n";
+pub const READY_ENV: &str = "YONDER_BOOT_READY";
+pub const ORIGIN_ENV: &str = "YONDER_BOOT_ORIGIN";
+/// Launcher handoff events are `Local\Yonder.Boot.<pid>-<uuid>`.
+pub const BOOT_EVENT_PREFIX: &str = "Local\\Yonder.Boot.";
 const RECORD: &str = "manifest.json";
 const MAX_IMAGE: u64 = 256 * 1024 * 1024;
 
@@ -103,9 +105,11 @@ pub fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
     Ok(PathBuf::from(text?))
 }
 pub fn root() -> Result<PathBuf> {
-    Ok(known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData)?
-        .join(PRODUCT)
-        .join("runtime"))
+    Ok(
+        known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData)?
+            .join(PRODUCT)
+            .join("runtime"),
+    )
 }
 fn no_reparse(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {

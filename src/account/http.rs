@@ -1,4 +1,4 @@
-//! HTTPS transport to the configured Farwing Server.
+//! HTTPS transport to the configured Yonder Server.
 //!
 //! Request semantics (paths, bodies, errors) belong to `api`. This module owns
 //! the TLS trust decision and the shared connection pool for one server.
@@ -47,10 +47,12 @@ impl ServerHttp {
             .redirect(reqwest::redirect::Policy::none())
             .gzip(true)
             .connect_timeout(Duration::from_secs(10))
-            .user_agent(concat!(
-                "Farwing/",
+            .user_agent(format!(
+                "{}/{} ({}; {})",
+                crate::APP_NAME,
                 env!("CARGO_PKG_VERSION"),
-                " (windows; x86_64)"
+                std::env::consts::OS,
+                std::env::consts::ARCH
             ))
             .build()
             .context(crate::i18n::t().session.https_client_failed)?;
@@ -109,7 +111,7 @@ impl ServerHttp {
                 .header(reqwest::header::CONTENT_TYPE, content_type)
                 .body(body);
         }
-        tracing::trace!(path, %method, "sending Farwing HTTPS request");
+        tracing::trace!(path, %method, "sending Yonder HTTPS request");
         let response = request.send().await?;
         let status = response.status();
         let body = response.bytes().await?;

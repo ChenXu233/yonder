@@ -31,7 +31,7 @@ async fn server_info_health_and_headers() {
         v["protocol"],
         json!({"name": "farwing", "min": V, "max": V})
     );
-    assert_eq!(v["server"]["name"], "Farwing Server");
+    assert_eq!(v["server"]["name"], "Yonder Server");
     assert_eq!(v["server"]["instance_name"], "test");
     assert!(v["time_ms"].as_i64().unwrap() > 1_700_000_000_000);
     assert_eq!(r.headers[headers::PROTOCOL], V.to_string());

@@ -1,4 +1,4 @@
-package cool.cnb.farwing;
+package cool.cnb.yonder;
 
 import android.app.Activity;
 import android.app.Dialog;
@@ -60,7 +60,7 @@ public final class RemoteEditor implements Runnable {
         Button b = new Button(activity, null, android.R.attr.borderlessButtonStyle);
         b.setText(title);
         b.setTextSize(14);
-        b.setTextColor(0xff9cc9ff);
+        b.setTextColor(0xff82dcd5);
         b.setMinimumWidth(0);
         b.setMinWidth(0);
         b.setPadding(0, 0, 0, 0);

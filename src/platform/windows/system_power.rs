@@ -74,7 +74,7 @@ pub(crate) fn execute(action: crate::features::host::power::Action) -> Result<()
         let _restore = Restore(old);
         InitiateSystemShutdownExW(
             None,
-            w!("Farwing 远程电源请求"),
+            w!("Yonder 远程电源请求"),
             0,
             false,
             action == crate::features::host::power::Action::Reboot,

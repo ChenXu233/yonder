@@ -148,7 +148,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
                     .monospace()
                     .size(theme::COMPACT_TEXT)
                     .color(if index == 0 && row.url.is_some() {
-                        theme::ACCENT
+                        theme::ACCENT_TEXT
                     } else {
                         theme::TEXT
                     }),

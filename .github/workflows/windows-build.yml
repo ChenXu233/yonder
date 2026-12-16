@@ -80,8 +80,8 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: farwing-windows
+          name: yonder-windows
           if-no-files-found: error
           path: |
-            target/dist/Farwing-*-windows-x86_64.exe
-            server/target/release/farwing-server.exe
+            target/dist/Yonder-v*-windows-x86_64.exe
+            server/target/release/yonder-server.exe

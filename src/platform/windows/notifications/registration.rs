@@ -21,7 +21,7 @@ fn command_key() -> String {
     format!(r"{}\shell\open\command", scheme())
 }
 /// Value marking the protocol key as registered by this client.
-const OWNER_VALUE: &str = "FarwingOwner";
+const OWNER_VALUE: &str = "YonderOwner";
 fn owner() -> String {
     crate::product::object_name("Notifications.v1")
 }
@@ -33,7 +33,7 @@ const TOAST_KEY: PROPERTYKEY = PROPERTYKEY {
     fmtid: APP_KEY.fmtid,
     pid: 26,
 };
-const ACTIVATOR: GUID = GUID::from_u128(0x1c2fcbab_048b_4428_a60d_a118eee39d2a);
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -241,7 +241,7 @@ pub(super) fn register(aumid: &str) -> Result<()> {
             windows::Win32::System::Variant::VT_LPWSTR,
         )?;
     }
-    let activator = unsafe { InitPropVariantFromCLSID(&ACTIVATOR)? };
+    let activator = unsafe { InitPropVariantFromCLSID(&crate::product::TOAST_ACTIVATOR)? };
     std::fs::create_dir_all(
         path.parent()
             .context(t().system.notification_invalid_shortcut_directory)?,

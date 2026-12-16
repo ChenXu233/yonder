@@ -1,25 +1,27 @@
-# Farwing Server 管理接口
+# Yonder Server 管理接口
 
-Farwing Server 的设置与管理都在网页端完成；同样的操作也可以不用浏览器，用 HTTP 接口（例如 curl）完成。本文是这些接口的说明。设计背景见 [protocol/deployment-design.md](protocol/deployment-design.md) §2–3，网页端见 [web-console.md](web-console.md)，部署见 `server/README.md`。
+Yonder Server 的设置与管理都在网页端完成；同样的操作也可以不用浏览器，用 HTTP 接口（例如 curl）完成。本文是这些接口的说明。设计背景见 [protocol/deployment-design.md](protocol/deployment-design.md) §2–3，网页端见 [web-console.md](web-console.md)，部署见 `server/README.md`。
 
-所有 `/api/...` 请求都要带协议头 `X-Farwing-Protocol: 2`（`GET /api/v2/server` 除外）。下面的例子假设：
+所有 `/api/...` 请求都要带协议头 `X-Farwing-Protocol: 3`（`GET /api/v2/server` 除外）。下面的例子假设：
 
 ```sh
-S=https://farwing.example.com:8443      # 公开地址
+S=https://yonder.example.com:8443      # 公开地址
 T=fwa_...                                # API 令牌（见第 2 节）
-H=(-H "X-Farwing-Protocol: 2" -H "Authorization: Bearer $T")
+H=(-H "X-Farwing-Protocol: 3" -H "Authorization: Bearer $T")
 # 自签证书：加 -k，或 --cacert data/tls/cert.pem
 ```
 
 ## 1. 命令行
 
+命令与部署方式以 [服务端说明](../server/README.md#命令行) 为准。`YONDER_DATA_DIR` 与 `YONDER_LISTEN` 优先读取，未设置时兼容旧的 `FARWING_DATA_DIR` 与 `FARWING_LISTEN`。
+
 服务端程序只有启动与一条应急命令：
 
 | 用法 | 说明 |
 | --- | --- |
-| `farwing-server [--data-dir DIR] [--listen ADDR]` | 运行服务。数据目录默认是程序旁边的 `data/`（环境变量 `FARWING_DATA_DIR`）；`--listen`（`FARWING_LISTEN`）指定网页与接口的监听地址，指定后不能在线修改（容器里用） |
-| `farwing-server edge [--data-dir DIR] [--join LINK]` | 以边缘中转节点运行（第 5 节） |
-| `farwing-server setup-code [--data-dir DIR]` | 打印新的一次性初始化码（24 小时有效，取代之前的码）：服务器未初始化时用于 `/setup`，之后用于恢复管理员 |
+| `yonder-server [--data-dir DIR] [--listen ADDR]` | 运行服务。数据目录默认是程序旁边的 `data/`（环境变量 `YONDER_DATA_DIR`）；`--listen`（`YONDER_LISTEN`）指定网页与接口的监听地址，指定后不能在线修改（容器里用） |
+| `yonder-server edge [--data-dir DIR] [--join LINK]` | 以边缘中转节点运行（第 5 节） |
+| `yonder-server setup-code [--data-dir DIR]` | 打印新的一次性初始化码（24 小时有效，取代之前的码）：服务器未初始化时用于 `/setup`，之后用于恢复管理员 |
 
 日志级别是一项设置；环境变量 `RUST_LOG` 优先于它。
 
@@ -50,13 +52,13 @@ DELETE /api/v2/admin/tokens/{id}     # 吊销
 新服务器（还没有管理员）启动时在控制台打印初始化码，此时只有 `GET /api/v2/server` 与 `/api/v2/setup*` 应答，其他接口返回 `503 setup_required`。
 
 ```sh
-curl -k -H "X-Farwing-Protocol: 2" $S/api/v2/setup
+curl -k -H "X-Farwing-Protocol: 3" $S/api/v2/setup
 # {"state": "setup", "current": {…设置视图，见第 4 节…}}
 
-curl -k -H "X-Farwing-Protocol: 2" -H "content-type: application/json" $S/api/v2/setup -d '{
+curl -k -H "X-Farwing-Protocol: 3" -H "content-type: application/json" $S/api/v2/setup -d '{
   "code": "ABCD-EFGH-JKLM",
   "admin": {"username": "admin", "password": "…"},
-  "settings": {"public_url": "https://farwing.example.com:8443", "turn": {"public_ip": "203.0.113.10"}}
+  "settings": {"public_url": "https://yonder.example.com:8443", "turn": {"public_ip": "203.0.113.10"}}
 }'
 ```
 
@@ -65,10 +67,10 @@ curl -k -H "X-Farwing-Protocol: 2" -H "content-type: application/json" $S/api/v2
 - 码错误或过期：`403 setup_code_invalid`（每个地址 15 分钟内最多 10 次）；已初始化：`409 setup_done`。
 - 之后 `GET /api/v2/setup` 返回 `{"state": "done"}`；运行 `setup-code` 之后返回 `{"state": "recovery"}`。
 
-恢复管理员（忘记密码、丢失二次验证、管理员被删光）：服务器上运行 `farwing-server setup-code`，然后
+恢复管理员（忘记密码、丢失二次验证、管理员被删光）：服务器上运行 `yonder-server setup-code`，然后
 
 ```sh
-curl -k -H "X-Farwing-Protocol: 2" -H "content-type: application/json" $S/api/v2/setup/recover \
+curl -k -H "X-Farwing-Protocol: 3" -H "content-type: application/json" $S/api/v2/setup/recover \
   -d '{"code": "…", "username": "admin", "password": "新密码"}'
 ```
 
@@ -134,7 +136,7 @@ curl "${H[@]}" -X PUT -H "content-type: application/json" $S/api/v2/admin/settin
 
 ```sh
 curl "${H[@]}" -X PUT -H "content-type: application/json" $S/api/v2/admin/settings -d '{"listen": "0.0.0.0:9443"}'
-curl "${H[@]}" -X POST https://farwing.example.com:9443/api/v2/admin/settings/listen/confirm   # 保留
+curl "${H[@]}" -X POST https://yonder.example.com:9443/api/v2/admin/settings/listen/confirm   # 保留
 curl "${H[@]}" -X POST $S/api/v2/admin/settings/listen/revert                                 # 立即恢复
 ```
 
@@ -148,10 +150,10 @@ jq -n --rawfile c fullchain.pem --rawfile k privkey.pem '{cert_pem: $c, key_pem:
   curl "${H[@]}" -X PUT -H "content-type: application/json" $S/api/v2/admin/settings/certificate -d @-
 
 # 导出（默认不含密钥；?secrets=true 含密钥，只读令牌不能导出密钥）
-curl "${H[@]}" "$S/api/v2/admin/settings/export?secrets=true" > farwing-settings.json
+curl "${H[@]}" "$S/api/v2/admin/settings/export?secrets=true" > yonder-settings.json
 
 # 导入整份设置（密钥为空时保留当前的；--listen 指定的监听地址不变）
-curl "${H[@]}" -X POST -H "content-type: application/json" $S/api/v2/admin/settings/import -d @farwing-settings.json
+curl "${H[@]}" -X POST -H "content-type: application/json" $S/api/v2/admin/settings/import -d @yonder-settings.json
 
 # 生成新的中转共享密钥（内置中转重启）
 curl "${H[@]}" -X POST $S/api/v2/admin/settings/relay-secret
@@ -165,7 +167,7 @@ curl "${H[@]}" -X POST $S/api/v2/admin/settings/relay-secret
 | --- | --- | --- |
 | `listen` | `0.0.0.0:8443` | 网页与接口的监听地址 |
 | `public_url` | `https://<本机地址>:8443` | 客户端与浏览器访问的地址；实时端点由它生成。带路径前缀时，反向代理可剥掉前缀 |
-| `instance_name` | `farwing` | 实例名称 |
+| `instance_name` | `Yonder` | 实例名称 |
 | `trusted_proxies` | `[]`（初始化时选反向代理模式则为本机 `127.0.0.1/32`、`::1/128`） | 受信任的反向代理（CIDR），只对它们采用 `X-Forwarded-For`；从右往左，遇到不是地址的条目即止于最后一个受信任的一跳 |
 | `log` | `info` | 日志过滤（`tracing` 语法） |
 | `registration` | `false` | 邀请码注册 |
@@ -207,7 +209,7 @@ curl "${H[@]}" -X POST $S/api/v2/admin/settings/relay-secret
 ```sh
 # 添加：返回加入命令（1 小时内有效）
 curl "${H[@]}" -X POST -H "content-type: application/json" $S/api/v2/admin/nodes -d '{"name": "上海", "region": "cn-east"}'
-# {"node": {...}, "command": "farwing-server edge --join \"https://…/edge/fwj_…#AB:CD:…\"", "link": "…", "expires_at": …}
+# {"node": {...}, "command": "yonder-server edge --join \"https://…/edge/fwj_…#AB:CD:…\"", "link": "…", "expires_at": …}
 
 curl "${H[@]}" $S/api/v2/admin/nodes                       # 列表：连接、健康与统计
 curl "${H[@]}" -X PATCH -H "content-type: application/json" $S/api/v2/admin/nodes/<id> \

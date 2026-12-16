@@ -201,7 +201,8 @@ export function bitrate(bps: number): string {
 /// The instance's name, when it says more than the product's.
 export function instanceText(name: string | null | undefined): string {
   const value = (name ?? '').trim();
-  return value.toLowerCase() === 'farwing' ? '' : value;
+  // Suppress both defaults without changing an existing installation's saved name.
+  return /^(yonder|farwing)$/i.test(value) ? '' : value;
 }
 
 export function displayName(u: { nickname?: string; username?: string } | null | undefined): string {

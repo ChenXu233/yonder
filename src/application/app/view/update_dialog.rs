@@ -63,7 +63,7 @@ fn release_prompt(
                 true,
             );
             ui.label(
-                RichText::new(format!("Farwing v{version}"))
+                RichText::new(format!("{} v{version}", crate::APP_NAME))
                     .size(theme::SECTION)
                     .strong(),
             );

@@ -21,12 +21,12 @@ mod account;
 
 #[derive(Subcommand)]
 pub(super) enum Command {
-    /// Configure or inspect this profile's Farwing Server.
+    /// Configure or inspect this profile's Yonder Server.
     Server {
         #[command(subcommand)]
         action: ServerAction,
     },
-    /// Sign in to a Farwing Server account.
+    /// Sign in to a Yonder Server account.
     Login {
         /// Server address; omit to use the configured server and certificate trust.
         #[arg(long)]
@@ -44,7 +44,7 @@ pub(super) enum Command {
     Devices,
     /// Show this profile's device ID and public key.
     Id,
-    /// Discover Farwing hosts on the local network.
+    /// Discover Yonder hosts on the local network.
     Lan {
         /// How long to wait for replies (1–30 seconds).
         #[arg(long, default_value_t = 2)]
@@ -337,7 +337,7 @@ async fn server(action: ServerAction) -> Result<()> {
 async fn discover(seconds: u64) -> Result<()> {
     let found = lan::discover(Duration::from_secs(seconds.clamp(1, 30))).await?;
     if found.is_empty() {
-        println!("No Farwing hosts found on the local network");
+        println!("No {} hosts found on the local network", crate::APP_NAME);
         return Ok(());
     }
     for host in found {
@@ -363,7 +363,7 @@ mod tests {
     #[test]
     fn connect_parses_an_account_id_without_requiring_a_direct_address() {
         let args = Arguments::try_parse_from([
-            "farwing",
+            crate::APP_NAME,
             "connect",
             "--device-id",
             "abcdefghijklmnop",
@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn connect_preserves_a_direct_address_with_an_expected_id_and_approval() {
         let args = Arguments::try_parse_from([
-            "farwing",
+            crate::APP_NAME,
             "connect",
             "--direct",
             "[::1]:9000",
@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn connect_does_not_silently_ignore_a_direct_access_code_for_an_account_device() {
         let result = Arguments::try_parse_from([
-            "farwing",
+            crate::APP_NAME,
             "connect",
             "--device-id",
             "abcdefghijklmnop",

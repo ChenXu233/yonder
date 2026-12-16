@@ -1,12 +1,13 @@
-//! `farwing://` links: a way to open a device with a stream already chosen.
+//! `yonder://` links open a device with a stream already chosen.
+//! Existing `farwing://` shortcuts remain valid.
 //!
 //! A link carries what the viewing settings page carries — the tier, the frame
 //! rate, what gives way on a weak link, the cursor and a custom bitrate — so a
 //! shortcut, a note or a message can say "watch the workstation in 高清, 30 fps"
 //! and the phone opens exactly that, saving it for the device as it goes.
 //!
-//! ```
-//! farwing://watch/<device-id>?quality=high&fps=30&weak=frame&cursor=1
+//! ```text
+//! yonder://watch/<device-id>?quality=high&fps=30&weak=frame&cursor=1
 //! ```
 //!
 //! Every field is optional: a link with only a device id opens the device's
@@ -14,6 +15,8 @@
 
 use crate::prefs::{self, MAX_CUSTOM_MBPS};
 use farwing_protocol::session::{Quality, StreamSettings, WeakNetwork};
+
+const PREFIX: &str = "yonder://";
 
 /// What a link asked for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -37,13 +40,14 @@ impl std::fmt::Display for LinkError {
     }
 }
 
-/// Parse `farwing://watch/<device>?…`.
+/// Parse a Yonder link or a compatible Farwing shortcut.
 pub fn parse(text: &str) -> Result<Link, LinkError> {
     let text = text.trim();
     let rest = text
-        .strip_prefix("farwing://")
+        .strip_prefix(PREFIX)
+        .or_else(|| text.strip_prefix("farwing://"))
         .or_else(|| text.strip_prefix("https://farwing/"))
-        .ok_or_else(|| LinkError("不是 Farwing 链接".to_owned()))?;
+        .ok_or_else(|| LinkError("不是 Yonder 链接".to_owned()))?;
     let (path, query) = match rest.split_once('?') {
         Some((path, query)) => (path, query),
         None => (rest, ""),
@@ -52,7 +56,7 @@ pub fn parse(text: &str) -> Result<Link, LinkError> {
     let first = segments.next().unwrap_or_default();
     let device_id = match first {
         "watch" | "view" => segments.next().unwrap_or_default(),
-        // `farwing://<device-id>` is the short form.
+        // `yonder://<device-id>` is the short form.
         other => other,
     };
     let device_id = if device_id.is_empty() {
@@ -184,6 +188,11 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The pending action after applying the link’s settings to an offline device.
+pub fn watch_link(device_id: &str) -> String {
+    format!("{PREFIX}watch/{device_id}")
+}
+
 /// The link that reproduces `stream` on `device_id`, so a chosen setup can be
 /// handed to someone else or kept as a shortcut.
 pub fn format(device_id: &str, stream: StreamSettings) -> String {
@@ -201,7 +210,8 @@ pub fn format(device_id: &str, stream: StreamSettings) -> String {
         WeakNetwork::Bitrate => "bitrate",
     };
     let mut link = format!(
-        "farwing://watch/{device_id}?quality={quality}&fps={}&weak={weak}&cursor={}",
+        "{}?quality={quality}&fps={}&weak={weak}&cursor={}",
+        watch_link(device_id),
         stream.fps,
         u8::from(stream.cursor)
     );
@@ -214,6 +224,29 @@ pub fn format(device_id: &str, stream: StreamSettings) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_links_open_the_same_view_and_are_shared_as_yonder() {
+        let shared = "yonder://watch/a2b3c4d5e6f7g2h3?quality=high&fps=30&weak=bitrate&cursor=0";
+        let expected = parse(shared).expect("a Yonder link");
+        assert!(expected.watch);
+        for prefix in ["farwing://", "https://farwing/"] {
+            let link = parse(&shared.replace("yonder://", prefix)).expect("a legacy link");
+            assert_eq!(link, expected);
+            assert_eq!(format(&link.device_id, link.stream.unwrap()), shared);
+        }
+    }
+
+    #[test]
+    fn yonder_shortcuts_validate_the_device_before_opening_its_page() {
+        let link = parse("yonder://A2B3C4D5E6F7G2H3").expect("device shortcut");
+        assert_eq!(link.device_id, "a2b3c4d5e6f7g2h3");
+        assert!(!link.watch);
+        assert_eq!(link.stream, None);
+        assert!(parse("yonder://watch/not-a-device").is_err());
+        assert!(parse("yonder://watch/a2b3c4d5e6f7g2h3?fps=241").is_err());
+        assert!(parse("other://watch/a2b3c4d5e6f7g2h3").is_err());
+    }
 
     /// A full link sets every field the settings page has.
     #[test]
@@ -341,7 +374,7 @@ mod tests {
         let link = format("a2b3c4d5e6f7g2h3", stream);
         assert_eq!(
             link,
-            "farwing://watch/a2b3c4d5e6f7g2h3?quality=high&fps=30&weak=bitrate&cursor=0"
+            "yonder://watch/a2b3c4d5e6f7g2h3?quality=high&fps=30&weak=bitrate&cursor=0"
         );
         let parsed = parse(&link).expect("a valid link");
         assert_eq!(parsed.stream.expect("settings"), stream);

@@ -102,7 +102,7 @@ def create_tag(tag: str, target: str) -> None:
     status, payload = api(
         "POST",
         f"/{repo_slug()}/-/git/tags",
-        {"name": tag, "target": target, "message": f"Farwing {tag}"},
+        {"name": tag, "target": target, "message": f"Yonder · 彼方 {tag}"},
     )
     if status >= 300:
         raise RuntimeError(f"create tag failed: {status} {payload}")

@@ -6,7 +6,7 @@ use super::ChatUi;
 use crate::features::chat::state::ChatState;
 use crate::features::chat::{ChatService, ImageKey, emoji};
 use crate::i18n::t;
-use crate::ui::theme::{ACCENT, HOVER, LINE, MUTED, RED, SURFACE, TEXT};
+use crate::ui::theme::{ACCENT_TEXT, HOVER, LINE, MUTED, RED, SURFACE, TEXT};
 use egui::text::{CCursor, CCursorRange};
 use egui::{Color32, Key, Modifiers, Rect, RichText, Sense, Stroke, vec2};
 use farwing_protocol::chat::{Channel, ChannelKind, Dm, GroupState, Id, perm};
@@ -127,7 +127,7 @@ pub(super) fn composer(
                         chat_ui.reply = None;
                     }
                     if chat_ui.reply.is_some() {
-                        let label = RichText::new(format!("@ {}", c.mention)).size(12.0).color(if chat_ui.mention_reply { ACCENT } else { MUTED });
+                        let label = RichText::new(format!("@ {}", c.mention)).size(12.0).color(if chat_ui.mention_reply { ACCENT_TEXT } else { MUTED });
                         if ui.add(egui::Label::new(label).sense(Sense::click())).clicked() {
                             chat_ui.mention_reply = !chat_ui.mention_reply;
                         }

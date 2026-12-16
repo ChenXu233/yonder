@@ -24,7 +24,7 @@ fn video_window_class() -> Result<()> {
             lpfnWndProc: Some(video_window_proc),
             hInstance: module.into(),
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-            lpszClassName: w!("Farwing.VideoSurface"),
+            lpszClassName: w!("Yonder.VideoSurface"),
             ..Default::default()
         };
         if RegisterClassW(&class) != 0 {
@@ -86,7 +86,7 @@ impl VideoWindow {
         let hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
-                w!("Farwing.VideoSurface"),
+                w!("Yonder.VideoSurface"),
                 w!(""),
                 WS_CHILD
                     | if visible { WS_VISIBLE } else { WINDOW_STYLE(0) }

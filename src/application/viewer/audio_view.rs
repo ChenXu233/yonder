@@ -271,7 +271,7 @@ impl AudioView {
             let response = ui.add_sized(
                 vec2(36.0, 36.0),
                 egui::Button::new("")
-                    .fill(theme::ACCENT)
+                    .fill(theme::PRIMARY_FILL)
                     .corner_radius(18.0),
             );
             let c = response.rect.center();

@@ -53,8 +53,9 @@ def main() -> int:
     commits = git("log", "--format=%h %s", revision).splitlines()
 
     lines = [
-        f"# Farwing {args.tag}",
+        f"# Yonder · 彼方 {args.tag}",
         "",
+        "Yonder 是基于 [Farwing](https://github.com/djkcyl/farwing) 的独立发行版。",
         "Windows 客户端、服务端与网页端必须来自同一个版本。",
         "",
     ]

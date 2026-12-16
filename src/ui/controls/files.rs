@@ -74,7 +74,7 @@ pub(crate) fn button_at(
         },
     );
     let fill = match style {
-        ButtonStyle::Primary if enabled => theme::ACCENT,
+        ButtonStyle::Primary if enabled => theme::PRIMARY_FILL,
         ButtonStyle::Primary | ButtonStyle::Secondary => theme::SURFACE,
         ButtonStyle::Quiet => Color32::TRANSPARENT,
     };

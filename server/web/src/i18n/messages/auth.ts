@@ -1,6 +1,8 @@
 // Signing in and out, registration, the signed-in layout.
 
 export const zh = {
+  basedOn: '基于 Farwing',
+  source: 'Yonder 源码',
   shell: {
     admin: '管理员',
     signOutQuestion: '退出登录？',
@@ -43,6 +45,8 @@ export const zh = {
 };
 
 export const en: typeof zh = {
+  basedOn: 'Based on Farwing',
+  source: 'Yonder source code',
   shell: {
     admin: 'Administrator',
     signOutQuestion: 'Sign out?',

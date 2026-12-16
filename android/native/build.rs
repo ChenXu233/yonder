@@ -7,7 +7,17 @@ use std::{
 };
 
 fn main() {
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=java/RemoteEditor.java");
+    let manifest = toml_edit::Document::parse(include_str!("Cargo.toml")).expect("Cargo.toml");
+    let metadata = &manifest["package"]["metadata"]["android"];
+    let package = metadata["package"].as_str().expect("Android package");
+    let label = metadata["application"]["label"]
+        .as_str()
+        .expect("Android label");
+    println!("cargo:rustc-env=ANDROID_PACKAGE={package}");
+    println!("cargo:rustc-env=ANDROID_LABEL={label}");
+
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
         return;
     }
@@ -40,7 +50,7 @@ fn main() {
         status.success(),
         "compile Android editor (install Android SDK platform 35)"
     );
-    let mut classes = std::fs::read_dir(out.join("cool/cnb/farwing"))
+    let mut classes = std::fs::read_dir(out.join(package.replace('.', "/")))
         .expect("read compiled Android editor classes")
         .map(|entry| entry.expect("read Android editor class").path())
         .filter(|path| {

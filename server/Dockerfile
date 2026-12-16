@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
 #
-# Farwing Server image. Build from the REPOSITORY ROOT so that the shared
+# Yonder Server image. Build from the REPOSITORY ROOT so that the shared
 # crates (crates/protocol, crates/rtc-wire) and the patched WebRTC crates
 # (vendor/) are part of the build context:
 #
-#   docker build -f server/Dockerfile -t farwing-server .
+#   docker build -f server/Dockerfile -t yonder-server .
 #
 # server/Dockerfile.dockerignore limits the context to those and server/
 # (requires BuildKit, the default builder since Docker 23).
@@ -31,7 +31,7 @@ WORKDIR /src/server
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/server/target \
     cargo build --release --locked \
- && install -m 0755 target/release/farwing-server /usr/local/bin/farwing-server
+ && install -m 0755 target/release/yonder-server /usr/local/bin/yonder-server
 
 FROM debian:bookworm-slim
 RUN apt-get update \
@@ -42,11 +42,13 @@ RUN apt-get update \
       --shell /usr/sbin/nologin farwing \
  && mkdir -p /var/lib/farwing-server \
  && chown farwing:farwing /var/lib/farwing-server
-COPY --from=build /usr/local/bin/farwing-server /usr/local/bin/farwing-server
+COPY --from=build /usr/local/bin/yonder-server /usr/local/bin/yonder-server
 USER farwing:farwing
+# Low-priority defaults: existing -e FARWING_* overrides still work,
+# and explicitly supplied YONDER_* variables take precedence in the CLI.
 ENV FARWING_DATA_DIR=/var/lib/farwing-server FARWING_LISTEN=0.0.0.0:8443
 VOLUME ["/var/lib/farwing-server"]
 # HTTPS + WSS and the web console; builtin TURN; NAT discovery; forwarding;
 # relay ports.
 EXPOSE 8443/tcp 3478/udp 3478/tcp 5349/tcp 3479-3481/udp 49160-49200/udp
-ENTRYPOINT ["/usr/local/bin/farwing-server"]
+ENTRYPOINT ["/usr/local/bin/yonder-server"]

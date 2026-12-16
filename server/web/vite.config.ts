@@ -2,9 +2,9 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
 // Development: the API and the realtime WebSocket are proxied to a running
-// Farwing Server (`FARWING_SERVER`, default the local test server). In
+// Yonder Server (`YONDER_SERVER`, default the local test server). In
 // production the server serves the built files itself.
-const server = process.env.FARWING_SERVER ?? 'https://localhost:18443'
+const server = process.env.YONDER_SERVER ?? process.env.FARWING_SERVER ?? 'https://localhost:18443'
 
 export default defineConfig({
   plugins: [react()],

@@ -10,8 +10,8 @@ use egui::{Align, Color32, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 use super::controls::{self, card, chip, status_dot};
 use super::icons::{self, Icon};
 use super::theme::{
-    self, ACCENT, BG, CONTROL_HEIGHT, LINE, MUTED, ROW_HEIGHT, ROW_RADIUS, SECTION, SMALL, SURFACE,
-    TILE_SIZE,
+    self, ACCENT_LIGHT, BG, CONTROL_HEIGHT, LINE, MUTED, ROW_HEIGHT, ROW_RADIUS, SECTION, SMALL,
+    SURFACE, TILE_SIZE,
 };
 
 /// The length of a server-issued device id, as the protocol crate defines it.
@@ -171,7 +171,7 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
         let badges = |ui: &mut egui::Ui| {
             device_status_dot(ui, row, !stale);
             if row.current {
-                chip(ui, "本机", theme::ACCENT);
+                chip(ui, "本机", ACCENT_LIGHT);
             }
         };
         // Measure the same widgets with the installed font. A short name
@@ -449,7 +449,7 @@ fn hero(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     device_status_dot(ui, device, online);
                     if device.current {
-                        chip(ui, "本机", ACCENT);
+                        chip(ui, "本机", ACCENT_LIGHT);
                     }
                     if device.shared && !device.owner.is_empty() {
                         chip(ui, &device.owner, theme::AMBER);

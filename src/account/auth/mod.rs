@@ -39,7 +39,10 @@ pub(crate) fn enroll_resident() -> Result<()> {
     crate::features::host::displays::transfer_preferences(true)?;
     // The resident (SYSTEM) needs the server setting too.
     crate::account::server::ServerConfig::enroll()?;
-    std::fs::write(vault::root()?.join("enabled"), b"Farwing unattended v1\n")?;
+    std::fs::write(
+        vault::root()?.join("enabled"),
+        format!("{} unattended v1\n", crate::product::PRODUCT_NAME),
+    )?;
     SecretEntry::new(&service(), SESSION_ACCOUNT)?.clear_portable()?;
     Ok(())
 }
@@ -90,7 +93,7 @@ use crate::account::api::{ClientIdentity, DeviceInitRequest, DevicePolicy};
 mod assist;
 pub(crate) use assist::AssistCodeStore;
 
-/// Credential service of the current profile (`farwing[.<profile>].session`).
+/// Credential service of the current profile (`yonder[.<profile>].session`).
 pub(crate) fn service() -> String {
     crate::product::keyring_service("session")
 }
