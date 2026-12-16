@@ -13,7 +13,7 @@ pub fn default_settings(profile: ConnectionMediaProfile) -> StreamControlSetting
     StreamControlSettings {
         true_color: false,
         hdr: false,
-        quality: StreamQuality::Auto,
+        quality: profile.quality,
         frame_rate: frame_rate_choice(profile.stream_fps),
         custom_bitrate_mbps: DEFAULT_CUSTOM_BITRATE_MBPS,
     }
@@ -213,6 +213,20 @@ mod tests {
                 .unwrap()
                 .hdr
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_device_starts_at_the_profile_quality() -> anyhow::Result<()> {
+        let profile = ConnectionMediaOptions {
+            quality: StreamQuality::Clear,
+            ..Default::default()
+        }
+        .resolve(LocalDisplayInfo::FALLBACK)?;
+        assert_eq!(default_settings(profile).quality, StreamQuality::Clear);
+        let preferences = StreamControlPreferences::from_saved(default_settings(profile));
+        let offer = connect_options(&[], profile, preferences, false, false);
+        assert_eq!(offer.stream.unwrap().quality, session::Quality::Standard);
         Ok(())
     }
 }
