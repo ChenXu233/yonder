@@ -1,4 +1,4 @@
-//! Yonder Server control-plane client (Farwing Protocol v2, HTTPS).
+//! Farwing Server control-plane client (Farwing Protocol v2, HTTPS).
 //!
 //! Every request carries the protocol version and a request ID. Device-scoped
 //! requests are signed with this installation's Ed25519 key; account requests
@@ -285,7 +285,7 @@ impl ApiFailure {
         } else {
             ("connection lost", Some(reason::CONNECTION_LOST))
         };
-        tracing::debug!(error = %error, "Yonder HTTPS transport failed");
+        tracing::debug!(error = %error, "Farwing HTTPS transport failed");
         let failure = Self {
             status: 0,
             ..Self::new(ErrorCode::Network, message)
@@ -2246,7 +2246,7 @@ fn decode<T: DeserializeOwned>(path: &str, status: u16, body: &[u8]) -> Result<T
             code = %failure.code,
             reason = ?failure.reason,
             message = %failure.message,
-            "Yonder API request failed"
+            "Farwing API request failed"
         );
         return Err(failure.into());
     }
@@ -2259,7 +2259,7 @@ fn decode<T: DeserializeOwned>(path: &str, status: u16, body: &[u8]) -> Result<T
         body
     };
     serde_json::from_slice(body)
-        .with_context(|| format!("failed to decode Yonder API response ({path}, HTTP {status})"))
+        .with_context(|| format!("failed to decode Farwing API response ({path}, HTTP {status})"))
 }
 
 fn failure_from(status: u16, body: &[u8]) -> ApiFailure {
@@ -2279,7 +2279,7 @@ fn failure_from(status: u16, body: &[u8]) -> ApiFailure {
         502..=504 => ErrorCode::Unavailable,
         _ => ErrorCode::Internal,
     };
-    tracing::debug!(status, code = %code, "Yonder API answered without an error body");
+    tracing::debug!(status, code = %code, "Farwing API answered without an error body");
     ApiFailure {
         status,
         ..ApiFailure::new(code, format!("HTTP {status}"))

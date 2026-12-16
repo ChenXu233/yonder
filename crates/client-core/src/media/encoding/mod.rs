@@ -63,7 +63,7 @@ impl Backend {
             Self::Nvidia => "NVIDIA NVENC",
             Self::Amd => "AMD AMF",
             Self::Intel => "INTEL QSV",
-            Self::Software => "Yonder Rust",
+            Self::Software => "Rust",
         }
     }
     pub fn accepts(self, format: Format) -> bool {

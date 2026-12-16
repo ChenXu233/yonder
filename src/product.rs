@@ -146,6 +146,7 @@ where
 /// Call at the very beginning of `main`, before any other thread exists.
 pub fn init_profile(cli_value: Option<&str>) -> Result<()> {
     let resolved = resolve(cli_value)?;
+    farwing_net::set_product_name(PRODUCT_NAME);
     farwing_client_core::product::set_version(VERSION);
     let current = PROFILE.get_or_init(|| resolved.clone());
     ensure!(
@@ -380,6 +381,8 @@ mod tests {
 
     #[test]
     fn distribution_identity() {
+        farwing_net::set_product_name(PRODUCT_NAME);
+        assert_eq!(farwing_net::product_name(), PRODUCT_NAME);
         assert_eq!(PRODUCT_NAME, "Yonder");
         assert_eq!(CLIENT_NAME, "Yonder Client");
         assert_eq!(PRODUCT_PREFIX, "yonder");

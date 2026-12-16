@@ -28,9 +28,6 @@ const MAX_MAPPINGS: usize = 2;
 const GATEWAY_TTL: Duration = Duration::from_secs(10 * 60);
 /// Deletion wait when a session closes.
 const CLOSE_BUDGET: Duration = Duration::from_secs(2);
-/// Product name the gateway shows for the mapping. This crate stays brand-free
-/// (the name lives in the client application), so it is mirrored here.
-const DESCRIPTION: &str = "Yonder";
 
 /// PCP MAP (RFC 6887 §11) for UDP.
 mod pcp {
@@ -245,7 +242,7 @@ mod upnp {
             ("NewInternalPort", internal.port().to_string()),
             ("NewInternalClient", internal.ip().to_string()),
             ("NewEnabled", "1".into()),
-            ("NewPortMappingDescription", DESCRIPTION.into()),
+            ("NewPortMappingDescription", crate::product_name().into()),
             ("NewLeaseDuration", lease.to_string()),
         ]
     }
@@ -1079,7 +1076,7 @@ mod tests {
         assert!(body.contains(
             "<u:AddPortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">"
         ));
-        assert!(body.contains("<NewRemoteHost></NewRemoteHost><NewExternalPort>50000</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>50000</NewInternalPort><NewInternalClient>192.168.1.5</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>Yonder</NewPortMappingDescription><NewLeaseDuration>7200</NewLeaseDuration>"));
+        assert!(body.contains("<NewRemoteHost></NewRemoteHost><NewExternalPort>50000</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>50000</NewInternalPort><NewInternalClient>192.168.1.5</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>Farwing</NewPortMappingDescription><NewLeaseDuration>7200</NewLeaseDuration>"));
         let reply = r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetExternalIPAddressResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewExternalIPAddress>203.0.113.7</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"#;
         assert_eq!(
             upnp::element(reply, "NewExternalIPAddress"),

@@ -1,4 +1,4 @@
-//! HTTPS transport to the configured Yonder Server.
+//! HTTPS transport to the configured Farwing Server.
 //!
 //! Request semantics (paths, bodies, errors) belong to `api`. This module owns
 //! the TLS trust decision and the shared connection pool for one server.
@@ -45,7 +45,8 @@ impl ServerHttp {
             .gzip(true)
             .connect_timeout(Duration::from_secs(10))
             .user_agent(format!(
-                "Yonder/{} ({}; {})",
+                "{}/{} ({}; {})",
+                farwing_net::product_name(),
                 crate::product::version(),
                 crate::product::platform().as_str(),
                 crate::product::ARCH,
@@ -103,7 +104,7 @@ impl ServerHttp {
             .current()
             .and_then(|server| Self::new(&server).ok());
         let http = moved.as_ref().unwrap_or(self);
-        tracing::trace!(path, %method, "sending Yonder HTTPS request");
+        tracing::trace!(path, %method, "sending Farwing HTTPS request");
         farwing_net::http::send(
             &http.client,
             method,
