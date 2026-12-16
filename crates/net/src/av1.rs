@@ -120,9 +120,10 @@ pub fn payloads(mtu: usize, data: &[u8], key: bool) -> Result<Vec<Bytes>> {
     Ok(packets)
 }
 
-/// Called only after the sequence-aware packet buffer has assembled the frame.
+/// Reassemble one complete, sequence-ordered AV1 RTP frame into an OBU stream.
+/// Callers must resolve loss, reordering and frame boundaries before this step.
 /// Input records contain a LE u32 length followed by the original RTP payload.
-pub(crate) fn assemble(records: &[u8]) -> Result<Vec<u8>> {
+pub fn assemble(records: &[u8]) -> Result<Vec<u8>> {
     ensure!(records.len() <= 64 * 1024 * 1024, "AV1 frame too large");
     let mut at = 0;
     let mut pending = Vec::new();
