@@ -1,9 +1,9 @@
-# Farwing Server runtime image built from a precompiled, statically linked
-# `farwing-server` (web console already embedded by build.rs). The CNB release
+# Yonder Server runtime image built from a precompiled, statically linked
+# `yonder-server` (web console already embedded by build.rs). The CNB release
 # pipeline builds both Linux binaries and then packages the x86_64 one here;
 # building from source (local or other CI) still uses server/Dockerfile.
 #
-# Build context: a directory containing the `farwing-server` executable.
+# Build context: a directory containing the `yonder-server` executable.
 #   docker build -f server/Dockerfile.prebuilt -t farwing-server <context>
 FROM debian:bookworm-slim
 RUN apt-get update \
@@ -14,11 +14,11 @@ RUN apt-get update \
       --shell /usr/sbin/nologin farwing \
  && mkdir -p /var/lib/farwing-server \
  && chown farwing:farwing /var/lib/farwing-server
-COPY farwing-server /usr/local/bin/farwing-server
-RUN chmod 0755 /usr/local/bin/farwing-server
+COPY yonder-server /usr/local/bin/yonder-server
+RUN chmod 0755 /usr/local/bin/yonder-server
 USER farwing:farwing
 ENV FARWING_DATA_DIR=/var/lib/farwing-server FARWING_LISTEN=0.0.0.0:8443
 VOLUME ["/var/lib/farwing-server"]
 # HTTPS + WSS / web console; builtin TURN; NAT discovery; forwarding; relay ports.
 EXPOSE 8443/tcp 3478/udp 3478/tcp 5349/tcp 3479-3481/udp 49160-49200/udp
-ENTRYPOINT ["/usr/local/bin/farwing-server"]
+ENTRYPOINT ["/usr/local/bin/yonder-server"]
