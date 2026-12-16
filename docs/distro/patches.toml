@@ -124,6 +124,50 @@ exclude = "同一提交中的 Android 网络接入、依赖、画质策略，以
 verify = "在不依赖 Android 工程的情况下，桌面协商与接收上限保持上游原值。"
 
 [[patch]]
+id = "FW-008"
+title = "复用完整有序的 AV1 RTP 帧组装接口"
+layer = "upstream"
+status = "candidate"
+source_commits = ["feeb3248f7e5fa83dbea018965fd28713030cf57"]
+paths = ["crates/net/src/av1.rs"]
+downstream_pr = "https://cnb.cool/ChenXu233/farwing/-/pulls/24"
+include = "公开网络库的帧组装入口，并说明有序、完整的输入记录约束。"
+exclude = "Linux 具体解码器、渲染和设备适配。"
+verify = "完整帧可重组为 OBU，截断记录仍被拒绝，不改变包格式。"
+
+[[patch]]
+id = "FW-009"
+title = "RTC 线格式库独立构建时复用同一套 WebRTC 依赖"
+layer = "upstream"
+status = "candidate"
+source_commits = ["73a36742ba59866291a5cb9cda30263c84aeb245"]
+paths = ["crates/rtc-wire/Cargo.toml", "crates/rtc-wire/Cargo.lock"]
+downstream_pr = "https://cnb.cool/ChenXu233/farwing/-/pulls/24"
+include = "仅对齐独立工作区的依赖补丁和锁定来源。"
+exclude = "Android 依赖、媒体行为和应用配置。"
+verify = "独立工作区使用锁文件完成构建和单测，不修改锁文件。"
+
+[[patch]]
+id = "FW-010"
+title = "连接画质默认值与主控特性解耦"
+layer = "upstream"
+status = "candidate"
+source_commits = [
+  "11d7e3b68649e897872e7951ee3becd8f2d5613e",
+  "8999b9e3129c3df4e9214840d649391a2fef2326",
+  "34b4de0567bd2e94a9ede90e7a22d870f0226cc2",
+]
+paths = [
+  "crates/client-core/src/media/profile.rs",
+  "crates/client-core/src/features/stream_control/quality.rs",
+  "crates/client-core/src/features/stream_control/controller.rs",
+]
+downstream_pr = "https://cnb.cool/ChenXu233/farwing/-/pulls/24"
+include = "画质类型不依赖 controller，主控创建会话时从媒体配置传递选定画质。"
+exclude = "Android 观看页、桌面控件和共享 RTX 修复。"
+verify = "默认和全特性都能构建；新连接默认自动画质，自定义档位不被重置。"
+
+[[patch]]
 id = "YD-001"
 title = "Yonder 品牌、应用身份与发布渠道"
 layer = "distro"

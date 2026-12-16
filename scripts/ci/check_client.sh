@@ -18,6 +18,7 @@ case "$1" in
     cargo test --locked --manifest-path crates/codec/Cargo.toml --workspace
     cargo test --locked --manifest-path crates/rtc-wire/Cargo.toml
     cargo test --locked --manifest-path crates/net/Cargo.toml --lib
+    cargo check --locked --manifest-path crates/client-core/Cargo.toml --no-default-features
     cargo test --locked --manifest-path crates/client-core/Cargo.toml --all-features
     ;;
   linux)
