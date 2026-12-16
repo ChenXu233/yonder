@@ -205,3 +205,48 @@ include = "将两种输入方式、连续文本合并及键盘栏行为修正按
 exclude = "同批提交中的工具面板布局、品牌和其他平台实现。"
 reason = "依赖本仓库的 Android 编辑器与观看页。若出现独立的跨平台需求，另拆通用部分。"
 verify = "两种方式下相同的编辑动作含义一致，连续输入按各自模式发送。"
+
+[[patch]]
+id = "YD-003"
+title = "Linux 主控预览接入共享会话和媒体接口"
+layer = "fork-core"
+status = "downstream-only"
+downstream_pr = "https://cnb.cool/ChenXu233/farwing/-/pulls/24"
+cnb_issue = "https://cnb.cool/ChenXu233/farwing/-/issues/25"
+source_commits = ["0e48d05d82c59bd7abe9a847dd11866361fb671b"]
+depends_on = ["FW-008"]
+paths = [
+  "Cargo.toml",
+  "build.rs",
+  "src/main.rs",
+  "src/application/linux/viewers.rs",
+  "src/application/viewer/linux_output.rs",
+  "src/platform/linux/credentials.rs",
+  "src/media/decoder/linux.rs",
+]
+include = "Linux 窗口与观看管线、Secret Service、软件解码、音频和剪贴板的主控适配。"
+exclude = "Windows 被控、Android UI、FW-008 的通用重组入口。"
+reason = "Linux 桌面、XDG 和平台原生依赖由本仓库适配，上游未提供 Linux 客户端。"
+verify = "controller-only 构建、主控测试与命令入口通过，Windows 默认客户端仍可链接；独立桌面验收输入、解码和剪贴板。"
+
+[[patch]]
+id = "YD-004"
+title = "Android 主控接入共享账号、会话与视频接收器"
+layer = "fork-core"
+status = "downstream-only"
+downstream_pr = "https://cnb.cool/ChenXu233/farwing/-/pulls/24"
+cnb_issue = "https://cnb.cool/ChenXu233/farwing/-/issues/26"
+source_commits = ["3750f73f3e49b54fbaf1a63c7c102ffaf073a7ab"]
+depends_on = ["FW-002", "FW-007", "YD-002"]
+paths = [
+  "android/native/Cargo.toml",
+  "android/native/src/net.rs",
+  "android/native/src/net/rtc.rs",
+  "android/native/src/net/rtc/loopback.rs",
+  "android/native/src/video_receive.rs",
+  "android/native/src/control.rs",
+]
+include = "Android 通过公共接口协商信令与控制权，订阅单屏 H.264 帧，保留设备身份、编辑器和 MediaCodec。"
+exclude = "独立的上游通用媒体补丁、被控、麦克风和未协商的能力。"
+reason = "应用生命周期、Keystore 首次注册与只接收视频的主控适配依赖 Android 平台。"
+verify = "主机回环验证握手、单屏捕获和显式取权；ARM64 链接成功，设备操作按 Android 验收说明核对。"
