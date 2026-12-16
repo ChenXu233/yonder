@@ -1,28 +1,37 @@
 fn main() {
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
-    let windows = target_os == "windows";
-    assert!(
-        windows || target_os == "linux",
-        "Farwing has no build configuration for {target_os}"
+    assert_eq!(
+        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("windows"),
+        "Farwing currently supports Windows only; other platform backends were removed"
     );
-    if windows {
-        println!("cargo:rerun-if-changed=assets/windows.rc");
-        println!("cargo:rerun-if-changed=assets/windows.manifest");
-        println!("cargo:rerun-if-changed=assets/icon.ico");
-        println!("cargo:rerun-if-changed=assets/tray");
-        embed_resource::compile_for("assets/windows.rc", ["Farwing"], embed_resource::NONE)
-            .manifest_required()
-            .expect("compile Windows application icon");
-        bundle_drivers();
-    }
-    build_neteq(windows);
+    windows_resources();
+    build_neteq();
+    #[cfg(feature = "controller")]
     build_fonts();
+    #[cfg(feature = "desktop")]
+    bundle_drivers();
+}
+
+fn windows_resources() {
+    println!("cargo:rerun-if-changed=assets/windows.rc");
+    println!("cargo:rerun-if-changed=assets/windows.manifest");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    let defines: &[&str] = if cfg!(feature = "desktop") {
+        println!("cargo:rerun-if-changed=assets/tray");
+        &[]
+    } else {
+        &["FARWING_NO_TRAY"]
+    };
+    embed_resource::compile_for("assets/windows.rc", ["Farwing"], defines)
+        .manifest_required()
+        .expect("compile Windows application icon");
 }
 
 /// Signed driver packages are optional build inputs. Farwing does not ship
 /// prebuilt driver binaries; a package is embedded only when all of its files
 /// are present (see drivers/README.md), otherwise the installer reports that
 /// this build has no driver package and the rest of the client is unaffected.
+#[cfg(feature = "desktop")]
 fn bundle_drivers() {
     use std::path::PathBuf;
     let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
@@ -119,6 +128,7 @@ fn bundle_drivers() {
     std::fs::write(output.join("driver_certificate.rs"), generated).unwrap();
 }
 
+#[cfg(feature = "controller")]
 fn build_fonts() {
     use std::io::Write;
     let directory = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
@@ -141,7 +151,7 @@ fn build_fonts() {
     }
 }
 
-fn build_neteq(windows: bool) {
+fn build_neteq() {
     let root = std::path::Path::new("vendor/webrtc_neteq");
     println!("cargo:rerun-if-changed=vendor/webrtc_neteq");
     println!("cargo:rerun-if-changed=src/media/audio/neteq_bridge.cc");
@@ -158,22 +168,15 @@ fn build_neteq(windows: bool) {
             .define("WEBRTC_APM_DEBUG_DUMP", "0")
             .define("WEBRTC_OPUS_SUPPORT_120MS_PTIME", "1")
             .warnings(false);
-        if windows {
-            build
-                .define("WEBRTC_WIN", None)
-                .define("NOMINMAX", None)
-                .define("WIN32_LEAN_AND_MEAN", None);
-        } else {
-            build
-                .define("WEBRTC_POSIX", None)
-                .define("WEBRTC_LINUX", None);
-        }
+        build
+            .define("WEBRTC_WIN", None)
+            .define("NOMINMAX", None)
+            .define("WIN32_LEAN_AND_MEAN", None);
     }
-    cpp.cpp(true).std("c++17");
-    if windows {
-        cpp.flag_if_supported("/EHsc")
-            .flag_if_supported("/Zc:__cplusplus");
-    }
+    cpp.cpp(true)
+        .std("c++17")
+        .flag_if_supported("/EHsc")
+        .flag_if_supported("/Zc:__cplusplus");
     cpp.file("src/media/audio/neteq_bridge.cc");
     for source in sources
         .lines()
@@ -187,8 +190,6 @@ fn build_neteq(windows: bool) {
     }
     cpp.compile("farwing_neteq");
     c.compile("farwing_neteq_dsp");
-    if windows {
-        println!("cargo:rustc-link-lib=winmm");
-        println!("cargo:rustc-link-lib=ws2_32");
-    }
+    println!("cargo:rustc-link-lib=winmm");
+    println!("cargo:rustc-link-lib=ws2_32");
 }

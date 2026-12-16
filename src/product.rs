@@ -13,13 +13,28 @@ use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-#[cfg(windows)]
 use windows::core::PCWSTR;
 
 /// Brand and directory name (`%LOCALAPPDATA%\Farwing`, `Local\Farwing.*`).
 pub const PRODUCT_NAME: &str = "Farwing";
+
+pub(crate) fn icon_pixels() -> &'static image::RgbaImage {
+    static ICON: OnceLock<image::RgbaImage> = OnceLock::new();
+    ICON.get_or_init(|| {
+        image::load_from_memory_with_format(include_bytes!("../assets/icon-256.png"), image::ImageFormat::Png)
+            .expect("embedded application icon")
+            .into_rgba8()
+    })
+}
+
 /// Full client name for descriptive text.
 pub const CLIENT_NAME: &str = "Farwing Client";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const ARCH: &str = std::env::consts::ARCH;
+#[cfg(windows)]
+pub(crate) const PLATFORM: farwing_protocol::Platform = farwing_protocol::Platform::Windows;
+/// Whether this build can host, independently of the owner's access settings.
+pub(crate) const SUPPORTS_HOST: bool = cfg!(feature = "host");
 /// Lowercase identifier prefix (credential service names and similar keys).
 pub const PRODUCT_PREFIX: &str = "farwing";
 /// File name of the application image (`%ProgramFiles%\Farwing\Farwing.exe`).
@@ -111,6 +126,7 @@ where
 /// Call at the very beginning of `main`, before any other thread exists.
 pub fn init_profile(cli_value: Option<&str>) -> Result<()> {
     let resolved = resolve(cli_value)?;
+    farwing_client_core::product::set_version(VERSION);
     let current = PROFILE.get_or_init(|| resolved.clone());
     ensure!(
         *current == resolved,
@@ -174,7 +190,6 @@ pub fn shortcut_file_name() -> String {
 }
 
 /// `%LOCALAPPDATA%`, validated as an absolute directory.
-#[cfg(windows)]
 pub fn local_app_data() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -186,42 +201,37 @@ pub fn local_app_data() -> Result<PathBuf> {
         .context(crate::i18n::t().system.local_app_data_unknown)
 }
 
-/// The XDG data directory for the current desktop user.
-#[cfg(target_os = "linux")]
-pub fn local_app_data() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
-        return Ok(path);
+/// Device registration replaces the capabilities of an existing key. A
+/// controller-only login must never re-register the host's installation key.
+fn profile_scope() -> Option<String> {
+    if !SUPPORTS_HOST {
+        // A dot cannot occur in a user-selected profile name.
+        Some(format!("controller.{}", profile()))
+    } else if is_default_profile() {
+        None
+    } else {
+        Some(profile().to_owned())
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .map(|home| home.join(".local/share"))
-        .context(crate::i18n::t().system.local_app_data_unknown)
 }
 
-/// Per-user data root, with non-default profiles under `profiles/<name>`.
+/// The default full client keeps its original data root. All other
+/// identities have a separate directory below `profiles`.
 pub fn local_data_dir() -> Result<PathBuf> {
     let base = local_app_data()?.join(PRODUCT_NAME);
-    Ok(if is_default_profile() {
-        base
-    } else {
-        base.join("profiles").join(profile())
+    Ok(match profile_scope() {
+        Some(scope) => base.join("profiles").join(scope),
+        None => base,
     })
 }
 
 /// Machine scope `%ProgramData%\Farwing`. Owned by the machine-wide service,
 /// so it is only meaningful for the default profile.
-#[cfg(windows)]
 pub fn program_data_dir() -> Result<PathBuf> {
     Ok(known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramData)
         .context(crate::i18n::t().system.program_data_unknown)?
         .join(PRODUCT_NAME))
 }
 
-#[cfg(windows)]
 fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
     use windows::Win32::{
         System::Com::CoTaskMemFree,
@@ -239,13 +249,11 @@ fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Profile-specific object name: `Farwing.<suffix>` (default profile) or
-/// `Farwing.<profile>.<suffix>`.
+/// Kernel objects use the same identity scope as the profile directory.
 pub fn object_name(suffix: &str) -> String {
-    if is_default_profile() {
-        machine_object_name(suffix)
-    } else {
-        format!("{PRODUCT_NAME}.{}.{suffix}", profile())
+    match profile_scope() {
+        Some(scope) => format!("{PRODUCT_NAME}.{scope}.{suffix}"),
+        None => machine_object_name(suffix),
     }
 }
 
@@ -277,12 +285,11 @@ pub fn pipe_name(suffix: &str) -> String {
     format!(r"\\.\pipe\{}", object_name(suffix))
 }
 
-/// Credential-store service name `farwing.<suffix>` / `farwing.<profile>.<suffix>`.
+/// Credential-store namespace for the current installation identity.
 pub fn keyring_service(suffix: &str) -> String {
-    if is_default_profile() {
-        format!("{PRODUCT_PREFIX}.{suffix}")
-    } else {
-        format!("{PRODUCT_PREFIX}.{}.{suffix}", profile())
+    match profile_scope() {
+        Some(scope) => format!("{PRODUCT_PREFIX}.{scope}.{suffix}"),
+        None => format!("{PRODUCT_PREFIX}.{suffix}"),
     }
 }
 
@@ -305,12 +312,10 @@ pub fn instance_atom(suffix: &str) -> String {
 /// static CLASS: WideName = WideName::new(|| product::local_object("Example.v1"));
 /// unsafe { CreateMutexW(None, false, CLASS.pcwstr()) };
 /// ```
-#[cfg(windows)]
 pub struct WideName {
     make: fn() -> String,
     cell: OnceLock<Vec<u16>>,
 }
-#[cfg(windows)]
 impl WideName {
     pub const fn new(make: fn() -> String) -> Self {
         Self {
@@ -329,7 +334,6 @@ impl WideName {
 }
 
 /// Null-terminated UTF-16 copy of `text` for a single Win32 call.
-#[cfg(windows)]
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
@@ -337,6 +341,13 @@ pub fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_hello_uses_the_application_version() {
+        farwing_client_core::product::set_version(VERSION);
+        assert_eq!(crate::protocol::peer::hello(&[]).client_version, VERSION);
+        assert_eq!(farwing_client_core::product::platform(), PLATFORM);
+    }
 
     #[test]
     fn profile_names() {
@@ -347,6 +358,16 @@ mod tests {
         for name in ["", "-dev", "Dev", "dev_2", "dev.2", "dev 2", "é", too_long.as_str()] {
             assert!(!valid_profile(name), "{name}");
         }
+    }
+
+    #[test]
+    fn controller_identity_is_separate_from_host_profiles() {
+        let standalone = !cfg!(feature = "host");
+        let scope = format!("controller.{}", profile());
+        assert!(!valid_profile(&scope));
+        assert_eq!(local_data_dir().unwrap().ends_with(&scope), standalone);
+        assert_eq!(keyring_service("session") == format!("farwing.{scope}.session"), standalone);
+        assert_eq!(object_name("Presence") == format!("Farwing.{scope}.Presence"), standalone);
     }
 
     #[test]

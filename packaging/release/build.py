@@ -8,8 +8,8 @@ Inputs (built beforehand, newer than the last source commit):
   server/target-linux/<arch>-unknown-linux-musl/release/farwing-server
                                                          Linux servers (cargo zigbuild)
 
-Output: temp/release/Farwing-<version>-<date>-<commit>.zip and, next to it, the
-Linux server archive it contains.
+Output: temp/release/Farwing-<version>-<date>-<commit>.zip and, next to it, the Linux
+server archive it contains.
 """
 import argparse
 import hashlib
@@ -21,30 +21,9 @@ import time
 import zipfile
 from pathlib import Path
 
+VERSION = '0.2.1'
 root = Path(__file__).resolve().parents[2]
 here = root / 'packaging/release'
-
-
-def product_version():
-    """The product version is owned by the root package."""
-    import re
-    text = (root / 'Cargo.toml').read_text(encoding='utf-8')
-    in_package = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped == '[package]':
-            in_package = True
-            continue
-        if in_package and stripped.startswith('['):
-            break
-        if in_package:
-            match = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
-            if match:
-                return match.group(1)
-    raise SystemExit('no [package] version in Cargo.toml')
-
-
-VERSION = product_version()
 
 
 def git(*args):
@@ -96,7 +75,7 @@ def main():
     folder = f'farwing-server-{VERSION}-linux'
     files = [('install.sh', (root / 'server/deploy/install.sh').read_bytes(), 0o755),
              ('farwing-server.service', (root / 'server/deploy/farwing-server.service').read_bytes(), 0o644),
-             ('README.md', text('linux-README.md', commit=commit, version=VERSION), 0o644)]
+             ('README.md', text('linux-README.md', commit=commit), 0o644)]
     files += [(f'{arch}/farwing-server', data, 0o755) for arch, data in linux.items()]
     files.append(('SHA256SUMS.txt', sums(files), 0o644))
     buf = io.BytesIO()
@@ -114,8 +93,8 @@ def main():
 
     # The full package.
     package = [
-        ('README.md', text('README.md', commit=commit, date=date, version=VERSION)),
-        ('GUIDE.md', text('GUIDE.md', version=VERSION)),
+        ('README.md', text('README.md', commit=commit, date=date)),
+        ('GUIDE.md', (here / 'GUIDE.md').read_bytes()),
         (f'client/Farwing-v{VERSION}-windows-x86_64.exe', client),
         ('client/收集日志.ps1', (root / 'packaging/test-kit/收集日志.ps1').read_bytes()),
         (f'server/{folder}.tar.gz', archive),

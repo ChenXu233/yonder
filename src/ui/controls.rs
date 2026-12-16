@@ -1,41 +1,47 @@
 //! Shared control appearance for the center, viewer menus and node editor.
 use super::theme::{self, HOVER, LINE, MUTED, SURFACE, TEXT};
 use crate::i18n::t;
-use egui::{Color32, FontId, RichText, Sense, Stroke, vec2};
+use egui::{Color32, RichText, Stroke, vec2};
 mod audio_quality;
+#[cfg(feature = "desktop")]
 mod diagnostics;
-#[cfg(windows)]
+pub(crate) use audio_quality::{
+    audio_quality_segments, remote_audio_quality, remote_audio_quality_inline,
+};
+#[cfg(feature = "desktop")]
 pub(crate) use audio_quality::audio_quality;
-pub(crate) use audio_quality::{audio_quality_segments, remote_audio_quality, remote_audio_quality_inline};
 mod dialogs;
-#[cfg(windows)]
+#[cfg(feature = "desktop")]
 pub(crate) use diagnostics::{
     diagnostics_action, diagnostics_empty, diagnostics_label, diagnostics_row, diagnostics_table,
 };
-#[cfg(windows)]
+#[cfg(feature = "desktop")]
 mod host_notice;
 mod inputs;
-#[cfg(windows)]
+#[cfg(feature = "desktop")]
 pub(crate) use host_notice::host_notice;
 mod input_rate;
-#[cfg(windows)]
 pub(crate) use input_rate::input_rate_warning;
 mod notices;
 pub(crate) use inputs::{number_input, singleline};
-pub(crate) use notices::{notice, observe_notice, show_notices};
 pub(crate) use notices::{
-    clear_notice, notice_answer, notice_with_action, observe_notice_action,
-    progress_notice,
+    clear_notice, notice, notice_answer, notice_with_action, observe_notice,
+    observe_notice_action,
+    progress_notice, show_notices,
 };
-#[cfg(windows)]
+#[cfg(feature = "desktop")]
 pub(crate) use notices::observe_form_notice;
+#[cfg(feature = "desktop")]
 pub(crate) mod file_icons;
+#[cfg(feature = "desktop")]
 pub(crate) mod files;
 pub(crate) use dialogs::{DialogAction, DialogIcon, dialog_actions, dialog_header};
+#[cfg(feature = "desktop")]
 mod mapping;
 mod performance;
 mod updates;
 mod viewer_caption;
+#[cfg(feature = "desktop")]
 pub(crate) use mapping::{
     MappingRow, MappingRowAction, mapping_empty, mapping_row, mapping_table_header,
 };
@@ -44,13 +50,15 @@ pub(crate) use performance::{
     performance_trace,
 };
 pub(crate) use updates::update_actions;
-pub(crate) use viewer_caption::{ViewerCaptionIcon, viewer_caption_button};
-pub(crate) use viewer_caption::{viewer_fullscreen_handle, viewer_participants_button};
+pub(crate) use viewer_caption::{
+    ViewerCaptionIcon, viewer_caption_button, viewer_fullscreen_handle, viewer_participants_button,
+};
 
 pub const HEIGHT: f32 = theme::CONTROL_HEIGHT;
 pub const COMPACT_HEIGHT: f32 = theme::COMPACT_HEIGHT;
 pub const ACCENT: Color32 = theme::ACCENT;
 
+#[cfg(feature = "desktop")]
 /// Pages use the whole remaining viewport for both scrolling and content.
 /// Preserve page IDs so each page retains independent scrolling state.
 /// A page's scrolling body. It runs to the bottom of the window; the end
@@ -65,6 +73,7 @@ pub(crate) fn page_scroll(id: impl egui::AsIdSalt) -> egui::ScrollArea {
         })
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn paint_file_icon(p: &egui::Painter, r: egui::Rect, color: Color32, folder: bool) {
     let c = r.center();
     let s = Stroke::new(theme::ICON_STROKE, color);
@@ -91,6 +100,7 @@ pub(crate) fn paint_file_icon(p: &egui::Painter, r: egui::Rect, color: Color32, 
     p.add(egui::Shape::line(points, s));
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn device_status_badge(
     ui: &mut egui::Ui,
     rect: egui::Rect,
@@ -112,6 +122,7 @@ pub(crate) fn device_status_badge(
     badge.add(egui::Label::new(RichText::new(label).size(theme::SMALL).color(color)).truncate());
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn paint_port_mapping_icon(p: &egui::Painter, rect: egui::Rect, color: Color32) {
     let center = rect.center();
     let scale = rect.width().min(rect.height()) / 20.0;
@@ -134,12 +145,15 @@ pub(crate) fn paint_port_mapping_icon(p: &egui::Painter, rect: egui::Rect, color
     }
 }
 
+#[cfg(any(feature = "desktop", feature = "plugins"))]
 pub(crate) fn switch(ui: &mut egui::Ui, value: &mut bool) -> egui::Response {
     sized_switch(ui, value, vec2(34.0, 20.0))
 }
+#[cfg(feature = "desktop")]
 pub(crate) fn service_switch(ui: &mut egui::Ui, value: &mut bool) -> egui::Response {
     sized_switch(ui, value, theme::SERVICE_SWITCH_SIZE)
 }
+#[cfg(any(feature = "desktop", feature = "plugins"))]
 fn sized_switch(ui: &mut egui::Ui, value: &mut bool, size: egui::Vec2) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
     if response.clicked() {
@@ -187,6 +201,7 @@ pub(crate) fn connection_wallpaper(ui: &egui::Ui, texture: &egui::TextureHandle,
     );
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShortcutRowAction {
     None,
@@ -195,6 +210,7 @@ pub(crate) enum ShortcutRowAction {
     Cancel,
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn shortcut_row(
     ui: &mut egui::Ui,
     id: usize,
@@ -336,6 +352,7 @@ pub(crate) fn shortcut_row(
     action
 }
 
+#[cfg(feature = "desktop")]
 pub fn paint_keyboard(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
     let center = rect.center();
     painter.rect_stroke(
@@ -748,6 +765,7 @@ pub fn dialog_frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(theme::DIALOG_MARGIN))
 }
 
+#[cfg(feature = "desktop")]
 /// Release text is displayed locally; it never loads remote images or HTML.
 pub(crate) fn release_notes(ui: &mut egui::Ui, notes: &str) {
     if notes.trim().is_empty() {
@@ -785,12 +803,14 @@ pub fn primary(label: &str) -> egui::Button<'_> {
         .min_size(vec2(64.0, HEIGHT))
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn centered_button(label: &str) -> egui::Button<'_> {
     egui::Button::new((egui::Atom::grow(), label, egui::Atom::grow()))
         .gap(0.0)
         .min_size(vec2(64.0, theme::CONTROL_HEIGHT))
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn centered_primary(label: &str) -> egui::Button<'_> {
     egui::Button::new((
         egui::Atom::grow(),
@@ -803,6 +823,7 @@ pub(crate) fn centered_primary(label: &str) -> egui::Button<'_> {
     .min_size(vec2(64.0, HEIGHT))
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn section_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(SURFACE)
@@ -810,27 +831,7 @@ pub(crate) fn section_frame() -> egui::Frame {
         .corner_radius(theme::PANEL_RADIUS)
 }
 
-/// The shared card: the controls' section frame with room inside.
-pub(crate) fn card() -> egui::Frame {
-    section_frame().inner_margin(egui::Margin::symmetric(14, 12))
-}
-
-/// A small rounded label.
-pub(crate) fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(
-        text.into(),
-        FontId::proportional(theme::TINY),
-        color,
-    );
-    let (rect, response) =
-        ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, rect.height() / 2.0, color.gamma_multiply(0.16));
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, color);
-    response
-}
-
+#[cfg(feature = "desktop")]
 pub(crate) fn visibility_button(ui: &mut egui::Ui, visible: &mut bool) -> egui::Response {
     let (_, response) = icon_button_area(ui, HEIGHT);
     response.widget_info(|| {
@@ -877,6 +878,7 @@ pub(crate) fn visibility_button(ui: &mut egui::Ui, visible: &mut bool) -> egui::
     response
 }
 
+#[cfg(feature = "desktop")]
 /// A full button target with a vector chevron, independent of font glyphs.
 pub fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let text =
@@ -921,6 +923,7 @@ pub fn paint_close(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn edit_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Response {
     let (rect, response) = icon_button_area(ui, size);
     response
@@ -967,6 +970,7 @@ pub(crate) fn icon_button_area(ui: &mut egui::Ui, size: f32) -> (egui::Rect, egu
     )
 }
 
+#[cfg(feature = "desktop")]
 /// An unobtrusive button with the same hover/pressed states as icon controls.
 pub(crate) fn value_button(
     ui: &mut egui::Ui,
@@ -1318,6 +1322,7 @@ pub fn secondary(label: &str) -> egui::Button<'_> {
     egui::Button::new(label).min_size(vec2(64.0, HEIGHT))
 }
 
+#[cfg(feature = "desktop")]
 /// Transient status and optional action share a fixed row without moving the form.
 pub(crate) fn status_row(
     ui: &mut egui::Ui,
@@ -1426,9 +1431,10 @@ pub(crate) use annotation::{
     annotation_frame, annotation_header, annotation_tool_button, annotation_tool_frame,
     annotation_width,
 };
-#[cfg(windows)]
+#[cfg(feature = "desktop")]
 pub(crate) use annotation::paint_annotation_icon;
 
+#[cfg(feature = "desktop")]
 mod task_status;
-#[cfg(windows)]
+#[cfg(feature = "desktop")]
 pub(crate) use task_status::task_button_progress;

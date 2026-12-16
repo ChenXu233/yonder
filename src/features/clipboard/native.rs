@@ -2,6 +2,7 @@
 //! COM callbacks may pump the calling thread's messages;
 //! no RefCell borrow or application mutex is held across a call into OLE/network.
 use super::formats::{self, Format};
+use farwing_client_core::features::clipboard::exchange::safe_name;
 use super::*;
 use std::{
     cell::{Cell, RefCell},
