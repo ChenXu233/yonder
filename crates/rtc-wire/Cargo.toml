@@ -8,3 +8,14 @@ description = "RTP payload types, codec parameters and header extension order sh
 
 [dependencies]
 webrtc = { path = "../../vendor/webrtc" }
+
+# Standalone checks need the same WebRTC stack as the application.
+[patch.crates-io]
+dtls = { path = "../../vendor/dtls" }
+interceptor = { path = "../../vendor/interceptor" }
+rtcp = { path = "../../vendor/rtcp" }
+turn = { path = "../../vendor/turn" }
+webrtc-ice = { path = "../../vendor/webrtc-ice" }
+webrtc-sctp = { path = "../../vendor/webrtc-sctp" }
+webrtc-srtp = { path = "../../vendor/webrtc-srtp" }
+webrtc-util = { path = "../../vendor/webrtc-util" }
