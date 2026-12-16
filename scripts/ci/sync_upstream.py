@@ -286,9 +286,14 @@ def upstream_renames(base: str, upstream: str) -> list[tuple[str, str]]:
     the fork's edit has to be re-applied at the new path by hand.  The report
     names the move so whoever resolves it does not read the conflict as one
     ordinary content clash among eighty.
+
+    The comparison starts at the merge base, which is what the merge itself
+    sees: measured from the fork's tip a moved file that also drifted stops
+    looking like a rename.
     """
+    fork_point = try_git("merge-base", base, upstream) or base
     proc = run(
-        ["git", "diff", "--name-status", "-M", "-z", base, upstream],
+        ["git", "diff", "--name-status", "-M", "-z", fork_point, upstream],
         check=False,
         text=False,
     )
