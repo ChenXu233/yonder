@@ -19,6 +19,13 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const USER_AGENT: &str = concat!(
+    env!("ANDROID_LABEL"),
+    "/",
+    env!("CARGO_PKG_VERSION"),
+    " (android; controller)"
+);
+
 pub struct LoginResult {
     pub devices: Vec<DeviceRow>,
     pub server: String,
@@ -111,7 +118,8 @@ impl SavedIdentity {
 
 #[cfg(target_os = "android")]
 fn keyring_entry() -> Result<keyring::Entry> {
-    keyring::Entry::new("cool.cnb.farwing", "device-key").context("open Android Keystore entry")
+    keyring::Entry::new(env!("ANDROID_PACKAGE"), "device-key")
+        .context("open Android Keystore entry")
 }
 
 #[cfg(target_os = "android")]
@@ -311,11 +319,7 @@ pub async fn login(
 
     let mut identity = SavedIdentity::load_or_create(data_dir.as_deref())?;
     let key = identity.key()?;
-    let builder = Client::builder().user_agent(concat!(
-        "Farwing/",
-        env!("CARGO_PKG_VERSION"),
-        " (android; controller)"
-    ));
+    let builder = Client::builder().user_agent(USER_AGENT);
     #[cfg(feature = "local-test-tls")]
     // Only for the loopback emulator server with its generated self-signed
     // certificate. Never enable this feature for a release APK.
@@ -575,11 +579,7 @@ async fn presence_ticket(
 }
 
 fn local_client() -> Result<Client> {
-    let builder = Client::builder().user_agent(concat!(
-        "Farwing/",
-        env!("CARGO_PKG_VERSION"),
-        " (android; controller)"
-    ));
+    let builder = Client::builder().user_agent(USER_AGENT);
     #[cfg(feature = "local-test-tls")]
     let builder = builder.danger_accept_invalid_certs(true);
     builder.build().context("build HTTPS client")
@@ -1349,7 +1349,7 @@ async fn controller_session(
                 use prost::Message as _;
                 let Ok((header, body)) = farwing_protocol::peer::decode(&message.data) else {
                     log::info!(
-                        "data channel message is not a Farwing frame: {} bytes",
+                        "invalid FPP data channel frame: {} bytes",
                         message.data.len()
                     );
                     return;
@@ -2123,7 +2123,7 @@ fn spawn_h264_decoder(
     {
         let _ = display;
         let _ = std::thread::Builder::new()
-            .name("farwing-h264".to_owned())
+            .name("yonder-h264".to_owned())
             .spawn(move || {
                 let mut decoder = farwing_h264::stream::Decoder::new();
                 let mut waiting_for_idr = true;

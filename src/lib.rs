@@ -1,13 +1,13 @@
-//! Farwing Client: self-hosted remote desktop and streaming.
+//! Yonder Client: self-hosted remote desktop and streaming.
 #![cfg_attr(target_os = "linux", allow(dead_code, reason = "shared client code includes features exposed by the Windows application"))]
 
 #[cfg(not(any(windows, target_os = "linux")))]
-compile_error!("Farwing supports Windows and Linux");
+compile_error!("Yonder supports Windows and Linux");
 
 pub mod product;
 
 pub const APP_NAME: &str = product::PRODUCT_NAME;
-pub(crate) const VIEWER_TITLE_PREFIX: &str = "Farwing — ";
+pub(crate) const VIEWER_TITLE_PREFIX: &str = "Yonder — ";
 // `concat!` cannot read constants; keep the viewer title prefix in sync here.
 const _: () = assert!(starts_with(VIEWER_TITLE_PREFIX, APP_NAME));
 const fn starts_with(text: &str, prefix: &str) -> bool {

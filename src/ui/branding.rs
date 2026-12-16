@@ -1,15 +1,14 @@
-//! Shared application artwork: the application icon, and the mark and
-//! wordmark of the Farwing logo (white, tinted when drawn). Each is drawn
-//! from a copy resampled to its size in pixels, so small sizes stay sharp.
+//! Shared Yonder artwork. Resample the colour icon and the two tintable
+//! masks to their exact pixel sizes so small details stay sharp.
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Art {
-    /// The application icon: the white mark on a blue tile.
+    /// Full-colour application icon.
     App,
-    /// The winged F alone.
+    /// Monochrome mark for window captions.
     Mark,
-    /// `farwing` in the logo's lettering.
+    /// Yonder lettering.
     Wordmark,
 }
 impl Art {
@@ -66,7 +65,7 @@ pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, art: Art, tint: e
         ((rect.width() * scale).round() as u32).max(1),
         ((rect.height() * scale).round() as u32).max(1),
     ];
-    let id = egui::Id::new(("farwing-artwork", art, size));
+    let id = egui::Id::new(("yonder-artwork", art, size));
     let texture = ctx
         .data(|data| data.get_temp::<egui::TextureHandle>(id))
         .unwrap_or_else(|| {
@@ -83,7 +82,7 @@ pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, art: Art, tint: e
                 }
             }
             let texture = ctx.load_texture(
-                format!("farwing-{art:?}-{}x{}", size[0], size[1]),
+                format!("yonder-{art:?}-{}x{}", size[0], size[1]),
                 egui::ColorImage::from_rgba_premultiplied(
                     [size[0] as usize, size[1] as usize],
                     pixels.as_raw(),
@@ -120,14 +119,14 @@ pub(crate) fn paint_logo(
     let top = center_y - size.y * 0.5;
     let mark = egui::Rect::from_min_size(
         egui::pos2(left, top),
-        egui::vec2(mark_height * Art::Mark.aspect(), mark_height),
+        egui::vec2(mark_height * Art::App.aspect(), mark_height),
     );
-    paint(painter, mark, Art::Mark, crate::ui::theme::ACCENT);
+    paint(painter, mark, Art::App, egui::Color32::WHITE);
     let height = mark_height * WORDMARK_HEIGHT;
     let word = egui::Rect::from_min_size(
         egui::pos2(
             mark.right() + mark_height * LOGO_GAP,
-            top + mark_height * WORDMARK_TOP,
+            center_y - height * 0.5,
         ),
         egui::vec2(height * Art::Wordmark.aspect(), height),
     );
@@ -139,15 +138,14 @@ pub(crate) fn paint_logo(
 pub(crate) fn logo_size(mark_height: f32) -> egui::Vec2 {
     let wordmark = mark_height * WORDMARK_HEIGHT;
     egui::vec2(
-        mark_height * (Art::Mark.aspect() + LOGO_GAP) + wordmark * Art::Wordmark.aspect(),
-        mark_height * (WORDMARK_TOP + WORDMARK_HEIGHT),
+        mark_height * (Art::App.aspect() + LOGO_GAP) + wordmark * Art::Wordmark.aspect(),
+        mark_height,
     )
 }
 
-// The horizontal lockup, relative to the mark's height.
-const LOGO_GAP: f32 = 0.283;
-const WORDMARK_HEIGHT: f32 = 0.985;
-const WORDMARK_TOP: f32 = 0.12;
+// Match the horizontal SVG: 204px icon, 48px gap, 140px wordmark height.
+const LOGO_GAP: f32 = 48.0 / 204.0;
+const WORDMARK_HEIGHT: f32 = 140.0 / 204.0;
 
 #[cfg(windows)]
 pub(crate) fn window_icon() -> winit::window::Icon {

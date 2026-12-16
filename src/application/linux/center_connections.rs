@@ -242,7 +242,7 @@ impl DeviceCenter {
             };
             let mut chips = Vec::new();
             if row.trusted {
-                chips.push((text.trusts_this_device, theme::ACCENT));
+                chips.push((text.trusts_this_device, theme::ACCENT_TEXT));
             }
             if row.saved.as_ref().is_some_and(|saved| saved.is_favorite) {
                 chips.push((text.favorite, theme::AMBER));

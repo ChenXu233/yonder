@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- assets/brand/yonder-mark.svg, uniformly scaled into the 66 dp adaptive icon safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="256" android:viewportHeight="256">
+    <group android:pivotX="128" android:pivotY="128" android:scaleX="0.52" android:scaleY="0.52">
+        <group android:translateY="8">
+            <group android:pivotX="128" android:pivotY="124" android:rotation="-24">
+                <path android:fillColor="#009993"
+                    android:pathData="M9 191C65 166 64 110 121 106C155 103 163 59 196 59Q209 59 219 69L248 64L210 87C183 98 184 142 136 161Q105 174 77 172Q55 196 28 205L52 171Q28 186 9 191Z" />
+            </group>
+            <path android:fillColor="#F44430"
+                android:pathData="M154 114C125 58 64 63 23 16C24 62 46 95 88 112Q50 110 22 92C44 136 80 152 126 137Q143 129 154 114Z" />
+            <path android:fillColor="#FF761F"
+                android:pathData="M23 16C64 63 125 58 154 114Q143 129 126 137C127 92 45 98 23 16Z" />
+            <path android:fillColor="#FFBC36"
+                android:pathData="M23 16Q40 51 83 69Q115 82 132 108Q109 86 72 77Q33 67 23 16Z" />
+        </group>
+    </group>
+</vector>

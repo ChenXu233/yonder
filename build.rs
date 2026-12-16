@@ -3,14 +3,14 @@ fn main() {
     let windows = target_os == "windows";
     assert!(
         windows || target_os == "linux",
-        "Farwing has no build configuration for {target_os}"
+        "Yonder has no build configuration for {target_os}"
     );
     if windows {
         println!("cargo:rerun-if-changed=assets/windows.rc");
         println!("cargo:rerun-if-changed=assets/windows.manifest");
         println!("cargo:rerun-if-changed=assets/icon.ico");
         println!("cargo:rerun-if-changed=assets/tray");
-        embed_resource::compile_for("assets/windows.rc", ["Farwing"], embed_resource::NONE)
+        embed_resource::compile_for("assets/windows.rc", ["Yonder"], embed_resource::NONE)
             .manifest_required()
             .expect("compile Windows application icon");
         bundle_drivers();
@@ -19,7 +19,7 @@ fn main() {
     build_fonts();
 }
 
-/// Signed driver packages are optional build inputs. Farwing does not ship
+/// Signed driver packages are optional build inputs. Yonder does not ship
 /// prebuilt driver binaries; a package is embedded only when all of its files
 /// are present (see drivers/README.md), otherwise the installer reports that
 /// this build has no driver package and the rest of the client is unaffected.

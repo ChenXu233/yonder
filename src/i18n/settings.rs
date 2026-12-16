@@ -172,6 +172,7 @@ pub(crate) struct Settings {
 
     // About
     pub copyright_section: &'static str,
+    pub fork_notice: &'static str,
     pub ffmpeg_notice: &'static str,
     pub license_notice: &'static str,
     pub third_party_notices: &'static str,
@@ -492,7 +493,7 @@ pub(crate) const ZH_CN: Settings = Settings {
     system_default_device: "跟随系统默认",
     device_disconnected: |name| format!("{name}（未连接）"),
     audio_capture_device: "声音采集设备",
-    exclude_call_audio: "排除本机 Farwing 通话的声音",
+    exclude_call_audio: "排除本机 Yonder 通话的声音",
     reading_devices: "正在读取设备…",
     no_playback_devices: "暂无可用播放设备",
     encoder: "编码器",
@@ -540,6 +541,7 @@ pub(crate) const ZH_CN: Settings = Settings {
     wol_issue_unconfirmed: |property| format!("{property}：未确认生效"),
 
     copyright_section: "著作权、协议与许可",
+    fork_notice: "Yonder 是基于 Farwing 的独立发行版。",
     ffmpeg_notice: "包含 FFmpeg 派生组件（LGPL-2.1-or-later）",
     license_notice: "著作权与许可声明",
     third_party_notices: "第三方来源与许可",
@@ -863,7 +865,7 @@ pub(crate) const EN: Settings = Settings {
     system_default_device: "System default",
     device_disconnected: |name| format!("{name} (disconnected)"),
     audio_capture_device: "Audio capture device",
-    exclude_call_audio: "Leave out this device's Farwing calls",
+    exclude_call_audio: "Leave out this device's Yonder calls",
     reading_devices: "Reading devices…",
     no_playback_devices: "No playback devices",
     encoder: "Encoder",
@@ -911,6 +913,7 @@ pub(crate) const EN: Settings = Settings {
     wol_issue_unconfirmed: |property| format!("{property}: not confirmed"),
 
     copyright_section: "Copyright and licenses",
+    fork_notice: "Yonder is an independently maintained distribution based on Farwing.",
     ffmpeg_notice: "Includes components derived from FFmpeg (LGPL-2.1-or-later)",
     license_notice: "Copyright and license notice",
     third_party_notices: "Third-party notices and licenses",

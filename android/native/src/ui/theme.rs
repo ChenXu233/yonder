@@ -15,14 +15,15 @@ pub const SURFACE: Color32 = Color32::from_rgb(31, 37, 47);
 pub const LINE: Color32 = Color32::from_rgb(45, 53, 66);
 pub const TEXT: Color32 = Color32::from_rgb(231, 235, 242);
 pub const MUTED: Color32 = Color32::from_rgb(156, 167, 184);
-pub const ACCENT: Color32 = Color32::from_rgb(75, 136, 235);
+pub const ACCENT: Color32 = Color32::from_rgb(0, 153, 147);
+pub const ACCENT_LIGHT: Color32 = Color32::from_rgb(130, 220, 213);
 pub const GREEN: Color32 = Color32::from_rgb(102, 207, 156);
 pub const AMBER: Color32 = Color32::from_rgb(238, 190, 111);
 pub const RED: Color32 = Color32::from_rgb(241, 125, 132);
 pub const HOVER: Color32 = Color32::from_rgb(44, 54, 69);
-pub const BORDER_FOCUS: Color32 = Color32::from_rgb(81, 107, 142);
-pub const SELECTION: Color32 = Color32::from_rgb(40, 70, 112);
-pub const ACTIVE: Color32 = Color32::from_rgb(36, 60, 92);
+pub const BORDER_FOCUS: Color32 = Color32::from_rgb(48, 126, 123);
+pub const SELECTION: Color32 = Color32::from_rgb(21, 78, 78);
+pub const ACTIVE: Color32 = Color32::from_rgb(26, 64, 65);
 pub const DISABLED: Color32 = Color32::from_gray(90);
 
 // -- type scale --------------------------------------------------------------

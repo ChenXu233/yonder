@@ -627,7 +627,7 @@ impl Pairing {
                     RichText::new(code)
                         .monospace()
                         .size(theme::DIALOG_TITLE)
-                        .color(theme::ACCENT),
+                        .color(theme::ACCENT_TEXT),
                 );
                 if self.agree.is_some() {
                     text.center.compare_pairing_code

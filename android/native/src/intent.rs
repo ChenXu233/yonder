@@ -1,4 +1,4 @@
-//! The Intent the activity was launched with, for `farwing://` links.
+//! The launch Intent for `yonder://` links and compatible `farwing://` shortcuts.
 //!
 //! The link itself is parsed in [`crate::deeplink`]. The system text editor
 //! also borrows these activity references (see [`crate::editor`]).
@@ -16,7 +16,7 @@ impl Native {
         Self { vm, activity }
     }
 
-    /// The `farwing://` URL this launch came from, if it came from one.
+    /// The URL this launch came from, if it came from one.
     pub fn launch_link(self) -> Option<String> {
         launch_link(self.vm, self.activity)
     }
@@ -28,7 +28,7 @@ impl Native {
     }
 }
 
-/// The `farwing://` URL this launch came from, if it came from one.
+/// The URL this launch came from, if it came from one.
 ///
 /// Reads `Activity.getIntent()`, then `Intent.getDataString()`. Both are
 /// nullable: a launch from the launcher has no data, which is not an error. Any
@@ -130,7 +130,7 @@ pub fn copy_text(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void, tex
             if manager.is_null() {
                 return Ok(false);
             }
-            let label = env.new_string("Farwing")?;
+            let label = env.new_string(env!("ANDROID_LABEL"))?;
             let value = env.new_string(text)?;
             let clip_class = env.find_class(jni::jni_str!("android/content/ClipData"))?;
             let clip = env

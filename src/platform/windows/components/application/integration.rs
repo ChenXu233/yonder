@@ -10,11 +10,16 @@ use windows::{
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
-const KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Farwing");
+static KEY: crate::product::WideName = crate::product::WideName::new(|| {
+    format!(
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{}",
+        crate::product::PRODUCT_NAME
+    )
+});
 pub(super) fn register(enabled: bool) -> Result<()> {
     unsafe {
         if !enabled {
-            let result = RegDeleteTreeW(HKEY_LOCAL_MACHINE, KEY);
+            let result = RegDeleteTreeW(HKEY_LOCAL_MACHINE, KEY.pcwstr());
             ensure!(
                 result.is_ok() || result == ERROR_FILE_NOT_FOUND,
                 "{}",
@@ -25,7 +30,7 @@ pub(super) fn register(enabled: bool) -> Result<()> {
         let mut key = HKEY::default();
         RegCreateKeyExW(
             HKEY_LOCAL_MACHINE,
-            KEY,
+            KEY.pcwstr(),
             None,
             None,
             REG_OPTION_NON_VOLATILE,

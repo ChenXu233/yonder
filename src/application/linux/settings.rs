@@ -254,7 +254,8 @@ impl DeviceCenter {
             let (rect, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
             branding::paint(ui.painter(), rect, branding::Art::App, egui::Color32::WHITE);
             ui.vertical(|ui| {
-                ui.heading(crate::APP_NAME);
+                ui.heading(crate::product::BRAND_NAME);
+                ui.label(crate::product::TAGLINE);
                 ui.weak(format!("v{} · Linux {}", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH));
             });
         });
@@ -262,6 +263,7 @@ impl DeviceCenter {
         self.updates.show_about(ui);
         ui.separator();
         ui.label(RichText::new(text.copyright_section).strong());
+        ui.weak(text.fork_notice);
         ui.weak(text.ffmpeg_notice);
         for (label, contents) in [
             (text.license_notice, include_str!("../../../LICENSE")),

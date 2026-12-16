@@ -1,0 +1,28 @@
+# Farwing Server 生产部署（腾讯云，宿主 Caddy 在 443 终止 TLS）。
+#
+# 由 CNB tag 流水线把本文件与 remote-deploy.sh 同步到 /opt/farwing，
+# 并用 FARWING_IMAGE 决定运行哪个发布镜像。手工执行：
+#   cd /opt/farwing && docker compose pull && docker compose up -d
+#
+# - host 网络：内置 TURN 的中继端口范围直接可达，服务端也能看到客户端真实地址。
+# - 只监听本机回环 8443（反向代理模式），公网入口是 Caddy 的 farwing.chenxu233.cn。
+# - 数据目录 /opt/farwing/data 由容器内 uid 10001 读写。
+name: farwing
+
+services:
+  farwing-server:
+    image: ${FARWING_IMAGE:?set FARWING_IMAGE in .env}
+    container_name: farwing-server
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      FARWING_DATA_DIR: /var/lib/farwing-server
+      FARWING_LISTEN: 127.0.0.1:8443
+    volumes:
+      - /opt/farwing/data:/var/lib/farwing-server
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

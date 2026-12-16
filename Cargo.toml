@@ -1,15 +1,15 @@
 [package]
 name = "farwing"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
-description = "Farwing Client — self-hosted remote desktop and streaming"
+description = "Yonder Client — self-hosted remote desktop and streaming"
 license = "AGPL-3.0-only"
 publish = false
-default-run = "Farwing"
+default-run = "Yonder"
 autobins = false
 
 [[bin]]
-name = "Farwing"
+name = "Yonder"
 path = "src/main.rs"
 
 [dependencies]

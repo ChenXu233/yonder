@@ -66,7 +66,7 @@ pub(crate) fn update(silent: bool, no_elevate: bool) -> Result<bool> {
     if !installed.is_file() {
         return Err(UpdateExit {
             code: 1605,
-            message: "尚未安装 Farwing".into(),
+            message: format!("尚未安装 {}", crate::APP_NAME),
         }
         .into());
     }
@@ -155,20 +155,20 @@ pub(crate) fn uninstall(parent: Option<u32>) -> Result<()> {
 pub(crate) fn report_error(error: &anyhow::Error) {
     use windows::{
         Win32::UI::WindowsAndMessaging::*,
-        core::{PCWSTR, w},
+        core::PCWSTR,
     };
     let text: Vec<u16> = format!("{error:#}").encode_utf16().chain(Some(0)).collect();
     unsafe {
         MessageBoxW(
             None,
             PCWSTR(text.as_ptr()),
-            w!("Farwing"),
+            crate::product::PRODUCT_NAME_WIDE.pcwstr(),
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
         );
     }
 }
 fn helpers() -> Result<PathBuf> {
-    Ok(std::env::temp_dir().join("Farwing-maintenance"))
+    Ok(std::env::temp_dir().join(format!("{}-maintenance", crate::APP_NAME)))
 }
 fn cleanup_helpers() {
     let Ok(directory) = helpers() else { return };
@@ -296,7 +296,7 @@ impl crate::ui::App for Maintenance {
                         ui.label(egui::RichText::new(text.this_version).color(theme::MUTED));
                         ui.label(
                             egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .color(theme::ACCENT),
+                                .color(theme::ACCENT_TEXT),
                         );
                     });
                     ui.add_space(12.);

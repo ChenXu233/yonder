@@ -122,7 +122,7 @@ pub(crate) fn viewer_participants_button(
         let badge =
             egui::Rect::from_min_size(egui::pos2(rect.right() - size.x, rect.top() + 1.0), size);
         ui.painter()
-            .rect_filled(badge, size.y / 2.0, crate::ui::theme::ACCENT);
+            .rect_filled(badge, size.y / 2.0, crate::ui::theme::PRIMARY_FILL);
         ui.painter().galley(
             badge.center() - text.size() / 2.0,
             text,

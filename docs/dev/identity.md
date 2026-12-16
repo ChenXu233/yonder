@@ -1,25 +1,27 @@
-# Farwing system identities
+# Yonder system identities
+
+Yonder is an independent distribution based on Farwing. Application identities are isolated so desktop installs can coexist. Existing Farwing data and credentials are left intact. Upstream driver and plugin identities in the table remain unchanged.
 
 Per-profile names come from `src/product.rs`; the default profile uses the
 plain names shown here.
 
-| Item | Farwing value |
+| Item | Yonder value |
 |------|---------------|
-| Executable / launcher | `Farwing.exe` / `Farwing-launcher.exe` |
-| Program directory | `%ProgramFiles%\Farwing\Farwing.exe` |
-| Component staging | `%ProgramFiles%\FarwingComponents\package-*` |
-| Machine data / service vault | `%ProgramData%\Farwing\host` |
-| User data | `%LOCALAPPDATA%\Farwing` (profile `p`: `%LOCALAPPDATA%\Farwing\profiles\p`) |
-| Runtime cache (launcher) | `%LOCALAPPDATA%\Farwing\runtime` |
-| Credential services | `farwing[.p].session`, `farwing[.p].assist.<sha>`, `farwing[.p].wallpaper`, `farwing[.p].host.*`, `farwing[.p].viewing.*`, … |
-| Kernel objects / pipes | `Local\Farwing[.p].*`, `Global\Farwing[.p].*`, `\\.\pipe\Farwing[.p].*` |
-| Windows service | `FarwingHostService` ("Farwing Host Service") |
-| Run value | `HKCU\...\Run\Farwing` |
-| Uninstall key | `HKLM\...\Uninstall\Farwing` |
-| Notification URI scheme | `farwing-notification` (profile `p`: `farwing-p-notification`) |
-| AUMID | `Farwing.RemoteAccess` (profile `p`: `Farwing.RemoteAccess.p`) |
-| Toast activator CLSID | `1c2fcbab-048b-4428-a60d-a118eee39d2a` |
-| Shortcuts | `Farwing.lnk` |
+| Executable / launcher | `Yonder.exe` / `Yonder-launcher.exe` |
+| Program directory | `%ProgramFiles%\Yonder\Yonder.exe` |
+| Component staging | `%ProgramFiles%\YonderComponents\package-*` |
+| Machine data / service vault | `%ProgramData%\Yonder\host` |
+| User data | `%LOCALAPPDATA%\Yonder` (profile `p`: `%LOCALAPPDATA%\Yonder\profiles\p`) |
+| Runtime cache (launcher) | `%LOCALAPPDATA%\Yonder\runtime` |
+| Credential services | `yonder[.p].session`, `yonder[.p].assist.<sha>`, `yonder[.p].wallpaper`, `yonder[.p].host.*`, `yonder[.p].viewing.*`, … |
+| Kernel objects / pipes | `Local\Yonder[.p].*`, `Global\Yonder[.p].*`, `\\.\pipe\Yonder[.p].*` |
+| Windows service | `YonderHostService` ("Yonder Host Service") |
+| Run value | `HKCU\...\Run\Yonder` |
+| Uninstall key | `HKLM\...\Uninstall\Yonder` |
+| Notification URI scheme | `yonder-notification` (profile `p`: `yonder-p-notification`) |
+| AUMID | `Yonder.RemoteAccess` (profile `p`: `Yonder.RemoteAccess.p`) |
+| Toast activator CLSID | `6cc732da-bdd2-4157-96ef-ee2f586454fb` |
+| Shortcuts | `Yonder.lnk` |
 | Display driver | `ROOT\FARWING_DISPLAY`, node `FarwingDisplay`, "Farwing Virtual Display Adapter", `FarwingDisplay.inf/.cat/.dll` |
 | Display interface GUID | `69880c84-6cd7-4d27-af14-a08bad62808c` |
 | Fallback monitor GUID | `65b02ee1-f206-41c8-8e3f-63b31949534f` |
@@ -29,3 +31,15 @@ plain names shown here.
 | Audio circuit GUIDs | render `b6d42785-7971-42c9-8003-dd380402c60b`, capture `9715079d-b3a3-47ba-a7c1-7d77bd64282a` |
 | Driver signing subject | `CN=Farwing Drivers` (pin derived from the bundled certificate) |
 | Plugin ABI | `farwing_plugin_manifest_v1`, `farwing_plugin_query_v1`, `farwing_node_query_v1`, `farwing_video_node_query_v1`, metadata magic `FWPLMETA`, handshakes `Farwing plugin protocol 1` / `Farwing video protocol 1`, ids `farwing.effects.*` |
+
+## Server and Android
+
+| Item | Identity |
+| --- | --- |
+| Server executable / systemd unit | `yonder-server` / `yonder-server.service` |
+| Server data compatibility | `/var/lib/farwing-server`, `farwing.db`, system user `farwing` and Compose volume `farwing-data` |
+| Android application ID | `cool.cnb.yonder` |
+| Android display name / APK | `Yonder` / `Yonder.apk` |
+| Android links | `yonder://` with legacy `farwing://` accepted |
+
+New desktop and Android identities have separate local credentials. Server data compatibility preserves existing databases and volume ownership. Rust crate names, development environment variables, wire headers, FPP constants, SDP attributes and plugin ABI stay compatible with Farwing. See the [server guide](../../server/README.md) and [Android guide](../../android/README.md) for current usage.

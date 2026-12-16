@@ -1,4 +1,8 @@
-# Farwing Android
+# Yonder · 彼方 Android 主控
+
+Yonder 是基于 Farwing 的独立发行版，由 ChenXu233 维护，详见[发行说明](../FORK.md)。
+应用名为 `Yonder`，包名为 `cool.cnb.yonder`。可与 Farwing 并存，应用私有数据和 Android Keystore
+相互隔离。首次使用需单独登录并注册设备。
 
 Rust + eframe/glow 的 Android 主控支持设备注册、账号登录、设备列表、设备页、全屏观看和观看设置。
 可观看 Windows 被控端的 H.264 画面，控制连接支持触摸、实体键鼠、快捷键和手机输入法。
@@ -98,6 +102,7 @@ Android 当前只提供主控。
 - Android SDK：`D:\programming\androidSDK`（Platform 35 和带 D8 的 Build Tools；构建脚本将原生编辑框编进 APK，无需 Gradle）
 - NDK：`D:\programming\androidSDK\ndk\27.0.12077973`
 - JDK 21
+- cargo-apk 0.10
 - Rust targets：`aarch64-linux-android`、`armv7-linux-androideabi`、`x86_64-linux-android`
 
 ## 构建
@@ -105,17 +110,20 @@ Android 当前只提供主控。
 ```powershell
 $env:ANDROID_HOME = 'D:\programming\androidSDK'
 $env:ANDROID_NDK_HOME = 'D:\programming\androidSDK\ndk\27.0.12077973'
-cd android/native
-cargo apk build --lib --target x86_64-linux-android
+Set-Location android/native
+cargo apk build --lib
 ```
 
-真机/模拟器运行：
+默认构建包含 ARM64 和 x86_64 的 `target/debug/apk/Yonder.apk`。单独构建或运行模拟器版本时添加目标参数。
 
 ```powershell
+cargo apk build --lib --target x86_64-linux-android
 cargo apk run --lib --target x86_64-linux-android
 ```
 
-APK 在 `target/debug/apk/`。
+应用名、包名和链接入口由 [cargo-apk 元数据](native/Cargo.toml) 定义。Rust crate 为 `farwing-android`，
+NativeActivity 加载 `libfarwing_android.so`。[构建脚本](native/build.rs) 将 `cool.cnb.yonder.RemoteEditor`
+编译为 DEX 并嵌入原生库，供系统输入法使用。启动图标沿用 [Yonder 矢量图形](../assets/brand/yonder-mark.svg)。
 
 设备种子由 Android Keystore 加密保存；`identity.json` 只保留 `keyring: true` 和设备元数据。Keystore 不可用时才回退到应用私有文件，并在 logcat 里告警。
 
@@ -132,10 +140,10 @@ cargo apk build --lib --target x86_64-linux-android --features local-test-tls
 
 ## 链接（deep link）
 
-一套设置也是一条链接，可存成快捷方式或发给别人：
+观看设置页复制的 `yonder://` 链接可存成快捷方式或发给别人。Yonder 也能打开已有的 `farwing://` 链接。
 
 ```
-farwing://watch/<device-id>?quality=high&fps=30&weak=frame&cursor=1&bitrate=20
+yonder://watch/<device-id>?quality=custom&fps=30&weak=frame&cursor=1&bitrate=20
 ```
 
 - `quality`：`auto` / `low` / `standard` / `high` / `ultra` / `custom`（也接受「自动」「流畅」「高清」「超清」「原画」「自定义」）；
@@ -147,7 +155,7 @@ farwing://watch/<device-id>?quality=high&fps=30&weak=frame&cursor=1&bitrate=20
 - `bitrate`：1–500（Mbps），给出即表示 `custom` 档；单独写 `quality=custom` 而不给
   码率时按被控端接受的最小值 1 Mbps 存
 
-只写设备 ID 时链接只打开设备页；不写设置时不改动任何设置；不写设备时只改默认值。
+`yonder://<device-id>` 打开设备页，`yonder://watch/<device-id>` 进入观看。未指定设置时保留原值，未指定设备时只改默认值。
 链接里的观看页只建立观看连接，不申请控制权；要控制请在设备页点「控制」。
 无法执行的取值（超范围码率、未知档位）会被拒绝并说明原因，新增字段在旧版本上被忽略。
 
@@ -172,6 +180,6 @@ Android 只协商 H.264 和配套 RTX，不协商 RS-FEC、LTR/RFI 或音频。
 静止桌面可低于协商帧率。「本机」是组帧完成到提交纹理的耗时中位数，不含网络、远端采集编码及最终屏幕呈现，
 不能当作整条链路的输入延迟。读数缺失显示 `—`。
 
-`adb logcat -s Farwing:I` 中，`MediaCodec H.264 decoder` 给出解码器名称；`video local p50` 给出
+`adb logcat -s Yonder:I` 中，`MediaCodec H.264 decoder` 给出解码器名称；`video local p50` 给出
 中位帧的排队（`queue`）、解码器提交至输出（`codec`）、转色（`color`）和等待界面提交（`ui`）耗时。
 如果 RTT 低但本机耗时高，先用相同场景对比流畅档、30 FPS 和真机，按分段读数定位。

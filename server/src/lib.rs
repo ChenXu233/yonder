@@ -1,6 +1,9 @@
-//! Farwing Server: self-hosted control plane, realtime signaling and TURN
-//! credentials for Farwing (Farwing Protocol v2, see
+//! Yonder Server: self-hosted control plane, realtime signaling and TURN
+//! credentials for Yonder, based on Farwing (Farwing Protocol, see
 //! `docs/protocol/farwing-protocol.md` and `docs/protocol/v2-design.md`).
+
+pub(crate) const PRODUCT_NAME: &str = "Yonder";
+pub(crate) const SERVER_NAME: &str = "Yonder Server";
 
 pub mod accounts;
 pub mod acme;

@@ -1,4 +1,4 @@
-/* Farwing web console. Colours are the client's (src/ui/theme.rs). */
+/* Yonder web console. Colours are the client's (src/ui/theme.rs). */
 :root {
   --bg: #161a21;
   --sidebar: #10141a;
@@ -8,17 +8,18 @@
   --text: #e7ebf2;
   --muted: #9ca7b8;
   --faint: #6c788b;
-  --accent: #4b88eb;
-  --accent-hover: #5b95f0;
+  --accent: #009993;
+  --accent-hover: #0aafa5;
+  --accent-text: #68d6ce;
   --green: #66cf9c;
   --amber: #eebe6f;
   --red: #f17d84;
   --danger-fill: #a13843;
-  --hover: #2c3645;
-  --selected: #21334d;
-  --selection: #284670;
-  --active: #243c5c;
-  --focus: #516b8e;
+  --hover: #263b40;
+  --selected: #153a3d;
+  --selection: #145652;
+  --active: #184644;
+  --focus: #35b8b0;
   --radius: 8px;
   --radius-sm: 6px;
   --shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
@@ -57,7 +58,7 @@ body {
 }
 
 a {
-  color: var(--accent);
+  color: var(--accent-text);
   text-decoration: none;
 }
 a:hover {
@@ -202,7 +203,12 @@ code,
   padding: 20px 18px 14px;
 }
 .brand-logo {
-  display: block;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25em;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.035em;
   flex: none;
   color: var(--text);
 }
@@ -390,7 +396,7 @@ code,
 .btn-primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: white;
+  color: #071919;
 }
 .btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
@@ -452,7 +458,7 @@ code,
 }
 .input:focus {
   border-color: var(--focus);
-  box-shadow: 0 0 0 3px rgba(75, 136, 235, 0.18);
+  box-shadow: 0 0 0 3px rgba(0, 153, 147, 0.18);
 }
 .input::placeholder {
   color: var(--faint);
@@ -1007,7 +1013,7 @@ table.table {
   border-bottom: none;
 }
 .table tbody tr:hover {
-  background: rgba(44, 54, 69, 0.45);
+  background: rgba(38, 59, 64, 0.45);
 }
 .table tr.clickable {
   cursor: pointer;
@@ -1051,7 +1057,7 @@ table.table {
   display: flex;
   flex-direction: column;
   background: var(--surface);
-  border: 1px solid #4e658b;
+  border: 1px solid var(--focus);
   border-radius: 10px;
   box-shadow: var(--shadow);
 }
@@ -1113,7 +1119,7 @@ table.table {
   color: var(--red);
 }
 .toast-blue svg {
-  color: var(--accent);
+  color: #8fb5f5;
 }
 @keyframes rise {
   from {
@@ -1182,7 +1188,7 @@ table.table {
   place-items: center;
   padding: 24px;
   background:
-    radial-gradient(1000px 500px at 10% -10%, rgba(75, 136, 235, 0.12), transparent),
+    radial-gradient(1000px 500px at 10% -10%, rgba(0, 153, 147, 0.12), transparent),
     radial-gradient(700px 400px at 110% 110%, rgba(102, 207, 156, 0.06), transparent), var(--bg);
 }
 .auth-card {
@@ -1278,7 +1284,7 @@ table.table {
   cursor: pointer;
 }
 .record-head:hover {
-  background: rgba(44, 54, 69, 0.45);
+  background: rgba(38, 59, 64, 0.45);
 }
 .record-chevron {
   color: var(--faint);
@@ -1298,7 +1304,7 @@ table.table {
 }
 
 .notice-unread {
-  background: rgba(75, 136, 235, 0.08);
+  background: rgba(0, 153, 147, 0.08);
 }
 .notice-unread .grow > div:first-child {
   font-weight: 500;
@@ -1534,7 +1540,7 @@ html[lang='en'] .caps-group {
   width: max-content;
   max-width: 320px;
   background: var(--surface);
-  border: 1px solid #4e658b;
+  border: 1px solid var(--focus);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
   padding: 6px;
@@ -1568,8 +1574,8 @@ html[lang='en'] .caps-group {
   cursor: pointer;
 }
 .menu-chip.selected {
-  color: #8fb5f5;
-  border-color: #4e658b;
+  color: var(--accent-text);
+  border-color: var(--focus);
 }
 .menu-item {
   display: flex;
@@ -1589,7 +1595,7 @@ html[lang='en'] .caps-group {
   background: var(--hover);
 }
 .menu-item.selected {
-  color: #8fb5f5;
+  color: var(--accent-text);
 }
 .menu-check {
   width: 16px;
@@ -1625,7 +1631,7 @@ html[lang='en'] .caps-group {
   content: '';
   position: absolute;
   inset: 8px;
-  border: 2px dashed var(--accent, #4b88eb);
+  border: 2px dashed var(--accent);
   border-radius: var(--radius);
   pointer-events: none;
 }
@@ -1865,7 +1871,7 @@ html[lang='en'] .caps-group {
 }
 .progress > div {
   height: 100%;
-  background: #4b88eb;
+  background: var(--accent);
   transition: width 0.2s;
 }
 .stage-inner {
@@ -1953,7 +1959,7 @@ html[lang='en'] .caps-group {
 }
 .ink-swatch.selected,
 .ink-width.selected {
-  border-color: #8fb5f5;
+  border-color: var(--accent-text);
 }
 .ink-width {
   min-width: 34px;

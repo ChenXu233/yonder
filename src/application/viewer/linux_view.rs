@@ -310,7 +310,7 @@ pub(crate) fn viewport_builder(title: String) -> egui::ViewportBuilder {
         .with_decorations(false)
         .with_title(title)
         .with_icon(branding::icon())
-        .with_app_id("farwing")
+        .with_app_id(crate::product::PRODUCT_PREFIX)
         .with_inner_size([1000.0, 680.0])
         .with_min_inner_size([520.0, 320.0])
 }

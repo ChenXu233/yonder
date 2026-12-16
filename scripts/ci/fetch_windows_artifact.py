@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Create/patch the GitHub tag, run the Windows workflow, download its artifact.
+"""Run the Windows workflow for the release commit and download its artifact.
 
 Environment:
-  GITHUB_TOKEN       fine-grained PAT (Actions write, Contents write)
+  GITHUB_TOKEN       fine-grained PAT (Actions write)
   GITHUB_REPO        default ChenXu233/farwing
   GITHUB_WORKFLOW    default windows-build.yml
   TAG                release tag, default CNB_BRANCH
@@ -46,7 +46,7 @@ def api(method: str, path: str, body: dict | None = None) -> tuple[int, object]:
             "Authorization": "Bearer " + token(),
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "farwing-release",
+            "User-Agent": "yonder-release",
             "Content-Type": "application/json",
         },
     )
@@ -164,21 +164,21 @@ def download(run: dict) -> Path:
     if status != 200 or not isinstance(payload, dict):
         raise RuntimeError(f"cannot list artifacts: {status} {payload}")
     artifact = next(
-        (item for item in payload.get("artifacts", []) if item.get("name") == "farwing-windows"),
+        (item for item in payload.get("artifacts", []) if item.get("name") == "yonder-windows"),
         None,
     )
     if not artifact:
-        raise RuntimeError("artifact farwing-windows not found")
+        raise RuntimeError("artifact yonder-windows not found")
     url = f"{API}/repos/{repo()}/actions/artifacts/{artifact['id']}/zip"
     request = urllib.request.Request(
         url,
         headers={
             "Authorization": "Bearer " + token(),
             "Accept": "application/vnd.github+json",
-            "User-Agent": "farwing-release",
+            "User-Agent": "yonder-release",
         },
     )
-    destination = Path(tempfile.mkdtemp(prefix="farwing-gh-")) / "artifact.zip"
+    destination = Path(tempfile.mkdtemp(prefix="yonder-gh-")) / "artifact.zip"
     opener = urllib.request.build_opener(StripAuthOnRedirect())
     with opener.open(request, timeout=600) as response, destination.open("wb") as output:
         shutil.copyfileobj(response, output)
@@ -190,14 +190,14 @@ def install(archive: Path) -> None:
     extract = archive.parent / "extract"
     with zipfile.ZipFile(archive) as package:
         package.extractall(extract)
-    client = next(extract.glob("**/Farwing-*-windows-x86_64.exe"), None)
-    server = next(extract.glob("**/farwing-server.exe"), None)
+    client = next(extract.glob(f"**/Yonder-{tag()}-windows-x86_64.exe"), None)
+    server = next(extract.glob("**/yonder-server.exe"), None)
     if not client or not server:
         raise RuntimeError("Windows artifact does not contain the expected executables")
     (ROOT / "target" / "dist").mkdir(parents=True, exist_ok=True)
     (ROOT / "server" / "target-sig" / "release").mkdir(parents=True, exist_ok=True)
     target_client = ROOT / "target" / "dist" / client.name
-    target_server = ROOT / "server" / "target-sig" / "release" / "farwing-server.exe"
+    target_server = ROOT / "server" / "target-sig" / "release" / "yonder-server.exe"
     shutil.copyfile(client, target_client)
     shutil.copyfile(server, target_server)
     print(f"installed {target_client}", flush=True)

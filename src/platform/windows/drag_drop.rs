@@ -399,7 +399,7 @@ fn run(shared: Arc<Shared>, object: impl FnOnce() -> Result<IDataObject>) -> Res
     let _ole = Ole;
     let object = object()?;
     ensure!(shared.allowed(), "{}", t().system.drag_permission_revoked);
-    let class = windows::core::w!("Farwing.DragSource");
+    let class = windows::core::w!("Yonder.DragSource");
     let module = unsafe { GetModuleHandleW(None)? };
     let wc = WNDCLASSW {
         lpfnWndProc: Some(window_proc),

@@ -2,6 +2,9 @@ name: windows-build
 
 # CNB 是唯一主仓；这个工作流只负责在 Windows 上构建并上传 artifact。
 # 正式 Release 由 CNB 流水线创建，不在这里发布。
+# 发布时由 CNB 的 v* tag 流水线用 workflow_dispatch 传入精确提交 SHA；
+# tag 本身也会被 CNB 镜像到 GitHub，但这里不监听 tag 推送，避免每次发布
+# 出现“tag 推送触发 + 发布流水线分派”两次重复构建。
 on:
   workflow_dispatch:
     inputs:
@@ -10,9 +13,6 @@ on:
         required: false
         default: main
         type: string
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: read
@@ -80,8 +80,8 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: farwing-windows
+          name: yonder-windows
           if-no-files-found: error
           path: |
-            target/dist/Farwing-*-windows-x86_64.exe
-            server/target/release/farwing-server.exe
+            target/dist/Yonder-v*-windows-x86_64.exe
+            server/target/release/yonder-server.exe

@@ -1,6 +1,6 @@
 use super::*;
-const OWNER: &str = "Farwing native runtime cache v1\n";
-const PARTIAL: &str = "Farwing.partial";
+const OWNER: &str = "Yonder native runtime cache v1\n";
+const PARTIAL: &str = "Yonder.partial";
 struct Cache {
     root: PathBuf,
     _parents: Vec<File>,
@@ -305,5 +305,37 @@ fn collect_referenced(root: &Path, registered: &[String]) -> Result<()> {
         drop(_directory);
         std::fs::remove_dir(folder)?;
     }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "extract"))]
+#[test]
+fn launcher_and_native_runtime_share_only_their_own_cache() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path().join(PRODUCT).join("runtime");
+    let bytes = [0x5a; 4096];
+    let manifest = Manifest {
+        schema: 1,
+        version: "0.1.0".into(),
+        architecture: "x86_64".into(),
+        bytes: bytes.len() as u64,
+        sha256: format!("{:x}", Sha256::digest(bytes)),
+    };
+    let payload = zstd::stream::encode_all(bytes.as_slice(), 1)?;
+    let image = extract_at(&root, &manifest, &payload)?;
+    let folder = root.join(&manifest.sha256);
+    assert_eq!(image.path, dunce::canonicalize(folder.join("Yonder.exe"))?);
+    assert!(Runtime::enter_at(&root, &folder.join("Farwing.exe"))?.is_none());
+    let runtime = Runtime::enter_at(&root, &image.path)?.expect("native cache entry");
+    runtime.ready()?;
+    assert_eq!(read_json::<Manifest>(&folder.join(RECORD))?, manifest);
+    drop(runtime);
+    drop(image);
+
+    let marker = root.join("owner.txt");
+    let foreign = "Farwing native runtime cache v1\n";
+    std::fs::write(&marker, foreign)?;
+    assert!(extract_at(&root, &manifest, &payload).is_err());
+    assert_eq!(std::fs::read_to_string(marker)?, foreign);
     Ok(())
 }

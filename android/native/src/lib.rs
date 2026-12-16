@@ -1,4 +1,4 @@
-//! Farwing Android controller.
+//! Yonder · 彼方 Android controller, based on Farwing.
 //!
 //! The Android activity hosts eframe/glow. The app builds separately from
 //! the desktop client and uses the shared protocol, RTP wire code and SESSION
@@ -155,8 +155,7 @@ struct ControllerApp {
     /// why it could not be.
     copy_note: String,
     last_copied_link: String,
-    /// The `farwing://` link this launch came from, applied once the device
-    /// list can honour it.
+    /// The launch link, applied once the device list can honour it.
     pending_link: Option<String>,
     /// The viewer's controls: whether they are up and when they hide
     /// themselves. The picture owns the screen; a tap brings the controls back
@@ -646,7 +645,7 @@ impl ControllerApp {
         }
     }
 
-    /// A `farwing://` link: choose the device and the stream it names.
+    /// Choose the device and stream named by the launch link.
     ///
     /// A link is applied like a tap would be — the stream it states is saved
     /// for the device, and the viewer opens when it asked to watch — so the
@@ -661,7 +660,7 @@ impl ControllerApp {
                 // to appear there; the sign-in card is no longer on screen.
                 self.login_error = format!("链接无法使用：{error}");
                 self.list_error = format!("链接无法使用：{error}");
-                log::warn!("refused farwing link: {error}");
+                log::warn!("refused Yonder link: {error}");
                 return;
             }
         };
@@ -700,14 +699,12 @@ impl ControllerApp {
             if self.online.load(Ordering::Relaxed) {
                 self.start_connect(SessionMode::Watch);
             } else {
-                self.pending_link = Some(format!("farwing://watch/{}", link.device_id));
+                self.pending_link = Some(deeplink::watch_link(&link.device_id));
             }
         }
     }
 
-    /// Start from a `farwing://` link: it is remembered until the device list
-    /// arrives, because the stream it names has to be saved for a device the
-    /// list confirms.
+    /// Remember the launch link until the device list confirms the target.
     fn start_with_link(&mut self, link: Option<String>) {
         self.pending_link = link;
         self.start_restore();
@@ -974,9 +971,9 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)
-            .with_tag("Farwing"),
+            .with_tag(env!("ANDROID_LABEL")),
     );
-    log::info!("Farwing Android controller starting");
+    log::info!("{} Android controller starting", env!("ANDROID_LABEL"));
     init_keyring();
 
     // Watching a stream does not require periodic touches to stay awake.
@@ -985,7 +982,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         WindowManagerFlags::empty(),
     );
 
-    // A launch from a `farwing://` link says which device and stream to use.
+    // A launch link says which device and stream to use.
     let native = intent::Native::new(app.vm_as_ptr(), app.activity_as_ptr());
     let link = native.launch_link();
 
@@ -1001,7 +998,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let viewer = android_input::Shared::default();
     let route = viewer.clone();
     let app = eframe::create_native(
-        "Farwing",
+        env!("ANDROID_LABEL"),
         options,
         Box::new(move |cc| {
             let mut app = ControllerApp::new(cc, data_dir.clone());
@@ -1081,7 +1078,7 @@ mod tests {
         app.apply_link(link);
         assert_eq!(
             app.pending_link.as_deref(),
-            Some("farwing://watch/a2b3c4d5e6f7g2h3")
+            Some("yonder://watch/a2b3c4d5e6f7g2h3")
         );
         assert!(!app.connecting);
         app.devices[0].status = "offline".into();
@@ -1309,6 +1306,10 @@ mod tests {
                 }
             })
             .expect("queued link");
+        assert!(
+            copied.starts_with("yonder://watch/a2b3c4d5e6f7g2h3?"),
+            "{copied}"
+        );
         assert!(copied.contains("fps=30"), "{copied}");
         assert_eq!(&app.last_copied_link, copied);
         let mut stream = app.stream_for_open_device();

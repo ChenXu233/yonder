@@ -68,7 +68,7 @@ impl MountedFiles {
             },
             &mountpoint.0,
             &[
-                MountOption::FSName("farwing-clipboard".into()),
+                MountOption::FSName(format!("{}-clipboard", crate::product::PRODUCT_PREFIX)),
                 MountOption::RO,
                 MountOption::NoDev,
                 MountOption::NoSuid,

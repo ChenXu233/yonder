@@ -44,7 +44,7 @@ const TOKEN_ENTRY: &str = "session-token";
 
 #[cfg(target_os = "android")]
 fn token_entry() -> Result<keyring::Entry> {
-    keyring::Entry::new("cool.cnb.farwing", TOKEN_ENTRY).context("open Android Keystore entry")
+    keyring::Entry::new(env!("ANDROID_PACKAGE"), TOKEN_ENTRY).context("open Android Keystore entry")
 }
 
 #[cfg(target_os = "android")]
@@ -313,12 +313,12 @@ mod tests {
     fn the_session_survives_a_round_trip() {
         let (store, _dir) = in_memory();
         let mut preferences = Preferences::default();
-        preferences.signed_in_with("https://farwing.example.com:8443", "alice", "token-1");
+        preferences.signed_in_with("https://yonder.example.com:8443", "alice", "token-1");
         store.save(&preferences).expect("save");
 
         let loaded = store.load();
         let session = loaded.signed_in().expect("a saved session");
-        assert_eq!(session.server, "https://farwing.example.com:8443");
+        assert_eq!(session.server, "https://yonder.example.com:8443");
         assert_eq!(session.username, "alice");
         // Without Keystore (the host build) the token stays in the file.
         assert_eq!(session.token().expect("token"), "token-1");
@@ -414,7 +414,7 @@ mod tempdir {
     impl Dir {
         pub fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "farwing-android-prefs-{}-{:?}",
+                "yonder-android-prefs-{}-{:?}",
                 std::process::id(),
                 std::thread::current().id()
             ));

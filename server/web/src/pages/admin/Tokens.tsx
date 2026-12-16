@@ -1,7 +1,7 @@
 // Administration API tokens: for scripts and curl (`docs/server-admin-api.md`).
 import { useState, type FormEvent } from 'react';
 import { useT } from '../../i18n/react';
-import { call, errorText } from '../../lib/api';
+import { call, errorText, PROTOCOL_VERSION } from '../../lib/api';
 import { sitePath } from '../../lib/base';
 import { ago, dateTime, listText } from '../../lib/format';
 import type { AdminToken } from '../../lib/types';
@@ -116,7 +116,7 @@ export default function Tokens() {
   const { data, error, reload } = useApi<AdminToken[]>('/api/v2/admin/tokens');
   const [creating, setCreating] = useState(false);
   const [token, setToken] = useState<string>();
-  const example = `curl -H "Authorization: Bearer ${token ?? ''}" -H "X-Farwing-Protocol: 2" ${location.origin}${sitePath('/api/v2/admin/settings')}`;
+  const example = `curl -H "Authorization: Bearer ${token ?? ''}" -H "X-Farwing-Protocol: ${PROTOCOL_VERSION}" ${location.origin}${sitePath('/api/v2/admin/settings')}`;
 
   return (
     <div className="stack">

@@ -47,8 +47,7 @@ fn installed(manifest: &boot::Manifest) -> Option<boot::Image> {
     let dir = boot::known_folder(&FOLDERID_ProgramFiles)
         .ok()?
         .join(boot::PRODUCT);
-    // Mirrors `components::application::RECEIPT` of the application crate.
-    if std::fs::read(dir.join("owner.txt")).ok()?.as_slice() != b"Farwing deployment v1\n" {
+    if std::fs::read(dir.join("owner.txt")).ok()?.as_slice() != boot::DEPLOYMENT_OWNER.as_bytes() {
         return None;
     }
     boot::verify(&dir.join(boot::IMAGE), manifest).ok()
@@ -96,7 +95,7 @@ fn execute(args: &[OsString], gui: bool) -> Result<i32> {
         None
     };
     command.creation_flags(0x08000000);
-    let mut child = command.spawn().context("启动Farwing失败")?;
+    let mut child = command.spawn().context("启动 Yonder 失败")?;
     if gui {
         unsafe {
             let _ = AllowSetForegroundWindow(child.id());
@@ -111,10 +110,10 @@ fn execute(args: &[OsString], gui: bool) -> Result<i32> {
             }
             value if value.0 == WAIT_OBJECT_0.0 + 1 => {
                 let code = child.wait()?.code().unwrap_or(1);
-                ensure!(code == 0, "Farwing启动失败（退出码 {code}），请查看日志");
+                ensure!(code == 0, "Yonder 启动失败（退出码 {code}），请查看日志");
                 Ok(code)
             }
-            WAIT_TIMEOUT => anyhow::bail!("Farwing尚未确认启动，程序可能仍在初始化；请查看日志。"),
+            WAIT_TIMEOUT => anyhow::bail!("Yonder 尚未确认启动，程序可能仍在初始化，请查看日志。"),
             _ => Err(windows::core::Error::from_thread().into()),
         }
     } else {
@@ -133,7 +132,7 @@ fn main() {
         Ok(code) => code,
         Err(error) => {
             if gui {
-                let text: Vec<_> = format!("无法启动 Farwing\n\n{error:#}")
+                let text: Vec<_> = format!("无法启动 Yonder\n\n{error:#}")
                     .encode_utf16()
                     .chain(Some(0))
                     .collect();
@@ -141,7 +140,7 @@ fn main() {
                     MessageBoxW(
                         None,
                         PCWSTR(text.as_ptr()),
-                        w!("Farwing"),
+                        w!("Yonder · 彼方"),
                         MB_OK | MB_ICONERROR,
                     );
                 }
@@ -152,4 +151,16 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[test]
+fn embedded_manifest_identifies_one_release_version() {
+    let manifest: boot::Manifest = serde_json::from_slice(MANIFEST).unwrap();
+    manifest.validate().unwrap();
+    assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
+    let duplicate =
+        std::str::from_utf8(MANIFEST)
+            .unwrap()
+            .replacen('{', r#"{"version":"other","#, 1);
+    assert!(serde_json::from_str::<boot::Manifest>(&duplicate).is_err());
 }

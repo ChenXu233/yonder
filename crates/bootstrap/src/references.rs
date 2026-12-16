@@ -53,7 +53,7 @@ pub(super) fn live() -> Result<Vec<String>> {
     for (key, name) in [
         (r"Software\Microsoft\Windows\CurrentVersion\Run", PRODUCT),
         (
-            r"Software\Classes\farwing-notification\shell\open\command",
+            r"Software\Classes\yonder-notification\shell\open\command",
             "",
         ),
     ] {

@@ -27,7 +27,7 @@ pub(crate) fn spawn(
     display: (u32, u32),
 ) {
     let _ = std::thread::Builder::new()
-        .name("farwing-mediacodec".to_owned())
+        .name("yonder-mediacodec".to_owned())
         .spawn(move || run(commands, frames, counters, display));
 }
 

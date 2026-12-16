@@ -57,7 +57,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Socket address of the HTTPS/WSS listener.
     pub listen: SocketAddr,
-    /// `listen` was fixed by `--listen` / `FARWING_LISTEN` and cannot be
+    /// `listen` was fixed by `--listen` / `YONDER_LISTEN` and cannot be
     /// changed online.
     #[serde(skip)]
     pub listen_locked: bool,
@@ -91,7 +91,7 @@ impl Default for Config {
             listen: SocketAddr::from(([0, 0, 0, 0], 8443)),
             listen_locked: false,
             public_url: "https://localhost:8443".to_owned(),
-            instance_name: "farwing".to_owned(),
+            instance_name: crate::PRODUCT_NAME.to_owned(),
             trusted_proxies: Vec::new(),
             log: "info".to_owned(),
             registration: false,

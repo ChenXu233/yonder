@@ -14,7 +14,7 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-const CLASS: PCWSTR = w!("Farwing.Camera.Notice");
+const CLASS: PCWSTR = w!("Yonder.Camera.Notice");
 // Geometry in DIPs.
 const WIDTH: i32 = 320;
 const HEIGHT: i32 = 44;
@@ -143,7 +143,7 @@ impl Window {
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 CLASS,
-                w!("Farwing"),
+                crate::product::PRODUCT_NAME_WIDE.pcwstr(),
                 WS_POPUP,
                 area.right - width - scale(MARGIN),
                 area.bottom - height - scale(MARGIN),

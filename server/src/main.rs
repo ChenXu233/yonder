@@ -1,4 +1,4 @@
-//! `farwing-server` command line: run the server, run an edge relay node,
+//! `yonder-server` command line: run the server, run an edge relay node,
 //! or print a one-time setup code. Everything else is done in the web console or through the
 //! administration API (`docs/server-admin-api.md`).
 
@@ -9,18 +9,22 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "farwing-server",
+    name = "yonder-server",
     version,
-    about = "Farwing Server: self-hosted backend for Farwing"
+    about = "Yonder Server: self-hosted remote desktop backend based on Farwing"
 )]
 struct Cli {
     /// Data directory (database, certificates, wallpapers). Default: `data`
     /// next to this program.
-    #[arg(long, global = true, env = "FARWING_DATA_DIR")]
+    #[arg(long, global = true, env = env_name("YONDER_DATA_DIR", "FARWING_DATA_DIR"))]
     data_dir: Option<PathBuf>,
     /// Listen address of the web and API port, e.g. `0.0.0.0:8443`. When
     /// given it cannot be changed online.
-    #[arg(long, env = "FARWING_LISTEN", value_parser = farwing_server::config::parse_listen)]
+    #[arg(
+        long,
+        env = env_name("YONDER_LISTEN", "FARWING_LISTEN"),
+        value_parser = farwing_server::config::parse_listen
+    )]
     listen: Option<SocketAddr>,
     #[command(subcommand)]
     command: Option<Command>,
@@ -40,6 +44,16 @@ enum Command {
         #[arg(long)]
         join: Option<String>,
     },
+}
+
+/// Select the variable before parsing so CLI flags win and both names
+/// go through the same validation, including on subcommands.
+fn env_name(current: &'static str, legacy: &'static str) -> &'static str {
+    if std::env::var_os(current).is_none() && std::env::var_os(legacy).is_some() {
+        legacy
+    } else {
+        current
+    }
 }
 
 fn data_dir(given: Option<PathBuf>) -> Result<PathBuf> {

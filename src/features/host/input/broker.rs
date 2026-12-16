@@ -177,10 +177,11 @@ impl Drop for Remote {
 }
 
 fn service_pid() -> Result<u32> {
-    use windows::{Win32::System::Services::*, core::w};
+    use crate::product::SERVICE_NAME_WIDE;
+    use windows::Win32::System::Services::*;
     unsafe {
         let manager = OpenSCManagerW(None, None, SC_MANAGER_CONNECT)?;
-        let service = OpenServiceW(manager, w!("FarwingHostService"), SERVICE_QUERY_STATUS);
+        let service = OpenServiceW(manager, SERVICE_NAME_WIDE.pcwstr(), SERVICE_QUERY_STATUS);
         let _ = CloseServiceHandle(manager);
         let service = service?;
         let mut state = SERVICE_STATUS_PROCESS::default();

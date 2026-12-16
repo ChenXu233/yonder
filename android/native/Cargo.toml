@@ -53,15 +53,24 @@ android_logger = "0.15"
 ndk = { version = "0.9", features = ["media", "api-level-28"] }
 android-keyring = "0.2"
 keyring = "3"
-# Reading the Intent the activity was launched with, for `farwing://` links.
+# Reading deep links from the launch Intent.
 jni = "0.22"
 
+[build-dependencies]
+# Share the APK package and label with the native code and Java build.
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+
 [package.metadata.android]
-package = "cool.cnb.farwing"
-label = "Farwing"
+package = "cool.cnb.yonder"
+apk_name = "Yonder"
+resources = "res"
 build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
+
+[package.metadata.android.application]
+label = "Yonder"
+icon = "@mipmap/ic_launcher"
 
 # The activity follows the device in all four positions, the way a video player
 # does: the thing being watched is a desktop, and it is wide. Naming no
@@ -79,11 +88,12 @@ name = "android.permission.INTERNET"
 orientation = "fullSensor"
 config_changes = "orientation|keyboard|keyboardHidden|navigation|screenSize|screenLayout|smallestScreenSize"
 
-# `farwing://watch/<device>?quality=…`: a link can say which device to open
-# and how to watch it, so the same choice travels as a shortcut or a message.
+# Share yonder://watch/<device>?quality=… and keep existing Farwing links usable.
 [[package.metadata.android.application.activity.intent_filter]]
 actions = ["android.intent.action.VIEW"]
 categories = ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"]
+[[package.metadata.android.application.activity.intent_filter.data]]
+scheme = "yonder"
 [[package.metadata.android.application.activity.intent_filter.data]]
 scheme = "farwing"
 

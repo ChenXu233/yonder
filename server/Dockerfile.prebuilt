@@ -1,0 +1,24 @@
+# Farwing Server runtime image built from a precompiled, statically linked
+# `farwing-server` (web console already embedded by build.rs). The CNB release
+# pipeline builds both Linux binaries and then packages the x86_64 one here;
+# building from source (local or other CI) still uses server/Dockerfile.
+#
+# Build context: a directory containing the `farwing-server` executable.
+#   docker build -f server/Dockerfile.prebuilt -t farwing-server <context>
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system --gid 10001 farwing \
+ && useradd --system --uid 10001 --gid farwing --home-dir /var/lib/farwing-server \
+      --shell /usr/sbin/nologin farwing \
+ && mkdir -p /var/lib/farwing-server \
+ && chown farwing:farwing /var/lib/farwing-server
+COPY farwing-server /usr/local/bin/farwing-server
+RUN chmod 0755 /usr/local/bin/farwing-server
+USER farwing:farwing
+ENV FARWING_DATA_DIR=/var/lib/farwing-server FARWING_LISTEN=0.0.0.0:8443
+VOLUME ["/var/lib/farwing-server"]
+# HTTPS + WSS / web console; builtin TURN; NAT discovery; forwarding; relay ports.
+EXPOSE 8443/tcp 3478/udp 3478/tcp 5349/tcp 3479-3481/udp 49160-49200/udp
+ENTRYPOINT ["/usr/local/bin/farwing-server"]

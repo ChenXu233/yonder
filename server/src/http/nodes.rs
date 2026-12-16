@@ -61,7 +61,7 @@ pub struct NewNode {
 #[derive(Serialize)]
 pub struct JoinCommand {
     pub node: NodeStatus,
-    /// Run on the node: `farwing-server edge --join "<link>"`.
+    /// Run on the node: `yonder-server edge --join "<link>"`.
     pub command: String,
     pub link: String,
     pub expires_at: i64,
@@ -82,7 +82,7 @@ fn join_command(app: &App, token: &str) -> (String, String) {
     } else {
         format!("{base}/edge/{token}#{fingerprint}")
     };
-    (format!("farwing-server edge --join \"{link}\""), link)
+    (format!("yonder-server edge --join \"{link}\""), link)
 }
 
 fn checked_name(name: &str) -> ApiResult<String> {

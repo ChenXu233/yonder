@@ -180,7 +180,7 @@ impl VideoPicture {
                 texture.set(image, egui::TextureOptions::LINEAR);
             } else {
                 self.texture = Some(ui.ctx().load_texture(
-                    "Farwing video",
+                    "Yonder video",
                     image,
                     egui::TextureOptions::LINEAR,
                 ));

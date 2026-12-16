@@ -111,7 +111,9 @@ async fn totp_guards_the_admin_console() {
         .post("/api/v2/me/totp/setup", &root, json!({"password": PASSWORD}))
         .await;
     let secret = setup.ok()["secret"].as_str().unwrap().to_owned();
-    assert!(setup.body["uri"].as_str().unwrap().starts_with("otpauth://totp/"));
+    let uri = setup.body["uri"].as_str().unwrap();
+    assert!(uri.starts_with("otpauth://totp/Yonder+test:root?"));
+    assert!(uri.contains("&issuer=Yonder+test&"));
     srv.post("/api/v2/me/totp/enable", &root, json!({"code": "000000"}))
         .await
         .err_reason(403, "forbidden", "totp_code_incorrect");

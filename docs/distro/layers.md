@@ -1,14 +1,14 @@
 # 三层边界：上游、fork 核心与发行层
 
 > **状态**：已决议
-> **日期**：2026-12-03
+> **日期**：2026-12-16
 > **读者**：维护者、贡献者、评审
 > **上游材料**：FORK.md、docs/improvement-proposals.md、.cnb/upstream/resolutions.json
 > **口径**：只描述当前边界；具体改动记录在 PR 与分叉汇总表中，不写进这里。
 
 ## 1. 结论
 
-本仓库分三层：上游是能力来源，fork 核心是平台与必需修复，发行层是精选体验。
+本仓库作为 Yonder 发行版分三层。Farwing 上游提供通用能力，fork 核心承载平台实现与必需修复，发行层维护品牌与精选体验。
 判定顺序固定为“上游 → fork 核心 → 发行层”，默认落在最上层：能上游就上游。
 
 ## 2. 三层定义
@@ -42,8 +42,10 @@
 - fork 核心（现有与计划）：src/platform/linux/（Linux 被控，feat/linux-host 分支）；
   android/（Android 主控端）；crates/client-core 只在跨端复用确有必要时建立，
   优先用 src/platform 别名，不把新 crate 当目标本身。
-- 发行层改动落进上游文件的例外：src/product.rs、assets/、README.md 的定位段。
-  这类改动必须登记，并尽量集中，减少同步冲突。
+- 发行层品牌改动覆盖 `src/product.rs`、界面品牌与本地安装身份、`assets/`、`scripts/brand/`、
+  打包与 CI、服务端网页展示与部署命名、Android 应用身份，以及用户说明。
+  Farwing 协议、驱动和插件 ABI 保持不变，具体标识见 [系统组件身份](../dev/identity.md)。
+  Yonder 品牌规则集中在 [品牌素材](../brand-assets.md)，产品出处集中在 [FORK.md](../../FORK.md)。
 
 ## 6. 与插件的关系
 

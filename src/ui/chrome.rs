@@ -228,13 +228,12 @@ fn title_regions(rect: egui::Rect, maximize: bool) -> (egui::Rect, egui::Rect) {
     )
 }
 
-/// The mark in the brand blue for a window's caption; the blue tile is the
-/// application icon (taskbar, window list, About).
+/// Use the monochrome mark in window captions.
 pub(crate) fn paint_brand_logo(ui: &mut egui::Ui) {
     use crate::ui::branding::{Art, paint};
     let size = crate::ui::theme::WINDOW_LOGO_SIZE;
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
-    // As wide as the mark inside the tile would be.
+    // Leave a small inset around the caption mark.
     let width = size * 0.8;
     let mark = egui::Rect::from_center_size(
         rect.center(),

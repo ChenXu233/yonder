@@ -192,7 +192,7 @@ pub struct Context<'a> {
     pub max_mbps: u32,
     /// Why the last change was refused; empty when it went through.
     pub error: String,
-    /// `farwing://` link equivalent to the choices on screen.
+    /// `yonder://` link equivalent to the choices on screen.
     pub link: String,
     /// What the last copy did, or why it could not; empty before the first.
     pub copy_note: String,

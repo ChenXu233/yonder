@@ -171,7 +171,7 @@ impl DeviceCenterApp {
                         .strong(),
                 );
                 if managed::managed() {
-                    cards::chip(ui, text.background_service, BLUE);
+                    cards::chip(ui, text.background_service, ACCENT_TEXT);
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     changed = crate::ui::controls::service_switch(ui, &mut allowed).changed();

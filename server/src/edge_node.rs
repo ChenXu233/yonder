@@ -1,4 +1,4 @@
-//! `farwing-server edge`: an edge relay node (`docs/protocol/deployment-design.md`
+//! `yonder-server edge`: an edge relay node (`docs/protocol/deployment-design.md`
 //! §4). It joins the control node once with the link from the web console,
 //! then keeps one signed WebSocket to it, runs the relay, NAT discovery
 //! endpoints and media forwarder it is told to, and reports its health
