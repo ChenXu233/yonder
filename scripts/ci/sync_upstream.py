@@ -218,10 +218,10 @@ def apply_ledger(resolved: list[str]) -> None:
         if 2 not in index or 3 not in index:
             continue
         base_blob = index.get(1, "")
-        for entry in entries:
+        recorded = [entry for entry in entries if entry.get("path") == path]
+        for entry in recorded:
             if (
-                entry.get("path") == path
-                and (entry.get("base") or "") == base_blob
+                (entry.get("base") or "") == base_blob
                 and entry.get("ours") == index[2]
                 and entry.get("theirs") == index[3]
             ):
@@ -235,6 +235,23 @@ def apply_ledger(resolved: list[str]) -> None:
                 git("add", "--", path)
                 resolved.append(f"{path}:ledger")
                 break
+        else:
+            for entry in recorded:
+                print(
+                    f"ledger entry for {path} did not match: the recorded "
+                    f"base/ours/theirs blobs are no longer the conflicted ones "
+                    f"(base {short(entry.get('base'))} -> {short(base_blob)}, "
+                    f"ours {short(entry.get('ours'))} -> {short(index[2])}, "
+                    f"theirs {short(entry.get('theirs'))} -> {short(index[3])}); "
+                    f"re-resolve and refresh the entry",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+
+def short(blob: object) -> str:
+    text = str(blob or "")
+    return text[:8] if text else "none"
 
 
 def apply_lockfiles(resolved: list[str]) -> None:
