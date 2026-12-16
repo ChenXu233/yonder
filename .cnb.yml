@@ -124,13 +124,13 @@ main:
           script: |
             python3 scripts/ci/auto_tag.py --require-release-commit
 
-    # 每次 main 推送都把主分支与现有标签镜像到 GitHub。
+    # 主线推送只同步分支；发布标签由 tag_push 单独处理。
     - name: mirror-to-github
       runner:
         tags: cnb:arch:amd64
         cpus: 2
       stages:
-        - name: sync main and tags to github
+        - name: sync main to github
           image: tencentcom/git-sync
           imports: https://cnb.cool/ChenXu233/secrets/-/blob/main/github-sync.yml
           settings:
@@ -139,7 +139,7 @@ main:
             username: "${GITHUB_USERNAME}"
             password: "${GITHUB_TOKEN}"
             branch: main
-            push_tags: true
+            push_tags: false
 
   pull_request:
     - name: patch-review
@@ -319,15 +319,12 @@ $:
         cpus: 2
       stages:
         - name: sync tag to github
-          image: tencentcom/git-sync
+          image: python:3.12-bookworm
           imports: https://cnb.cool/ChenXu233/secrets/-/blob/main/github-sync.yml
-          settings:
-            target_url: https://github.com/ChenXu233/farwing.git
-            auth_type: https
-            username: "${GITHUB_USERNAME}"
-            password: "${GITHUB_TOKEN}"
-            branch: main
-            push_tags: true
+          script: |
+            set -eu
+            export GIT_TERMINAL_PROMPT=0
+            python3 scripts/ci/mirror_tag.py
     - name: release
       runner:
         tags: cnb:arch:amd64
