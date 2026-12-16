@@ -1,4 +1,4 @@
-use super::{Event, viewers::account_viewport};
+use super::Event;
 use crate::account::api::{DeviceList, device_id_text};
 use crate::i18n::t;
 use crate::ui::{controls, theme};
@@ -11,6 +11,7 @@ pub(super) fn show(
     events: &mpsc::Sender<Event>,
     parent: ViewportId,
     source: ViewportId,
+    current_device: Option<&str>,
     busy: bool,
 ) {
     let ctx = ui.ctx().clone();
@@ -58,7 +59,7 @@ pub(super) fn show(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = gap;
                     for device in online {
-                        let current = account_viewport(&device.device_id) == source;
+                        let current = current_device == Some(device.device_id.as_str());
                         let response = ui.push_id(&device.device_id, |ui| {
                             controls::device_menu_row(
                                 ui, super::center::alias(device), &device_id_text(&device.device_id),

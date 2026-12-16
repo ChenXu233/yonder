@@ -6,8 +6,10 @@ use super::{
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::media::VideoCodec;
 use crate::media::decoder::{
-    DecodedBatch, DecodedFrame, DecoderOutputIssue, NativeVideoDecoder, Picture, PlaybackTarget,
+    DecodedBatch, DecodedFrame, DecoderOutputIssue, NativeVideoDecoder, Picture,
 };
+#[cfg(windows)]
+use crate::media::decoder::PlaybackTarget;
 use crate::media::decoder_pool::DecoderPool;
 use crate::media::decoder_result::VideoDecodeResult;
 use crate::media::video_color::RenderColor;
@@ -210,6 +212,7 @@ pub(super) struct DecoderConfig {
     pub(super) decode_idle: tokio::sync::watch::Sender<u64>,
     pub(super) pause_epoch: Arc<std::sync::atomic::AtomicU64>,
 
+    #[cfg(windows)]
     pub(super) target: PlaybackTarget,
     pub(super) observer: Option<std::sync::mpsc::Sender<DecodedObservation>>,
 }
@@ -332,6 +335,7 @@ pub(super) fn decoder_manager(
                 config.frame_rate,
                 config.decoder,
                 extra.clone(),
+                #[cfg(windows)]
                 &config.target,
             );
             match opened {

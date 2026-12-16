@@ -48,6 +48,7 @@ fn state_directory(directory: &Path) -> io::Result<PathBuf> {
     let state = directory.join(".state");
     fs::create_dir_all(&state)?;
 
+    #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::{
@@ -73,8 +74,11 @@ pub(super) fn save_config(path: &Path, bytes: &[u8]) -> Result<()> {
         let mut file = create(&temporary, false)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        #[cfg(target_os = "linux")]
+        fs::rename(&temporary, path)?;
         drop(file);
 
+        #[cfg(windows)]
         {
             use std::os::windows::ffi::OsStrExt;
             use windows::{
@@ -102,7 +106,15 @@ pub(super) fn save_config(path: &Path, bytes: &[u8]) -> Result<()> {
     result.context(crate::i18n::t().session.log_settings_save_failed)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn open_directory(directory: &Path) -> Result<()> {
+    std::process::Command::new("xdg-open").arg(directory).spawn()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn open_directory(directory: &Path) -> Result<()> {
+    #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::{

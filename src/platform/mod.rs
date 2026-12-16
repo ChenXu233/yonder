@@ -19,4 +19,9 @@ pub(crate) use windows::{
     input::pointer::available as pointer_input_available, transfer,
 };
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{credentials, device_profile, display, display_hdr, network, network as wol};
+
 pub(crate) use farwing_client_core::account::DeviceProfile;

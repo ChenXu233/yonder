@@ -3,10 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use std::fs;
 
-pub(crate) struct DeviceProfile {
-    pub(crate) name: String,
-    pub(crate) os: String,
-}
+pub(crate) use crate::account::hardware::Hardware;
 
 pub(crate) fn computer_name() -> Result<String> {
     let name = fs::read_to_string("/proc/sys/kernel/hostname").context("read Linux hostname")?;
@@ -15,7 +12,16 @@ pub(crate) fn computer_name() -> Result<String> {
     Ok(name.to_owned())
 }
 
-impl DeviceProfile {
+impl Hardware {
+    pub(crate) fn profile(&self) -> crate::platform::DeviceProfile {
+        crate::platform::DeviceProfile {
+            platform: crate::product::PLATFORM,
+            name: self.name.clone(),
+            os: self.os.clone(),
+            hardware: None,
+        }
+    }
+
     pub(crate) fn read() -> Result<Self> {
         let name = computer_name()?;
 
@@ -34,6 +40,10 @@ impl DeviceProfile {
             Some(distro) => format!("{distro} · {kernel}"),
             None => kernel,
         };
-        Ok(Self { name, os })
+        Ok(Self {
+            name,
+            os,
+            ..Self::default()
+        })
     }
 }

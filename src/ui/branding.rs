@@ -5,12 +5,12 @@ use std::sync::{Arc, OnceLock};
 #[cfg(feature = "controller")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Art {
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "desktop", target_os = "linux"))]
     /// Full-colour application icon.
     App,
     /// Monochrome mark for window captions.
     Mark,
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "desktop", target_os = "linux"))]
     /// Yonder lettering.
     Wordmark,
 }
@@ -47,10 +47,10 @@ fn source(art: Art) -> &'static image::RgbaImage {
     static SOURCES: [OnceLock<image::RgbaImage>; 3] = [const { OnceLock::new() }; 3];
     SOURCES[art as usize].get_or_init(|| {
         let mut pixels = match art {
-            #[cfg(feature = "desktop")]
+            #[cfg(any(feature = "desktop", target_os = "linux"))]
             Art::App => crate::product::icon_pixels().clone(),
             Art::Mark => decode(include_bytes!("../../assets/brand/mark.png")),
-            #[cfg(feature = "desktop")]
+            #[cfg(any(feature = "desktop", target_os = "linux"))]
             Art::Wordmark => decode(include_bytes!("../../assets/brand/wordmark.png")),
         };
         for pixel in pixels.pixels_mut() {
@@ -113,7 +113,7 @@ pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, art: Art, tint: e
     );
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", target_os = "linux"))]
 /// The mark and wordmark side by side, in the brand kit's proportions,
 /// starting at `left` and vertically centred on `center_y`. Returns the
 /// area drawn.
@@ -143,7 +143,7 @@ pub(crate) fn paint_logo(
     egui::Rect::from_min_size(egui::pos2(left, top), size)
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", target_os = "linux"))]
 /// Size of [`paint_logo`] for a mark this tall.
 pub(crate) fn logo_size(mark_height: f32) -> egui::Vec2 {
     let wordmark = mark_height * WORDMARK_HEIGHT;
@@ -154,12 +154,13 @@ pub(crate) fn logo_size(mark_height: f32) -> egui::Vec2 {
 }
 
 // Match the horizontal SVG: 204px icon, 48px gap, 140px wordmark height.
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", target_os = "linux"))]
 const LOGO_GAP: f32 = 48.0 / 204.0;
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", target_os = "linux"))]
 const WORDMARK_HEIGHT: f32 = 140.0 / 204.0;
 
 #[cfg(feature = "controller")]
+#[cfg(windows)]
 pub(crate) fn window_icon() -> winit::window::Icon {
     let icon = icon();
     winit::window::Icon::from_rgba(icon.rgba.clone(), icon.width, icon.height)
@@ -167,6 +168,7 @@ pub(crate) fn window_icon() -> winit::window::Icon {
 }
 
 #[cfg(feature = "controller")]
+#[cfg(windows)]
 pub(crate) fn set_taskbar_icon(window: &winit::window::Window) {
     use winit::platform::windows::WindowExtWindows;
     window.set_taskbar_icon(Some(window_icon()));

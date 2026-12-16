@@ -184,6 +184,7 @@ async fn run_presence(
     events: Sender<PresenceEvent>,
     task_cancel: CancellationToken,
 ) -> Result<()> {
+    #[cfg(windows)]
     let key = match owner {
         Owner::Account(account) => account.presence_key(),
         #[cfg(feature = "host")]
@@ -192,6 +193,7 @@ async fn run_presence(
     // Reservation lifetime (not mutex thread ownership) spans the whole room.
     // During installation the new background waits for the portable room's
     // normal close; two account owners must never kick each other off the server.
+    #[cfg(windows)]
     let Some(_reservation) = crate::platform::presence::reserve(&key, &task_cancel).await? else {
         return Ok(());
     };

@@ -4,10 +4,12 @@
 use bytes::Bytes;
 
 use crate::media::VideoCodec;
-use crate::media::decoder::{NativeVideoDecoder, PlaybackTarget, preferred_candidates};
-use farwing_client_core::media::decoder::{DecoderCandidate, same_configuration, supports};
+#[cfg(windows)]
+use crate::media::decoder::PlaybackTarget;
+use crate::media::decoder::{NativeVideoDecoder, preferred_candidates};
 use crate::media::decoder_result::VideoDecodeResult;
 use crate::media::video_format::VideoFormatSignature;
+use farwing_client_core::media::decoder::{DecoderCandidate, same_configuration, supports};
 
 struct Candidate {
     kind: DecoderCandidate,
@@ -30,8 +32,10 @@ pub(crate) struct DecoderPool {
     callback_result: Option<VideoDecodeResult>,
     blocked_reason: Option<String>,
 
+    #[cfg(windows)]
     software_slot: Option<std::rc::Rc<crate::media::decoder::software_slot::SoftwareSlot>>,
 
+    #[cfg(windows)]
     target: PlaybackTarget,
 }
 
@@ -52,21 +56,27 @@ impl DecoderPool {
         preference: crate::media::selection::DecoderPreference,
         extra_data: Bytes,
     ) -> Self {
-        let candidates =
-            preferred_candidates(codec, preference, decoder.target())
-                .into_iter()
-                .map(|kind| Candidate {
-                    kind,
-                    enabled: true,
-                })
-                .collect::<Vec<_>>();
+        let candidates = preferred_candidates(
+            codec,
+            preference,
+            #[cfg(windows)]
+            decoder.target(),
+        )
+        .into_iter()
+        .map(|kind| Candidate {
+            kind,
+            enabled: true,
+        })
+        .collect::<Vec<_>>();
         let active = candidates
             .iter()
             .position(|entry| entry.kind == decoder.candidate())
             .expect("opened decoder belongs to the configured candidate list");
         Self {
+            #[cfg(windows)]
             software_slot: decoder.software_slot(),
 
+            #[cfg(windows)]
             target: decoder.target().clone(),
             decoder: Some(decoder),
             candidates,
@@ -104,9 +114,10 @@ impl DecoderPool {
     }
 
     pub(crate) fn label(&self) -> &str {
-        self.decoder
-            .as_ref()
-            .map_or(crate::i18n::t().session.waiting_for_decoder, NativeVideoDecoder::label)
+        self.decoder.as_ref().map_or(
+            crate::i18n::t().session.waiting_for_decoder,
+            NativeVideoDecoder::label,
+        )
     }
 
     pub(crate) fn decoder(&mut self) -> Option<&mut NativeVideoDecoder> {
@@ -191,14 +202,18 @@ impl DecoderPool {
         }
         if codec_changed {
             self.codec = codec;
-            self.candidates =
-                preferred_candidates(codec, self.preference, &self.target)
-                    .into_iter()
-                    .map(|kind| Candidate {
-                        kind,
-                        enabled: true,
-                    })
-                    .collect();
+            self.candidates = preferred_candidates(
+                codec,
+                self.preference,
+                #[cfg(windows)]
+                &self.target,
+            )
+            .into_iter()
+            .map(|kind| Candidate {
+                kind,
+                enabled: true,
+            })
+            .collect();
             self.active = 0;
             self.format = None;
         }
@@ -239,7 +254,15 @@ impl DecoderPool {
         }
         let enabled_count = self.candidates.iter().filter(|entry| entry.enabled).count();
         let failed_index = self.active;
-        let failed = self.candidates[self.active].kind;
+        // A codec change can leave no candidate (e.g. HEVC on Linux).
+        // Report the failed transition until a supported keyframe arrives.
+        let Some(failed) = self.candidates.get(self.active).map(|entry| entry.kind) else {
+            self.release();
+            return DecoderTransition {
+                replaced: false,
+                result: Some(VideoDecodeResult::Error),
+            };
+        };
         if enabled_count > 1 {
             self.candidates[self.active].enabled = false;
         }
@@ -326,25 +349,28 @@ impl DecoderPool {
                 height,
                 self.frame_rate,
                 self.extra_data.clone(),
+                #[cfg(windows)]
                 self.target.clone(),
+                #[cfg(windows)]
                 self.software_slot.clone(),
             ) {
                 Ok(mut decoder) => {
-                    decoder.describe_selection(
-                        self.preference,
-                        self.candidates.iter().any(|c| !c.enabled),
-                    );
+                    #[cfg(windows)]
                     {
+                        decoder.describe_selection(
+                            self.preference,
+                            self.candidates.iter().any(|c| !c.enabled),
+                        );
                         self.software_slot = decoder.software_slot();
+                        self.target = decoder.target().clone();
                     }
                     decoder.set_notification(self.notification.clone());
-
-                    self.target = decoder.target().clone();
                     self.active = index;
                     self.decoder = Some(decoder);
                     return true;
                 }
                 Err(error) => {
+                    #[cfg(windows)]
                     if error.is::<crate::media::decoder::software_slot::SoftwarePlaybackBusy>() {
                         self.blocked_reason = Some(error.to_string());
                     }
@@ -354,6 +380,7 @@ impl DecoderPool {
             }
         }
 
+        #[cfg(windows)]
         {
             self.software_slot = None;
         }

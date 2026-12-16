@@ -11,6 +11,7 @@ mod audio_quality;
 use super::{MAX_CUSTOM_BITRATE_MBPS, camera, wire};
 mod cameras;
 mod control_turn;
+#[cfg(windows)]
 pub(crate) use control_turn::held_by;
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::i18n::t;
@@ -36,7 +37,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::sync::{Notify, mpsc};
-pub(crate) use handshake::{ProfileWatch, controller_recovery, disable_controller_recovery};
+pub(crate) use handshake::{ProfileWatch, controller_recovery};
+#[cfg(windows)]
+pub(crate) use handshake::disable_controller_recovery;
 use farwing_client_core::features::stream_control::controller::{handshake::HelloStatus, viewer::ViewerControl};
 
 pub(crate) mod annotation;
@@ -104,6 +107,7 @@ pub struct StreamControlSnapshot {
 pub(crate) struct ControlEndpoints {
     pub microphone: crate::media::microphone::Microphone,
     pub clipboard: crate::features::clipboard::Clipboard,
+    #[cfg(windows)]
     pub drag_drop: crate::features::drag_drop::controller::Controller,
     pub files: Arc<crate::features::file_transfer::Transport>,
     pub diagnostics: crate::diagnostics::remote::Controller,
@@ -390,6 +394,7 @@ impl StreamControlHandle {
             .send(wire::push(wire::SessionBody::VideoFeedback(feedback)))
             .is_ok()
     }
+    #[cfg(windows)]
     pub(crate) fn drag_drop(&self) -> &crate::features::drag_drop::controller::Controller {
         &self.endpoints.drag_drop
     }

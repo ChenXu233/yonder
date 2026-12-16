@@ -70,6 +70,7 @@ impl ControlEndpoints {
         Self {
             microphone: crate::media::microphone::Microphone::new(),
             clipboard: crate::features::clipboard::Clipboard::new(),
+            #[cfg(windows)]
             drag_drop: Default::default(),
             files: Arc::new(crate::features::file_transfer::Transport::default()),
             diagnostics: Default::default(),
@@ -114,6 +115,7 @@ impl DataChannels {
                 workers.spawn(async move { mapping.bind(&channel).await });
             }
             stream_control.file_transfer().bind(channel);
+            #[cfg(windows)]
             stream_control.drag_drop().bind(channel);
             stream_control.diagnostics().bind(channel);
             Self::install_handlers(
@@ -134,6 +136,8 @@ impl DataChannels {
         let text_channel = channel(label::SESSION);
         let bulk_channel = channel(label::BULK);
         let clipboard = clipboard_of(&stream_control);
+        #[cfg(target_os = "linux")]
+        workers.spawn(clipboard.clone().run_desktop());
         let session_channel = text_channel.clone();
         workers.spawn(clipboard.clone().sender(move |epoch, data| {
             let bulk = crate::features::clipboard::is_bulk(&data);
@@ -218,6 +222,7 @@ impl DataChannels {
         channel.on_close(Box::new(move || {
             if matches!(label.as_str(), label::SESSION | label::BULK) {
                 close_stream_control.file_transfer().close();
+                #[cfg(windows)]
                 if let Some(channel) = closed_channel.upgrade() {
                     close_stream_control.drag_drop().close(&channel);
                 }
@@ -280,7 +285,7 @@ async fn route_message(
     data: &Bytes,
     stream_control: &StreamControlHandle,
     mapping: &Arc<crate::features::port_mapping::Transport>,
-    channel: Option<Channel>,
+    _channel: Option<Channel>,
 ) {
     let route = match dispatch::controller(label, data) {
         Ok(route) => route,
@@ -290,7 +295,10 @@ async fn route_message(
         }
     };
     let result = match route {
-        Controller::Drag { bulk } => match channel {
+        #[cfg(target_os = "linux")]
+        Controller::Drag { .. } => Ok(()),
+        #[cfg(windows)]
+        Controller::Drag { bulk } => match _channel {
             Some(channel) => stream_control
                 .drag_drop()
                 .receive(&channel, data, bulk)

@@ -21,8 +21,10 @@ pub use farwing_client_core::media::{
 #[cfg(feature = "controller")]
 pub(crate) use farwing_client_core::media::{ConnectionMediaProfile, decode_api, decoder_result};
 pub(crate) use farwing_client_core::media::{
-    camera, capture, desktop_tracks, frame_crypto, geometry, video_color,
+    camera, desktop_tracks, frame_crypto, geometry, video_color,
 };
+#[cfg(windows)]
+pub(crate) use farwing_client_core::media::capture;
 pub(crate) use farwing_net::{av1, frame_meta, video_format};
 
 /// Probe the local decoders in the background, before a viewer connects

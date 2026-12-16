@@ -9,7 +9,7 @@ use tokio::net::UdpSocket;
 mod query;
 #[cfg(feature = "controller")]
 pub(crate) use query::discover;
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", target_os = "linux"))]
 pub(crate) use query::Found;
 #[cfg(feature = "host")]
 mod responder;

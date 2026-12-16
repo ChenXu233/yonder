@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+#[cfg(windows)]
 use windows::core::PCWSTR;
 
 /// Brand and directory name (`%LOCALAPPDATA%\Yonder`, `Local\Yonder.*`).
@@ -36,8 +37,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const ARCH: &str = std::env::consts::ARCH;
 #[cfg(windows)]
 pub(crate) const PLATFORM: farwing_protocol::Platform = farwing_protocol::Platform::Windows;
+#[cfg(target_os = "linux")]
+pub(crate) const PLATFORM: farwing_protocol::Platform = farwing_protocol::Platform::Linux;
 /// Whether this build can host, independently of the owner's access settings.
-pub(crate) const SUPPORTS_HOST: bool = cfg!(feature = "host");
+pub(crate) const SUPPORTS_HOST: bool = cfg!(all(windows, feature = "host"));
 /// Lowercase identifier prefix (credential service names and similar keys).
 pub const PRODUCT_PREFIX: &str = "yonder";
 /// File name of the application image (`%ProgramFiles%\Yonder\Yonder.exe`).
@@ -211,6 +214,7 @@ pub fn shortcut_file_name() -> String {
 }
 
 /// `%LOCALAPPDATA%`, validated as an absolute directory.
+#[cfg(windows)]
 pub fn local_app_data() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -222,10 +226,27 @@ pub fn local_app_data() -> Result<PathBuf> {
         .context(crate::i18n::t().system.local_app_data_unknown)
 }
 
+/// The XDG data directory for the current desktop user.
+#[cfg(target_os = "linux")]
+pub fn local_app_data() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Ok(path);
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|home| home.join(".local/share"))
+        .context(crate::i18n::t().system.local_app_data_unknown)
+}
+
 /// Device registration replaces the capabilities of an existing key. A
-/// controller-only login must never re-register the host's installation key.
+/// Windows controller-only login must never re-register the host's installation key.
+/// Linux has only the controller and keeps its established XDG and Secret Service names.
 fn profile_scope() -> Option<String> {
-    if !SUPPORTS_HOST {
+    if cfg!(windows) && !SUPPORTS_HOST {
         // A dot cannot occur in a user-selected profile name.
         Some(format!("controller.{}", profile()))
     } else if is_default_profile() {
@@ -247,6 +268,7 @@ pub fn local_data_dir() -> Result<PathBuf> {
 
 /// Machine scope `%ProgramData%\Yonder`. Owned by the machine-wide service,
 /// so it is only meaningful for the default profile.
+#[cfg(windows)]
 pub fn program_data_dir() -> Result<PathBuf> {
     Ok(
         known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramData)
@@ -255,6 +277,7 @@ pub fn program_data_dir() -> Result<PathBuf> {
     )
 }
 
+#[cfg(windows)]
 fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
     use windows::Win32::{
         System::Com::CoTaskMemFree,
@@ -358,6 +381,7 @@ impl WideName {
         self.cell
             .get_or_init(|| (self.make)().encode_utf16().chain(Some(0)).collect())
     }
+    #[cfg(windows)]
     pub fn pcwstr(&self) -> PCWSTR {
         PCWSTR(self.wide().as_ptr())
     }
@@ -427,10 +451,17 @@ mod tests {
         let mut keyring = String::from("yonder");
         let mut scheme = String::from("yonder");
         let mut sender = String::from("Yonder.RemoteAccess");
+        let scope = if cfg!(windows) && !cfg!(feature = "host") {
+            Some(format!("controller.{}", profile()))
+        } else {
+            (!is_default_profile()).then(|| profile().to_owned())
+        };
+        if let Some(scope) = scope {
+            expected = expected.join("profiles").join(&scope);
+            object.push_str(&format!(".{scope}"));
+            keyring.push_str(&format!(".{scope}"));
+        }
         if !is_default_profile() {
-            expected = expected.join("profiles").join(profile());
-            object.push_str(&format!(".{}", profile()));
-            keyring.push_str(&format!(".{}", profile()));
             scheme.push_str(&format!("-{}", profile()));
             sender.push_str(&format!(".{}", profile()));
         }
@@ -486,7 +517,7 @@ mod tests {
 
     #[test]
     fn controller_identity_is_separate_from_host_profiles() {
-        let standalone = !cfg!(feature = "host");
+        let standalone = cfg!(windows) && !cfg!(feature = "host");
         let scope = format!("controller.{}", profile());
         assert!(!valid_profile(&scope));
         assert_eq!(local_data_dir().unwrap().ends_with(&scope), standalone);
