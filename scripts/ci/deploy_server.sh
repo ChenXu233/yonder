@@ -67,6 +67,6 @@ scp $SCP_OPTS scripts/ci/remote_deploy_server.sh "$TARGET:$REMOTE_DIR/remote-dep
 
 log "在服务器上执行部署（镜像 $IMAGE_REPO:$TAG）"
 ssh $SSH_OPTS "$TARGET" \
-  "cd '$REMOTE_DIR' && sudo -n env DOCKER_CONFIG='$DOCKER_CONFIG_DIR' FARWING_IMAGE='$IMAGE_REPO' FARWING_TAG='$TAG' FARWING_DIR='$REMOTE_DIR' sh '$REMOTE_DIR/remote-deploy.sh'"
+  "cd '$REMOTE_DIR' && sudo -n env DOCKER_CONFIG='$DOCKER_CONFIG_DIR' FARWING_IMAGE_REPO='$IMAGE_REPO' FARWING_TAG='$TAG' FARWING_DIR='$REMOTE_DIR' sh '$REMOTE_DIR/remote-deploy.sh'"
 
 log "部署完成: $IMAGE_REPO:$TAG"
