@@ -28,7 +28,9 @@ const MAX_MAPPINGS: usize = 2;
 const GATEWAY_TTL: Duration = Duration::from_secs(10 * 60);
 /// Deletion wait when a session closes.
 const CLOSE_BUDGET: Duration = Duration::from_secs(2);
-const DESCRIPTION: &str = crate::APP_NAME;
+/// Product name the gateway shows for the mapping. This crate stays brand-free
+/// (the name lives in the client application), so it is mirrored here.
+const DESCRIPTION: &str = "Yonder";
 
 /// PCP MAP (RFC 6887 §11) for UDP.
 mod pcp {
