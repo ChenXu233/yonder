@@ -4,8 +4,13 @@
 #
 # 流水线先 scp compose.yaml 和本脚本到 /opt/farwing，再以 root 身份执行：
 #   DOCKER_CONFIG=<ubuntu 的 docker config>
-#   FARWING_IMAGE=<镜像仓库> FARWING_TAG=<发布 tag>
+#   FARWING_IMAGE_REPO=<镜像仓库> FARWING_TAG=<发布 tag>
 #   FARWING_DIR=/opt/farwing sh remote-deploy.sh
+#
+# 注意不要把镜像仓库放到 FARWING_IMAGE 环境变量：compose.yaml 的
+# image 字段插值的是 .env 里的 FARWING_IMAGE（完整镜像引用），shell 环境
+# 变量优先级更高，传进去会把 .env 覆盖成无 tag 的镜像名，compose 就不会
+# 重建容器，健康检查看到的还是旧版本。
 #
 # 顺序: 拉镜像 -> 停服 -> 备份 data/ -> 换 .env -> 启动 -> /healthz 检查。
 # 失败时尝试回滚到上一次运行的镜像；每次部署前的数据备份留在 backups/。
@@ -16,9 +21,11 @@ log() { printf '==> %s\n' "$*"; }
 die() { printf '!! %s\n' "$*" >&2; exit 1; }
 
 FARWING_DIR="${FARWING_DIR:-/opt/farwing}"
-IMAGE="${FARWING_IMAGE:?FARWING_IMAGE is required}"
+IMAGE="${FARWING_IMAGE_REPO:?FARWING_IMAGE_REPO is required}"
 TAG="${FARWING_TAG:?FARWING_TAG is required}"
 FULL_IMAGE="$IMAGE:$TAG"
+# 只用 .env 里的完整镜像引用驱动 compose，避免外层环境变量覆盖它。
+unset FARWING_IMAGE || true
 DATA_DIR="$FARWING_DIR/data"
 BACKUP_DIR="$FARWING_DIR/backups"
 KEEP_BACKUPS="${KEEP_BACKUPS:-10}"
@@ -78,7 +85,7 @@ rollback() {
   if [ -n "$PREV_IMAGE" ]; then
     log "回滚到 $PREV_IMAGE"
     set_env FARWING_IMAGE "$PREV_IMAGE"
-    docker compose up -d --remove-orphans || true
+    docker compose up -d --remove-orphans --force-recreate || true
   else
     log "没有上一版镜像可回滚；数据备份在 $BACKUP_DIR"
   fi
@@ -90,7 +97,7 @@ health_ok() {
 }
 
 log "启动 $FULL_IMAGE"
-if ! docker compose up -d --remove-orphans; then
+if ! docker compose up -d --remove-orphans --force-recreate; then
   docker compose logs --tail=80 farwing-server >&2 || true
   rollback
   die "容器启动失败"

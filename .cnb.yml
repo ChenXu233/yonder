@@ -3,6 +3,10 @@
 # Windows 客户端不在这里构建：CNB 官方只有 Linux runner，
 # 而客户端需要 MSVC / Windows SDK。Windows 构建由
 # .github/workflows/windows-build.yml 在 GitHub Actions 上完成。
+#
+# CNB 是唯一主仓：每次 main 推送和每个 v* tag 都由 mirror-to-github 流水线
+# 自动镜像到 https://github.com/ChenXu233/farwing（凭据来自密钥仓库的
+# github-sync.yml）。Windows 构建的提交因此总能从 GitHub 取到。
 
 main:
   push:
@@ -77,6 +81,23 @@ main:
           timeout: 5m
           script: |
             python3 scripts/ci/auto_tag.py --require-release-commit
+
+    # 每次 main 推送都把主分支与现有标签镜像到 GitHub。
+    - name: mirror-to-github
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 2
+      stages:
+        - name: sync main and tags to github
+          image: tencentcom/git-sync
+          imports: https://cnb.cool/ChenXu233/secrets/-/blob/main/github-sync.yml
+          settings:
+            target_url: https://github.com/ChenXu233/farwing.git
+            auth_type: https
+            username: "${GITHUB_USERNAME}"
+            password: "${GITHUB_TOKEN}"
+            branch: main
+            push_tags: true
 
   pull_request:
     - name: linux-rust-checks
@@ -207,6 +228,22 @@ $:
 
 "v*":
   tag_push:
+    # CNB 创建的发布 tag 同步到 GitHub；与 release 并发，不阻塞也不依赖它。
+    - name: mirror-to-github
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 2
+      stages:
+        - name: sync tag to github
+          image: tencentcom/git-sync
+          imports: https://cnb.cool/ChenXu233/secrets/-/blob/main/github-sync.yml
+          settings:
+            target_url: https://github.com/ChenXu233/farwing.git
+            auth_type: https
+            username: "${GITHUB_USERNAME}"
+            password: "${GITHUB_TOKEN}"
+            branch: main
+            push_tags: true
     - name: release
       runner:
         tags: cnb:arch:amd64
