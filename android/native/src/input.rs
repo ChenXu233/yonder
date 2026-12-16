@@ -1,87 +1,7 @@
-//! The `INPUT` frames this controller sends, and the key table behind them.
-//!
-//! The message grammar is the desktop's (`src/protocol/input.rs`): keys are HID
-//! usages `(page << 16) | id`, absolute positions are normalized to the screen
-//! the picture comes from, wheel deltas are in 1/120 of a notch, and the
-//! buttons are 1 (left), 2 (right), 16 (middle), 32 (X1) and 64 (X2). Only the
-//! bodies a controller sends are declared here. The key table itself is the
-//! bar's (`crate::ui::keys`), because the bar is what names a key.
-
-#[cfg(test)]
-use crate::ui::keys::key;
-use prost::Message as _;
-
-
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct InputMessage {
-    #[prost(oneof = "Kind", tags = "1,3,5,6,8")]
-    kind: Option<Kind>,
-}
-
-#[derive(Clone, PartialEq, prost::Oneof)]
-enum Kind {
-    #[prost(message, tag = "1")]
-    Key(Key),
-    #[prost(message, tag = "3")]
-    MouseAbsolute(MouseAbsolute),
-    #[prost(message, tag = "5")]
-    MouseButton(MouseButton),
-    #[prost(message, tag = "6")]
-    MouseWheel(MouseWheel),
-    #[prost(message, tag = "8")]
-    Heartbeat(Heartbeat),
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct Key {
-    #[prost(uint32, tag = "1")]
-    usage: u32,
-    #[prost(bool, tag = "2")]
-    down: bool,
-    #[prost(bool, tag = "3")]
-    repeat: bool,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct MouseAbsolute {
-    /// Written even when it is screen 0: without it the host uses whichever
-    /// screen it considers current.
-    #[prost(int32, optional, tag = "1")]
-    screen_id: Option<i32>,
-    #[prost(double, tag = "2")]
-    x: f64,
-    #[prost(double, tag = "3")]
-    y: f64,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct MouseButton {
-    #[prost(uint32, tag = "1")]
-    button: u32,
-    #[prost(bool, tag = "2")]
-    down: bool,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct MouseWheel {
-    #[prost(sint32, tag = "1")]
-    dx: i32,
-    #[prost(sint32, tag = "2")]
-    dy: i32,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct Heartbeat {}
-
-fn frame(kind: Kind) -> Vec<u8> {
-    farwing_protocol::peer::encode(
-        farwing_protocol::peer::FrameType::Input,
-        0,
-        0,
-        &InputMessage { kind: Some(kind) }.encode_to_vec(),
-    )
-}
+//! Android gesture and key adapters for the shared HID input protocol.
+use farwing_client_core::protocol::input::{
+    Heartbeat, InputKind as Kind, Key, MouseAbsolute, MouseButton, MouseWheel, encode as frame,
+};
 
 /// A pointer position on `screen`, normalized to that screen.
 pub fn absolute(screen: Option<i32>, x: f64, y: f64) -> Vec<u8> {
@@ -118,11 +38,17 @@ pub fn heartbeat() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::keys::key;
+    use farwing_client_core::protocol::input::InputMessage;
+    use prost::Message as _;
 
     /// The frame the desktop reader expects: `FW` v2, INPUT, no flags, id 0.
     fn body(bytes: &[u8]) -> &[u8] {
         let (header, body) = farwing_protocol::peer::decode(bytes).unwrap();
-        assert_eq!(header.frame_type(), Some(farwing_protocol::peer::FrameType::Input));
+        assert_eq!(
+            header.frame_type(),
+            Some(farwing_protocol::peer::FrameType::Input)
+        );
         assert!(!header.is_response());
         assert_eq!(header.request_id, 0);
         body
@@ -165,5 +91,4 @@ mod tests {
         assert_eq!((position.x, position.y), (1.0, 0.0));
         assert_eq!(position.screen_id, Some(1));
     }
-
 }

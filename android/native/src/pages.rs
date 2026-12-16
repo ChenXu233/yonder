@@ -10,6 +10,7 @@ use eframe::egui;
 use farwing_protocol::session::{Quality, StreamSettings};
 
 use crate::prefs;
+use crate::session::Picture;
 use crate::ui;
 
 impl crate::ControllerApp {
@@ -143,12 +144,12 @@ impl crate::ControllerApp {
                 let limit = state
                     .as_ref()
                     .and_then(|state| state.limits.as_ref())
-                    .map(|limits| format!("上限 {}", tier_view(limits.best_quality()).label()))
+                    .map(|limits| format!("上限 {}", tier_view(limits.max_quality().session()).label()))
                     .unwrap_or_default();
                 let held = state
                     .as_ref()
                     .and_then(|state| state.settings)
-                    .map(|settings| tier_view(settings.quality_of()))
+                    .map(|settings| tier_view(settings.quality().session()))
                     .unwrap_or_else(|| tier_view(self.stream_for_open_device().quality));
                 let alias = self
                     .open_device()

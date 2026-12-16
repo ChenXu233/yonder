@@ -1,7 +1,8 @@
 //! Android MediaCodec H.264 decoder (ByteBuffer output).
-use crate::net::DecodeCommand;
 use crate::video_output::{Frame, Latest, Timing};
+use crate::video_receive::DecodeCommand;
 use crate::yuv::{i420_to_rgba, nv12_to_rgba};
+use farwing_net::video_receiver::VideoDecodeResult;
 use ndk::media::media_codec::{
     DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
 };
@@ -177,21 +178,21 @@ fn run(
         // After a dropped frame the decoder cannot use anything but a fresh
         // IDR, so the access units in between are dropped rather than fed to a
         // decoder with a broken reference chain.
-        let (data, flags, picture) = match command {
-            DecodeCommand::Seed(seed) => (seed, BUFFER_FLAG_CODEC_CONFIG, None),
-            DecodeCommand::AccessUnit {
-                data,
-                keyframe,
-                arrived,
-            } => {
-                if awaiting_keyframe && !keyframe {
+        let (data, flags) = match &command {
+            DecodeCommand::Seed(data) => (data.as_slice(), BUFFER_FLAG_CODEC_CONFIG),
+            DecodeCommand::Picture(frame) => {
+                if awaiting_keyframe && !frame.keyframe {
                     counters.dropped();
+                    frame.completion.complete(VideoDecodeResult::InvalidInput);
                     continue;
                 }
                 (
-                    data,
-                    if keyframe { BUFFER_FLAG_KEY_FRAME } else { 0 },
-                    Some((keyframe, arrived)),
+                    frame.data.as_ref(),
+                    if frame.keyframe {
+                        BUFFER_FLAG_KEY_FRAME
+                    } else {
+                        0
+                    },
                 )
             }
         };
@@ -210,6 +211,9 @@ fn run(
                     );
                     counters.dropped();
                     awaiting_keyframe = true;
+                    if let DecodeCommand::Picture(frame) = command {
+                        frame.completion.complete(VideoDecodeResult::Error);
+                    }
                     // There is no API to release a dequeued input buffer.
                     // Return it empty rather than exhausting the input pool.
                     if codec.queue_input_buffer(input, 0, 0, pts, 0).is_err() {
@@ -218,18 +222,20 @@ fn run(
                     pts += 33_333;
                     continue;
                 }
-                for (slot, byte) in destination.iter_mut().zip(&data) {
+                for (slot, byte) in destination.iter_mut().zip(data) {
                     slot.write(*byte);
                 }
                 if let Err(error) = codec.queue_input_buffer(input, 0, data.len(), pts, flags) {
                     log::warn!("MediaCodec queue failed: {error:?}");
                     return;
                 }
-                if let Some((keyframe, arrived)) = picture {
-                    if keyframe {
+                if let DecodeCommand::Picture(frame) = command {
+                    // Successful queue admission is the asynchronous decoder’s result.
+                    frame.completion.complete(VideoDecodeResult::Decoded);
+                    if frame.keyframe {
                         awaiting_keyframe = false;
                     }
-                    queued.push_back((pts as i64, Instant::now(), arrived));
+                    queued.push_back((pts as i64, Instant::now(), frame.assembled_at));
                     if queued.len() > 32 {
                         queued.pop_front();
                     }
@@ -237,14 +243,7 @@ fn run(
                 pts += 33_333;
             }
             Ok(DequeuedInputBufferResult::TryAgainLater) => {
-                pending = Some(match picture {
-                    Some((keyframe, arrived)) => DecodeCommand::AccessUnit {
-                        data,
-                        keyframe,
-                        arrived,
-                    },
-                    None => DecodeCommand::Seed(data),
-                });
+                pending = Some(command);
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(error) => {

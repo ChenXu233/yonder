@@ -1,63 +1,10 @@
 //! Text-only, controller → Windows. A submission offers CF_UNICODETEXT; the
 //! peer fetches it on demand. Never read or sync either system clipboard here.
-use farwing_protocol::peer::{self, FrameType, PeerError, flags};
-use prost::Message;
+use farwing_client_core::features::clipboard::wire::{self, Body, Data, Format, INLINE, Offer};
+use farwing_protocol::peer;
 use std::time::{Duration, Instant};
 
 const UNICODE: u32 = 13;
-const INLINE: usize = 32 * 1024;
-
-#[derive(Clone, PartialEq, Message)]
-struct Clipboard {
-    #[prost(oneof = "Body", tags = "1,2,3")]
-    body: Option<Body>,
-}
-#[derive(Clone, PartialEq, prost::Oneof)]
-enum Body {
-    #[prost(message, tag = "1")]
-    Offer(Offer),
-    #[prost(message, tag = "2")]
-    Fetch(Fetch),
-    #[prost(message, tag = "3")]
-    Data(Data),
-}
-#[derive(Clone, PartialEq, Message)]
-struct Offer {
-    #[prost(uint32, tag = "1")]
-    offer: u32,
-    #[prost(message, repeated, tag = "2")]
-    formats: Vec<Format>,
-}
-#[derive(Clone, PartialEq, Message)]
-struct Format {
-    #[prost(uint32, tag = "1")]
-    id: u32,
-    #[prost(string, tag = "2")]
-    name: String,
-}
-#[derive(Clone, PartialEq, Message)]
-struct Fetch {
-    #[prost(uint32, tag = "1")]
-    offer: u32,
-    #[prost(message, optional, tag = "2")]
-    format: Option<Format>,
-}
-#[derive(Clone, PartialEq, Message)]
-struct Data {
-    #[prost(uint64, tag = "1")]
-    size: u64,
-    #[prost(bytes = "vec", tag = "2")]
-    inline: Vec<u8>,
-}
-
-fn message(body: Body, flags: u8, id: u32) -> Vec<u8> {
-    peer::encode(
-        FrameType::Clipboard,
-        flags,
-        id,
-        &Clipboard { body: Some(body) }.encode_to_vec(),
-    )
-}
 
 #[derive(Default)]
 pub struct TextOffer {
@@ -91,17 +38,13 @@ impl TextOffer {
         // The host installs the delayed-rendering offer asynchronously,
         // on a different channel from INPUT. Same grace as the Web viewer.
         self.paste_at = Some(now + Duration::from_millis(150));
-        Some(message(
-            Body::Offer(Offer {
-                offer: self.seq,
-                formats: vec![Format {
-                    id: UNICODE,
-                    name: String::new(),
-                }],
-            }),
-            0,
-            0,
-        ))
+        Some(wire::push(Body::Offer(Offer {
+            offer: self.seq,
+            formats: vec![Format {
+                id: UNICODE,
+                name: String::new(),
+            }],
+        })))
     }
 
     pub fn pending(&self) -> bool {
@@ -118,14 +61,15 @@ impl TextOffer {
         false
     }
 
-    pub fn receive(&mut self, id: u32, body: &[u8]) -> Option<Vec<u8>> {
-        let payload = Clipboard::decode(body).ok()?.body?;
-        if id == 0 {
-            if matches!(payload, Body::Offer(_)) {
+    pub fn receive(&mut self, header: &peer::Header, body: &[u8]) -> Option<Vec<u8>> {
+        let (id, payload) = match wire::decode(header, body).ok()? {
+            wire::Received::Push(Body::Offer(_)) => {
                 self.clear();
+                return None;
             }
-            return None;
-        }
+            wire::Received::Request(id, payload) => (id, payload),
+            _ => return None,
+        };
         if let Body::Fetch(fetch) = payload
             && !self.bytes.is_empty()
             && fetch.offer == self.seq
@@ -137,24 +81,18 @@ impl TextOffer {
                 size: self.bytes.len() as u64,
                 inline: self.bytes.clone(),
             };
-            return Some(message(Body::Data(data), flags::RESPONSE, id));
+            // The inline cap is below one FPP fragment.
+            return wire::response(id, Body::Data(data)).pop();
         }
-        let error = PeerError {
-            code: peer::error_code::NOT_FOUND.to_owned(),
-            reason: String::new(),
-        };
-        Some(peer::encode(
-            FrameType::Clipboard,
-            flags::RESPONSE | flags::ERROR,
-            id,
-            &error.encode_to_vec(),
-        ))
+        Some(wire::failure(id, peer::error_code::NOT_FOUND, ""))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message;
+    use wire::{ClipboardMessage as Clipboard, Fetch};
     #[test]
     fn only_the_latest_explicit_submission_can_be_fetched() {
         let mut clip = TextOffer::default();
@@ -172,6 +110,7 @@ mod tests {
         let fetch = Clipboard {
             body: Some(Body::Fetch(Fetch {
                 offer: 1,
+                stream: 0,
                 format: Some(Format {
                     id: 13,
                     name: String::new(),
@@ -179,7 +118,9 @@ mod tests {
             })),
         }
         .encode_to_vec();
-        let reply = clip.receive(5, &fetch).unwrap();
+        let request = peer::encode(peer::FrameType::Clipboard, 0, 5, &fetch);
+        let (fetch_header, body) = peer::decode(&request).unwrap();
+        let reply = clip.receive(&fetch_header, body).unwrap();
         let (header, data) = peer::decode(&reply).unwrap();
         assert_eq!(header.request_id, 5);
         assert!(header.is_response());
@@ -193,7 +134,7 @@ mod tests {
         assert_eq!(data.size, 12);
         clip.offer("新文本", now).unwrap();
         assert!(
-            peer::decode(&clip.receive(6, &fetch).unwrap())
+            peer::decode(&clip.receive(&fetch_header, body).unwrap())
                 .unwrap()
                 .0
                 .is_error()
