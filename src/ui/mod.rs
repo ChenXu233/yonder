@@ -1,36 +1,37 @@
-//! Shared native controls and the Windows window backend.
+//! Windows GUI ownership and shared application controls.
+pub(crate) mod branding;
 
-#[cfg(windows)]
+#[cfg(feature = "desktop")]
+mod app;
+#[cfg(feature = "desktop")]
+pub(crate) use app::{App, WindowConfig};
+#[cfg(feature = "controller")]
 pub(crate) mod chrome;
-#[cfg(windows)]
+#[cfg(feature = "controller")]
+pub(crate) mod controls;
+#[cfg(feature = "controller")]
+pub(crate) mod fonts;
+#[cfg(feature = "controller")]
+pub(crate) mod shortcuts;
+#[cfg(feature = "controller")]
+pub(crate) mod theme;
+#[cfg(feature = "controller")]
+pub(crate) mod window_manager;
+#[cfg(feature = "controller")]
 use crate::platform::graphics as d3d11;
 
-#[cfg(windows)]
+#[cfg(feature = "desktop")]
 pub(crate) mod tray;
-#[cfg(windows)]
-pub(crate) mod window_manager;
-#[cfg(windows)]
+#[cfg(feature = "desktop")]
 mod windows;
-
-#[cfg(windows)]
-mod app;
-pub(crate) mod branding;
-pub(crate) mod center_icon;
-pub(crate) mod controls;
-pub(crate) mod device_list;
-pub(crate) mod device_visuals;
-pub(crate) mod fonts;
-pub(crate) mod login;
-pub(crate) mod log_settings;
-pub(crate) mod theme;
-#[cfg(windows)]
-pub(crate) mod video_textures;
-#[cfg(windows)]
+#[cfg(feature = "desktop")]
+pub(crate) use crate::platform::voice_video::textures as video_textures;
+#[cfg(feature = "desktop")]
 use app::{AppFactory, AppSession};
-#[cfg(windows)]
-pub(crate) use app::{App, WindowConfig};
+#[cfg(feature = "desktop")]
+use anyhow::Result;
 
-#[cfg(windows)]
-pub(crate) fn run(config: WindowConfig, factory: AppFactory) -> anyhow::Result<()> {
+#[cfg(feature = "desktop")]
+pub(crate) fn run(config: WindowConfig, factory: AppFactory) -> Result<()> {
     windows::run(config, factory)
 }

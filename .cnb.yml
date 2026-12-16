@@ -42,13 +42,20 @@ main:
           timeout: 15m
           script: |
             apt-get update
-            apt-get install -y --no-install-recommends \
-              cmake nasm pkg-config libasound2-dev libwayland-dev \
-              libxkbcommon-dev libx11-dev libxcb1-dev
+            # AV1 软件解码器的 SIMD 内核用 nasm 汇编。
+            apt-get install -y --no-install-recommends nasm
         - name: client tests
           timeout: 60m
           script: |
-            cargo test --locked --lib --bins
+            # 0.2.x 把客户端拆成了跨平台 crate，根包 farwing 只剩 Windows 应用
+            # （build.rs 断言 Windows、src/lib.rs 在非 Windows 上 compile_error!），
+            # 所以这里跑拆出来的 portable 部分。fork 的 Linux 前端接回根包后，
+            # 要连同 X11 / Wayland / ALSA 开发包一起恢复。
+            cargo metadata --locked --format-version 1 > /dev/null
+            cargo test --locked --manifest-path crates/codec/Cargo.toml --workspace
+            cargo test --locked --manifest-path crates/rtc-wire/Cargo.toml
+            cargo test --locked --manifest-path crates/net/Cargo.toml --lib
+            cargo test --locked --manifest-path crates/client-core/Cargo.toml --all-features
 
     - name: linux-web-checks
       runner:
@@ -132,13 +139,20 @@ main:
           timeout: 15m
           script: |
             apt-get update
-            apt-get install -y --no-install-recommends \
-              cmake nasm pkg-config libasound2-dev libwayland-dev \
-              libxkbcommon-dev libx11-dev libxcb1-dev
+            # AV1 软件解码器的 SIMD 内核用 nasm 汇编。
+            apt-get install -y --no-install-recommends nasm
         - name: client tests
           timeout: 60m
           script: |
-            cargo test --locked --lib --bins
+            # 0.2.x 把客户端拆成了跨平台 crate，根包 farwing 只剩 Windows 应用
+            # （build.rs 断言 Windows、src/lib.rs 在非 Windows 上 compile_error!），
+            # 所以这里跑拆出来的 portable 部分。fork 的 Linux 前端接回根包后，
+            # 要连同 X11 / Wayland / ALSA 开发包一起恢复。
+            cargo metadata --locked --format-version 1 > /dev/null
+            cargo test --locked --manifest-path crates/codec/Cargo.toml --workspace
+            cargo test --locked --manifest-path crates/rtc-wire/Cargo.toml
+            cargo test --locked --manifest-path crates/net/Cargo.toml --lib
+            cargo test --locked --manifest-path crates/client-core/Cargo.toml --all-features
 
     - name: linux-web-checks
       runner:

@@ -1,8 +1,7 @@
-//! Yonder Client: self-hosted remote desktop and streaming.
-#![cfg_attr(target_os = "linux", allow(dead_code, reason = "shared client code includes features exposed by the Windows application"))]
+//! Yonder Client: self-hosted remote desktop and streaming, Windows application composition.
 
-#[cfg(not(any(windows, target_os = "linux")))]
-compile_error!("Yonder supports Windows and Linux");
+#[cfg(not(windows))]
+compile_error!("Yonder currently supports Windows only");
 
 pub mod product;
 
@@ -26,24 +25,19 @@ const fn starts_with(text: &str, prefix: &str) -> bool {
 }
 
 pub mod account;
-#[cfg(windows)]
 pub mod application;
-#[cfg(target_os = "linux")]
-#[path = "application/linux.rs"]
-pub mod application;
-#[path = "application/connection_progress.rs"]
-mod connection_progress;
 pub mod diagnostics;
 pub mod features;
 pub mod i18n;
 pub mod media;
-pub mod protocol;
+pub use farwing_client_core::protocol;
 pub mod session;
 pub(crate) mod storage;
 pub mod transport;
 
-#[cfg(windows)]
+#[cfg(feature = "plugins")]
 pub mod plugins;
+#[cfg(feature = "controller")]
 mod ui;
 
 mod platform;

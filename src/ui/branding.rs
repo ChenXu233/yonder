@@ -2,15 +2,19 @@
 //! masks to their exact pixel sizes so small details stay sharp.
 use std::sync::{Arc, OnceLock};
 
+#[cfg(feature = "controller")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Art {
+    #[cfg(feature = "desktop")]
     /// Full-colour application icon.
     App,
     /// Monochrome mark for window captions.
     Mark,
+    #[cfg(feature = "desktop")]
     /// Yonder lettering.
     Wordmark,
 }
+#[cfg(feature = "controller")]
 impl Art {
     /// Width over height.
     pub fn aspect(self) -> f32 {
@@ -22,11 +26,11 @@ impl Art {
 pub(crate) fn icon() -> Arc<egui::IconData> {
     static ICON: OnceLock<Arc<egui::IconData>> = OnceLock::new();
     Arc::clone(ICON.get_or_init(|| {
-        let pixels = decode(include_bytes!("../../assets/icon-256.png"));
+        let pixels = crate::product::icon_pixels();
         Arc::new(egui::IconData {
             width: pixels.width(),
             height: pixels.height(),
-            rgba: pixels.into_raw(),
+            rgba: pixels.as_raw().clone(),
         })
     }))
 }
@@ -37,15 +41,18 @@ fn decode(bytes: &[u8]) -> image::RgbaImage {
         .into_rgba8()
 }
 
+#[cfg(feature = "controller")]
 /// Premultiplied, so resampling does not darken the edges.
 fn source(art: Art) -> &'static image::RgbaImage {
     static SOURCES: [OnceLock<image::RgbaImage>; 3] = [const { OnceLock::new() }; 3];
     SOURCES[art as usize].get_or_init(|| {
-        let mut pixels = decode(match art {
-            Art::App => include_bytes!("../../assets/icon-256.png"),
-            Art::Mark => include_bytes!("../../assets/brand/mark.png"),
-            Art::Wordmark => include_bytes!("../../assets/brand/wordmark.png"),
-        });
+        let mut pixels = match art {
+            #[cfg(feature = "desktop")]
+            Art::App => crate::product::icon_pixels().clone(),
+            Art::Mark => decode(include_bytes!("../../assets/brand/mark.png")),
+            #[cfg(feature = "desktop")]
+            Art::Wordmark => decode(include_bytes!("../../assets/brand/wordmark.png")),
+        };
         for pixel in pixels.pixels_mut() {
             let alpha = u16::from(pixel[3]);
             for channel in &mut pixel.0[..3] {
@@ -56,6 +63,7 @@ fn source(art: Art) -> &'static image::RgbaImage {
     })
 }
 
+#[cfg(feature = "controller")]
 /// Draw `art` into `rect` (of the artwork's aspect ratio), aligned to whole
 /// pixels. `tint` colours the white mark and wordmark; the icon takes white.
 pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, art: Art, tint: egui::Color32) {
@@ -105,6 +113,7 @@ pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, art: Art, tint: e
     );
 }
 
+#[cfg(feature = "desktop")]
 /// The mark and wordmark side by side, in the brand kit's proportions,
 /// starting at `left` and vertically centred on `center_y`. Returns the
 /// area drawn.
@@ -134,6 +143,7 @@ pub(crate) fn paint_logo(
     egui::Rect::from_min_size(egui::pos2(left, top), size)
 }
 
+#[cfg(feature = "desktop")]
 /// Size of [`paint_logo`] for a mark this tall.
 pub(crate) fn logo_size(mark_height: f32) -> egui::Vec2 {
     let wordmark = mark_height * WORDMARK_HEIGHT;
@@ -144,17 +154,19 @@ pub(crate) fn logo_size(mark_height: f32) -> egui::Vec2 {
 }
 
 // Match the horizontal SVG: 204px icon, 48px gap, 140px wordmark height.
+#[cfg(feature = "desktop")]
 const LOGO_GAP: f32 = 48.0 / 204.0;
+#[cfg(feature = "desktop")]
 const WORDMARK_HEIGHT: f32 = 140.0 / 204.0;
 
-#[cfg(windows)]
+#[cfg(feature = "controller")]
 pub(crate) fn window_icon() -> winit::window::Icon {
     let icon = icon();
     winit::window::Icon::from_rgba(icon.rgba.clone(), icon.width, icon.height)
         .expect("embedded window icon dimensions")
 }
 
-#[cfg(windows)]
+#[cfg(feature = "controller")]
 pub(crate) fn set_taskbar_icon(window: &winit::window::Window) {
     use winit::platform::windows::WindowExtWindows;
     window.set_taskbar_icon(Some(window_icon()));

@@ -3,26 +3,13 @@ use super::files::{reject_reparse, secure_directory};
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
-use windows::{
-    Win32::{System::Com::CoTaskMemFree, UI::Shell::*},
-    core::GUID,
-};
+pub(crate) use super::location::{RECEIPT, directory, image};
+pub(super) use super::location::folder;
 
 mod data;
 pub(super) mod integration;
 pub(crate) fn purge_machine_data() -> Result<()> {
     data::machine()
-}
-/// Shared `owner.txt` marker checked by both the installed client and the launcher.
-pub(crate) use farwing_bootstrap::DEPLOYMENT_OWNER as RECEIPT;
-
-pub(super) fn folder(id: &GUID) -> Result<PathBuf> {
-    unsafe {
-        let raw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)?;
-        let text = raw.to_string();
-        CoTaskMemFree(Some(raw.0.cast()));
-        Ok(PathBuf::from(text?))
-    }
 }
 /// Windows of other profiles (or viewers) still run the installed image;
 /// the file cannot be removed until they exit.
@@ -83,13 +70,6 @@ fn ensure_image_unused(image: &Path) -> Result<()> {
     } else {
         Err(ImageInUse(busy.join(t().system.component_list_separator)).into())
     }
-}
-/// `%ProgramFiles%\Yonder`. There is no other installation layout.
-pub(crate) fn directory() -> Result<PathBuf> {
-    Ok(folder(&FOLDERID_ProgramFiles)?.join(crate::product::PRODUCT_NAME))
-}
-pub(crate) fn image() -> Result<PathBuf> {
-    Ok(directory()?.join(crate::product::EXECUTABLE_NAME))
 }
 pub(crate) fn verify_directory(directory: &Path) -> Result<()> {
     ensure!(
@@ -354,7 +334,7 @@ pub(crate) fn request_uninstall(removal: super::RemovalOptions) -> Result<bool> 
             t().system.component_uninstall_owner_only
         );
         if !removal.remove_data {
-            crate::account::auth::restore_portable()?;
+            super::profile::restore_portable()?;
         }
     }
     let notification_image = image()?;
