@@ -5,9 +5,8 @@ use windows::{
     core::GUID,
 };
 
-/// Content of `owner.txt`, marking the installation directory as ours.
-/// `packaging` (the launcher) checks the same text before using the copy.
-pub(crate) const RECEIPT: &str = "Farwing deployment v1\n";
+/// Shared `owner.txt` marker checked by both the installed client and the launcher.
+pub(crate) use farwing_bootstrap::DEPLOYMENT_OWNER as RECEIPT;
 
 pub(super) fn folder(id: &GUID) -> Result<PathBuf> {
     unsafe {
@@ -18,7 +17,7 @@ pub(super) fn folder(id: &GUID) -> Result<PathBuf> {
     }
 }
 
-/// `%ProgramFiles%\Farwing`. There is no other installation layout.
+/// `%ProgramFiles%\Yonder`. There is no other installation layout.
 pub(crate) fn directory() -> Result<PathBuf> {
     Ok(folder(&FOLDERID_ProgramFiles)?.join(crate::product::PRODUCT_NAME))
 }

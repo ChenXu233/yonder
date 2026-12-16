@@ -26,6 +26,13 @@ use std::{
 static SESSION: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| crate::product::pipe_name("Resident.Session.v1"));
 
+static RUNTIME_KEY: crate::product::WideName = crate::product::WideName::new(|| {
+    format!(
+        r"SYSTEM\CurrentControlSet\Services\{}\Runtime",
+        crate::product::SERVICE_NAME
+    )
+});
+
 /// Puts back the displays that host processes and sessions left behind
 /// (one that ended without doing it, a cleanup Windows refused on a lock or
 /// sign-in screen). `failing`: the previous try failed, already logged.
@@ -356,7 +363,7 @@ pub(crate) fn paused() -> Result<bool> {
     let result = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
-            w!(r"SYSTEM\CurrentControlSet\Services\FarwingHostService\Runtime"),
+            RUNTIME_KEY.pcwstr(),
             w!("Paused"),
             RRF_RT_REG_DWORD,
             None,
@@ -376,7 +383,7 @@ fn boot_pause(value: Option<bool>) -> Result<bool> {
     unsafe {
         RegCreateKeyExW(
             HKEY_LOCAL_MACHINE,
-            w!(r"SYSTEM\CurrentControlSet\Services\FarwingHostService\Runtime"),
+            RUNTIME_KEY.pcwstr(),
             None,
             None,
             REG_OPTION_VOLATILE,

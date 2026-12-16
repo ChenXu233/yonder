@@ -2,7 +2,7 @@ fn main() {
     assert_eq!(
         std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
         Ok("windows"),
-        "Farwing currently supports Windows only; other platform backends were removed"
+        "Yonder currently supports Windows only; other platform backends were removed"
     );
     windows_resources();
     build_neteq();
@@ -22,7 +22,7 @@ fn windows_resources() {
     } else {
         &["FARWING_NO_TRAY"]
     };
-    embed_resource::compile_for("assets/windows.rc", ["Farwing"], defines)
+    embed_resource::compile_for("assets/windows.rc", ["Yonder"], defines)
         .manifest_required()
         .expect("compile Windows application icon");
 }

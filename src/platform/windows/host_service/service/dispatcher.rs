@@ -1,16 +1,17 @@
 use crate::platform::windows::host_service::{pipe, resident, user_backend, vault};
+use crate::product::SERVICE_NAME_WIDE;
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::{
     Win32::{Foundation::*, System::Services::*},
-    core::{PWSTR, w},
+    core::PWSTR,
 };
 static STOP: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn run() -> Result<()> {
     let table = [
         SERVICE_TABLE_ENTRYW {
-            lpServiceName: PWSTR(w!("FarwingHostService").as_ptr().cast_mut()),
+            lpServiceName: PWSTR(SERVICE_NAME_WIDE.wide().as_ptr().cast_mut()),
             lpServiceProc: Some(main),
         },
         SERVICE_TABLE_ENTRYW::default(),
@@ -38,7 +39,7 @@ unsafe extern "system" fn control(
 unsafe extern "system" fn main(_argc: u32, _argv: *mut PWSTR) {
     let result = (|| -> Result<()> {
         let handle = unsafe {
-            RegisterServiceCtrlHandlerExW(w!("FarwingHostService"), Some(control), None)?
+            RegisterServiceCtrlHandlerExW(SERVICE_NAME_WIDE.pcwstr(), Some(control), None)?
         };
         let mut state = SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,

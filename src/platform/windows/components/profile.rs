@@ -28,7 +28,10 @@ pub(super) fn enroll_resident() -> Result<()> {
     crate::features::host::displays::transfer_preferences(true)?;
     // The resident (SYSTEM) needs the server setting too.
     copy_setting(&crate::product::local_data_dir()?, &vault::root()?)?;
-    std::fs::write(vault::root()?.join("enabled"), b"Farwing unattended v1\n")?;
+    std::fs::write(
+        vault::root()?.join("enabled"),
+        format!("{} unattended v1\n", crate::product::PRODUCT_NAME),
+    )?;
     stores.session_entry()?.clear_portable()?;
     Ok(())
 }
