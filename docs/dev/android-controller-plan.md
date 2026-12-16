@@ -21,9 +21,9 @@
 ### 1.1 上游策略
 
 - 上游没有 RFC 流程；`docs/improvement-proposals.md` 是一次性协议评审，不是提案模板。
-- `client-core` 是 fork 核心，不是上游交付物；Android 不以上游先抽 core 为前提。
+- `client-core` 属于本仓库核心代码，不是上游交付物；Android 不以上游先抽 core 为前提。
 - 只有通用 platform seam 才考虑上游，一次一个小 PR（如 `platform::PLATFORM`），不打包成“大抽象 PR”。
-- 上游不接受就留在 fork 核心，按 AGENTS 登记；不做两套实现。
+- 上游不接受就留在本仓库核心代码，并在 PR 描述里按 [改动归属](../distro/ownership.md) 记录；不做两套实现。
 
 ## 2. 目标与非目标
 

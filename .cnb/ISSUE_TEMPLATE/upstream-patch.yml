@@ -1,0 +1,39 @@
+name: 补丁拆分与上游回馈
+description: 跟踪 Yonder 中需要分工、提交 Farwing 或同步后清理的改动
+title: "[补丁] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先在 CNB 搜索已有补丁编号。标题建议用「[补丁] 编号或来源短 SHA · 目标」。
+        一批改动可共用一张总单。分开处理的事项互相贴链接。请勿附凭据、用户数据或未公开问题的细节。
+  - type: input
+    attributes:
+      label: 补丁编号
+      description: 对应 docs/distro/patches.toml，可填多个编号。尚未拆分时填来源提交或 PR。
+      placeholder: "FW-003, FW-004"
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: 要解决的问题
+      description: 谁受到影响？纯 Farwing 下如何复现或验证？哪些取舍需要讨论？
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: 来源和分工
+      description: 链接登记表版本、来源提交或 Yonder PR。按编号写下一步、依赖和阻塞项。已有 PR 的负责人和复审日期沿用 PR。
+      placeholder: "- [ ] FW-004 在当前上游分支复现问题并整理独立 PR"
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: 关闭条件
+      description: 分别说明如何验证上游行为和本地兼容性。无需上游回馈的项写明保留或撤回依据。
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: 关联与验收证据
+      description: 按需补充相关 CNB Issue、Farwing PR、同步或清理提交、测试结果。

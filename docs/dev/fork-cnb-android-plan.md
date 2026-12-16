@@ -198,7 +198,7 @@ PR 描述建议固定写：
 ### 1.7 风险与最佳实践
 
 - **上游优先**：把平台抽象、Android 支持、通用 CI 修复整理成上游 PR；fork 只保留品牌、发布节奏、你特有的功能。冲突面会随时间变小。
-- **维护 fork 差异清单**：`docs/fork-divergence.md`，记录“我们故意改了哪些文件/为什么”。解决冲突时先看它，避免把 fork 特性解丢。
+- **维护 fork 差异清单**：按[改动归属](../distro/ownership.md)维护[补丁登记表](../distro/patches.toml)，解决冲突时核对仍需保留的本地行为。
 - **双通道**：`main` 稳定、`next` 预览；不要让一个分支同时承担“跟上游”和“自己发版”。
 - **合并前 dry-run**：每周先跑 `git merge-tree` 预检，冲突早发现。
 - **禁止 squash 同步 PR**；用 branch protection 或 CI 检查 merge commit 有两个父提交。
