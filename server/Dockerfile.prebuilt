@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-#
 # Farwing Server runtime image built from a precompiled, statically linked
 # `farwing-server` (web console already embedded by build.rs). The CNB release
 # pipeline builds both Linux binaries and then packages the x86_64 one here;
