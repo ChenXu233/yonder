@@ -7,6 +7,7 @@ pub(crate) use farwing_client_core::account::{device_change, notices, power, ses
 
 pub mod auth;
 pub mod client;
+pub(crate) mod hardware;
 pub mod login;
 #[cfg(feature = "host")]
 pub(crate) use farwing_client_core::account::records;

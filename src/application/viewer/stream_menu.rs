@@ -11,6 +11,10 @@ mod camera_menu;
 mod display_menu;
 pub(super) mod topology_menu;
 
+fn viewport_key(viewport: egui::ViewportId, name: &'static str) -> egui::Id {
+    egui::Id::new((viewport, name))
+}
+
 pub(super) fn tab_display_menu(
     ui: &mut egui::Ui,
     handle: &StreamControlHandle,
@@ -757,7 +761,7 @@ pub(super) fn show_stream_control_window(
                                 if locked {
                                     ui.label(
                                         RichText::new((t().viewer.shared_view)(
-                                            crate::media::desktop_tracks::SHARED_FPS,
+                                            Some(crate::media::desktop_tracks::SHARED_FPS),
                                         ))
                                         .size(crate::ui::theme::SMALL)
                                         .strong(),

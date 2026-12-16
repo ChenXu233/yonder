@@ -833,6 +833,27 @@ pub(crate) fn section_frame() -> egui::Frame {
 }
 
 #[cfg(feature = "desktop")]
+pub(crate) fn card() -> egui::Frame {
+    section_frame().inner_margin(egui::Margin::symmetric(14, 12))
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        text.into(),
+        egui::FontId::proportional(theme::TINY),
+        color,
+    );
+    let (rect, response) =
+        ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, rect.height() / 2.0, color.gamma_multiply(0.16));
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, color);
+    response
+}
+
+#[cfg(feature = "desktop")]
 pub(crate) fn visibility_button(ui: &mut egui::Ui, visible: &mut bool) -> egui::Response {
     let (_, response) = icon_button_area(ui, HEIGHT);
     response.widget_info(|| {

@@ -5,10 +5,16 @@ pub(crate) mod branding;
 mod app;
 #[cfg(feature = "desktop")]
 pub(crate) use app::{App, WindowConfig};
+#[cfg(feature = "desktop")]
+pub(crate) mod center_icon;
 #[cfg(feature = "controller")]
 pub(crate) mod chrome;
 #[cfg(feature = "controller")]
 pub(crate) mod controls;
+#[cfg(feature = "desktop")]
+pub(crate) mod device_list;
+#[cfg(feature = "desktop")]
+pub(crate) mod device_visuals;
 #[cfg(feature = "controller")]
 pub(crate) mod fonts;
 #[cfg(feature = "controller")]

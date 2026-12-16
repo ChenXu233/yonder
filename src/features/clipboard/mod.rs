@@ -963,7 +963,7 @@ impl Inner {
                 pulled,
             )),
             Backend::Memory(store) => {
-                store.remote_offer(offer, formats);
+                store.remote_offer(epoch, offer, formats);
                 Ok(())
             }
         }
