@@ -24,13 +24,13 @@ mod viewers;
 #[path = "wallpaper/mod.rs"]
 pub(crate) mod wallpaper;
 
+use crate::account::server::ProfileServer as _;
 use crate::account::api::{DeviceInfo, DeviceList};
 use crate::account::client::{AuthenticatedClient, NoSavedSession};
 use crate::account::login::{self as account_login, Credentials};
 use crate::account::server::ServerConfig;
 use crate::i18n::t;
 use crate::media::ConnectionMediaOptions;
-use crate::session::controller::ControllerConnection;
 use crate::ui::{branding, fonts, theme};
 use anyhow::Result;
 use clap::Parser;
@@ -97,7 +97,7 @@ pub fn run() -> Result<()> {
     .map_err(|error| anyhow::anyhow!("{error}"))?;
     drop(entered);
     crate::features::clipboard::shutdown();
-    runtime.block_on(crate::session::controller::shutdown_all());
+    runtime.block_on(crate::session::controller::shutdown_services());
     Ok(())
 }
 
@@ -239,42 +239,9 @@ impl DeviceCenter {
         device: DeviceInfo,
         options: ConnectionMediaOptions,
     ) -> egui::ViewportId {
-        let target = device.device_id.clone();
         self.viewers.open(
-            &self.ctx,
-            &self.runtime,
-            Some((&target, Arc::clone(&client))),
-            device.alias.clone(),
-            move |cancel, progress, recovering, visit, record| {
-                let (client, mut device) = (client.clone(), device.clone());
-                async move {
-                    if recovering {
-                        let list = tokio::select! {
-                            _ = cancel.cancelled() => anyhow::bail!(t().viewer.cancel_connection),
-                            result = client.list_devices() => result?,
-                        };
-                        device = list
-                            .all()
-                            .find(|candidate| candidate.device_id == device.device_id)
-                            .ok_or_else(|| {
-                                anyhow::anyhow!((t().center.device_not_found)(&device.device_id))
-                            })?
-                            .clone();
-                    }
-                    let alias = device.alias.clone();
-                    let connection = ControllerConnection::connect_account_device(
-                        client,
-                        device,
-                        options,
-                        &visit,
-                        &record,
-                        Some(&progress),
-                        &cancel,
-                    )
-                    .await?;
-                    Ok((connection, alias))
-                }
-            },
+            &self.ctx, &self.runtime, Some(client), Some(device.device_id),
+            device.alias, options, None,
         )
     }
 
@@ -297,25 +264,7 @@ impl DeviceCenter {
     fn open_join_media(&mut self, request: joins::JoinRequest, options: ConnectionMediaOptions) {
         let client = self.account.as_ref().map(|(client, _)| Arc::clone(client));
         self.viewers.open(
-            &self.ctx,
-            &self.runtime,
-            None,
-            request.title(),
-            move |cancel, progress, _, visit, record| {
-                let (request, client) = (request.clone(), client.clone());
-                async move {
-                    request
-                        .connect(
-                            client,
-                            options,
-                            &visit,
-                            &record,
-                            Some(&progress),
-                            &cancel,
-                        )
-                        .await
-                }
-            },
+            &self.ctx, &self.runtime, client, None, request.title(), options, Some(request),
         );
     }
 

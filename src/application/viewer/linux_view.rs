@@ -47,13 +47,14 @@ impl Playback {
         }))
     }
 
-    pub(crate) fn audio(control: StreamControlHandle) -> Self {
-        Self::Audio(AudioView::new(control, None))
+    pub(crate) fn audio(control: StreamControlHandle, error: Option<String>) -> Self {
+        Self::Audio(AudioView::new(control, error))
     }
 }
 
 pub(crate) struct ViewerWindow {
     pub(crate) alias: String,
+    pub(crate) current_device: Option<String>,
     pub(crate) cancel: CancellationToken,
     pub(crate) playback: Option<Playback>,
     pub(crate) progress: ConnectionProgress,

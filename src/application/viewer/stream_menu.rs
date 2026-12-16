@@ -7,8 +7,11 @@ use crate::features::stream_control::{
 };
 use crate::media::FrameRateChoice;
 
+#[cfg_attr(target_os = "linux", path = "stream_menu/camera_menu.rs")]
 mod camera_menu;
+#[cfg_attr(target_os = "linux", path = "stream_menu/display_menu.rs")]
 mod display_menu;
+#[cfg_attr(target_os = "linux", path = "stream_menu/topology_menu.rs")]
 pub(super) mod topology_menu;
 
 fn viewport_key(viewport: egui::ViewportId, name: &'static str) -> egui::Id {

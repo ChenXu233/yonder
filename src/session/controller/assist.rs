@@ -7,6 +7,7 @@ use anyhow::Result;
 use std::sync::Arc;
 
 pub(super) use farwing_client_core::session::controller::assist::AssistConnection;
+#[cfg(windows)]
 pub(crate) use farwing_client_core::session::controller::assist::target_label;
 
 pub(super) async fn resolve(

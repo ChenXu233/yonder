@@ -2,9 +2,9 @@
 //! Layout is page-specific; palette, typography and control density live here.
 use egui::{Color32, FontId, Stroke};
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", target_os = "linux"))]
 mod device_center;
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", target_os = "linux"))]
 pub(crate) use device_center::*;
 
 pub const BG: Color32 = Color32::from_rgb(22, 26, 33);

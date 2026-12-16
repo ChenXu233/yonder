@@ -14,12 +14,13 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(windows)]
 pub(crate) use farwing_client_core::session::controller::progress::WallpaperSource as Source;
 
 /// Which of a wallpaper's two images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Size {
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "desktop", target_os = "linux"))]
     /// 360p: device lists and cards.
     Small,
     /// 1080p: device details, the connection's backdrop.
@@ -28,14 +29,14 @@ pub(crate) enum Size {
 impl Size {
     fn url(self, url: &str) -> String {
         match self {
-            #[cfg(feature = "desktop")]
+            #[cfg(any(feature = "desktop", target_os = "linux"))]
             Self::Small => farwing_protocol::wallpaper::small_url(url),
             Self::Full => url.to_owned(),
         }
     }
     fn bounds(self) -> (u32, u32) {
         match self {
-            #[cfg(feature = "desktop")]
+            #[cfg(any(feature = "desktop", target_os = "linux"))]
             Self::Small => farwing_protocol::wallpaper::SMALL,
             Self::Full => farwing_protocol::wallpaper::FULL,
         }
@@ -91,7 +92,7 @@ impl Wallpapers {
         self.refresh.clear();
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "desktop", target_os = "linux"))]
     pub fn invalidate(&mut self, id: &str) {
         for size in [Size::Small, Size::Full] {
             self.drop_entry(&(id.to_owned(), size));
@@ -106,7 +107,7 @@ impl Wallpapers {
         }
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "desktop", target_os = "linux"))]
     /// Both images of device `id` are downloaded again.
     pub fn refresh(&mut self, id: &str) {
         self.invalidate(id);
@@ -141,7 +142,7 @@ impl Wallpapers {
         }
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "desktop", target_os = "linux"))]
     pub fn failed(&self, id: &str, size: Size) -> bool {
         self.entries
             .get(&(id.to_owned(), size))

@@ -150,6 +150,7 @@ impl AuthenticatedClient {
         crate::features::port_mapping::store::Store::new(self.user_id(), publisher_id)
     }
     #[cfg(feature = "controller")]
+    #[cfg(windows)]
     pub(crate) fn file_transfer_store(
         &self,
         publisher_id: &str,

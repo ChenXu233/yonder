@@ -79,13 +79,18 @@ impl ProfileDevice {
         let session = session.clone();
         sync.task = Some(tokio::spawn(async move {
             let job = async {
+                #[cfg(windows)]
                 let mut source_seen = None;
+                #[cfg(windows)]
                 let mut source_error = None;
                 // The image made of the current source, and when it is next
                 // checked against the server (at once, after a failure, or
                 // `VERIFY_EVERY`).
+                #[cfg(windows)]
                 let mut prepared: Option<bytes::Bytes> = None;
+                #[cfg(windows)]
                 let mut due = std::time::Instant::now();
+                #[cfg(windows)]
                 let mut failures = 0u32;
                 let mut explicit = false;
                 let mut readback_needed = true;
@@ -127,11 +132,14 @@ impl ProfileDevice {
                             }
                         }
                     }
+                    #[cfg(windows)]
                     let source =
                         tokio::task::spawn_blocking(device_profile::wallpaper_source).await?;
+                    #[cfg(windows)]
                     if source.is_ok() {
                         source_error = None;
                     }
+                    #[cfg(windows)]
                     match source {
                         Ok(source) => {
                             // A new source (or a refresh): its image, made once.

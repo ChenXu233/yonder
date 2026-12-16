@@ -1,14 +1,25 @@
+#[cfg(windows)]
 use crate::media::decode_api::{DecodeError, DecoderMode, VideoDecoderConfig};
+#[cfg(windows)]
 use crate::media::{ConnectionMediaProfile, VideoCodec};
+#[cfg(windows)]
 use crate::platform::decoder::WindowsVideoDecoder;
+#[cfg(windows)]
 use crate::platform::decoder::playback::{probe_hardware_decoders, probe_software_av1};
+#[cfg(windows)]
 pub(crate) use crate::platform::decoder::playback::{PROBE_SIZES, PlaybackTarget, RenderSurface};
+#[cfg(windows)]
 pub(crate) use crate::platform::decoder::software_slot;
+#[cfg(windows)]
 use anyhow::{Context, Result, anyhow};
+#[cfg(windows)]
 use farwing_client_core::media::decoder::{DecoderCandidate, advertised};
+#[cfg(any(windows, test))]
 use bytes::Bytes;
+#[cfg(windows)]
 use farwing_protocol::session::Decoder;
 
+#[cfg(windows)]
 pub(crate) mod diagnostics;
 
 pub(crate) enum Picture {
@@ -34,6 +45,13 @@ impl Picture {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::*;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::CpuVideoFrame as RenderSurface;
+
 pub(crate) struct DecodedFrame {
     pub pts: i64,
     pub width: u32,
@@ -57,6 +75,7 @@ pub(crate) enum DecoderOutputIssue {
     },
 }
 
+#[cfg(windows)]
 pub(crate) struct NativeVideoDecoder {
     decoder: Box<WindowsVideoDecoder>,
     target: PlaybackTarget,
@@ -65,6 +84,7 @@ pub(crate) struct NativeVideoDecoder {
     software_slot: Option<std::rc::Rc<software_slot::SoftwareSlot>>,
 }
 
+#[cfg(windows)]
 pub(super) fn preferred_candidates(
     codec: VideoCodec,
     preference: crate::media::selection::DecoderPreference,
@@ -83,6 +103,7 @@ pub(super) fn preferred_candidates(
     DecoderCandidate::preferred(codec, preference.mode, adapters, preferred)
 }
 
+#[cfg(windows)]
 impl NativeVideoDecoder {
     pub(crate) fn open(
         codec: VideoCodec,
@@ -254,6 +275,7 @@ impl NativeVideoDecoder {
 /// of adapters (a driver update restarts an adapter under a new LUID) and is
 /// started before a connection needs it.
 #[derive(Default)]
+#[cfg(windows)]
 struct DecoderInventory {
     adapters: Vec<u64>,
     /// Every codec, in advertising order.
@@ -261,12 +283,14 @@ struct DecoderInventory {
     software_av1: Option<Vec<Decoder>>,
 }
 
+#[cfg(windows)]
 static DECODER_INVENTORY: std::sync::Mutex<Option<DecoderInventory>> =
     std::sync::Mutex::new(None);
 
 /// Probe in the background the hardware decoders a connection with this
 /// decoding mode will advertise. (Software AV1 support is only probed when a
 /// connection accepts AV1, as before.)
+#[cfg(windows)]
 pub(crate) fn prepare_native_decoder_support(
     mode: crate::media::selection::ProcessingMode,
     delay: std::time::Duration,
@@ -290,6 +314,7 @@ pub(crate) fn prepare_native_decoder_support(
     }
 }
 
+#[cfg(windows)]
 fn decoder_inventory<T>(
     hardware: bool,
     software_av1: bool,
@@ -328,6 +353,7 @@ fn decoder_inventory<T>(
 }
 
 /// The formats this controller decodes, as the session offers them.
+#[cfg(windows)]
 pub(crate) fn detect_native_decoder_support(
     profile: ConnectionMediaProfile,
 ) -> Result<Vec<Decoder>> {

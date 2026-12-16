@@ -1,3 +1,4 @@
+use crate::account::server::ProfileServer as _;
 use super::DeviceCenter;
 use crate::account::server::ServerConfig;
 use crate::features::stream_control::StreamQuality;

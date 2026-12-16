@@ -42,6 +42,10 @@ pub(crate) enum ViewerCaptionIcon {
     OneToOne,
     MiniWindow,
     Mouse,
+    #[cfg(target_os = "linux")]
+    AskControl,
+    #[cfg(target_os = "linux")]
+    Audio { muted: bool },
     Microphone,
     Quality,
     Participants,
@@ -226,23 +230,22 @@ fn paint_caption_icon(
                 color,
             );
         }
-        ViewerCaptionIcon::Mouse => {
-            let body = egui::Rect::from_center_size(center, egui::vec2(11.0, 16.0));
-            painter.rect_stroke(body, 5.0, stroke, egui::StrokeKind::Inside);
-            painter.line_segment(
-                [
-                    center + egui::vec2(0.0, -6.0),
-                    center + egui::vec2(0.0, -2.0),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    center + egui::vec2(-4.5, -1.0),
-                    center + egui::vec2(4.5, -1.0),
-                ],
-                stroke,
-            );
+        ViewerCaptionIcon::Mouse => paint_mouse(painter, center, stroke),
+        #[cfg(target_os = "linux")]
+        ViewerCaptionIcon::AskControl => {
+            paint_mouse(painter, center - egui::vec2(3.0, 0.0), stroke);
+            let plus = center + egui::vec2(7.0, 0.0);
+            for offset in [egui::vec2(3.0, 0.0), egui::vec2(0.0, 3.0)] {
+                painter.line_segment([plus - offset, plus + offset], stroke);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        ViewerCaptionIcon::Audio { muted } => {
+            super::paint_headphones(painter, rect, color);
+            if muted {
+                let slash = egui::vec2(8.0, 8.0);
+                painter.line_segment([center - slash, center + slash], stroke);
+            }
         }
         ViewerCaptionIcon::Quality => {
             for (offset, knob) in [(-5.0, -3.0), (0.0, 4.0), (5.0, -1.0)] {
@@ -329,4 +332,23 @@ fn paint_caption_icon(
             );
         }
     }
+}
+
+fn paint_mouse(painter: &egui::Painter, center: egui::Pos2, stroke: egui::Stroke) {
+    let body = egui::Rect::from_center_size(center, egui::vec2(11.0, 16.0));
+    painter.rect_stroke(body, 5.0, stroke, egui::StrokeKind::Inside);
+    painter.line_segment(
+        [
+            center + egui::vec2(0.0, -6.0),
+            center + egui::vec2(0.0, -2.0),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            center + egui::vec2(-4.5, -1.0),
+            center + egui::vec2(4.5, -1.0),
+        ],
+        stroke,
+    );
 }

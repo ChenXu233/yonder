@@ -440,7 +440,7 @@ impl DeviceCenter {
                     );
                     ui.add(egui::Label::new(path.display().to_string()).selectable(true));
                     if ui.add(controls::secondary(text.app.open_folder)).clicked()
-                        && let Err(error) = crate::diagnostics::bundle::open_folder(path)
+                        && let Err(error) = crate::diagnostics::logging::open_folder(path.parent().unwrap_or(path))
                     {
                         self.show_error(error);
                     }

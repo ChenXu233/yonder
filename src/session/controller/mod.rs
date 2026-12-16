@@ -23,13 +23,16 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 pub use direct::DirectRequest;
+#[cfg(windows)]
 pub(crate) use assist::target_label as assist_target_label;
 
 pub use farwing_client_core::session::controller::progress::ConnectionProgressReporter;
 pub(crate) use farwing_client_core::session::controller::{
     await_media_startup, cancellable, recovery, recovery_backoff, recovery_for, retry_session_failure,
-    room_released, room_replaced, Recovery, RECOVERY_LIMIT,
+    room_released, Recovery, RECOVERY_LIMIT,
 };
+#[cfg(windows)]
+pub(crate) use farwing_client_core::session::controller::room_replaced;
 pub(crate) fn has_gui_connection(controller: &str, target: &str) -> bool {
     SESSIONS.get(&shared::key(controller, target)).is_some()
 }
@@ -108,6 +111,7 @@ async fn local_wake_requires_server_confirmation_and_preserves_the_receipt_on_fa
 
 pub(crate) async fn shutdown_services() {
     crate::features::port_mapping::service::shutdown_all().await;
+    #[cfg(windows)]
     crate::features::file_transfer::service::shutdown_all().await;
     crate::diagnostics::remote::service::shutdown_all().await;
     SESSIONS.shutdown_all().await;
@@ -399,8 +403,8 @@ impl ControllerConnection {
         let camera = if self.profile.camera_only {
             Some(self.open_first_camera().await?)
         } else {
-            if self.profile.headless {
-                // A headless session has no window to request its initial source.
+            if self.profile.headless || cfg!(target_os = "linux") {
+                // Only a native Windows viewer requests its first source before startup.
                 self.activate_viewing().await?;
             }
             None

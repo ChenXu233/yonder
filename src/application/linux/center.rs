@@ -7,6 +7,7 @@ mod device_details;
 #[path = "friends.rs"]
 mod friends;
 
+use crate::account::server::ProfileServer as _;
 use self::connections::DeviceTab;
 use super::{DeviceCenter, Event};
 use crate::account::api::{

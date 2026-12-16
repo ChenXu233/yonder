@@ -1,4 +1,5 @@
 //! Linux controller commands. Only a viewing command opens the device center.
+use crate::account::server::ProfileServer as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;

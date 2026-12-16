@@ -1,15 +1,19 @@
 fn main() {
-    assert_eq!(
-        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
-        Ok("windows"),
-        "Yonder currently supports Windows only; other platform backends were removed"
-    );
-    windows_resources();
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => {
+            windows_resources();
+            #[cfg(feature = "desktop")]
+            bundle_drivers();
+        }
+        Ok("linux") => assert!(
+            cfg!(feature = "controller") && !cfg!(any(feature = "publish", feature = "plugins")),
+            "Linux supports the controller role: use --no-default-features --features controller"
+        ),
+        _ => panic!("Yonder supports Windows and Linux"),
+    }
     build_neteq();
     #[cfg(feature = "controller")]
     build_fonts();
-    #[cfg(feature = "desktop")]
-    bundle_drivers();
 }
 
 fn windows_resources() {
@@ -152,6 +156,7 @@ fn build_fonts() {
 }
 
 fn build_neteq() {
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let root = std::path::Path::new("vendor/webrtc_neteq");
     println!("cargo:rerun-if-changed=vendor/webrtc_neteq");
     println!("cargo:rerun-if-changed=src/media/audio/neteq_bridge.cc");
@@ -168,15 +173,22 @@ fn build_neteq() {
             .define("WEBRTC_APM_DEBUG_DUMP", "0")
             .define("WEBRTC_OPUS_SUPPORT_120MS_PTIME", "1")
             .warnings(false);
-        build
-            .define("WEBRTC_WIN", None)
-            .define("NOMINMAX", None)
-            .define("WIN32_LEAN_AND_MEAN", None);
+        if windows {
+            build
+                .define("WEBRTC_WIN", None)
+                .define("NOMINMAX", None)
+                .define("WIN32_LEAN_AND_MEAN", None);
+        } else {
+            build
+                .define("WEBRTC_POSIX", None)
+                .define("WEBRTC_LINUX", None);
+        }
     }
-    cpp.cpp(true)
-        .std("c++17")
-        .flag_if_supported("/EHsc")
-        .flag_if_supported("/Zc:__cplusplus");
+    cpp.cpp(true).std("c++17");
+    if windows {
+        cpp.flag_if_supported("/EHsc")
+            .flag_if_supported("/Zc:__cplusplus");
+    }
     cpp.file("src/media/audio/neteq_bridge.cc");
     for source in sources
         .lines()
@@ -190,6 +202,8 @@ fn build_neteq() {
     }
     cpp.compile("farwing_neteq");
     c.compile("farwing_neteq_dsp");
-    println!("cargo:rustc-link-lib=winmm");
-    println!("cargo:rustc-link-lib=ws2_32");
+    if windows {
+        println!("cargo:rustc-link-lib=winmm");
+        println!("cargo:rustc-link-lib=ws2_32");
+    }
 }

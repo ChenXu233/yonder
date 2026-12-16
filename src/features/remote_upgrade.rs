@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+#[cfg(windows)]
 use winit::window::WindowId;
 
 use crate::i18n::t;
@@ -54,6 +55,7 @@ impl RemoteUpgrade {
         self.state().started
     }
 
+    #[cfg(windows)]
     pub(crate) fn owns_input(&self, _window: WindowId) -> bool {
         self.state().started.is_some()
     }

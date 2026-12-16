@@ -3,21 +3,30 @@
 //! the bulk channel.
 #[cfg(feature = "host")]
 pub(crate) mod host;
-pub(crate) use farwing_client_core::features::file_transfer::{model, wire};
+pub(crate) use farwing_client_core::features::file_transfer::wire;
+#[cfg(windows)]
+pub(crate) use farwing_client_core::features::file_transfer::model;
+#[cfg(windows)]
 mod storage;
 #[cfg(feature = "controller")]
+#[cfg(windows)]
 pub(crate) use storage::Store;
 #[cfg(feature = "controller")]
+#[cfg(windows)]
 pub(crate) mod service;
 #[cfg(feature = "controller")]
+#[cfg(windows)]
 mod tasks;
 #[cfg(feature = "desktop")]
+#[cfg(windows)]
 pub(crate) mod ui;
 
 #[cfg(feature = "controller")]
 mod controller;
 #[cfg(feature = "controller")]
-pub(crate) use controller::{Inbound, Registration, Transport};
+pub(crate) use controller::Transport;
+#[cfg(all(windows, feature = "controller"))]
+pub(crate) use controller::{Inbound, Registration};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
