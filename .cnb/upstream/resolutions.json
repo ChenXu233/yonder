@@ -3,30 +3,30 @@
   "entries": [
     {
       "path": "packaging/release/GUIDE.md",
-      "base": "e4513a6d063be9bb27053cb07bb63391416f6a34",
-      "ours": "a89a3ad5dc1075b8a739c5b37dfffca3b462cd67",
-      "theirs": "eaffc4ef2b26e6b864c4ff50c49f4c6381322733",
+      "base": "eaffc4ef2b26e6b864c4ff50c49f4c6381322733",
+      "ours": "a6c9dfa6411c3e0208b12b631f689e33117dfdff",
+      "theirs": "29a1153b84d26f6e54f8eb6c6a81641ba334ee17",
       "resolution": "release-GUIDE.md"
     },
     {
       "path": "packaging/release/README.md",
-      "base": "a0026d9c8d67081d6c18034e90e8c85fb5b7c37d",
-      "ours": "382aa3daa200e52b70ee2caeff930d0a27ad7937",
-      "theirs": "942dff1d2ae6874668495006a46d7f8aff6723e9",
+      "base": "942dff1d2ae6874668495006a46d7f8aff6723e9",
+      "ours": "cfddaba509f419c4cc2764971455e863109c23d5",
+      "theirs": "e74bc66aafb82977fe2f139445a23d32950250f6",
       "resolution": "release-README.md"
     },
     {
       "path": "packaging/release/build.py",
-      "base": "18c8fff5839ee6aa0cafc470313bd79aaaf77ef6",
-      "ours": "ce29d8d5e909c31b6308b022fec07f8cd1340967",
-      "theirs": "5e63b18d98872488f31772fce4dcb56c1ba4108f",
+      "base": "5e63b18d98872488f31772fce4dcb56c1ba4108f",
+      "ours": "7cde2e5f0917853703afb01df9ecf404350854c7",
+      "theirs": "9d1dc45f8975d1be091a9f19eb23c0a9f4d87e3c",
       "resolution": "release-build.py"
     },
     {
       "path": "packaging/release/linux-README.md",
-      "base": "bade8841f4f7e1e6cc928a3ebcc7d344edbbcc1a",
-      "ours": "23fc80968d7e7fd302aebead9fe3af288097deb3",
-      "theirs": "41ac981f761c703f1b7340358d0dd7786c1a12ff",
+      "base": "41ac981f761c703f1b7340358d0dd7786c1a12ff",
+      "ours": "068d03829fcd907c81a2bd701171c0c5e3e127ea",
+      "theirs": "18254e6f4db238ba460bafdd4508a5499a352ac3",
       "resolution": "release-linux-README.md"
     },
     {
