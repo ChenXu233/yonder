@@ -47,6 +47,8 @@ static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
+        farwing_client_core::product::set_version(env!("CARGO_PKG_VERSION"));
+        farwing_net::set_product_name(env!("ANDROID_LABEL"));
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()

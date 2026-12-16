@@ -97,11 +97,17 @@ Android 当前只提供主控。
 仅观看时不发送键鼠输入。切换操作方式、进入设置、失焦、断开连接或退出时释放按住的键和鼠标按钮；
 按住期间没有其他输入时会发心跳。
 
+## 主机测试
+
+在仓库根目录运行 `cargo test --locked --manifest-path android/native/Cargo.toml --features host-preview --lib`。
+使用 Rust stable、系统 C/C++ 构建工具和 NASM（x86-64）；Linux 还需 `pkg-config`、Wayland 与 xkbcommon 开发包。
+测试不需要 Android SDK、图形会话或账号，包含本机 WebRTC 回环中的 HELLO、单屏捕获和显式取权。
+
 ## 工具链
 
 - Android SDK：`D:\programming\androidSDK`（Platform 35 和带 D8 的 Build Tools；构建脚本将原生编辑框编进 APK，无需 Gradle）
 - NDK：`D:\programming\androidSDK\ndk\27.0.12077973`
-- JDK 21
+- JDK 21；构建 x86_64 目标还需要 NASM
 - cargo-apk 0.10
 - Rust targets：`aarch64-linux-android`、`armv7-linux-androideabi`、`x86_64-linux-android`
 
@@ -136,7 +142,7 @@ adb reverse tcp:8443 tcp:8443
 cargo apk build --lib --target x86_64-linux-android --features local-test-tls
 ```
 
-服务器地址填 `https://127.0.0.1:8443`。`local-test-tls` 会跳过证书校验，发布 APK 不得启用。
+服务器地址填 `https://127.0.0.1:8443`。`local-test-tls` 只为回环地址自动探测并临时信任联调服务器的证书指纹，不能证明服务端身份；发布 APK 不得启用。
 
 ## 链接（deep link）
 
@@ -161,20 +167,24 @@ yonder://watch/<device-id>?quality=custom&fps=30&weak=frame&cursor=1&bitrate=20
 
 ## 协议用法
 
-- 通道：`INPUT` 走 `farwing.control.v2`；`ControlTurn` 请求、`PERMISSIONS` 与 `PARTICIPANTS`
+- 通道：`HELLO` 与 `INPUT` 走 `farwing.control.v2` 协商的 FCT；`ControlTurn` 请求、`PERMISSIONS` 与 `PARTICIPANTS`
   都在 `farwing.session.v2` 上收发。
 - HELLO 声明 `clipboard: 1`，仅按需提供用户提交的文本，不声明文件能力。使用[标准剪贴板消息](../docs/protocol/peer-messages.md)。
 - 取权之后才开始发 `INPUT`（被控端会丢弃非持有者的输入，但手机没必要对空气说话）。
 
 ## 传输与解码
 
-Android 与桌面端使用同一份 [RTP 配置与 RTX 还原](../crates/rtc-wire/src/lib.rs)、
-[H.264 RTP 包解析](../crates/rtc-wire/src/h264.rs)和 [WebRTC 实现](../vendor/webrtc/Cargo.toml)。
-Android 只协商 H.264 和配套 RTX，不协商 RS-FEC、LTR/RFI 或音频。
+Android 使用 [client-core](../crates/client-core/src/lib.rs) 的账号接口、在线状态、会话协商和控制消息，
+由 [net](../crates/net/src/lib.rs) 处理 WSS、ICE、WebRTC、FCT 和视频包重排、重传与组帧。
+[平台接入](native/src/net/rtc.rs)通过 [RTP 配置](../crates/rtc-wire/src/lib.rs) 仅保留 H.264 和配套 RTX，
+不协商 RS-FEC、LTR/RFI 或音频。收到屏幕列表并完成握手后，主控请求将一个桌面送至 `video_0`。
 
-[Android 接收器](native/src/video_receive.rs)按 RTP 包序和时间戳组帧，保留 H.264 参考帧顺序。
-缺包超过重传等待时丢弃不完整的帧，等到完整 IDR 再恢复。MediaCodec 已解码的画面只保留最新一帧，
+[Android 接收器](native/src/video_receive.rs)把完整视频帧交给有界解码队列，向共享接收器回报提交结果。
+队列溢出或输入过大时等待关键帧恢复。MediaCodec 已解码的画面只保留最新一帧，
 直接转换到纹理缓冲并唤醒界面；接收、解码、显示和丢帧统计每秒上报。
+
+Android 本地保留 Keystore、安装身份和首次注册（共享注册器要求 `NativeIdentity` 存储），
+以及 MediaCodec、触摸键鼠与输入法适配。应用不申请网络状态权限，重连由共享驱动按 ICE 和信令状态处理。
 
 左上角的 `P2P` / `TURN` 来自实际选中的 ICE 路径。`RTT` 是该路径的网络往返时间；「显示」为每秒提交的画面数，
 静止桌面可低于协商帧率。「本机」是组帧完成到提交纹理的耗时中位数，不含网络、远端采集编码及最终屏幕呈现，
