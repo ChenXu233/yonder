@@ -117,17 +117,30 @@ def merge_tree_conflicts(base: str, upstream: str) -> tuple[bool, list[str], str
     )
     if proc.returncode == 0:
         return False, [], proc.stdout
+    return True, conflicted_paths(proc.stdout), proc.stdout
+
+
+def conflicted_paths(output: str) -> list[str]:
+    """The conflicted paths listed right after `merge-tree`'s tree OID.
+
+    `--name-only` prints the tree OID, then one path per line, then a blank
+    line, then the human-readable CONFLICT lines.  Parsing the CONFLICT text
+    loses modify/delete entries, whose sentence ends in "left in tree." rather
+    than a path, so read the name list instead.
+    """
+    lines = output.splitlines()
     paths: list[str] = []
-    for line in proc.stdout.splitlines():
+    for line in lines[1:]:
+        if not line.strip():
+            break
+        paths.append(line.strip())
+    if paths:
+        return paths
+    for line in lines:
         match = re.match(r"CONFLICT \([^)]*\): .* in (.+)$", line)
         if match:
             paths.append(match.group(1).strip())
-    if not paths:
-        for line in proc.stdout.splitlines()[1:]:
-            stripped = line.strip()
-            if stripped and " " not in stripped and not stripped.startswith(("Auto-merging", "CONFLICT")):
-                paths.append(stripped)
-    return True, paths, proc.stdout
+    return paths
 
 
 def restore_rerere() -> None:
@@ -248,6 +261,38 @@ def apply_lockfiles(resolved: list[str]) -> None:
         resolved.append(f"{path}:lockfile-{'regenerated' if regenerated else 'theirs'}")
 
 
+def upstream_renames(base: str, upstream: str) -> list[tuple[str, str]]:
+    """Upstream's renames as (old path, new path) pairs.
+
+    A conflict on a moved file cannot be answered with pick-a-side: upstream
+    renamed the file and changed it, the fork changed the original path, so
+    the fork's edit has to be re-applied at the new path by hand.  The report
+    names the move so whoever resolves it does not read the conflict as one
+    ordinary content clash among eighty.
+    """
+    proc = run(
+        ["git", "diff", "--name-status", "-M", "-z", base, upstream],
+        check=False,
+        text=False,
+    )
+    if proc.returncode != 0:
+        return []
+    fields = proc.stdout.decode("utf-8", "replace").split("\0")
+    moves: list[tuple[str, str]] = []
+    index = 0
+    while index < len(fields):
+        status = fields[index]
+        if not status:
+            index += 1
+            continue
+        if status[0] in "RC" and index + 2 < len(fields):
+            moves.append((fields[index + 1], fields[index + 2]))
+            index += 3
+        else:
+            index += 2
+    return moves
+
+
 def risk_paths(changed: list[str]) -> list[str]:
     prefixes = (
         "crates/protocol/",
@@ -287,6 +332,24 @@ def build_report(
             lines.append("")
     if conflicted:
         lines.extend(["## Conflicted files", "", *[f"- {path}" for path in conflicted], ""])
+    moved = [
+        (old_path, new_path)
+        for old_path, new_path in upstream_renames(base_sha, upstream_sha)
+        if new_path in conflicted or old_path in conflicted
+    ]
+    if moved:
+        lines.extend(
+            [
+                "## Upstream renames behind these conflicts",
+                "",
+                "Upstream moved these files. The conflict is at the new path, so",
+                "the fork's own change to the old path has to be re-applied there;",
+                "picking one side drops it.",
+                "",
+                *[f"- {old} -> {new}" for old, new in moved],
+                "",
+            ]
+        )
     if resolved:
         lines.extend(["## Automatic resolutions", "", *[f"- {item}" for item in resolved], ""])
     if changed:
