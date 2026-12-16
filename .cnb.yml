@@ -53,6 +53,7 @@ main:
             # 要连同 X11 / Wayland / ALSA 开发包一起恢复。
             cargo metadata --locked --format-version 1 > /dev/null
             cargo test --locked --manifest-path crates/codec/Cargo.toml --workspace
+            cargo test --locked --manifest-path crates/rtc-wire/Cargo.toml
             cargo test --locked --manifest-path crates/net/Cargo.toml --lib
             cargo test --locked --manifest-path crates/client-core/Cargo.toml --all-features
 
@@ -149,6 +150,7 @@ main:
             # 要连同 X11 / Wayland / ALSA 开发包一起恢复。
             cargo metadata --locked --format-version 1 > /dev/null
             cargo test --locked --manifest-path crates/codec/Cargo.toml --workspace
+            cargo test --locked --manifest-path crates/rtc-wire/Cargo.toml
             cargo test --locked --manifest-path crates/net/Cargo.toml --lib
             cargo test --locked --manifest-path crates/client-core/Cargo.toml --all-features
 
