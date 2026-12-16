@@ -2,7 +2,11 @@ use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::StreamControlHandle;
 use crate::i18n::t;
 use crate::media::VideoCodec;
-use crate::transport::rtc::{EncodedVideoFrame, VideoFrameSink, VideoReceiverFeedback};
+use crate::media::decoder::RenderSurface;
+use crate::media::video_color::RenderColor;
+use crate::transport::rtc::{
+    EncodedVideoFrame, FrameSenderTiming, VideoFrameSink,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use decode_pipeline::{DecodeActivity, DecoderConfig, decoder_manager};
 pub(super) use hud::{PerformancePanelMode, show_performance_overlay};
@@ -14,6 +18,11 @@ use stream_menu::{StreamControlUi, show_stream_control_window};
 use tokio::sync::{mpsc, oneshot};
 
 mod audio_view;
+pub(crate) mod window;
+pub use window::{
+    run_assist_viewer_window, run_direct_viewer_window, run_native_viewer_session,
+    run_saved_viewer_window,
+};
 pub(crate) mod device_switch;
 mod performance_alerts;
 mod performance_panel;
@@ -35,12 +44,15 @@ mod windows_drag;
 mod windows_mouse;
 
 pub(crate) mod windows_presenter;
+#[cfg(feature = "desktop")]
 pub(crate) struct DesktopInputHook {
     _hook: windows_keyboard::KeyboardHook,
 }
+#[cfg(feature = "desktop")]
 pub(crate) fn desktop_input_message(message: *const std::ffi::c_void) -> bool {
     windows_keyboard::message(message) || windows_mouse::router().message(message)
 }
+#[cfg(feature = "desktop")]
 pub(crate) fn desktop_input_hook() -> Result<DesktopInputHook> {
     windows_keyboard::remove_unused_raw_keyboard()?;
     windows_keyboard::KeyboardHook::install().map(|hook| DesktopInputHook { _hook: hook })
@@ -48,40 +60,13 @@ pub(crate) fn desktop_input_hook() -> Result<DesktopInputHook> {
 
 mod windows_ui;
 
-pub use crate::connection_progress::{ConnectionProgress, ConnectionProgressState};
-pub(crate) use crate::connection_progress::RetryNow;
+pub use farwing_client_core::session::controller::progress::{
+    ConnectionProgress, ConnectionProgressState, RetryNow,
+};
 
-#[derive(Clone, Default)]
-pub(crate) struct ViewerDisplayHandle {
-    pub surface_writer: Option<crate::platform::surface::D3D11SurfaceWriter>,
-    /// The video presenter's device on the writer's adapter, created while
-    /// the connection is made (taken once).
-    pub renderer_device: PreparedRenderer,
-    /// Wakes the window's event loop to take a queued window event now
-    /// rather than at its next UI update.
-    pub wake: Option<WindowWake>,
-}
-
-pub(crate) type WindowWake = Arc<dyn Fn() + Send + Sync>;
-
-pub(crate) type PreparedRenderer = Arc<Mutex<Option<PreparedVideo>>>;
-
-/// The video presenter's device, and the swap chain of the hidden video
-/// window it will show in, made while the connection is established.
-pub(crate) struct PreparedVideo {
-    pub device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
-    pub context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
-    pub swap_chain: Option<PreparedSwapChain>,
-}
-
-pub(crate) struct PreparedSwapChain {
-    pub hwnd: isize,
-    pub size: winit::dpi::PhysicalSize<u32>,
-    pub creation: crate::platform::swapchain::SwapChainCreation,
-}
-// Made on the warm-up thread and handed over once to the render thread; DXGI
-// swap chains are free-threaded and this one is never used concurrently.
-unsafe impl Send for PreparedSwapChain {}
+pub(crate) use crate::platform::decoder::playback::{
+    PreparedRenderer, PreparedSwapChain, PreparedVideo, ViewerDisplayHandle, WindowWake,
+};
 
 fn configure_viewer_visuals(ctx: &egui::Context) {
     crate::ui::theme::configure(ctx);
@@ -196,10 +181,61 @@ impl ConnectionProgressApp {
 
 mod connection_progress;
 
-mod frames;
-use frames::*;
+#[derive(Debug)]
+struct DecodedVideoFrame {
+    is_new_picture: Option<bool>,
+    width: u32,
+    height: u32,
+    surface: RenderSurface,
+    color: RenderColor,
+    received_at: Instant,
+    decoded_at: Instant,
+    assembly_delay: Duration,
+    input_queue_delay: Duration,
+    decode_pipeline_delay: Duration,
+    sender_timing: FrameSenderTiming,
+    rtp_timestamp: u32,
+}
+
+const DECODER_INFLIGHT_LIMIT: usize = 100;
+
 mod present_queue;
 use present_queue::{PresentQueue, catch_up_override};
+
+// Presentation owns the pending decoded pictures (normally one; see
+// `present_queue`). Replacing a picture releases its display lease; the
+// decoder retains its own references.
+type FrameQueue = Arc<Mutex<PresentQueue>>;
+
+/// The presentation clock must not throttle decoding of reference pictures.
+fn take_next_frame(
+    queue: &mut PresentQueue,
+    performance: &PerformanceMonitor,
+) -> Option<DecodedVideoFrame> {
+    let frame = queue.take();
+    performance.set_presentation_queue_frames(queue.len());
+    frame
+}
+
+#[derive(Clone, Default)]
+struct FrameWake {
+    visible: Arc<AtomicBool>,
+
+    render_thread: Arc<Mutex<Option<std::thread::Thread>>>,
+}
+
+impl FrameWake {
+    fn install_render_thread(&self, thread: std::thread::Thread) {
+        *mutex_lock(&self.render_thread) = Some(thread);
+        self.visible.store(true, Ordering::Release);
+    }
+
+    fn notify(&self) {
+        if let Some(thread) = mutex_lock(&self.render_thread).as_ref() {
+            thread.unpark();
+        }
+    }
+}
 
 pub struct NativeViewerSession {
     // A negotiated track may be reassigned after a display topology change.
@@ -220,9 +256,7 @@ pub struct NativeViewerSession {
     decode_activity: Box<DecodeActivity>,
     /// The hardware decoder's surface writer: the video presenter can be
     /// built on its adapter while the first picture decodes.
-    presentation_writer: Option<crate::platform::surface::D3D11SurfaceWriter>,
-    presentation_device: PreparedRenderer,
-    window_wake: Option<WindowWake>,
+    display: ViewerDisplayHandle,
 }
 
 #[derive(Clone)]
@@ -248,7 +282,6 @@ pub(crate) struct ViewerLaunchConfig {
     pub initial_width: u32,
     pub initial_height: u32,
     pub frame_rate: u32,
-    pub receiver_feedback: mpsc::UnboundedSender<VideoReceiverFeedback>,
     pub performance: PerformanceMonitor,
     pub stream_control: StreamControlHandle,
     pub display: ViewerDisplayHandle,
@@ -268,10 +301,9 @@ impl NativeViewerSession {
             initial_width,
             initial_height,
             frame_rate,
-            receiver_feedback,
             performance,
             stream_control,
-            display,
+            mut display,
         } = config;
         let (video_sink, video_source) = mpsc::unbounded_channel();
         let frame_queue = Arc::new(Mutex::new(PresentQueue::default()));
@@ -282,12 +314,7 @@ impl NativeViewerSession {
         let software_decode = Arc::new(AtomicBool::new(!decoder.mode.hardware()));
         let decode_enabled = Arc::new(AtomicBool::new(true));
         let (decode_idle_sender, decode_idle) = tokio::sync::watch::channel(0);
-        let presentation_writer = display
-            .surface_writer
-            .clone()
-            .filter(|_| decoder.mode.hardware());
-        let presentation_device = display.renderer_device.clone();
-        let window_wake = display.wake.clone();
+        let target = display.decoder_target(decoder.mode.hardware());
         let pause_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let manager_pause_epoch = Arc::clone(&pause_epoch);
         let manager_software = Arc::clone(&software_decode);
@@ -309,8 +336,7 @@ impl NativeViewerSession {
                     decode_enabled: manager_enabled,
                     decode_idle: decode_idle_sender,
                     pause_epoch: manager_pause_epoch,
-
-                    surface_writer: display.surface_writer,
+                    target,
                     observer: None,
                 },
                 video_source,
@@ -319,7 +345,6 @@ impl NativeViewerSession {
                 manager_performance,
                 manager_shutdown,
                 manager_fatal_error,
-                receiver_feedback,
                 Some(startup_sender),
             );
         });
@@ -347,9 +372,7 @@ impl NativeViewerSession {
                 pause_epoch,
                 idle: decode_idle,
             }),
-            presentation_writer,
-            presentation_device,
-            window_wake,
+            display,
         };
         Ok(session)
     }
@@ -458,7 +481,7 @@ impl NativeViewerSession {
 
     /// Wakes this session's window to take a queued window event now.
     pub(crate) fn window_wake(&self) -> Option<WindowWake> {
-        self.window_wake.clone()
+        self.display.wake.clone()
     }
 
     pub fn close_handle(&self) -> ViewerCloseHandle {
@@ -565,6 +588,11 @@ impl Drop for NativeViewerSession {
 const COMPACT_HUD_WIDTH: f32 = 140.0;
 const COMPACT_METER_WIDTH: f32 = 37.0;
 const COMPACT_COLUMN_GAP: f32 = 8.0;
+
+fn mutex_lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 mod decode_pipeline;
 pub(crate) mod dev_video;

@@ -1,4 +1,5 @@
 //! Entry points for server-assisted and direct connections from the Linux client.
+use crate::account::server::ProfileServer as _;
 use crate::account::{
     api::{DeviceInfo, device_id_text, parse_device_id},
     assist::{AssistRequest, is_short_number, normalize_connect_id},
@@ -6,12 +7,10 @@ use crate::account::{
     server::ServerConfig,
 };
 use crate::i18n::t;
-use crate::media::ConnectionMediaOptions;
-use crate::session::controller::{ConnectionProgressReporter, ControllerConnection, direct};
+use crate::session::controller::direct;
 use crate::transport::direct::Target;
 use anyhow::{Result, ensure};
 use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
 
 #[path = "joins/ui.rs"]
 mod ui;
@@ -103,23 +102,11 @@ impl JoinRequest {
         }
     }
 
-    pub(super) async fn connect(
-        self,
-        client: Option<Arc<AuthenticatedClient>>,
-        options: ConnectionMediaOptions,
-        visit: &str,
-        record: &crate::session::controller::VisitRecord,
-        reporter: Option<&ConnectionProgressReporter>,
-        cancel: &CancellationToken,
-    ) -> Result<(ControllerConnection, String)> {
+    pub(super) fn resolve(self, client: Option<Arc<AuthenticatedClient>>) -> Result<Join> {
         let (request, account) = match self.0 {
             Destination::Assist(request, account) => (request, account),
-            Destination::Direct(request) => {
-                return direct::connect_viewer(&request, options, visit, record, reporter, cancel)
-                    .await;
-            }
+            Destination::Direct(request) => return Ok(Join::Direct(request)),
         };
-        ensure!(!cancel.is_cancelled(), "connection cancelled");
         let owned = !matches!(account, AssistAccount::SignedIn);
         let client = match account {
             AssistAccount::SignedIn => {
@@ -147,31 +134,13 @@ impl JoinRequest {
                 Arc::new(AuthenticatedClient::guest_with_runtime()?)
             }
         };
-        let result = ControllerConnection::connect_assistance(
-            Arc::clone(&client),
-            request,
-            options,
-            visit,
-            record,
-            reporter,
-            cancel,
-        )
-        .await;
-        match result {
-            Ok((mut connection, alias)) => {
-                if owned {
-                    connection.retain_linux_account(client);
-                }
-                Ok((connection, alias))
-            }
-            Err(error) => {
-                if owned {
-                    client.close().await;
-                }
-                Err(error)
-            }
-        }
+        Ok(Join::Assist { client, owned, request })
     }
+}
+
+pub(super) enum Join {
+    Direct(direct::DirectRequest),
+    Assist { client: Arc<AuthenticatedClient>, owned: bool, request: AssistRequest },
 }
 
 fn device_id(text: &str) -> Result<String> {

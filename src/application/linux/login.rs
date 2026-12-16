@@ -1,3 +1,4 @@
+use crate::account::server::ProfileServer as _;
 use crate::account::{login::Credentials, server::ServerConfig};
 use crate::i18n::t;
 use crate::ui::{controls, login, theme};

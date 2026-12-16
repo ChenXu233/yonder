@@ -1,12 +1,12 @@
 //! Device-center presentation. Network/account ownership remains in app.rs.
 use super::*;
-use crate::i18n::t;
 use crate::ui::center_icon::{Icon, paint_icon};
-use crate::ui::theme::{
-    self, ACCENT, ACCENT_TEXT, AMBER, BG, GREEN, LINE, LOGO_LOADING, LOGO_SIDEBAR, MUTED, RED,
-    SIDEBAR, SURFACE, TEXT,
-};
 use crate::ui::{device_list, device_visuals};
+use crate::ui::theme::{
+    self, ACCENT, ACCENT_TEXT, AMBER, BG, GREEN, LINE, LOGO_LOADING, LOGO_LOGIN, LOGO_SIDEBAR,
+    MUTED, RED, SIDEBAR, SURFACE, TEXT,
+};
+use crate::i18n::t;
 use egui::{Align, Color32, FontId, RichText, Sense, Stroke, vec2};
 
 mod about;
@@ -106,6 +106,7 @@ pub(super) struct CenterUi {
     local_identity: Option<(String, String)>,
     pub(super) shortcuts: crate::application::viewer_shortcuts::Editor,
 
+    #[cfg(feature = "plugins")]
     plugins: crate::plugins::Manager,
 }
 
@@ -285,6 +286,74 @@ fn section(ui: &mut egui::Ui, title: &str) {
             .size(crate::ui::theme::SECTION)
             .strong(),
     );
+}
+
+/// The sign-in card: the brand on top, the current step below.
+fn login_card(
+    root: &mut egui::Ui,
+    height: f32,
+    content: impl FnOnce(&mut egui::Ui),
+) {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(BG).inner_margin(24))
+        .show(root, |ui| {
+            let bounds = ui.available_rect_before_wrap();
+            // The card ends where its content does, measured on the last
+            // frame; `height` is the first guess.
+            let measured = egui::Id::new("sign-in-content-height");
+            let content_height = ui.ctx().data(|d| d.get_temp::<f32>(measured));
+            let height = content_height.map_or(height, |h| 98.0 + h + 40.0);
+            let card = egui::Rect::from_center_size(
+                bounds.center(),
+                vec2(
+                    460.0_f32.min(bounds.width()),
+                    height.min(bounds.height()),
+                ),
+            );
+            let painter = ui.painter();
+            painter.rect_filled(
+                card.translate(vec2(0.0, 8.0)),
+                theme::PANEL_RADIUS,
+                Color32::from_black_alpha(28),
+            );
+            painter.rect_filled(card, theme::PANEL_RADIUS, crate::ui::theme::SURFACE);
+            painter.rect_stroke(
+                card,
+                theme::PANEL_RADIUS,
+                Stroke::new(1.0, LINE),
+                egui::StrokeKind::Inside,
+            );
+            let logo = crate::ui::branding::logo_size(LOGO_LOGIN);
+            crate::ui::branding::paint_logo(
+                painter,
+                card.center().x - logo.x * 0.5,
+                card.top() + 50.0,
+                LOGO_LOGIN,
+                TEXT,
+            );
+            let column = egui::Rect::from_min_max(
+                egui::pos2(card.left() + 40.0, card.top() + 98.0),
+                egui::pos2(card.right() - 40.0, card.bottom() - 24.0),
+            );
+            let used = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt("sign-in")
+                        .max_rect(column)
+                        .layout(egui::Layout::top_down(Align::Min)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        content(ui);
+                    },
+                )
+                .response
+                .rect
+                .height();
+            if content_height.is_none_or(|h| (h - used).abs() > 0.5) {
+                ui.ctx().data_mut(|d| d.insert_temp(measured, used));
+                ui.ctx().request_repaint();
+            }
+        });
 }
 
 /// Signed out, the device center opens on its pages rather than the sign-in
@@ -617,7 +686,7 @@ impl DeviceCenterApp {
     fn draw_version(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         use super::updates::State;
         let text = &t().center;
-        let current = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let current = format!("v{}", crate::product::VERSION);
         let prerelease_offered = self.updates.allow_prerelease();
         let (label, color, mut hint, destination) = match &self.updates.state {
             State::Checking => (
@@ -1111,11 +1180,14 @@ impl DeviceCenterApp {
             || self.has_viewers()
             || self.mutation_pending;
         self.login_form.poll_probe();
+        if let Some(checked) = self.login_form.poll_check() {
+            self.server_checked(checked);
+        }
         // A finished certificate check continues once the certificate is
         // trusted; otherwise the step shows it for the user to decide.
         if self.login_form.advance && !self.login_form.probing() {
             if self.login_form.certificate_trusted() {
-                self.use_server();
+                self.use_server(root.ctx());
             } else if self.login_form.probe.is_some() {
                 self.login_form.advance = false;
             }
@@ -1130,7 +1202,7 @@ impl DeviceCenterApp {
             LoginStep::Server => 465.0,
             LoginStep::Account => 525.0,
         };
-        crate::ui::login::card(root, height, |ui| match step {
+        login_card(root, height, |ui| match step {
             LoginStep::Server => server_step(ui, &mut self.login_form, busy, &mut action),
             LoginStep::Account => {
                 account_step(ui, &mut self.login_form, busy, can_cancel, &mut action)
@@ -1144,12 +1216,12 @@ impl DeviceCenterApp {
             if let Some(Ok(probe)) = &self.login_form.probe {
                 self.login_form.pin = probe.sha256.clone();
             }
-            self.use_server();
+            self.use_server(root.ctx());
         } else if action.next {
             // A typed fingerprint is checked when connecting; otherwise
             // the certificate is checked first.
             if self.login_form.certificate_trusted() || !self.login_form.pin.trim().is_empty() {
-                self.use_server();
+                self.use_server(root.ctx());
             } else {
                 self.login_form.advance = true;
                 self.login_form.start_probe(root.ctx());
@@ -1157,6 +1229,7 @@ impl DeviceCenterApp {
         } else if action.change_server {
             self.login_form.step = LoginStep::Server;
             self.login_form.error = None;
+            self.login_form.server_warning = None;
         } else if action.submit {
             self.submit_login();
         } else if action.guest {
@@ -1319,6 +1392,13 @@ fn server_step(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, action: &mut
     {
         ui.add_space(4.0);
         ui.colored_label(AMBER, error);
+        if let Some((version, url)) = &form.newer_client
+            && ui
+                .add(egui::Link::new(format!("{} v{version}", t().settings.download)))
+                .clicked()
+        {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
     }
     divider(ui, text.or);
     action.direct |= ui
@@ -1349,6 +1429,9 @@ fn account_step(
             action.change_server |= ui.add_enabled(!busy, egui::Link::new(text.change)).clicked();
         });
     });
+    if let Some(warning) = &form.server_warning {
+        ui.label(RichText::new(warning).size(theme::COMPACT_TEXT).color(AMBER));
+    }
     ui.add_space(8.0);
     ui.label(RichText::new(text.username).color(MUTED));
     ui.add_enabled_ui(!busy, |ui| {

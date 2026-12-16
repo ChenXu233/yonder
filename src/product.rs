@@ -21,8 +21,26 @@ pub const PRODUCT_NAME: &str = "Yonder";
 /// Full bilingual branding for the About page.
 pub const BRAND_NAME: &str = "Yonder · 彼方";
 pub const TAGLINE: &str = "心向彼方，振翅翱翔";
+
+pub(crate) fn icon_pixels() -> &'static image::RgbaImage {
+    static ICON: OnceLock<image::RgbaImage> = OnceLock::new();
+    ICON.get_or_init(|| {
+        image::load_from_memory_with_format(include_bytes!("../assets/icon-256.png"), image::ImageFormat::Png)
+            .expect("embedded application icon")
+            .into_rgba8()
+    })
+}
+
 /// Full client name for descriptive text.
 pub const CLIENT_NAME: &str = "Yonder Client";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const ARCH: &str = std::env::consts::ARCH;
+#[cfg(windows)]
+pub(crate) const PLATFORM: farwing_protocol::Platform = farwing_protocol::Platform::Windows;
+#[cfg(target_os = "linux")]
+pub(crate) const PLATFORM: farwing_protocol::Platform = farwing_protocol::Platform::Linux;
+/// Whether this build can host, independently of the owner's access settings.
+pub(crate) const SUPPORTS_HOST: bool = cfg!(all(windows, feature = "host"));
 /// Lowercase identifier prefix (credential service names and similar keys).
 pub const PRODUCT_PREFIX: &str = "yonder";
 /// File name of the application image (`%ProgramFiles%\Yonder\Yonder.exe`).
@@ -131,6 +149,8 @@ where
 /// Call at the very beginning of `main`, before any other thread exists.
 pub fn init_profile(cli_value: Option<&str>) -> Result<()> {
     let resolved = resolve(cli_value)?;
+    farwing_net::set_product_name(PRODUCT_NAME);
+    farwing_client_core::product::set_version(VERSION);
     let current = PROFILE.get_or_init(|| resolved.clone());
     ensure!(
         *current == resolved,
@@ -222,13 +242,27 @@ pub fn local_app_data() -> Result<PathBuf> {
         .context(crate::i18n::t().system.local_app_data_unknown)
 }
 
-/// Per-user data root, with non-default profiles under `profiles/<name>`.
+/// Device registration replaces the capabilities of an existing key. A
+/// Windows controller-only login must never re-register the host's installation key.
+/// Linux has only the controller and keeps its established XDG and Secret Service names.
+fn profile_scope() -> Option<String> {
+    if cfg!(windows) && !SUPPORTS_HOST {
+        // A dot cannot occur in a user-selected profile name.
+        Some(format!("controller.{}", profile()))
+    } else if is_default_profile() {
+        None
+    } else {
+        Some(profile().to_owned())
+    }
+}
+
+/// The default full client keeps its original data root. All other
+/// identities have a separate directory below `profiles`.
 pub fn local_data_dir() -> Result<PathBuf> {
     let base = local_app_data()?.join(PRODUCT_NAME);
-    Ok(if is_default_profile() {
-        base
-    } else {
-        base.join("profiles").join(profile())
+    Ok(match profile_scope() {
+        Some(scope) => base.join("profiles").join(scope),
+        None => base,
     })
 }
 
@@ -262,12 +296,12 @@ fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
 }
 
 /// Profile-specific object name: `Yonder.<suffix>` (default profile) or
-/// `Yonder.<profile>.<suffix>`.
+/// `Yonder.<profile>.<suffix>`; a controller-only build scopes it to
+/// `controller.<profile>` so it never shares the host's identity.
 pub fn object_name(suffix: &str) -> String {
-    if is_default_profile() {
-        machine_object_name(suffix)
-    } else {
-        format!("{PRODUCT_NAME}.{}.{suffix}", profile())
+    match profile_scope() {
+        Some(scope) => format!("{PRODUCT_NAME}.{scope}.{suffix}"),
+        None => machine_object_name(suffix),
     }
 }
 
@@ -301,10 +335,9 @@ pub fn pipe_name(suffix: &str) -> String {
 
 /// Credential-store service name `yonder.<suffix>` / `yonder.<profile>.<suffix>`.
 pub fn keyring_service(suffix: &str) -> String {
-    if is_default_profile() {
-        format!("{PRODUCT_PREFIX}.{suffix}")
-    } else {
-        format!("{PRODUCT_PREFIX}.{}.{suffix}", profile())
+    match profile_scope() {
+        Some(scope) => format!("{PRODUCT_PREFIX}.{scope}.{suffix}"),
+        None => format!("{PRODUCT_PREFIX}.{suffix}"),
     }
 }
 
@@ -332,12 +365,10 @@ pub(crate) static SERVICE_NAME_WIDE: WideName = WideName::new(|| SERVICE_NAME.to
 /// static CLASS: WideName = WideName::new(|| product::local_object("Example.v1"));
 /// unsafe { CreateMutexW(None, false, CLASS.pcwstr()) };
 /// ```
-#[cfg(windows)]
 pub struct WideName {
     make: fn() -> String,
     cell: OnceLock<Vec<u16>>,
 }
-#[cfg(windows)]
 impl WideName {
     pub const fn new(make: fn() -> String) -> Self {
         Self {
@@ -350,13 +381,13 @@ impl WideName {
         self.cell
             .get_or_init(|| (self.make)().encode_utf16().chain(Some(0)).collect())
     }
+    #[cfg(windows)]
     pub fn pcwstr(&self) -> PCWSTR {
         PCWSTR(self.wide().as_ptr())
     }
 }
 
 /// Null-terminated UTF-16 copy of `text` for a single Win32 call.
-#[cfg(windows)]
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
@@ -366,7 +397,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peer_hello_uses_the_application_version() {
+        farwing_client_core::product::set_version(VERSION);
+        assert_eq!(crate::protocol::peer::hello(&[]).client_version, VERSION);
+        assert_eq!(farwing_client_core::product::platform(), PLATFORM);
+    }
+
+    #[test]
     fn distribution_identity() {
+        farwing_net::set_product_name(PRODUCT_NAME);
+        assert_eq!(farwing_net::product_name(), PRODUCT_NAME);
         assert_eq!(PRODUCT_NAME, "Yonder");
         assert_eq!(CLIENT_NAME, "Yonder Client");
         assert_eq!(PRODUCT_PREFIX, "yonder");
@@ -411,10 +451,17 @@ mod tests {
         let mut keyring = String::from("yonder");
         let mut scheme = String::from("yonder");
         let mut sender = String::from("Yonder.RemoteAccess");
+        let scope = if cfg!(windows) && !cfg!(feature = "host") {
+            Some(format!("controller.{}", profile()))
+        } else {
+            (!is_default_profile()).then(|| profile().to_owned())
+        };
+        if let Some(scope) = scope {
+            expected = expected.join("profiles").join(&scope);
+            object.push_str(&format!(".{scope}"));
+            keyring.push_str(&format!(".{scope}"));
+        }
         if !is_default_profile() {
-            expected = expected.join("profiles").join(profile());
-            object.push_str(&format!(".{}", profile()));
-            keyring.push_str(&format!(".{}", profile()));
             scheme.push_str(&format!("-{}", profile()));
             sender.push_str(&format!(".{}", profile()));
         }
@@ -466,6 +513,16 @@ mod tests {
         ] {
             assert!(!valid_profile(name), "{name}");
         }
+    }
+
+    #[test]
+    fn controller_identity_is_separate_from_host_profiles() {
+        let standalone = cfg!(windows) && !cfg!(feature = "host");
+        let scope = format!("controller.{}", profile());
+        assert!(!valid_profile(&scope));
+        assert_eq!(local_data_dir().unwrap().ends_with(&scope), standalone);
+        assert_eq!(keyring_service("session") == format!("yonder.{scope}.session"), standalone);
+        assert_eq!(object_name("Presence") == format!("Yonder.{scope}.Presence"), standalone);
     }
 
     #[test]

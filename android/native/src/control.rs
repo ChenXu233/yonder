@@ -11,14 +11,17 @@
 //! as `PERMISSIONS` and `PARTICIPANTS`; both are read here so the interface can
 //! say why a take would not work before it is attempted.
 
-use prost::Message as _;
+use farwing_client_core::features::participants::ParticipantsState;
+use farwing_client_core::protocol::{host_event, participants};
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use crate::session;
 
 /// How long an answer to a take may take to arrive. The host answers straight
-/// away (`src/features/stream_control/control_turn.rs`), so this is the time a
+/// away (`ControlTurn`), so this is the time a
 /// link gets to deliver one word before the toggle stops waiting.
 const TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// The most held keys and buttons. A phone has no reason to hold more, and the
@@ -26,35 +29,6 @@ const TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const MAX_HELD: usize = 8;
 /// Quiet time after which a held key or button is re-announced.
 const HEARTBEAT: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// `PARTICIPANTS` (`src/protocol/participants.rs`), as far as a controller
-/// needs it.
-#[derive(Clone, PartialEq, prost::Message)]
-struct ParticipantsList {
-    #[prost(message, repeated, tag = "1")]
-    participants: Vec<ParticipantEntry>,
-    #[prost(uint64, tag = "2")]
-    controlling: u64,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct ParticipantEntry {
-    #[prost(uint64, tag = "1")]
-    id: u64,
-    #[prost(string, tag = "2")]
-    nickname: String,
-    #[prost(bool, tag = "6")]
-    control: bool,
-    #[prost(bool, tag = "7")]
-    you: bool,
-}
-
-/// `PERMISSIONS` (`src/protocol/host_event.rs`).
-#[derive(Clone, PartialEq, prost::Message)]
-struct Permissions {
-    #[prost(string, repeated, tag = "1")]
-    grants: Vec<String>,
-}
 
 /// Whether this controller may drive the host right now, and why not.
 #[derive(Clone, Debug, PartialEq)]
@@ -79,11 +53,7 @@ pub struct ControlChannel {
     grants: Mutex<Option<Vec<String>>>,
     clipboard_support: AtomicBool,
     text: Mutex<crate::clipboard::TextOffer>,
-    /// The token holder and this controller's own participant id, from the
-    /// last `PARTICIPANTS`.
-    holder: Mutex<(u64, u64)>,
-    /// The holder's nickname, for the sentence a refusal is worded with.
-    holder_name: Mutex<String>,
+    participants: ParticipantsState,
     state: Mutex<State>,
     /// Held keys and buttons, so a release on disconnect reaches the host and
     /// the heartbeat knows there is something to keep alive.
@@ -111,8 +81,7 @@ impl ControlChannel {
             grants: Mutex::new(None),
             clipboard_support: AtomicBool::new(false),
             text: Mutex::default(),
-            holder: Mutex::new((0, 0)),
-            holder_name: Mutex::new(String::new()),
+            participants: ParticipantsState::default(),
             state: Mutex::new(State::Viewing),
             held_keys: Mutex::new(Vec::new()),
             held_buttons: Mutex::new(Vec::new()),
@@ -216,11 +185,7 @@ impl ControlChannel {
     /// Who holds the token, when it is not this controller: the sentence the
     /// toggle shows instead of asking.
     pub fn held_by(&self) -> Option<String> {
-        let (holder, you) = *self.holder.lock().ok()?;
-        if holder == 0 || holder == you {
-            return None;
-        }
-        let name = self.holder_name.lock().ok()?.clone();
+        let name = self.participants.controlled_by_other()?.nickname;
         Some(if name.trim().is_empty() {
             "其他参与者正在控制".to_owned()
         } else {
@@ -329,10 +294,10 @@ impl ControlChannel {
         };
         match header.frame_type() {
             Some(farwing_protocol::peer::FrameType::Permissions) => {
-                if let Ok(permissions) = Permissions::decode(body)
+                if let Ok(permissions) = host_event::decode_permissions(body)
                     && let Ok(mut grants) = self.grants.lock()
                 {
-                    *grants = Some(farwing_protocol::caps::normalize(&permissions.grants));
+                    *grants = Some(permissions);
                     drop(grants);
                     if !self.granted() && matches!(self.state(), State::Holding | State::Asking) {
                         self.stop_sending("被控端收回了键鼠权限".to_owned());
@@ -348,37 +313,21 @@ impl ControlChannel {
                 if header.flags == 0 && self.can_paste() =>
             {
                 if let Ok(mut offer) = self.text.lock()
-                    && let Some(reply) = offer.receive(header.request_id, body)
+                    && let Some(reply) = offer.receive(&header, body)
                 {
                     self.send_session(reply);
                 }
             }
             Some(farwing_protocol::peer::FrameType::Participants) => {
-                let Ok(list) = ParticipantsList::decode(body) else {
+                let Ok(list) = participants::decode_participants(body) else {
                     return;
                 };
-                let you = list
-                    .participants
-                    .iter()
-                    .find(|entry| entry.you)
-                    .map(|entry| entry.id)
-                    .unwrap_or(0);
-                if let Ok(mut holder) = self.holder.lock() {
-                    *holder = (list.controlling, you);
-                }
-                if let Ok(mut name) = self.holder_name.lock() {
-                    *name = list
-                        .participants
-                        .iter()
-                        .find(|entry| entry.id == list.controlling)
-                        .map(|entry| entry.nickname.clone())
-                        .unwrap_or_default();
-                }
-                // Somebody else holds it, or the host took ours back: either
-                // way this controller stops sending.
-                let holding = list.controlling != 0 && list.controlling == you;
-                if !holding && matches!(self.state(), State::Holding | State::Asking) {
-                    self.stop_sending(if list.controlling == 0 {
+                let released = list.controlling == 0;
+                self.participants.receive_list(list);
+                if !self.participants.holds_control()
+                    && matches!(self.state(), State::Holding | State::Asking)
+                {
+                    self.stop_sending(if released {
                         "被控端收回了键鼠控制权".to_owned()
                     } else {
                         self.held_by()
@@ -387,17 +336,19 @@ impl ControlChannel {
                 }
             }
             Some(farwing_protocol::peer::FrameType::Session) if header.is_response() => {
-                self.absorb_session(bytes)
+                if let Ok(Some(received)) = session::decode(bytes) {
+                    self.absorb_session(received);
+                }
             }
             _ => {}
         }
     }
 
     /// The answer to a take, or a refusal of one.
-    fn absorb_session(&self, bytes: &[u8]) {
-        let Some(received) = session::decode(bytes) else {
+    pub(crate) fn absorb_session(&self, received: session::Received) {
+        if !received.response {
             return;
-        };
+        }
         let pending = self
             .pending_take
             .lock()
@@ -429,6 +380,15 @@ impl ControlChannel {
     }
 
     /// Stop sending and release what was held, saying why.
+    pub fn disconnected(&self) {
+        self.participants.clear();
+        if let Ok(mut grants) = self.grants.lock() {
+            *grants = Some(Vec::new());
+        }
+        self.set_clipboard_support(false);
+        self.stop_sending("会话已断开".to_owned());
+    }
+
     fn stop_sending(&self, why: String) {
         if let Ok(mut state) = self.state.lock() {
             *state = State::Refused(why);
@@ -622,7 +582,7 @@ impl ControlChannel {
 }
 
 /// Why the host refused a take, in the interface language
-/// (`src/features/stream_control/control_turn.rs` refusal keys).
+/// (the shared ControlTurn refusal keys).
 pub fn refusal_text(error: &farwing_protocol::peer::PeerError) -> String {
     use farwing_protocol::peer::error_code;
     match (error.code.as_str(), error.reason.as_str()) {
@@ -634,22 +594,6 @@ pub fn refusal_text(error: &farwing_protocol::peer::PeerError) -> String {
         (error_code::BUSY, _) => "被控端正在忙".to_owned(),
         _ => "被控端未允许键盘和鼠标控制".to_owned(),
     }
-}
-
-/// The heartbeat task: 15 ms checks, a keep-alive only when something is held
-/// and the channel has gone quiet.
-pub fn spawn_heartbeat(control: Arc<ControlChannel>) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(15));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            if Arc::strong_count(&control) <= 1 {
-                return;
-            }
-            control.heartbeat();
-        }
-    });
 }
 
 /// How long a take waits for an answer before the interface gives up.
@@ -691,41 +635,30 @@ mod tests {
     }
 
     fn permissions(grants: &[&str]) -> Vec<u8> {
-        farwing_protocol::peer::encode(
-            farwing_protocol::peer::FrameType::Permissions,
-            0,
-            0,
-            &Permissions {
-                grants: grants.iter().map(|cap| (*cap).to_owned()).collect(),
-            }
-            .encode_to_vec(),
-        )
+        host_event::encode_permissions(grants.iter().map(|cap| (*cap).to_owned()).collect())
     }
 
     fn participants(controlling: u64, you: u64) -> Vec<u8> {
-        farwing_protocol::peer::encode(
-            farwing_protocol::peer::FrameType::Participants,
-            0,
-            0,
-            &ParticipantsList {
-                participants: vec![
-                    ParticipantEntry {
-                        id: you,
-                        nickname: "我".to_owned(),
-                        control: true,
-                        you: true,
-                    },
-                    ParticipantEntry {
-                        id: 7,
-                        nickname: "客厅".to_owned(),
-                        control: true,
-                        you: false,
-                    },
-                ],
-                controlling,
-            }
-            .encode_to_vec(),
-        )
+        use participants::{Participant as ParticipantEntry, Participants as ParticipantsList};
+        participants::encode_participants(&ParticipantsList {
+            participants: vec![
+                ParticipantEntry {
+                    id: you,
+                    nickname: "我".to_owned(),
+                    control: true,
+                    you: true,
+                    ..Default::default()
+                },
+                ParticipantEntry {
+                    id: 7,
+                    nickname: "客厅".to_owned(),
+                    control: true,
+                    you: false,
+                    ..Default::default()
+                },
+            ],
+            controlling,
+        })
     }
 
     /// Nothing goes out while watching: the host drops a non-holder's input,
@@ -868,26 +801,7 @@ mod tests {
     }
 
     fn session_answer(request_id: u32, error: Option<&str>) -> Vec<u8> {
-        let flags = farwing_protocol::peer::flags::RESPONSE
-            | if error.is_some() {
-                farwing_protocol::peer::flags::ERROR
-            } else {
-                0
-            };
-        let body = match error {
-            Some(code) => farwing_protocol::peer::PeerError {
-                code: code.to_owned(),
-                reason: "held".to_owned(),
-            }
-            .encode_to_vec(),
-            None => session::SessionMessage { body: None }.encode_to_vec(),
-        };
-        farwing_protocol::peer::encode(
-            farwing_protocol::peer::FrameType::Session,
-            flags,
-            request_id,
-            &body,
-        )
+        session::answer(request_id, error.map_or(Ok(()), |code| Err((code, "held"))))
     }
 
     /// A refusal is kept as the sentence the interface shows, not as a code.

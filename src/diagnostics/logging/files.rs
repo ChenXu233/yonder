@@ -11,13 +11,14 @@ pub const MAX_TOTAL_MIB: u64 = 256;
 pub const RETENTION_DAYS: u64 = 14;
 
 pub(super) fn directories() -> Result<(PathBuf, PathBuf)> {
-    #[cfg(windows)]
+    #[cfg(feature = "host")]
     if crate::platform::windows::host_service::vault::applies()? {
         let base = crate::platform::windows::host_service::vault::root()?;
         return Ok((base.clone(), base.join("logs")));
     }
     {
-        let base = crate::product::local_data_dir()?;
+        let base = crate::product::local_data_dir()
+            .context("LOCALAPPDATA must be an absolute directory")?;
         Ok((base.clone(), base.join("logs")))
     }
 }
@@ -73,6 +74,8 @@ pub(super) fn save_config(path: &Path, bytes: &[u8]) -> Result<()> {
         let mut file = create(&temporary, false)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        #[cfg(target_os = "linux")]
+        fs::rename(&temporary, path)?;
         drop(file);
 
         #[cfg(windows)]
@@ -94,8 +97,6 @@ pub(super) fn save_config(path: &Path, bytes: &[u8]) -> Result<()> {
                 )
             }?;
         }
-        #[cfg(target_os = "linux")]
-        fs::rename(&temporary, path)?;
 
         Ok(())
     })();
@@ -105,8 +106,15 @@ pub(super) fn save_config(path: &Path, bytes: &[u8]) -> Result<()> {
     result.context(crate::i18n::t().session.log_settings_save_failed)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn open_directory(directory: &Path) -> Result<()> {
+    std::process::Command::new("xdg-open").arg(directory).spawn()?;
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(super) fn open_directory(directory: &Path) -> Result<()> {
+    #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::{
@@ -130,17 +138,6 @@ pub(super) fn open_directory(directory: &Path) -> Result<()> {
         }
     }
 
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn open_directory(directory: &Path) -> Result<()> {
-    let mut child = std::process::Command::new("xdg-open").arg(directory).spawn()?;
-    std::thread::spawn(move || match child.wait() {
-        Ok(status) if !status.success() => tracing::warn!(%status, "opening folder failed"),
-        Err(error) => tracing::warn!(%error, "waiting for folder opener failed"),
-        _ => {}
-    });
     Ok(())
 }
 

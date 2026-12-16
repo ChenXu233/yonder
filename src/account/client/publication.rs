@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     account::reporting,
-    platform::windows::{device_profile, host_service::resident},
+    platform::device_profile,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -41,20 +41,25 @@ fn retry_after(failures: u32) -> std::time::Duration {
     std::time::Duration::from_secs(MINUTES[index] * 60)
 }
 
-impl AuthenticatedClient {
-    pub(super) fn schedule_publication(&self) {
-        if resident::managed() {
+impl ProfileDevice {
+    pub(super) fn schedule_publication(
+        &self,
+        session: &LoginSession,
+        api: ServerApi,
+        ended: CancellationToken,
+    ) {
+        if !self.device.publishes_locally() {
             return;
         }
         let Ok(identity) = self.device.identity().client_identity() else {
             return;
         };
-        if identity.device_id.is_empty() || !self.is_active() {
+        if identity.device_id.is_empty() || ended.is_cancelled() {
             return;
         }
         let key = digest(
             serde_json::to_string(&[
-                self.session.user_id(),
+                session.user_id(),
                 &identity.client_id,
                 &identity.public_key(),
                 &identity.device_id,
@@ -66,25 +71,26 @@ impl AuthenticatedClient {
         if sync.identity.as_ref() == Some(&key) {
             return;
         }
-        let Some(api) = self.api.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-            return;
-        };
         if let Some(task) = sync.task.take() {
             task.abort();
         }
         sync.identity = Some(key.clone());
         let device = self.device.clone();
-        let session = self.session.clone();
-        let ended = self.ended.clone();
+        let session = session.clone();
         sync.task = Some(tokio::spawn(async move {
             let job = async {
+                #[cfg(windows)]
                 let mut source_seen = None;
+                #[cfg(windows)]
                 let mut source_error = None;
                 // The image made of the current source, and when it is next
                 // checked against the server (at once, after a failure, or
                 // `VERIFY_EVERY`).
+                #[cfg(windows)]
                 let mut prepared: Option<bytes::Bytes> = None;
+                #[cfg(windows)]
                 let mut due = std::time::Instant::now();
+                #[cfg(windows)]
                 let mut failures = 0u32;
                 let mut explicit = false;
                 let mut readback_needed = true;
@@ -97,7 +103,8 @@ impl AuthenticatedClient {
                     match hardware {
                         Ok(hardware)
                             if explicit
-                                || reporting::snapshot().hardware.as_ref() != Some(&hardware) =>
+                                || reporting::snapshot().hardware
+                                    .is_none_or(|previous| previous.profile() != hardware.profile()) =>
                         {
                             readback_needed = true;
                             if let Err(error) = device.ensure(true).await {
@@ -125,11 +132,14 @@ impl AuthenticatedClient {
                             }
                         }
                     }
+                    #[cfg(windows)]
                     let source =
                         tokio::task::spawn_blocking(device_profile::wallpaper_source).await?;
+                    #[cfg(windows)]
                     if source.is_ok() {
                         source_error = None;
                     }
+                    #[cfg(windows)]
                     match source {
                         Ok(source) => {
                             // A new source (or a refresh): its image, made once.
@@ -252,12 +262,13 @@ async fn verify_owner(
     }
     let expected = expected.clone();
     let session = session.clone();
+    let stores = device.stores.clone();
     tokio::task::spawn_blocking(move || {
-        let saved = crate::account::auth::KeyringIdentityStore::new()?
+        let saved = stores.identities()?
             .load_existing()?
             .context("wallpaper identity no longer exists")?
             .client_identity()?;
-        let account = KeyringSessionStore::new()?
+        let account = stores.sessions()?
             .load()?
             .context("wallpaper account ended")?;
         if saved.device_id != expected.device_id

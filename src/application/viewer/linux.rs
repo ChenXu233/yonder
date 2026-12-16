@@ -24,6 +24,9 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+#[path = "linux_output.rs"]
+mod linux_output;
+pub(crate) use linux_output::LinuxOutput;
 #[path = "linux_view.rs"]
 mod linux_view;
 pub(crate) use linux_view::{Playback, ViewerWindow, viewport_builder};
@@ -36,6 +39,7 @@ mod annotation;
 mod audio_view;
 #[path = "hud.rs"]
 mod hud;
+use hud::PerformancePanelMode;
 #[path = "participants.rs"]
 mod participants;
 #[path = "performance_alerts.rs"]
@@ -58,6 +62,7 @@ pub(crate) struct VideoPicture {
     sender: mpsc::UnboundedSender<EncodedVideoFrame>,
     shutdown: Arc<AtomicBool>,
     decoder: Option<std::thread::JoinHandle<()>>,
+    startup: tokio::sync::oneshot::Receiver<Result<(), String>>,
     texture: Option<TextureHandle>,
     pending: Option<(std::time::Instant, RenderedFrameTiming)>,
 }
@@ -76,11 +81,11 @@ impl VideoPicture {
             value => anyhow::bail!((t().viewer.unsupported_video_codec)(value)),
         };
         let performance = track.performance.clone();
-        let feedback = track.feedback.clone();
         let (sender, receiver) = mpsc::unbounded_channel();
         let frames = Arc::new(Mutex::new(PresentQueue::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
+        let (started, startup) = tokio::sync::oneshot::channel();
         let config = DecoderConfig {
             codec,
             width: screen.width,
@@ -110,8 +115,7 @@ impl VideoPicture {
                         performance,
                         shutdown,
                         error,
-                        feedback,
-                        None,
+                        Some(started),
                     );
                     ctx.request_repaint_of(viewport);
                 })?
@@ -125,6 +129,7 @@ impl VideoPicture {
             sender,
             shutdown,
             decoder: Some(decoder),
+            startup,
             texture: None,
             pending: None,
         })
@@ -337,5 +342,5 @@ fn key_usage(key: Key) -> Option<u32> {
         ArrowUp => 0x52,
         _ => return None,
     };
-    Some(crate::platform::keyboard::KEYBOARD | usage)
+    Some(crate::protocol::keyboard::KEYBOARD | usage)
 }

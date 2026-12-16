@@ -36,7 +36,7 @@ pub(crate) fn viewer_fullscreen_handle(ui: &mut egui::Ui) -> (egui::Response, eg
 
 #[derive(Clone, Copy)]
 pub(crate) enum ViewerCaptionIcon {
-    #[cfg(windows)]
+    #[cfg(feature = "plugins")]
     Plugins,
     Annotation,
     OneToOne,
@@ -66,21 +66,6 @@ pub(crate) fn viewer_caption_button(
         egui::Sense::click(),
     );
     paint_caption_button(ui, rect, &response, icon, selected);
-    #[cfg(target_os = "linux")]
-    if !tooltip.is_empty() {
-        response.widget_info(|| match icon {
-            ViewerCaptionIcon::Mouse | ViewerCaptionIcon::Audio { .. } => egui::WidgetInfo::selected(
-                egui::WidgetType::Button,
-                ui.is_enabled(),
-                selected,
-                match icon {
-                    ViewerCaptionIcon::Mouse => t().app.cap_control,
-                    _ => t().viewer.mute,
-                },
-            ),
-            _ => egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip),
-        });
-    }
     if tooltip.is_empty() {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
@@ -151,15 +136,6 @@ fn paint_caption_button(
         egui::Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, theme::CONTROL_RADIUS, fill);
-    #[cfg(target_os = "linux")]
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect,
-            theme::CONTROL_RADIUS,
-            egui::Stroke::new(1.0, theme::BORDER_FOCUS),
-            egui::StrokeKind::Inside,
-        );
-    }
     let color = if !ui.is_enabled() {
         theme::DISABLED
     } else if selected {
@@ -214,10 +190,10 @@ fn paint_caption_icon(
         ViewerCaptionIcon::Annotation => super::annotation::paint_annotation_icon(
             painter,
             egui::Rect::from_center_size(center, egui::vec2(16., 16.)),
-            super::annotation::AnnotationIcon::Pen,
+            super::AnnotationIcon::Pen,
             color,
         ),
-        #[cfg(windows)]
+        #[cfg(feature = "plugins")]
         ViewerCaptionIcon::Plugins => crate::plugins::paint_plugin_icon(painter, rect, color),
         ViewerCaptionIcon::OneToOne => {
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {

@@ -3,10 +3,11 @@ use crate::i18n::t;
 use crate::product::PRODUCT_NAME_WIDE;
 use anyhow::{Result, ensure};
 use windows::{Win32::System::Registry::*, core::w};
+#[cfg(feature = "desktop")]
 pub(crate) fn set(enabled: bool) -> Result<()> {
     set_image(
         enabled,
-        &crate::platform::windows::components::application::image()?,
+        &crate::platform::windows::components::location::image()?,
     )
 }
 pub(crate) fn set_image(enabled: bool, path: &std::path::Path) -> Result<()> {

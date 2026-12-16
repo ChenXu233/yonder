@@ -55,18 +55,42 @@ main:
         image: rust:1.95-bookworm
       env:
         CARGO_TERM_COLOR: always
+        CARGO_PROFILE_TEST_DEBUG: "0"
+        CARGO_PROFILE_DEV_DEBUG: "0"
       stages:
-        - name: install build dependencies
-          timeout: 15m
-          script: |
-            apt-get update
-            apt-get install -y --no-install-recommends \
-              cmake nasm pkg-config libasound2-dev libwayland-dev \
-              libxkbcommon-dev libx11-dev libxcb1-dev
-        - name: client tests
+        - name: linux-client-checks
           timeout: 60m
-          script: |
-            cargo test --locked --lib --bins
+          script: sh scripts/ci/check_client.sh linux
+
+    - name: android-host-checks
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 8
+      docker:
+        image: rust:1.95-bookworm
+      env:
+        CARGO_TERM_COLOR: always
+        CARGO_PROFILE_TEST_DEBUG: "0"
+        CARGO_PROFILE_DEV_DEBUG: "0"
+      stages:
+        - name: android-host-checks
+          timeout: 60m
+          script: sh scripts/ci/check_client.sh android
+
+    - name: portable-client-checks
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 8
+      docker:
+        image: rust:1.95-bookworm
+      env:
+        CARGO_TERM_COLOR: always
+        CARGO_PROFILE_TEST_DEBUG: "0"
+        CARGO_PROFILE_DEV_DEBUG: "0"
+      stages:
+        - name: portable-client-checks
+          timeout: 60m
+          script: sh scripts/ci/check_client.sh portable
 
     - name: linux-web-checks
       runner:
@@ -163,18 +187,42 @@ main:
         image: rust:1.95-bookworm
       env:
         CARGO_TERM_COLOR: always
+        CARGO_PROFILE_TEST_DEBUG: "0"
+        CARGO_PROFILE_DEV_DEBUG: "0"
       stages:
-        - name: install build dependencies
-          timeout: 15m
-          script: |
-            apt-get update
-            apt-get install -y --no-install-recommends \
-              cmake nasm pkg-config libasound2-dev libwayland-dev \
-              libxkbcommon-dev libx11-dev libxcb1-dev
-        - name: client tests
+        - name: linux-client-checks
           timeout: 60m
-          script: |
-            cargo test --locked --lib --bins
+          script: sh scripts/ci/check_client.sh linux
+
+    - name: android-host-checks
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 8
+      docker:
+        image: rust:1.95-bookworm
+      env:
+        CARGO_TERM_COLOR: always
+        CARGO_PROFILE_TEST_DEBUG: "0"
+        CARGO_PROFILE_DEV_DEBUG: "0"
+      stages:
+        - name: android-host-checks
+          timeout: 60m
+          script: sh scripts/ci/check_client.sh android
+
+    - name: portable-client-checks
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 8
+      docker:
+        image: rust:1.95-bookworm
+      env:
+        CARGO_TERM_COLOR: always
+        CARGO_PROFILE_TEST_DEBUG: "0"
+        CARGO_PROFILE_DEV_DEBUG: "0"
+      stages:
+        - name: portable-client-checks
+          timeout: 60m
+          script: sh scripts/ci/check_client.sh portable
 
     - name: linux-web-checks
       runner:
@@ -322,7 +370,7 @@ $:
             TAG="${CNB_BRANCH:?}"
             CONTEXT="$(mktemp -d)"
             trap 'rm -rf "$CONTEXT"' EXIT
-            cp server/target-linux/x86_64-unknown-linux-musl/release/farwing-server "$CONTEXT/farwing-server"
+            cp server/target-linux/x86_64-unknown-linux-musl/release/yonder-server "$CONTEXT/yonder-server"
             docker build -f server/Dockerfile.prebuilt -t "$IMAGE:$TAG" -t "$IMAGE:latest" "$CONTEXT"
             docker login docker.cnb.cool -u cnb -p "$CNB_TOKEN"
             docker push "$IMAGE:$TAG"

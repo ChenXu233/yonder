@@ -115,8 +115,6 @@ pub(super) async fn execute(
     })
 }
 
-pub(crate) use crate::i18n::cap_label;
-
 impl DeviceCenterApp {
     pub(super) fn request_friends(&mut self, operation: FriendOperation) {
         if self.friends.busy && !matches!(operation, FriendOperation::Refresh) {

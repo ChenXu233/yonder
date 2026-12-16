@@ -89,10 +89,7 @@ impl Binding {
                 return names.join(" + ");
             }
         }
-        crate::plugins::hotkeys::label(&crate::plugins::hotkeys::Binding {
-            key: self.key,
-            modifiers: self.modifiers,
-        })
+        crate::ui::shortcuts::label(self.key, self.modifiers)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,9 +323,9 @@ fn apply_refresh(state: &Runtime, revision: u64, result: Result<Option<Vec<u8>>>
         Err(e) => cache.error = Some(e.to_string()),
     }
 }
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 struct FileGuard(HANDLE);
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 impl Drop for FileGuard {
     fn drop(&mut self) {
         unsafe {
@@ -337,6 +334,7 @@ impl Drop for FileGuard {
         }
     }
 }
+#[cfg(any(feature = "desktop", target_os = "linux"))]
 fn save(expected: &Option<Vec<u8>>, settings: &Settings) -> Result<()> {
     settings.validate()?;
     #[cfg(windows)]
@@ -371,6 +369,7 @@ fn save(expected: &Option<Vec<u8>>, settings: &Settings) -> Result<()> {
 }
 
 #[derive(Default)]
+#[cfg(any(feature = "desktop", target_os = "linux"))]
 pub(crate) struct Editor {
     draft: Option<Settings>,
     baseline: Option<Settings>,
@@ -382,11 +381,13 @@ pub(crate) struct Editor {
     owner: u64,
     error: Option<String>,
 }
+#[cfg(any(feature = "desktop", target_os = "linux"))]
 impl Drop for Editor {
     fn drop(&mut self) {
         self.cancel_recording();
     }
 }
+#[cfg(any(feature = "desktop", target_os = "linux"))]
 impl Editor {
     pub fn reset(&mut self) {
         self.cancel_recording();
@@ -512,7 +513,7 @@ impl Editor {
                     } else {
                         None
                     };
-                    if let Some(mut key) = vk.or_else(|| crate::plugins::hotkeys::key_code(key)) {
+                    if let Some(mut key) = vk.or_else(|| crate::ui::shortcuts::key_code(key)) {
                         // egui merges keypad digits into the corresponding textual key.
                         if (48..=57).contains(&key)
                             && unsafe {

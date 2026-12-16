@@ -1,40 +1,40 @@
 use crate::account::api::RealtimeTicket;
 use crate::account::client::AuthenticatedClient;
-#[cfg(windows)]
-use crate::application::viewer::{
-    ConnectionProgress, NativeViewerSession, ViewerDisplayHandle, ViewerLaunchConfig,
-};
-#[cfg(target_os = "linux")]
-use crate::connection_progress::ConnectionProgress;
+use crate::account::power::{PowerAction, PowerReceipt};
+use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::StreamControlHandle;
 use crate::i18n::t;
-use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, VideoCodec};
-#[cfg(windows)]
-use crate::media::detect_local_display;
-use crate::transport::rtc::{
-    ForwardedTrack, IceServer, MediaKind, NativePeer, RtpForwardConfig, RtpForwarder,
+use crate::media::{
+    ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, VideoCodec,
+    detect_local_display,
 };
-use crate::transport::signal::{NegotiationEvent, SignalFailure, SignalRole, SignalSession};
-use anyhow::{Context, Result, anyhow, bail};
-#[cfg(windows)]
+use crate::transport::rtc::{
+    ForwardedTrack, MediaKind, NativePeer, RtpForwardConfig, RtpForwarder,
+    VideoFrameSink,
+};
+use crate::transport::signal::{NegotiationEvent, SignalRole, SignalSession};
+use anyhow::{Context, Result};
+use farwing_client_core::session::controller::video::{preferred_track, video_format};
 use connection::ResolvedConnection;
-#[cfg(windows)]
 pub use connection::{connect_saved_alias, connect_saved_alias_with_progress};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-#[cfg(windows)]
-pub use direct::{DirectRequest, run_direct_viewer_window};
-#[cfg(windows)]
-pub use viewing::{run_assist_viewer_window, run_native_viewer_session, run_saved_viewer_window};
+pub use direct::DirectRequest;
 #[cfg(windows)]
 pub(crate) use assist::target_label as assist_target_label;
 
-pub type ConnectionProgressReporter = Arc<dyn Fn(ConnectionProgress) + Send + Sync>;
+pub use farwing_client_core::session::controller::progress::ConnectionProgressReporter;
+pub(crate) use farwing_client_core::session::controller::{
+    await_media_startup, cancellable, recovery, recovery_backoff, recovery_for, retry_session_failure,
+    room_released, Recovery, RECOVERY_LIMIT,
+};
+#[cfg(windows)]
+pub(crate) use farwing_client_core::session::controller::room_replaced;
 pub(crate) fn has_gui_connection(controller: &str, target: &str) -> bool {
-    shared::get(&shared::key(controller, target)).is_some()
+    SESSIONS.get(&shared::key(controller, target)).is_some()
 }
 pub(crate) struct LocalConnectionActivity {
     pub viewing: bool,
@@ -44,175 +44,104 @@ pub(crate) fn gui_connection_activity(
     controller: &str,
     target: &str,
 ) -> Option<LocalConnectionActivity> {
-    shared::get(&shared::key(controller, target)).map(|session| session.activity())
+    SESSIONS.get(&shared::key(controller, target)).map(|session| LocalConnectionActivity {
+        viewing: session.is_viewing(),
+        controlling: session.peer.stream_control_handle().mouse().mode()
+            != crate::features::remote_input::MouseMode::View,
+    })
 }
 mod assist;
+mod channels;
+mod forwarding;
 pub(crate) mod direct;
 mod record;
-#[cfg(target_os = "linux")]
-pub(crate) use record::{VisitRecord, new_visit};
-mod shared;
-#[cfg(target_os = "linux")]
-pub(crate) async fn shutdown_all() {
-    crate::features::port_mapping::service::shutdown_all().await;
-    crate::diagnostics::remote::service::shutdown_all().await;
-    shared::shutdown_all().await;
-}
-#[cfg(windows)]
-pub(crate) mod windows;
+use farwing_client_core::session::controller::shared;
+static SESSIONS: std::sync::LazyLock<shared::Pool<NativePeer, RtpForwarder>> =
+    std::sync::LazyLock::new(shared::Pool::default);
 
-fn report_progress(
-    reporter: Option<&ConnectionProgressReporter>,
-    step: u8,
-    title: impl Into<String>,
-    detail: impl Into<String>,
-) {
-    if let Some(reporter) = reporter {
-        reporter(ConnectionProgress::working(step, title, detail));
+pub(crate) fn request_audio_only(controller: &str, target: &str, enabled: bool) {
+    if let Some(session) = SESSIONS.get(&shared::key(controller, target)) {
+        session.peer.stream_control_handle().request_audio_only(enabled);
     }
 }
 
+pub(crate) async fn power_owned_device(
+    client: &AuthenticatedClient,
+    device: &crate::account::api::DeviceInfo,
+    action: PowerAction,
+    on_send: impl FnOnce(),
+) -> Result<PowerReceipt> {
+    let mut receipt = client.power_owned_device(device, action, on_send).await?;
+    deliver_local_wake(action, &mut receipt).await;
+    Ok(receipt)
+}
+
+async fn deliver_local_wake(action: PowerAction, receipt: &mut PowerReceipt) {
+    if action == PowerAction::Wake
+        && receipt.current_device_in_same_network == Some(true)
+        && let Some(target) = &receipt.target
+    {
+        // The server may already have instructed other devices to help.
+        let sent = crate::features::wol::wake_locally(target).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "local Wake-on-LAN broadcast failed");
+            0
+        });
+        receipt.local_packets = Some(sent);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn local_wake_requires_server_confirmation_and_preserves_the_receipt_on_failure() {
+    let mut receipt = PowerReceipt {
+        assist_count: Some(2),
+        target: Some(Default::default()),
+        ..Default::default()
+    };
+    deliver_local_wake(PowerAction::Wake, &mut receipt).await;
+    assert_eq!(receipt.local_packets, None);
+    receipt.current_device_in_same_network = Some(true);
+    deliver_local_wake(PowerAction::Reboot, &mut receipt).await;
+    assert_eq!(receipt.local_packets, None);
+    // An invalid target fails before enumerating interfaces or sending packets.
+    deliver_local_wake(PowerAction::Wake, &mut receipt).await;
+    assert_eq!(receipt.local_packets, Some(0));
+    assert_eq!(receipt.assist_count, Some(2));
+}
+
+pub(crate) async fn shutdown_services() {
+    crate::features::port_mapping::service::shutdown_all().await;
+    #[cfg(windows)]
+    crate::features::file_transfer::service::shutdown_all().await;
+    crate::diagnostics::remote::service::shutdown_all().await;
+    SESSIONS.shutdown_all().await;
+}
+
+use farwing_client_core::session::controller::progress::report_progress;
+
 pub struct ControllerConnection {
     peer: Arc<NativePeer>,
-    forwarder: shared::ForwarderLease,
+    forwarder: shared::ForwarderLease<NativePeer, RtpForwarder>,
     profile: ConnectionMediaProfile,
     preference_writer: Option<crate::features::viewing_settings::PreferenceWriter>,
     local_preference_writer: Option<crate::features::viewing_settings::PreferenceWriter>,
-    #[cfg(target_os = "linux")]
-    linux_account: Option<Arc<AuthenticatedClient>>,
 }
 
 pub struct ConnectionSummary {
     pub alias: String,
 }
 
+pub(crate) struct VideoInput {
+    pub track: ForwardedTrack,
+    pub index: i32,
+    pub codec: VideoCodec,
+    pub profile: ConnectionMediaProfile,
+    pub performance: PerformanceMonitor,
+}
+
 pub struct PlaybackSummary {
     pub track_id: String,
     pub codec: &'static str,
-}
-
-async fn cancellable<T>(
-    cancel: &CancellationToken,
-    future: impl std::future::Future<Output = Result<T>>,
-) -> Result<T> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(anyhow!("connection cancelled")),
-        result = future => result,
-    }
-}
-
-fn retry_session_failure(error: &anyhow::Error) -> bool {
-    matches!(error.downcast_ref::<SignalFailure>(), Some(failure) if !matches!(failure, SignalFailure::Kicked(_)))
-}
-
-/// How a lost or failed session is recovered (`docs/protocol/v2-design.md`
-/// §11): rebuilt with backoff, or after waiting for the device to come back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Recovery {
-    Retry,
-    WaitDevice,
-    Fatal,
-}
-
-pub(crate) fn recovery(error: &anyhow::Error) -> Recovery {
-    use crate::account::api::ApiFailure;
-    use farwing_protocol::error::ErrorCode;
-    for cause in error.chain() {
-        if let Some(failure) = cause.downcast_ref::<SignalFailure>() {
-            return match failure {
-                // The host restarting or quitting comes back on its own.
-                SignalFailure::Kicked(reason)
-                    if reason == farwing_protocol::realtime::reason::HOST_CLOSED =>
-                {
-                    Recovery::WaitDevice
-                }
-                // The host lost this connection: build a new one.
-                SignalFailure::Kicked(reason)
-                    if reason == farwing_protocol::realtime::reason::CONNECTION_LOST =>
-                {
-                    Recovery::Retry
-                }
-                SignalFailure::Kicked(_) => Recovery::Fatal,
-                SignalFailure::PublisherDisconnected => Recovery::WaitDevice,
-                // Only the server's busy relay may free up.
-                SignalFailure::NoRelay(reason)
-                    if reason != farwing_protocol::realtime::relay_denied::BUSY =>
-                {
-                    Recovery::Fatal
-                }
-                _ => Recovery::Retry,
-            };
-        }
-        if let Some(failure) = cause.downcast_ref::<ApiFailure>() {
-            return match failure.code {
-                ErrorCode::DeviceOffline => Recovery::WaitDevice,
-                ErrorCode::Network | ErrorCode::Busy | ErrorCode::Internal => Recovery::Retry,
-                _ => Recovery::Fatal,
-            };
-        }
-    }
-    Recovery::Fatal
-}
-
-/// Recovery of an assistance session. Its target is not in the device list
-/// and its connect ID is unknown while the host restarts, so waiting for the
-/// device becomes rebuilding with backoff (the saved code is reused).
-fn assist_recovery(error: &anyhow::Error) -> Recovery {
-    use crate::account::api::ApiFailure;
-    use farwing_protocol::error::ErrorCode;
-    match recovery(error) {
-        Recovery::WaitDevice => Recovery::Retry,
-        Recovery::Fatal
-            if error.chain().any(|cause| {
-                cause.downcast_ref::<ApiFailure>().is_some_and(|failure| {
-                    matches!(failure.code, ErrorCode::NotFound | ErrorCode::DeviceOffline)
-                })
-            }) =>
-        {
-            Recovery::Retry
-        }
-        other => other,
-    }
-}
-
-/// How a lost session of this kind recovers.
-pub(crate) fn recovery_for(error: &anyhow::Error, assist: bool) -> Recovery {
-    if assist { assist_recovery(error) } else { recovery(error) }
-}
-
-/// The viewer keeps recovering a lost session this long.
-pub(crate) const RECOVERY_LIMIT: Duration = Duration::from_secs(300);
-
-/// Delay before rebuild attempt `attempt` (1-based): 1, 2, 4, 8, then 15 s.
-pub(crate) fn recovery_backoff(attempt: u32) -> Duration {
-    Duration::from_secs(1u64 << attempt.saturating_sub(1).min(4)).min(Duration::from_secs(15))
-}
-
-fn room_released(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<SignalFailure>(),
-        Some(SignalFailure::Kicked(_))
-    )
-}
-
-/// The same controller device took this session over in another window.
-fn room_replaced(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<SignalFailure>(),
-        Some(SignalFailure::Kicked(reason)) if reason == farwing_protocol::realtime::reason::REPLACED
-    )
-}
-
-async fn await_media_startup<T>(
-    ended: impl std::future::Future<Output = Result<()>>,
-    startup: impl std::future::Future<Output = Result<T>>,
-) -> Result<T> {
-    tokio::select! {
-        biased;
-        result = ended => Err(result.err().unwrap_or_else(|| anyhow!("{}", t().session.error_connection_ended))),
-        result = startup => result,
-    }
 }
 
 impl ControllerConnection {
@@ -319,7 +248,6 @@ impl ControllerConnection {
         )
         .await
     }
-
     async fn connect_business(
         client: &AuthenticatedClient,
         device: &crate::account::api::DeviceInfo,
@@ -329,28 +257,31 @@ impl ControllerConnection {
         purpose: crate::session::negotiation::ControlPurpose,
     ) -> Result<Self> {
         let key = shared::key(&client.device_id(), &device.device_id);
-        let _gate = shared::acquire_connection(&key, cancel).await?;
-        #[cfg(windows)]
+        let _gate = SESSIONS.acquire_connection(&key, cancel).await?;
         let display = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
-        #[cfg(target_os = "linux")]
-        let display = LocalDisplayInfo::FALLBACK;
         let mut profile = options.resolve(display)?;
+        profile.camera_only = purpose == crate::session::negotiation::ControlPurpose::Camera;
+        profile.headless = matches!(
+            purpose,
+            crate::session::negotiation::ControlPurpose::Viewing
+                | crate::session::negotiation::ControlPurpose::Camera
+        );
         if let Ok(store) = client.viewing_settings_store(&device.device_id)
             && let Ok(Some(settings)) = store.load().await
         {
             profile.stream_fps = settings.frame_rate.value(display);
             profile.decoder_fps_cap = display.refresh_hz.max(profile.stream_fps);
         }
-        if let Some(session) = shared::get(&key) {
-            return Self::from_shared(session, profile, matches!(
-                purpose,
-                crate::session::negotiation::ControlPurpose::Viewing
-                    | crate::session::negotiation::ControlPurpose::Audio
-                    | crate::session::negotiation::ControlPurpose::Camera
-            ));
+        if let Some(session) = SESSIONS.get(&key) {
+            return Self::from_shared(session, profile, purpose.needs_media());
         }
-        let room = cancellable(cancel, client.join_device(&device.device_id, purpose.wire(), ""))
-            .await?;
+        let presence =
+            crate::transport::signal::presence_available(&client.device_id(), client.user_id());
+        let room = cancellable(
+            cancel,
+            client.join_device(&device.device_id, purpose.wire(), presence, ""),
+        )
+        .await?;
         let session_id = room.session_id.clone();
         let connection = Self::establish(
             room,
@@ -368,7 +299,7 @@ impl ControllerConnection {
             purpose,
         )
         .await?;
-        shared::register(key, &connection.forwarder.session, client.ended());
+        SESSIONS.register(key, &connection.forwarder.session, client.ended());
         // The host may forward the picture through the server (§5.4 of
         // `docs/protocol/deployment-design.md`).
         connection.follow_forwarding(client, session_id).await;
@@ -388,7 +319,7 @@ impl ControllerConnection {
         }
     }
     fn from_shared(
-        session: Arc<shared::Session>,
+        session: Arc<shared::Session<NativePeer, RtpForwarder>>,
         profile: ConnectionMediaProfile,
         viewing: bool,
     ) -> Result<Self> {
@@ -398,22 +329,17 @@ impl ControllerConnection {
             profile,
             preference_writer: None,
             local_preference_writer: None,
-            #[cfg(target_os = "linux")]
-            linux_account: None,
         })
     }
     /// A camera session shows the host's first camera that can be opened.
-    async fn open_first_camera(&self) -> Result<()> {
-        self.stream_control_handle().open_camera(self.first_camera().await?).await
-    }
-
-    async fn first_camera(&self) -> Result<i32> {
+    async fn open_first_camera(&self) -> Result<i32> {
         let handle = self.stream_control_handle();
         handle.wait_media_control().await?;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             let cameras = handle.cameras();
             if let Some(camera) = cameras.iter().find(|c| c.unavailable.is_empty()) {
+                handle.open_camera(camera.id).await?;
                 return Ok(camera.id);
             }
             if let Some(camera) = cameras.first() {
@@ -427,18 +353,10 @@ impl ControllerConnection {
         if self.profile.audio_only {
             return self.start_listening().await;
         }
-        if self.profile.camera_only {
-            return self.open_first_camera().await;
-        }
-        self.wait_port_mapping_ready().await?;
         let handle = self.stream_control_handle();
+        let screen = handle.wait_initial_screen().await?;
         handle.set_viewing_enabled(true);
-        let snapshot = handle.snapshot();
-        let screen = snapshot
-            .screens
-            .first()
-            .context(t().session.error_no_display_list)?;
-        handle.set_screen_capture(screen.id, true).await?;
+        handle.set_screen_capture(screen, true).await?;
         handle.set_viewing_enabled(true);
         Ok(())
     }
@@ -481,54 +399,80 @@ impl ControllerConnection {
         self.peer.performance_monitor()
     }
 
-    async fn select_video_track(&mut self) -> Result<(ForwardedTrack, VideoCodec)> {
-        let video = tokio::time::timeout(Duration::from_secs(12), async {
+    pub(crate) async fn prepare_video(&mut self) -> Result<VideoInput> {
+        let camera = if self.profile.camera_only {
+            Some(self.open_first_camera().await?)
+        } else {
+            if self.profile.headless || cfg!(target_os = "linux") {
+                // Only a native Windows viewer requests its first source before startup.
+                self.activate_viewing().await?;
+            }
+            None
+        };
+        let video = self.select_video_track(camera).await?;
+        let (codec, index) = video_format(&video)?;
+        self.peer.set_stream_video_stream(codec, index);
+        let performance = self.performance_monitor().for_video_track(index as u64);
+        let name = match codec {
+            VideoCodec::H264 => "H.264/AVC",
+            VideoCodec::H265 => "H.265/HEVC",
+            VideoCodec::Av1 => "AV1",
+        };
+        performance.set_video_codec(format!("{name} · RTP PT {}", video.payload_type));
+        Ok(VideoInput {
+            track: video,
+            index,
+            codec,
+            profile: self.profile,
+            performance,
+        })
+    }
+
+    pub(crate) async fn start_video(
+        &self,
+        ssrc: u32,
+        sink: VideoFrameSink,
+        reporter: Option<&ConnectionProgressReporter>,
+    ) -> Result<u64> {
+        self.forwarder.add_video_sink(sink).await;
+        let generation = self.forwarder.video_keyframe_generation();
+        self.forwarder.start();
+        if !self.profile.headless
+            && let Err(error) = self.stream_control_handle().audio().start()
+        {
+            tracing::warn!(%error, "native audio did not start; video remains available");
+        }
+        report_progress(reporter, 12, t().session.progress_waiting_picture, "");
+        self.peer.request_keyframe(ssrc).await?;
+        Ok(generation)
+    }
+
+    async fn select_video_track(&mut self, camera: Option<i32>) -> Result<ForwardedTrack> {
+        tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 let snapshot = self.stream_control_handle().snapshot();
                 let current = snapshot.remote_display.as_ref().map(|d| d.screen_id);
-                let preferred = snapshot.screens.iter()
-                    .filter(|s| s.video_track_index >= 0)
-                    .min_by_key(|s| (Some(s.id) != current, !s.primary))
-                    .map(|s| s.video_track_index);
-                if let Some(index) = preferred
-                    && let Some(track) = self.forwarder.select_registered_video(index)
-                {
-                    return Ok::<_, anyhow::Error>(track);
-                }
-                let track = if preferred.is_none() && let Some(track) = self.forwarder.selected_metadata() {
-                    track
-                } else {
-                    tokio::select! {
-                        track = self.forwarder.next_track() => track.ok_or_else(|| anyhow!("remote RTP track channel closed"))?,
-                        _ = tokio::time::sleep(Duration::from_millis(20)) => continue,
+                let preferred = preferred_track(&snapshot.screens, current, camera);
+                if let Some(index) = preferred {
+                    if let Some(track) = self.forwarder.select_registered_video(index) {
+                        return Ok::<_, anyhow::Error>(track);
                     }
-                };
-                match track.kind {
-                    MediaKind::Audio => {}
-                    MediaKind::Video if preferred.is_none() || track.id == format!("video_{}", preferred.unwrap()) => return Ok::<_, anyhow::Error>(track),
-                    MediaKind::Video => {}
+                } else if camera.is_none() && let Some(track) = self.forwarder.selected_metadata() {
+                    return Ok(track);
+                }
+                tokio::select! {
+                    track = self.forwarder.next_track() => {
+                        let track = track.context("remote RTP track channel closed")?;
+                        if preferred.is_none() && camera.is_none() && track.kind == MediaKind::Video {
+                            return Ok(track);
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
                 }
             }
         })
         .await
-        .context("remote device sent no video RTP within 12 seconds")??;
-
-        let codec = match video.codec.to_ascii_lowercase() {
-            value if value.contains("h265") || value.contains("hevc") => VideoCodec::H265,
-            value if value.contains("h264") => VideoCodec::H264,
-            value if value.contains("av1") => VideoCodec::Av1,
-            _ => bail!(
-                "remote device selected unsupported video codec {}",
-                video.codec
-            ),
-        };
-        let video_track_index = video
-            .id
-            .strip_prefix("video_")
-            .and_then(|value| value.parse::<i32>().ok())
-            .unwrap_or(0);
-        self.peer.set_stream_video_stream(codec, video_track_index);
-        Ok((video, codec))
+        .context("remote device sent no video RTP within 12 seconds")?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -545,8 +489,19 @@ impl ControllerConnection {
         purpose: crate::session::negotiation::ControlPurpose,
     ) -> Result<Self> {
         tracing::info!(?profile, ?transport, via_presence = room.via_presence, "establishing controller connection");
-        report_progress(reporter, 4, t().session.progress_connecting_server, "");
-        let signal = Self::open_signal(&room, &local, cancel).await?;
+        let signal = if room.via_presence {
+            // The session rides on this process's presence connection (§11).
+            let sid = room.session_id.as_deref().context(t().session.error_session_without_id)?;
+            report_progress(reporter, 4, t().session.progress_connecting_server, "");
+            crate::transport::signal::Session::carried(&local.identity.device_id, sid)
+                .map(SignalSession::from)
+                .context("signal over the presence connection")?
+        } else {
+            report_progress(reporter, 4, t().session.progress_connecting_server, "");
+            SignalSession::connect_cancellable(room, SignalRole::Controller, cancel)
+                .await
+                .context("connect controller signaling")?
+        };
         report_progress(reporter, 4, t().session.progress_server_connected, "");
         Self::establish_on(
             signal,
@@ -559,23 +514,9 @@ impl ControllerConnection {
             reporter,
             cancel,
             purpose,
+            "",
         )
         .await
-    }
-
-    async fn open_signal(
-        room: &RealtimeTicket,
-        local: &crate::transport::signal::identity::Local,
-        cancel: &CancellationToken,
-    ) -> Result<SignalSession> {
-        if room.via_presence {
-            let sid = room.session_id.as_deref().context(t().session.error_session_without_id)?;
-            SignalSession::carried(&local.identity.device_id, sid)
-                .context("signal over the presence connection")
-        } else {
-            SignalSession::connect_cancellable(room.clone(), SignalRole::Controller, cancel)
-                .await.context("connect controller signaling")
-        }
     }
 
     /// Negotiate a session on an open signalling connection: the server's,
@@ -592,6 +533,7 @@ impl ControllerConnection {
         reporter: Option<&ConnectionProgressReporter>,
         cancel: &CancellationToken,
         purpose: crate::session::negotiation::ControlPurpose,
+        visit: &str,
     ) -> Result<Self> {
         report_progress(
             reporter,
@@ -599,12 +541,21 @@ impl ControllerConnection {
             t().session.progress_requesting,
             format!("{} FPS · {}", profile.stream_fps, profile.codec.label()),
         );
-        let control = match cancellable(
-            cancel,
-            signal.start_control(local, profile, preferences, purpose),
-        )
-        .await
-        {
+        let handshake = async {
+            tracing::debug!(?profile, "starting session handshake");
+            let decoders = crate::media::decoder::detect_native_decoder_support(profile)?;
+            tracing::info!(?decoders, "offering native decoders");
+            let start = crate::session::negotiation::build_session_start(
+                &local.identity.device_id,
+                &decoders,
+                profile,
+                preferences,
+                purpose,
+                visit,
+            )?;
+            signal.start_controller(local, start).await
+        };
+        let control = match cancellable(cancel, handshake).await {
             Ok(control) => control,
             Err(error) => {
                 let _ = signal.close().await;
@@ -617,25 +568,10 @@ impl ControllerConnection {
             t().session.progress_accepted,
             if control.force_relay { t().session.progress_relay_only } else { "" },
         );
-        let transport = if control.force_relay {
-            crate::media::TransportChoice::Relay
-        } else if transport == crate::media::TransportChoice::Relay && !control.relay.allowed {
-            // This viewer prefers the relay but the session may not use it.
-            crate::media::TransportChoice::Auto
-        } else {
-            transport
-        };
+        let transport = control.transport(transport);
         report_progress(reporter, 6, t().session.progress_preparing, "");
-        let peer = match NativePeer::new_with_profile(
-            control
-                .ice_servers
-                .iter()
-                .map(|server| IceServer {
-                    urls: server.urls.clone(),
-                    username: server.username.clone(),
-                    credential: server.credential.clone(),
-                })
-                .collect(),
+        let peer = match channels::connect(
+            control.ice_servers.clone(),
             transport,
             profile,
         )
@@ -716,7 +652,7 @@ impl ControllerConnection {
         };
         if let Err(error) = cancellable(
             cancel,
-            signal.negotiate(&control, &peer, Some(&negotiation_progress)),
+            signal.negotiate(&control, &*peer, Some(&negotiation_progress)),
         )
         .await
         {
@@ -734,236 +670,14 @@ impl ControllerConnection {
             .connected(true);
         let (signal_shutdown, signal_shutdown_receiver) = oneshot::channel();
         let signal_peer = Arc::clone(&peer);
-        let signal_control = control.clone();
         let signal_task = tokio::spawn(signal.keep_alive(
             signal_shutdown_receiver,
-            Some(signal_peer),
-            Some(signal_control),
+            signal_peer,
+            control,
         ));
         tracing::info!("controller WebRTC negotiation complete");
-        let session = shared::Session::new(peer, forwarder, signal_shutdown, signal_task);
-        Self::from_shared(
-            session,
-            profile,
-            matches!(
-                purpose,
-                crate::session::negotiation::ControlPurpose::Viewing
-                    | crate::session::negotiation::ControlPurpose::Audio
-                    | crate::session::negotiation::ControlPurpose::Camera
-            ),
-        )
-    }
-
-    #[cfg(windows)]
-    pub(crate) async fn start_native_viewer_with_progress(
-        &mut self,
-        alias: &str,
-        reporter: Option<&ConnectionProgressReporter>,
-        display: ViewerDisplayHandle,
-    ) -> Result<(NativeViewerSession, PlaybackSummary)> {
-        let hardware_decode = self.profile.decoder.mode.hardware();
-        report_progress(reporter, 9, t().session.progress_preparing_picture, "");
-        if self.profile.camera_only {
-            self.open_first_camera().await?;
-        }
-        let (video, codec) = self.select_video_track().await?;
-        report_progress(
-            reporter,
-            10,
-            t().session.progress_format_chosen,
-            match codec {
-                VideoCodec::H264 => "H.264/AVC",
-                VideoCodec::H265 => "H.265/HEVC",
-                VideoCodec::Av1 => "AV1",
-            },
-        );
-        let profile = self.profile;
-        let track_index = video
-            .id
-            .strip_prefix("video_")
-            .and_then(|id| id.parse().ok())
-            .unwrap_or(0);
-        let performance = self
-            .peer
-            .performance_monitor()
-            .for_video_track(track_index as u64);
-        performance.set_video_codec(match codec {
-            VideoCodec::H264 => format!("H.264/AVC · RTP PT {}", video.payload_type),
-            VideoCodec::H265 => format!("H.265/HEVC · RTP PT {}", video.payload_type),
-            VideoCodec::Av1 => format!("AV1 · RTP PT {}", video.payload_type),
-        });
-        let stream_control = self.peer.stream_control_handle();
-        let receiver_feedback = self.forwarder.video_receiver_feedback();
-        let title = format!("{}{alias}", crate::VIEWER_TITLE_PREFIX);
-        report_progress(
-            reporter,
-            11,
-            t().session.progress_preparing_decoder,
-            format!(
-                "{} · {}",
-                match codec {
-                    VideoCodec::H264 => "H.264",
-                    VideoCodec::H265 => "H.265",
-                    VideoCodec::Av1 => "AV1",
-                },
-                if hardware_decode {
-                    t().session.hardware_decoding_preferred
-                } else {
-                    t().session.software_decoding
-                },
-            ),
-        );
-        let mut viewer = NativeViewerSession::launch(ViewerLaunchConfig {
-            codec,
-            decoder: profile.decoder,
-            title,
-            initial_width: profile.local_display.width,
-            initial_height: profile.local_display.height,
-            frame_rate: profile.stream_fps,
-            receiver_feedback,
-            performance: performance.clone(),
-            stream_control,
-            display,
-        })
-        .await?;
-        viewer.attach_screen_playback(&self.peer, profile, alias, track_index);
-
-        report_progress(
-            reporter,
-            11,
-            t().session.progress_decoder_ready,
-            performance.snapshot().decoder.clone(),
-        );
-        self.forwarder.add_video_sink(viewer.video_sink()).await;
-        viewer.ensure_running()?;
-        let keyframe_generation = self.forwarder.video_keyframe_generation();
-        self.forwarder.start();
-        if let Err(error) = self.peer.stream_control_handle().audio().start() {
-            tracing::warn!(%error, "native audio did not start; video remains available");
-        }
-        report_progress(reporter, 12, t().session.progress_waiting_picture, "");
-        self.peer.request_keyframe(video.ssrc).await?;
-        let keyframe_ready = self
-            .forwarder
-            .wait_for_video_keyframe_after(keyframe_generation, Duration::from_secs(2))
-            .await;
-        viewer.ensure_running()?;
-        if !keyframe_ready {
-            tracing::warn!("PLI 后 2 秒内未识别到完整参数集和关键帧，已继续等待后续关键帧");
-            report_progress(reporter, 12, t().session.progress_still_waiting_picture, "");
-        } else {
-            report_progress(reporter, 12, t().session.progress_picture_received, "");
-        }
-        let summary = PlaybackSummary {
-            track_id: video.id,
-            codec: match codec {
-                VideoCodec::H264 => "H.264",
-                VideoCodec::H265 => "H.265",
-                VideoCodec::Av1 => "AV1",
-            },
-        };
-
-        Ok((viewer, summary))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn start_linux_viewer(
-        &mut self,
-        ctx: egui::Context,
-        viewport: egui::ViewportId,
-    ) -> Result<crate::application::viewer::Playback> {
-        let control = self.stream_control_handle();
-        if self.profile.audio_only {
-            self.start_listening().await?;
-            return Ok(crate::application::viewer::Playback::audio(control));
-        }
-        let streams = crate::application::viewer::ScreenStreams::new(&self.peer, self.profile);
-        let screen = if self.profile.camera_only {
-            self.first_camera().await?
-        } else {
-            streams.wait_primary().await?.id
-        };
-        streams.set_visible(vec![screen]);
-        if self.profile.camera_only {
-            control.open_camera(screen).await?;
-        } else {
-            control.set_screen_capture(screen, true).await?;
-        }
-        let picture = streams.open(ctx.clone(), viewport, screen).await?;
-        self.forwarder.start_audio();
-        if let Err(error) = control.audio().start() {
-            tracing::warn!(%error, "could not start native audio playback");
-        }
-        Ok(crate::application::viewer::Playback::video(streams, &ctx, viewport, screen, picture))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn switch_linux_audio(
-        &mut self,
-        audio_only: bool,
-        ctx: egui::Context,
-        viewport: egui::ViewportId,
-    ) -> Result<crate::application::viewer::Playback> {
-        let control = self.stream_control_handle();
-        control.mouse().disable();
-        if !audio_only {
-            control.set_viewing_enabled(true);
-            control.set_video_enabled(true).await?;
-        }
-        self.profile.audio_only = audio_only;
-        self.start_linux_viewer(ctx, viewport).await
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn linux_session_ended(&self) -> impl std::future::Future<Output = Result<()>> + Send + 'static + use<> {
-        self.forwarder.session.end_waiter()
-    }
-
-    /// `dev video`: capture the host's first screen and decode it without a
-    /// window. Every decoded frame goes to `observer`.
-    #[cfg(windows)]
-    pub(crate) async fn start_headless_video(
-        &mut self,
-        observer: std::sync::mpsc::Sender<crate::application::viewer::dev_video::DecodedObservation>,
-    ) -> Result<(
-        crate::application::viewer::dev_video::HeadlessDecoder,
-        VideoCodec,
-        crate::diagnostics::performance::PerformanceMonitor,
-    )> {
-        use crate::application::viewer::dev_video::{HeadlessDecoder, HeadlessDecoderConfig};
-        let handle = self.stream_control_handle();
-        handle.wait_media_control().await?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while handle.snapshot().screens.is_empty() {
-            anyhow::ensure!(std::time::Instant::now() < deadline, "{}", t().session.error_no_display_list);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        self.activate_viewing().await?;
-        let (video, codec) = self.select_video_track().await?;
-        let track_index: u64 = video
-            .id
-            .strip_prefix("video_")
-            .and_then(|id| id.parse().ok())
-            .unwrap_or(0);
-        let performance = self.peer.performance_monitor().for_video_track(track_index);
-        let decoder = HeadlessDecoder::start(HeadlessDecoderConfig {
-            codec,
-            decoder: self.profile.decoder,
-            size: (self.profile.local_display.width, self.profile.local_display.height),
-            frame_rate: self.profile.stream_fps,
-            receiver_feedback: self.forwarder.video_receiver_feedback(),
-            performance: performance.clone(),
-            observer,
-        });
-        self.forwarder.add_video_sink(decoder.sink()).await;
-        self.forwarder.start();
-        self.peer.request_keyframe(video.ssrc).await?;
-        Ok((decoder, codec, performance))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn retain_linux_account(&mut self, client: Arc<AuthenticatedClient>) {
-        self.linux_account = Some(client);
+        let session = SESSIONS.start(peer, forwarder, signal_shutdown, signal_task);
+        Self::from_shared(session, profile, purpose.needs_media())
     }
 
     pub async fn keep_alive(mut self, mut shutdown: oneshot::Receiver<()>) -> Result<()> {
@@ -1008,62 +722,9 @@ impl ControllerConnection {
         if let Some(writer) = &mut self.local_preference_writer {
             writer.finish().await;
         }
-        #[cfg(target_os = "linux")]
-        if let Some(client) = self.linux_account.take() {
-            client.close().await;
-        }
         result
     }
 }
 
-fn flatten_signal_task(
-    result: std::result::Result<Result<()>, tokio::task::JoinError>,
-) -> Result<()> {
-    result.context("controller signaling task failed")?
-}
-
 mod connection;
-#[cfg(windows)]
-mod viewing;
-
-#[cfg(test)]
-mod recovery_tests {
-    use super::*;
-
-    #[test]
-    fn backoff_doubles_to_fifteen_seconds() {
-        let delays: Vec<_> = (1..=7).map(|n| recovery_backoff(n).as_secs()).collect();
-        assert_eq!(delays, [1, 2, 4, 8, 15, 15, 15]);
-    }
-
-    #[test]
-    fn failures_map_to_recovery() {
-        use crate::account::api::ApiFailure;
-        use farwing_protocol::error::ErrorCode;
-        let offline = anyhow::Error::new(ApiFailure::new(ErrorCode::DeviceOffline, ""))
-            .context("create session");
-        assert_eq!(recovery(&offline), Recovery::WaitDevice);
-        let network = anyhow::Error::new(ApiFailure::new(ErrorCode::Network, ""));
-        assert_eq!(recovery(&network), Recovery::Retry);
-        let kicked = anyhow::Error::new(SignalFailure::Kicked(String::new()));
-        assert_eq!(recovery(&kicked), Recovery::Fatal);
-        let gone = anyhow::Error::new(SignalFailure::PublisherDisconnected);
-        assert_eq!(recovery(&gone), Recovery::WaitDevice);
-        assert_eq!(recovery(&anyhow::anyhow!("other")), Recovery::Fatal);
-    }
-
-    #[test]
-    fn assistance_rebuilds_while_the_host_restarts() {
-        use crate::account::api::ApiFailure;
-        use farwing_protocol::error::ErrorCode;
-        let unknown = anyhow::Error::new(ApiFailure::new(ErrorCode::NotFound, ""));
-        assert_eq!(recovery_for(&unknown, false), Recovery::Fatal);
-        assert_eq!(recovery_for(&unknown, true), Recovery::Retry);
-        let gone = anyhow::Error::new(SignalFailure::PublisherDisconnected);
-        assert_eq!(recovery_for(&gone, true), Recovery::Retry);
-        let kicked = anyhow::Error::new(SignalFailure::Kicked(String::new()));
-        assert_eq!(recovery_for(&kicked, true), Recovery::Fatal);
-        let denied = anyhow::Error::new(ApiFailure::new(ErrorCode::Forbidden, ""));
-        assert_eq!(recovery_for(&denied, true), Recovery::Fatal);
-    }
-}
+pub(crate) mod viewing;

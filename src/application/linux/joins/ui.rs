@@ -1,3 +1,4 @@
+use crate::account::server::ProfileServer as _;
 use super::{AssistAccount, ConnectTarget, JoinAction, JoinRequest, device_id};
 use crate::account::{
     api::{DeviceInfo, DeviceList, device_id_text},
@@ -589,20 +590,7 @@ impl Pairing {
                     &task_cancel,
                 )
                 .await?;
-                let previous = store::find_trusted(&host.public_key);
-                store::save_trusted(store::TrustedDevice {
-                    device_id: host.device_id,
-                    public_key: host.public_key,
-                    name: host.name.clone(),
-                    grants: previous
-                        .as_ref()
-                        .map_or_else(farwing_protocol::caps::all, |peer| peer.grants.clone()),
-                    trusted_at: previous
-                        .as_ref()
-                        .map_or_else(|| chrono::Utc::now().timestamp(), |peer| peer.trusted_at),
-                    last_seen: previous.as_ref().map_or(0, |peer| peer.last_seen),
-                    paired: true,
-                })?;
+                // The shared pairing handshake records the verified host via ProfileHistory.
                 Ok(host.name)
             }
             .await;

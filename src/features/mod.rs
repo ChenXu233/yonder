@@ -1,20 +1,24 @@
 //! Features ownership and module boundaries.
 
+#[cfg(all(feature = "controller", any(feature = "publish", target_os = "linux")))]
 pub(crate) mod chat;
-#[cfg(windows)]
+#[cfg(all(feature = "controller", feature = "publish"))]
 pub(crate) mod voice;
 pub(crate) mod clipboard;
 #[cfg(windows)]
 pub(crate) mod drag_drop;
-#[cfg(windows)]
 pub(crate) mod file_transfer;
-#[cfg(windows)]
+#[cfg(feature = "host")]
 pub(crate) mod host;
-pub(crate) mod network_control;
-pub(crate) mod participants;
+pub(crate) use farwing_client_core::features::remote_cursor;
+#[cfg(feature = "controller")]
+pub(crate) use farwing_client_core::features::{network_control, participants};
 pub(crate) mod port_mapping;
-pub(crate) mod remote_cursor;
+#[cfg(feature = "controller")]
 pub(crate) mod remote_input;
+#[cfg(feature = "controller")]
 pub(crate) mod remote_upgrade;
 pub mod stream_control;
+#[cfg(feature = "controller")]
 pub(crate) mod viewing_settings;
+pub(crate) mod wol;

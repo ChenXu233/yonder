@@ -1,23 +1,20 @@
+use super::joins::{Join, JoinRequest};
+use super::viewer::LinuxOutput;
 use super::viewer::{ViewerWindow, viewport_builder};
 use super::{Event, device_switch};
 use crate::account::api::DeviceList;
 use crate::account::client::AuthenticatedClient;
-use crate::connection_progress::{ConnectionProgress, ConnectionProgressState, RetryNow};
-use crate::features::remote_upgrade::{
-    UPDATE_WAIT_LIMIT, progress_prompt, wait_for_update_readiness,
-};
+use crate::connection_progress::{ConnectionProgress, ConnectionProgressState};
+use crate::features::remote_upgrade::progress_prompt;
 use crate::i18n::t;
-use crate::session::controller::{
-    ConnectionProgressReporter, ControllerConnection, RECOVERY_LIMIT, Recovery, VisitRecord,
-    new_visit, recovery, recovery_backoff, recovery_for,
-};
-use anyhow::{Context, Result, anyhow};
+use crate::media::ConnectionMediaOptions;
+use crate::session::controller::{ConnectionProgressReporter, viewing};
 use egui::{ViewportCommand, ViewportId};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard},
     sync::mpsc,
+    sync::{Arc, Mutex, MutexGuard},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -39,28 +36,18 @@ pub(super) fn account_viewport(target: &str) -> ViewportId {
 }
 
 impl Windows {
-    pub(super) fn open<F, FutureConnection>(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open(
         &mut self,
         ctx: &egui::Context,
         runtime: &tokio::runtime::Handle,
-        account_target: Option<(&str, Arc<AuthenticatedClient>)>,
+        mut client: Option<Arc<AuthenticatedClient>>,
+        target_id: Option<String>,
         title: String,
-        connect: F,
-    ) -> ViewportId
-    where
-        F: Fn(
-                CancellationToken,
-                ConnectionProgressReporter,
-                bool,
-                String,
-                Arc<VisitRecord>,
-            ) -> FutureConnection
-            + Send
-            + Sync
-            + 'static,
-        FutureConnection: Future<Output = Result<(ControllerConnection, String)>> + Send,
-    {
-        let viewport = if let Some((target, _)) = &account_target {
+        options: ConnectionMediaOptions,
+        join: Option<JoinRequest>,
+    ) -> ViewportId {
+        let viewport = if let Some(target) = &target_id {
             account_viewport(target)
         } else {
             self.next += 1;
@@ -76,7 +63,8 @@ impl Windows {
         }
         let cancel = CancellationToken::new();
         let state = Arc::new(Mutex::new(ViewerWindow {
-            alias: title,
+            alias: title.clone(),
+            current_device: target_id.clone(),
             cancel: cancel.clone(),
             playback: None,
             progress: ConnectionProgress::working(
@@ -86,10 +74,9 @@ impl Windows {
             ),
         }));
         self.windows.insert(viewport, Arc::clone(&state));
-        let account_target = account_target.map(|(id, client)| (id.to_owned(), client));
         let ctx = ctx.clone();
         runtime.spawn(async move {
-            let progress: ConnectionProgressReporter = {
+            let mut progress: ConnectionProgressReporter = {
                 let ctx = ctx.clone();
                 let state = Arc::clone(&state);
                 Arc::new(move |progress| {
@@ -105,192 +92,60 @@ impl Windows {
                     ctx.request_repaint_of(viewport);
                 })
             };
-            let mut recovering = None;
-            let mut update_deadline = None;
-            let mut attempts = 0;
-            let (monitor, samples) = tokio::sync::watch::channel(None);
-            let record = Arc::new(VisitRecord::start(samples));
-            let visit = new_visit();
-            let result = loop {
-                if let Some(deadline) = update_deadline {
-                    if tokio::time::Instant::now() >= deadline {
-                        break Err(anyhow!("{}", t().session.error_update_wait_timeout));
-                    }
-                    if let Some((id, client)) = &account_target {
-                        let ready = wait_for_update_readiness(
-                            deadline,
-                            &cancel,
-                            || async {
-                                let devices = client.list_devices().await?;
-                                let device = devices
-                                    .all()
-                                    .find(|device| &device.device_id == id)
-                                    .context(t().session.error_updated_device_missing)?;
-                                device.validated_device_id()?;
-                                Ok(device.is_connected()
-                                    && device.controlled_support
-                                    && device.controllable)
-                            },
-                            || {},
-                        )
-                        .await;
-                        if let Err(error) = ready {
-                            break if cancel.is_cancelled() {
-                                Ok(())
-                            } else {
-                                Err(error)
-                            };
+            let result = async {
+                let mut owned = false;
+                let mut assist = None;
+                let mut direct = None;
+                if let Some(join) = join {
+                    match join.resolve(client.take())? {
+                        Join::Assist {
+                            client: account,
+                            owned: standalone,
+                            request,
+                        } => {
+                            client = Some(account);
+                            owned = standalone;
+                            assist = Some(request);
                         }
+                        Join::Direct(request) => direct = Some(request),
                     }
                 }
-                let mut host_updating = false;
-                let attempt = async {
-                    let (mut connection, alias) = connect(
-                        cancel.clone(),
-                        Arc::clone(&progress),
-                        recovering.is_some() || update_deadline.is_some(),
-                        visit.clone(),
-                        Arc::clone(&record),
-                    )
-                    .await?;
-                    let control = connection.stream_control_handle();
-                    let upgrade = control.remote_upgrade();
-                    let live = async {
-                        let ended = connection.linux_session_ended();
-                        tokio::pin!(ended);
-                        let playback = tokio::select! {
-                            result = &mut ended => Err(result.err().unwrap_or_else(|| {
-                                anyhow!("{}", t().viewer.connection_ended)
-                            })),
-                            result = connection.start_linux_viewer(ctx.clone(), viewport) => result,
-                        }?;
-                        monitor.send_replace(Some(connection.performance_monitor()));
-                        record.connected(&control);
-                        if update_deadline.take().is_some() {
-                            tracing::info!("media resumed after controlled update");
-                        }
-                        recovering = None;
-                        attempts = 0;
-                        {
-                            let mut state = window(&state);
-                            state.alias = alias.clone();
-                            state.playback = Some(playback);
-                            state.progress = ConnectionProgress::ready("");
-                        }
-                        ctx.request_repaint_of(viewport);
-                        let mut modes = control.audio_mode_requests();
-                        loop {
-                            tokio::select! {
-                                result = &mut ended => break result,
-                                changed = modes.changed() => {
-                                    if changed.is_err() { break Ok(()); }
-                                    let audio_only = *modes.borrow_and_update();
-                                    window(&state).playback = None;
-                                    progress(ConnectionProgress::working(
-                                        1,
-                                        if audio_only {
-                                            t().session.progress_switching_to_audio
-                                        } else {
-                                            t().session.progress_restoring_picture
-                                        },
-                                        t().session.progress_switching_media,
-                                    ));
-                                    let playback = connection
-                                        .switch_linux_audio(audio_only, ctx.clone(), viewport)
-                                        .await?;
-                                    window(&state).playback = Some(playback);
-                                    ctx.request_repaint_of(viewport);
-                                }
-                            }
-                        }
-                    };
-                    let result = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => Ok(()),
-                        _ = upgrade.wait_for_announcement() => Ok(()),
-                        result = live => result,
-                    };
-                    if let Some(started) = upgrade.started_at().filter(|_| !cancel.is_cancelled()) {
-                        {
-                            let mut state = window(&state);
-                            state.alias = alias;
-                            state.playback = None;
-                        }
-                        progress(ConnectionProgress::updating(started));
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {},
-                            _ = connection.linux_session_ended() => {},
-                            _ = upgrade.wait_for_disconnect_grace() => {},
-                        }
-                        if !cancel.is_cancelled() {
-                            // The viewer may be the only lease, or a file/port
-                            // owner may retain the peer after a cancelled install.
-                            // Either way this announcement has been acted on.
-                            upgrade.clear_announcement();
-                            host_updating = true;
-                        }
-                    }
-                    result.and(connection.close().await)
-                }
+                let (ready, display) = tokio::sync::oneshot::channel();
+                let _ = ready.send(());
+                let request = viewing::ViewingRequest {
+                    client: client.clone(),
+                    output: LinuxOutput {
+                        ctx: ctx.clone(),
+                        viewport,
+                        state: state.clone(),
+                    },
+                    display,
+                    owns_presence: owned,
+                    monitor: tokio::sync::watch::channel(None).0,
+                    target: tokio::sync::watch::channel(None).0,
+                    target_id,
+                    assist,
+                    direct,
+                };
+                let result = viewing::run_viewer_connection_owner(
+                    title,
+                    options,
+                    request,
+                    &cancel,
+                    &mut progress,
+                )
                 .await;
-                monitor.send_replace(None);
-                if cancel.is_cancelled() {
-                    break Ok(());
+                if owned && let Some(client) = client {
+                    client.close().await;
                 }
-                if host_updating {
-                    record.reconnecting();
-                    update_deadline = Some(tokio::time::Instant::now() + UPDATE_WAIT_LIMIT);
-                    recovering = None;
-                    attempts = 0;
-                    continue;
-                }
-                let Err(error) = attempt else { break attempt };
-                if let Some(deadline) = update_deadline {
-                    // Short-number hosts may temporarily disappear from lookup;
-                    // direct hosts report DeviceOffline until their listener is back.
-                    if recovery_for(&error, account_target.is_none()) == Recovery::Fatal {
-                        break Err(error);
-                    }
-                    attempts += 1;
-                    let retry_at = tokio::time::Instant::now() + recovery_backoff(attempts);
-                    tokio::select! {
-                        _ = cancel.cancelled() => break Ok(()),
-                        _ = tokio::time::sleep_until(deadline.min(retry_at)) => {},
-                    }
-                    continue;
-                }
-                if recovery(&error) == Recovery::Fatal
-                    || (window(&state).playback.is_none() && recovering.is_none())
-                {
-                    break Err(error);
-                }
-                if recovering.is_none() {
-                    record.reconnecting();
-                }
-                let since = *recovering.get_or_insert_with(Instant::now);
-                let remaining = RECOVERY_LIMIT.saturating_sub(since.elapsed());
-                if remaining.is_zero() {
-                    break Err(error);
-                }
-                attempts += 1;
-                window(&state).playback = None;
-                let retry = RetryNow::default();
-                progress(ConnectionProgress::working(
-                    4, t().session.progress_reconnecting, format!("{error:#}"),
-                ).with_retry(&retry));
-                tokio::select! {
-                    _ = cancel.cancelled() => break Ok(()),
-                    _ = retry.requested() => {},
-                    _ = tokio::time::sleep(recovery_backoff(attempts).min(remaining)) => {},
-                }
-            };
-            record.finish().await;
+                result
+            }
+            .await;
             if !cancel.is_cancelled() {
                 let mut state = window(&state);
                 state.playback = None;
                 state.progress = match result {
-                    Ok(()) => ConnectionProgress::ended(t().viewer.connection_ended),
+                    Ok(()) => ConnectionProgress::ended(t().session.connection_ended),
                     Err(error) => ConnectionProgress::from_error(&error),
                 };
                 ctx.request_repaint_of(viewport);
@@ -301,7 +156,9 @@ impl Windows {
     }
 
     pub(super) fn contains(&self, viewport: ViewportId) -> bool {
-        self.windows.get(&viewport).is_some_and(|state| !window(state).cancel.is_cancelled())
+        self.windows
+            .get(&viewport)
+            .is_some_and(|state| !window(state).cancel.is_cancelled())
     }
 
     pub(super) fn switch_when_ready(&mut self, from: ViewportId, to: ViewportId) {
@@ -319,7 +176,9 @@ impl Windows {
     ) {
         let parent = ctx.viewport_id();
         self.switches.retain(|from, to| {
-            let Some(destination) = self.windows.get(to) else { return false };
+            let Some(destination) = self.windows.get(to) else {
+                return false;
+            };
             let destination = window(destination);
             if destination.cancel.is_cancelled()
                 || matches!(destination.progress.state, ConnectionProgressState::Failed)
@@ -333,7 +192,9 @@ impl Windows {
                 ctx.send_viewport_cmd_to(*to, ViewportCommand::Focus);
                 return false;
             }
-            self.windows.get(from).is_some_and(|source| !window(source).cancel.is_cancelled())
+            self.windows
+                .get(from)
+                .is_some_and(|source| !window(source).cancel.is_cancelled())
         });
         self.windows
             .retain(|_, state| !window(state).cancel.is_cancelled());
@@ -345,9 +206,18 @@ impl Windows {
             let events = events.clone();
             ctx.show_viewport_deferred(id, viewport_builder(title), move |ui, _| {
                 let mut state = window(&state);
+                let current = state.current_device.clone();
                 state.show(ui, parent, |ui| {
                     if let Some(devices) = &devices {
-                        device_switch::show(ui, devices, &events, parent, id, busy);
+                        device_switch::show(
+                            ui,
+                            devices,
+                            &events,
+                            parent,
+                            id,
+                            current.as_deref(),
+                            busy,
+                        );
                     }
                 });
                 if !state.cancel.is_cancelled()

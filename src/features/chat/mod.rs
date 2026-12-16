@@ -1,12 +1,16 @@
 //! Chat in the device center (`docs/protocol/chat-design.md` §12.1).
 #[cfg(windows)]
 pub(crate) mod cache;
-pub(crate) mod emoji;
+pub(crate) use farwing_client_core::features::chat::{emoji, state};
+#[cfg(any(feature = "desktop", target_os = "linux"))]
+pub(crate) use farwing_client_core::features::chat::markdown;
 pub(crate) mod list;
-pub(crate) mod markdown;
 pub(crate) mod service;
-pub(crate) mod state;
 
-pub(crate) use service::{ChatService, ImageKey};
+pub(crate) use service::ChatService;
 #[cfg(windows)]
-pub(crate) use service::{MicTest, ShareTarget};
+pub(crate) use service::ShareTarget;
+#[cfg(any(feature = "desktop", target_os = "linux"))]
+pub(crate) use service::ImageKey;
+#[cfg(all(windows, feature = "desktop"))]
+pub(crate) use service::MicTest;

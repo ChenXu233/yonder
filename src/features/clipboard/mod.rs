@@ -1,18 +1,26 @@
-//! Device-scoped CLIPBOARD v2 exchange. Session messages carry offers and
-//! requests; data above [`wire::INLINE`] uses the credit-paced bulk channel.
+//! Device-scoped clipboard exchange (CLIPBOARD v2, `docs/protocol/v2-design.md`
+//! §8.2) with a process-wide Windows/OLE adapter.
+//!
+//! Contents are rendered on demand: an `Offer` lists formats, and the peer
+//! fetches a format or reads files only when a local application pastes.
+//! Contents above [`wire::INLINE`] stream as `TRANSFER` chunks on the bulk
+//! channel, paced by the requester's `FLOW` credits (§8).
 #[cfg(windows)]
 mod formats;
-#[cfg(target_os = "linux")]
-mod linux;
 pub(crate) mod memory;
-#[cfg(windows)]
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
 mod native;
 #[cfg(windows)]
 pub(crate) mod system;
-pub(crate) mod wire;
+pub(crate) use farwing_client_core::features::clipboard::{MAX_FILES, wire};
+use farwing_client_core::features::clipboard::exchange::{
+    self, Access, Expect, FILE_BLOCK, MAX_DATA, MAX_PENDING, Progress, Push, Value,
+};
+#[cfg(target_os = "linux")]
+use farwing_client_core::features::clipboard::exchange::safe_name;
 use crate::protocol::peer::{self, FrameType};
 use crate::i18n::t;
-use crate::transport::transfer::{self, Chunk, Credit, Flow, Window};
+use crate::transport::transfer::{self, Chunk, Credit, Flow};
 use anyhow::{Result, anyhow, bail, ensure};
 use bytes::Bytes;
 #[cfg(windows)]
@@ -29,24 +37,13 @@ use std::{
 #[cfg(windows)]
 use std::sync::{Weak, atomic::AtomicI32};
 use tokio::sync::{Notify, mpsc};
-use webrtc::data_channel::RTCDataChannel;
 use wire::{Body, FileItem, Format, Received};
 
-/// Largest `ReadFile` request; one request per block keeps memory bounded.
-const FILE_BLOCK: usize = 1024 * 1024;
-const MAX_DATA: usize = 128 * 1024 * 1024;
-pub(crate) const MAX_FILES: usize = 100_000;
-const MAX_PENDING: usize = 64;
 /// Chunks a sender emits before it looks at its queue again, so requests
 /// and responses are not stuck behind a long stream.
 const BURST: usize = 16;
-#[cfg(windows)]
 pub(crate) fn shutdown() {
     native::shutdown();
-}
-#[cfg(target_os = "linux")]
-pub(crate) fn shutdown() {
-    linux::shutdown();
 }
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -101,7 +98,7 @@ enum Backend {
     #[cfg(windows)]
     Native,
     #[cfg(target_os = "linux")]
-    Desktop(Arc<linux::Store>),
+    Desktop(Arc<native::Store>),
     Memory(Arc<memory::Store>),
 }
 struct Inner {
@@ -162,11 +159,6 @@ enum Outbound {
 }
 /// Epoch passed to the transport for [`Outbound::Cleanup`] frames.
 const CLEANUP: u64 = 0;
-enum Value {
-    Data(Vec<u8>),
-    Files(Vec<FileItem>),
-    Offer(u32, Vec<Format>),
-}
 /// A remote clipboard request without any progress for this long is given
 /// up, so a synchronous paste in a local application never hangs forever.
 const REQUEST_STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -195,46 +187,25 @@ impl Waiter {
         self.changed.notify_all();
     }
 }
-enum Expect {
-    /// `Data`, inline or on `stream`.
-    Data {
-        stream: u32,
-        maximum: usize,
-        size: Option<u64>,
-        buffer: Vec<u8>,
-        window: Window,
-        last: bool,
-    },
-    Files,
-    /// The answer to `Pull`.
-    Offer,
-}
 struct Pending {
     waiter: Arc<Waiter>,
     expect: Expect,
 }
 
 impl Clipboard {
-    #[cfg(target_os = "linux")]
-    pub fn new() -> Self {
-        Self::create(
-            None,
-            transfer::kind::CLIPBOARD,
-            Backend::Desktop(Arc::new(linux::Store::default())),
-        )
-    }
-    #[cfg(windows)]
     pub fn new() -> Self {
         Self::guarded(None)
     }
-    #[cfg(windows)]
     pub(crate) fn guarded(permitted: Option<Arc<dyn Fn() -> bool + Send + Sync>>) -> Self {
-        Self::create(permitted, None, transfer::kind::CLIPBOARD, Backend::Native)
+        #[cfg(windows)]
+        return Self::create(permitted, None, transfer::kind::CLIPBOARD, Backend::Native);
+        #[cfg(target_os = "linux")]
+        Self::create(permitted, transfer::kind::CLIPBOARD, Backend::Desktop(Arc::default()))
     }
-    #[cfg(windows)]
     /// File-only OLE exchange of a native drag (§8.3) with its own lifetime
     /// and wire owner. Never reads or writes the system clipboard and never
     /// observes ordinary copy events. Its data streams are `TRANSFER{kind: DRAG}`.
+    #[cfg(windows)]
     pub(crate) fn isolated_files(
         permitted: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> (Self, mpsc::Receiver<FileOffer>) {
@@ -443,31 +414,6 @@ impl Clipboard {
                 let _ = native::post(native::Command::Remove(self.0.id));
             }
         }
-    }
-    /// Controller transport: `CLIPBOARD` frames on the session channel,
-    /// `TRANSFER`/`FLOW` on the bulk channel through its shared writer gate.
-    pub(crate) async fn run_sender(
-        &self,
-        session: Arc<RTCDataChannel>,
-        bulk: Arc<RTCDataChannel>,
-    ) {
-        let owner = self.clone();
-        self.sender(move |epoch, data| {
-            let session = session.clone();
-            let bulk = bulk.clone();
-            let owner = owner.clone();
-            async move {
-                if is_bulk(&data) {
-                    crate::transport::outbox::send_while(&bulk, Bytes::from(data), || {
-                        owner.delivery_allowed(epoch)
-                    })
-                    .await
-                } else {
-                    crate::transport::outbox::send(&session, Bytes::from(data)).await
-                }
-            }
-        })
-        .await;
     }
     /// The sending task: hands frames to `send(epoch, frame)` in order and
     /// paces streams by the peer's credit. The transport chooses the
@@ -814,46 +760,34 @@ impl Inner {
     fn message(self: &Arc<Self>, message: Received) -> Result<()> {
         let epoch = self.epoch.load(Ordering::Acquire);
         match message {
-            Received::Push(Body::Offer(offer)) => {
-                ensure!(valid_formats(&offer.formats), "{}", t().features.clipboard_invalid_formats);
-                // Without automatic sync (or while suspended) the peer's
-                // copies are not applied.
-                if self.valid(epoch) && self.auto.load(Ordering::Acquire) {
-                    self.apply_offer(epoch, offer.offer, offer.formats, false)?;
+            Received::Push(body) => match exchange::push(body, || {
+                self.valid(epoch) && self.auto.load(Ordering::Acquire)
+            })? {
+                Some(Push::Offer(offer)) => self.apply_offer(epoch, offer.offer, offer.formats, false)?,
+                Some(Push::Release(_offer)) => {
+                    #[cfg(windows)]
+                    if matches!(self.backend, Backend::Native) {
+                        native::post(native::Command::Release(self.id, _offer))?;
+                    }
                 }
-            }
-            Received::Push(Body::Release(_release)) => match &self.backend {
-                #[cfg(windows)]
-                Backend::Native => {
-                    native::post(native::Command::Release(self.id, _release.offer))?
+                Some(Push::Abort(stream)) => {
+                    lock(&self.credit).remove(&stream);
+                    self.credit_changed.notify_waiters();
                 }
-                #[cfg(target_os = "linux")]
-                Backend::Desktop(_) => {}
-                Backend::Memory(_) => {}
+                None => {}
             },
-            Received::Push(Body::Abort(abort)) => {
-                lock(&self.credit).remove(&abort.stream);
-                self.credit_changed.notify_waiters();
-            }
-            Received::Push(_) => bail!("{}", t().features.clipboard_invalid_push),
             Received::Request(id, body) => {
-                if !self.valid(epoch) {
-                    self.refuse(id, farwing_protocol::peer::error_code::UNAVAILABLE, wire::reason::PAUSED);
-                    return Ok(());
-                }
-                let files = matches!(body, Body::ListFiles(_) | Body::ReadFile(_));
-                if matches!(body, Body::Pull(_)) && !self.host_role.load(Ordering::Acquire) {
-                    self.refuse(id, farwing_protocol::peer::error_code::FORBIDDEN, wire::reason::PULL_NOT_SERVED);
-                    return Ok(());
-                }
-                if !matches!(body, Body::Fetch(_) | Body::Pull(_)) && !files {
-                    self.refuse(id, farwing_protocol::peer::error_code::BAD_REQUEST, wire::reason::INVALID_REQUEST);
-                    return Ok(());
-                }
-                if (files && !self.file_allowed())
-                    || (self.kind == transfer::kind::DRAG && !files)
-                {
-                    self.refuse(id, farwing_protocol::peer::error_code::FORBIDDEN, wire::reason::FILES_OFF);
+                let access = Access {
+                    active: self.valid(epoch),
+                    host: self.host_role.load(Ordering::Acquire),
+                    files: self.file_allowed(),
+                    #[cfg(target_os = "linux")]
+                    files_only: false,
+                    #[cfg(windows)]
+                    files_only: self.file_offers.is_some(),
+                };
+                if let Err((code, reason)) = access.admit(&body) {
+                    self.refuse(id, code, reason);
                     return Ok(());
                 }
                 match &self.backend {
@@ -869,7 +803,7 @@ impl Inner {
                     Backend::Memory(store) => memory::serve(self, store, epoch, id, body),
                 }
             }
-            Received::Response(id, body) => self.response(id, body)?,
+            Received::Response(id, body) => self.response(id, body),
             Received::Failure(id, code, message) => {
                 if let Some(p) = lock(&self.pending).remove(&id) {
                     if let Expect::Data { stream, .. } = p.expect {
@@ -882,138 +816,44 @@ impl Inner {
         }
         Ok(())
     }
-    fn response(&self, id: u32, body: Body) -> Result<()> {
+    fn response(&self, id: u32, body: Body) {
         let mut pending = lock(&self.pending);
-        let Some(p) = pending.get_mut(&id) else {
-            return Ok(());
-        };
-        match (&mut p.expect, body) {
-            (
-                Expect::Data {
-                    maximum,
-                    size,
-                    buffer,
-                    last,
-                    ..
-                },
-                Body::Data(data),
-            ) => {
-                if data.size > *maximum as u64
-                    || (data.size as usize <= wire::INLINE && data.inline.len() as u64 != data.size)
-                    || (data.size as usize > wire::INLINE && !data.inline.is_empty())
-                {
-                    let p = pending.remove(&id).unwrap();
-                    p.waiter.finish(Err(t().features.clipboard_invalid_length.into()));
-                    return Ok(());
-                }
-                if data.size as usize <= wire::INLINE {
-                    let p = pending.remove(&id).unwrap();
-                    p.waiter.finish(Ok(Value::Data(data.inline)));
-                    return Ok(());
-                }
-                *size = Some(data.size);
-                p.waiter.touch();
-                if *last {
-                    let complete = buffer.len() as u64 == data.size;
-                    let p = pending.remove(&id).unwrap();
-                    p.waiter.finish(match (complete, p.expect) {
-                        (true, Expect::Data { buffer, .. }) => Ok(Value::Data(buffer)),
-                        _ => Err(t().features.clipboard_length_mismatch.into()),
-                    });
-                }
-            }
-            (Expect::Offer, Body::Offer(offer)) => {
-                let p = pending.remove(&id).unwrap();
-                p.waiter.finish(if valid_formats(&offer.formats) {
-                    Ok(Value::Offer(offer.offer, offer.formats))
-                } else {
-                    Err(t().features.clipboard_invalid_formats.into())
-                });
-            }
-            (Expect::Files, Body::Files(files)) => {
-                let p = pending.remove(&id).unwrap();
-                p.waiter.finish(
-                    if files.items.len() <= MAX_FILES
-                        && files.items.iter().all(|f| safe_name(&f.path))
-                    {
-                        Ok(Value::Files(files.items))
-                    } else {
-                        Err(t().features.clipboard_invalid_file_list.into())
-                    },
-                );
-            }
-            _ => {
-                let p = pending.remove(&id).unwrap();
-                p.waiter.finish(Err(t().features.clipboard_wrong_response.into()));
-            }
+        let Some(p) = pending.get_mut(&id) else { return };
+        if let Some(result) = p.expect.response(body) {
+            let p = pending.remove(&id).unwrap();
+            p.waiter.finish(result);
+        } else {
+            p.waiter.touch();
         }
-        Ok(())
     }
-    /// A chunk of one of our streams; `false` when the stream is unknown
-    /// (another exchange's, or one we gave up and aborted).
+
+    /// Streams can belong to another clipboard or a drag exchange.
     fn chunk(&self, chunk: Chunk) -> Result<bool> {
-        enum Step {
-            Failed(u32, u32, String),
-            Complete(u32),
-            Grant(u32, Option<u64>),
-        }
+        let stream = chunk.stream;
         let mut pending = lock(&self.pending);
-        let Some((&id, p)) = pending.iter_mut().find(
-            |(_, p)| matches!(&p.expect, Expect::Data { stream, .. } if *stream == chunk.stream),
-        ) else {
+        let Some((id, incoming, waiter)) = pending.iter_mut().find_map(|(&id, p)| {
+            match &mut p.expect {
+                Expect::Data { stream: registered, incoming } if *registered == stream =>
+                    Some((id, incoming, &p.waiter)),
+                _ => None,
+            }
+        }) else {
             return Ok(false);
         };
-        p.waiter.touch();
-        let Expect::Data {
-            stream,
-            maximum,
-            size,
-            buffer,
-            window,
-            last,
-        } = &mut p.expect
-        else {
-            unreachable!()
-        };
-        let accepted = (|| -> Result<Option<u64>> {
-            ensure!(!*last && chunk.entry == 0, "{}", t().features.clipboard_stream_ended);
-            window.receive(chunk.offset, chunk.data.len())?;
-            ensure!(
-                buffer.len() + chunk.data.len() <= *maximum
-                    && size.is_none_or(|size| (buffer.len() + chunk.data.len()) as u64 <= size),
-                "{}",
-                t().features.clipboard_data_too_long
-            );
-            buffer.extend_from_slice(&chunk.data);
-            *last = chunk.last;
-            Ok(window.deliver(chunk.data.len()))
-        })();
-        let step = match accepted {
-            Err(error) => Step::Failed(id, *stream, error.to_string()),
-            // Complete once the last chunk and the `Data` response arrived.
-            Ok(_) if *last && size.is_some() => Step::Complete(id),
-            Ok(grant) => Step::Grant(*stream, grant.filter(|_| !*last)),
-        };
-        match step {
-            Step::Failed(id, stream, error) => {
+        waiter.touch();
+        match incoming.chunk(&chunk) {
+            Progress::Abort(error) => {
                 let p = pending.remove(&id).unwrap();
                 drop(pending);
                 self.abort(stream);
                 p.waiter.finish(Err(error));
             }
-            Step::Complete(id) => {
+            Progress::Complete(result) => {
                 let p = pending.remove(&id).unwrap();
                 drop(pending);
-                p.waiter.finish(match p.expect {
-                    Expect::Data {
-                        buffer,
-                        size: Some(size),
-                        ..
-                    } if buffer.len() as u64 == size => Ok(Value::Data(buffer)),
-                    _ => Err(t().features.clipboard_length_mismatch.into()),
-                });
+                p.waiter.finish(result);
             }
-            Step::Grant(stream, grant) => {
+            Progress::Grant(grant) => {
                 drop(pending);
                 if let Some(credit) = grant {
                     let flow = Flow {
@@ -1085,17 +925,7 @@ impl Inner {
     }
     fn data_request(&self, maximum: usize) -> (u32, Expect) {
         let stream = self.next_stream();
-        (
-            stream,
-            Expect::Data {
-                stream,
-                maximum,
-                size: None,
-                buffer: Vec::new(),
-                window: Window::new(),
-                last: false,
-            },
-        )
+        (stream, Expect::data(stream, maximum))
     }
     /// Contents of `format` in the peer's offer `offer`.
     fn data(&self, epoch: u64, offer: u32, format: &Format) -> Result<Vec<u8>> {
@@ -1160,7 +990,7 @@ impl Inner {
         epoch: u64,
         offer: u32,
         formats: Vec<Format>,
-        _pulled: bool,
+        pulled: bool,
     ) -> Result<()> {
         match &self.backend {
             #[cfg(windows)]
@@ -1169,10 +999,10 @@ impl Inner {
                 epoch,
                 offer,
                 formats,
-                _pulled,
+                pulled,
             )),
             #[cfg(target_os = "linux")]
-            Backend::Desktop(store) => store.offer(self, epoch, offer, formats, _pulled),
+            Backend::Desktop(store) => store.offer(self, epoch, offer, formats, pulled),
             Backend::Memory(store) => {
                 store.remote_offer(epoch, offer, formats);
                 Ok(())
@@ -1185,51 +1015,6 @@ impl Inner {
             offer,
         }))));
     }
-}
-fn valid_formats(formats: &[Format]) -> bool {
-    formats.len() <= 256 && formats.iter().all(|f| f.name.len() <= 1024)
-}
-pub(super) fn safe_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.encode_utf16().count() < 260
-        && !s.contains(['\0', ':'])
-        && !s.starts_with(['\\', '/'])
-        && s.split(['\\', '/']).all(|p| {
-            !p.is_empty()
-                && p != "."
-                && p != ".."
-                && !p.ends_with(['.', ' '])
-                && !p.chars().any(|c| c < ' ' || "<>\"|?*".contains(c))
-                && !matches!(
-                    p.split('.')
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_uppercase()
-                        .as_str(),
-                    "CON"
-                        | "PRN"
-                        | "AUX"
-                        | "NUL"
-                        | "COM1"
-                        | "COM2"
-                        | "COM3"
-                        | "COM4"
-                        | "COM5"
-                        | "COM6"
-                        | "COM7"
-                        | "COM8"
-                        | "COM9"
-                        | "LPT1"
-                        | "LPT2"
-                        | "LPT3"
-                        | "LPT4"
-                        | "LPT5"
-                        | "LPT6"
-                        | "LPT7"
-                        | "LPT8"
-                        | "LPT9"
-                )
-        })
 }
 impl Drop for Inner {
     fn drop(&mut self) {

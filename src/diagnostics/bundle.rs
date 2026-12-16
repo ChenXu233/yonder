@@ -1,12 +1,13 @@
-//! Shared diagnostic archive limits, paths and progress.
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-pub(crate) use windows::{Exported, Input, Task};
-
-use super::logging;
+//! Shared diagnostic progress and download location.
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+#[cfg(feature = "host")]
+mod export;
+#[cfg(feature = "host")]
+pub(crate) use export::{Input, Task};
+#[cfg(feature = "desktop")]
+pub(crate) use export::{Exported, open_folder};
 
 pub(crate) const ARCHIVE_LIMIT: u64 = 32 * 1024 * 1024;
 
@@ -35,7 +36,6 @@ pub(crate) enum Step {
 
 impl Step {
     /// The key sent for this step, and its log numbers.
-    #[cfg(windows)]
     pub(crate) fn key(self) -> (&'static str, u32, u32) {
         match self {
             Self::Other => ("", 0, 0),
@@ -80,13 +80,8 @@ impl Progress {
     }
 }
 
-pub(crate) fn open_folder(path: &Path) -> Result<()> {
-    let parent = path.parent().context(crate::i18n::t().session.diag_path_invalid)?;
-    logging::open_folder(parent)
-}
-
 pub(crate) fn output_directory() -> Result<PathBuf> {
-    let snapshot = logging::snapshot().context(crate::i18n::t().session.logging_not_ready)?;
+    let snapshot = super::logging::snapshot().context(crate::i18n::t().session.logging_not_ready)?;
     Ok(snapshot
         .directory
         .parent()

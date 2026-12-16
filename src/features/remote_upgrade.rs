@@ -5,7 +5,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 #[cfg(windows)]
@@ -19,59 +18,7 @@ use crate::ui::{controls, theme};
 // readiness checks and reconnect.
 const DISCONNECT_GRACE: Duration = Duration::from_secs(21);
 
-pub(crate) const UPDATE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
-pub(crate) const UPDATE_WAIT_LIMIT: Duration = Duration::from_secs(120);
-
-/// Device-list online state is a hint, not proof that a new media peer exists.
-/// Prefer an observed unavailable -> ready transition. When a fast restart's
-/// offline interval was missed, confirm readiness across two spaced snapshots.
-#[derive(Default)]
-pub(crate) struct UpdateReadiness {
-    unavailable_seen: bool,
-    ready_since: Option<Instant>,
-}
-impl UpdateReadiness {
-    pub(crate) fn observe(&mut self, ready: bool, now: Instant) -> bool {
-        if !ready {
-            self.unavailable_seen = true;
-            self.ready_since = None;
-            return false;
-        }
-        if self.unavailable_seen {
-            return true;
-        }
-        now.saturating_duration_since(*self.ready_since.get_or_insert(now)) >= UPDATE_PROBE_INTERVAL
-    }
-}
-
-pub(crate) async fn wait_for_update_readiness<F>(
-    deadline: tokio::time::Instant,
-    cancel: &CancellationToken,
-    mut probe: impl FnMut() -> F,
-    on_wait: impl Fn(),
-) -> Result<()>
-where
-    F: Future<Output = Result<bool>>,
-{
-    let operation = async {
-        let mut readiness = UpdateReadiness::default();
-        loop {
-            if readiness.observe(probe().await?, Instant::now()) {
-                tracing::info!("updated target advertises readiness; attempting media connection");
-                return Ok(());
-            }
-            on_wait();
-            tokio::time::sleep(UPDATE_PROBE_INTERVAL).await;
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => anyhow::bail!("connection cancelled"),
-        result = tokio::time::timeout_at(deadline, operation) => {
-            result.context(t().session.error_update_wait_timeout)?
-        }
-    }
-}
+pub(crate) use farwing_client_core::session::controller::target::UPDATE_PROBE_INTERVAL;
 
 #[derive(Default)]
 struct State {
@@ -88,11 +35,11 @@ struct Inner {
 pub(crate) struct RemoteUpgrade(Arc<Inner>);
 
 impl RemoteUpgrade {
-    pub(crate) fn new(cancel: CancellationToken) -> Self {
+    pub(crate) fn new(cancel: &CancellationToken) -> Self {
         Self(Arc::new(Inner {
             state: Mutex::new(State::default()),
             changed: Notify::new(),
-            cancel,
+            cancel: cancel.child_token(),
         }))
     }
 
@@ -106,11 +53,6 @@ impl RemoteUpgrade {
 
     pub(crate) fn started_at(&self) -> Option<Instant> {
         self.state().started
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn clear_announcement(&self) {
-        self.state().started = None;
     }
 
     #[cfg(windows)]
@@ -131,25 +73,20 @@ impl RemoteUpgrade {
         self.0.changed.notify_waiters();
     }
 
-    pub(crate) async fn wait_for_announcement(&self) -> Instant {
+    pub(crate) async fn wait_for_disconnect_grace(&self) {
         loop {
             let notified = self.0.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let started = self.state().started;
             if let Some(started) = started {
-                return started;
+                tokio::time::sleep(DISCONNECT_GRACE.saturating_sub(started.elapsed())).await;
+                return;
             }
             notified.await;
         }
     }
 
-    pub(crate) async fn wait_for_disconnect_grace(&self) {
-        let started = self.wait_for_announcement().await;
-        tokio::time::sleep(DISCONNECT_GRACE.saturating_sub(started.elapsed())).await;
-    }
-
-    #[cfg(windows)]
     pub(crate) fn show(&self, ctx: &egui::Context) {
         if let Some(started) = self.state().started {
             if progress_prompt(ctx, started) {

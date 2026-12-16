@@ -1,3 +1,4 @@
+#![allow(non_snake_case, reason = "The executable uses the Yonder product name.")]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
