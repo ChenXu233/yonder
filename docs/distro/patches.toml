@@ -34,13 +34,18 @@ title = "共享 H.264 分包解析和 RTX 恢复"
 downstream_pr = "https://cnb.cool/ChenXu233/farwing/-/pulls/21"
 layer = "upstream"
 status = "candidate"
-source_commits = ["0cda8dc02b303705b30bf65cd6bee520a346d7ec"]
+source_commits = [
+  "0cda8dc02b303705b30bf65cd6bee520a346d7ec",
+  "b56b25f32683b9d4482703c225a21cad4b56df16",
+  "11d7e3b68649e897872e7951ee3becd8f2d5613e",
+]
 paths = [
   "crates/rtc-wire/src/h264.rs",
   "crates/rtc-wire/src/lib.rs",
-  "src/transport/rtc/ingress.rs",
-  "src/transport/rtc/receive.rs",
-  "src/transport/video_receiver/depacketize.rs",
+  "crates/net/src/rtc/ingress.rs",
+  "crates/net/src/rtc/receive.rs",
+  "crates/net/src/rtc/voice.rs",
+  "crates/net/src/video_receiver/depacketize.rs",
 ]
 include = "共享负载解析与 recover_rtx_packet，保留接收端的组帧职责。"
 exclude = "FW-007 的消息长度常量、Android 接收器和本地选项。"
@@ -76,12 +81,12 @@ id = "FW-005"
 title = "启动器与安装程序共用安装归属标识"
 layer = "upstream"
 status = "candidate"
-source_commits = ["e91858f26730a76086ddf228319ea389d5ffdff4"]
+source_commits = ["e91858f26730a76086ddf228319ea389d5ffdff4", "5564ef3f4a323b9bb27a6baaf5e12c330468a90b"]
 paths = [
   "crates/bootstrap/src/lib.rs",
   "packaging/src/main.rs",
   "packaging/build.rs",
-  "src/platform/windows/components/application.rs",
+  "src/platform/windows/components/location.rs",
 ]
 include = "归属标识的读写共用 DEPLOYMENT_OWNER，版本输出解析复用 PRODUCT。保持 Farwing 原有标识值和兼容性。"
 exclude = "YONDER_PAYLOAD、缓存和事件名、版本前缀具体值、界面文案及发行文件名。"
@@ -92,10 +97,10 @@ id = "FW-006"
 title = "Windows 服务和自启动入口共用产品常量"
 layer = "upstream"
 status = "candidate"
-source_commits = ["e91858f26730a76086ddf228319ea389d5ffdff4"]
+source_commits = ["e91858f26730a76086ddf228319ea389d5ffdff4", "5564ef3f4a323b9bb27a6baaf5e12c330468a90b"]
 paths = [
   "src/product.rs",
-  "src/platform/windows/host_service/service.rs",
+  "src/platform/windows/host_service/service/dispatcher.rs",
   "src/platform/windows/host_service/startup.rs",
 ]
 include = "只抽取宽字符串和读取现有服务名、产品名的调用点。上游保留原有常量值。"
@@ -109,10 +114,10 @@ downstream_pr = "https://cnb.cool/ChenXu233/farwing/-/pulls/9"
 cnb_issue = "https://cnb.cool/ChenXu233/farwing/-/issues/8"
 layer = "upstream"
 status = "candidate"
-source_commits = ["2ee821c8f14d90ab091b91d5913fe780fc440439"]
+source_commits = ["2ee821c8f14d90ab091b91d5913fe780fc440439", "a084c98d04c91ed1d9ce2bcbd45441bd959e64c0"]
 paths = [
   "crates/rtc-wire/src/lib.rs",
-  "src/transport/rtc/negotiation.rs",
+  "crates/net/src/rtc/negotiation.rs",
 ]
 include = "只提取 MAX_DATA_CHANNEL_MESSAGE_SIZE 和桌面端引用。"
 exclude = "同一提交中的 Android 网络接入、依赖、画质策略，以及 FW-002 的媒体包解析。"
@@ -123,7 +128,7 @@ id = "YD-001"
 title = "Yonder 品牌、应用身份与发布渠道"
 layer = "distro"
 status = "not-applicable"
-source_commits = ["e91858f26730a76086ddf228319ea389d5ffdff4"]
+source_commits = ["e91858f26730a76086ddf228319ea389d5ffdff4", "e424e366782a308923ef2c92f5fdb00f712adb6e"]
 paths = [
   "src/product.rs",
   "assets/brand/yonder-mark.svg",

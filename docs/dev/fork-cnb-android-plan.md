@@ -217,103 +217,7 @@ PR 描述建议固定写：
 
 ## 2. Android 支持
 
-### 2.1 先分清两个产品
-
-| 方向 | 价值 | 难度 | 建议 |
-| --- | --- | --- | --- |
-| **Android 主控**：手机/平板控制 Windows | 高，最常见 | 中 | **先做** |
-| **Android 被控**：Windows 控制 Android | 有需求，但受限 | 高 | **本轮不做** |
-
-Android 被控的硬限制：
-
-- 屏幕采集必须走 `MediaProjection`，每次要用户授权，前台服务类型受限，Android 14/15 越来越严。
-- 输入注入：普通 App 没有 `INJECT_EVENTS`；`AccessibilityService` 只能做手势/点击，做不了完整的键鼠/游戏控制；要完整控制通常得 Shizuku、root 或 Device Owner。
-- Google Play 对“远程控制/无障碍”类应用审核很严，sideload APK 更现实。
-
-已确认：**本轮只做“手机控制 Windows”的主控端；Android 被控端不做。** 上面这些限制保留在这里，作为以后评估时的背景，不要把它们带进第一版范围。
-
-### 2.2 三条路线对比
-
-| 路线 | 工作量 | 体验 | 适合 |
-| --- | --- | --- | --- |
-| PWA / Add to Home Screen | 1～3 天 | 中；受浏览器限制 | 立即验证需求 |
-| 原生主控 App | 3～6 个月 | 好；可用硬件解码、触控、后台 | 长期主产品 |
-| 原生被控 App | 3 个月+ | 受权限/政策限制 | **本轮不做** |
-
-### 2.3 最快验证：PWA
-
-现有网页端已经支持浏览器远程桌面，`server/web/public/site.webmanifest` 已经是 `display: standalone`，也有 192/512/maskable 图标。也就是说：
-
-- 今天就能在 Android Chrome 打开你的服务器网页端；
-- “添加到主屏幕”后接近原生 App；
-- 触摸已经能模拟鼠标，适合先验证“手机看/控 Windows”的需求和网络体验。
-
-代价：没有后台保活、没有原生解码器控制、触控/笔/键盘体验有限、文件传输/剪贴板受浏览器限制。但作为 MVP 非常值。
-
-### 2.4 原生主控架构
-
-不建议把现有 Windows 客户端直接“移植”；应该拆核心：
-
-~~~text
-Kotlin + Jetpack Compose（Android UI）
-        │  UniFFI / JNI
-Rust client-core
-  ├─ account / API / 请求签名
-  ├─ realtime WSS
-  ├─ session / WebRTC / peer frames
-  ├─ media traits
-  └─ diagnostics
-        │
-Android 平台实现
-  ├─ MediaCodec 解码 → SurfaceView
-  ├─ AudioTrack / AudioRecord + Opus
-  ├─ Android Keystore（替代 keyring）
-  ├─ SAF 文件选择 / 剪贴板
-  ├─ ForegroundService（连接保活）
-  └─ CameraX + ML Kit（二维码，可选）
-~~~
-
-关键设计：
-
-- 把 `src/session`、`src/transport`、`src/account`、`src/protocol` 中与平台无关的部分抽到 `crates/client-core`；Windows 现有实现变成 core 的一个平台后端。这样 Android 和 Windows 共用协议/会话逻辑，不会出现两套行为。
-- 视频先只支持 **H.264**（兼容性最好），用 `MediaCodec` 异步模式直接解码到 `Surface`；HEVC/AV1 后续按设备能力加。不要一上来把桌面端的 DXVA/AV1 全套搬过去。
-- 音频用 `AudioTrack` 低延迟输出；麦克风用 `AudioRecord` + Opus；回声消除用系统 `AcousticEchoCanceler`。
-- 触控：协议里已经有 `TOUCH` / `PEN` 帧，Android 端应实现多点触控、压力、笔倾斜/旋转；手势映射建议提供“直接触控”和“触控板”两种模式。
-- 键盘：软键盘输入 + 常用组合键（Ctrl/Alt/Win/Esc/Tab/F1-F12）；横屏全屏、保持常亮、画中画。
-- 安全：凭证放 Android Keystore；继续使用现有的设备密钥/请求签名/证书固定；不要降级 TLS 校验。
-- WebRTC：优先复用 `vendor/webrtc`（webrtc-rs），保持自定义 FEC/FCT 和协议一致；如果 Android 上 DTLS/ICE 有兼容问题，再评估 `org.webrtc`，但那会带来两套媒体栈，尽量不作为首选。
-- UI 语言：Compose；与 Windows egui UI 不共享代码，但共享文案/i18n 资源格式可以后续统一。
-
-### 2.5 分阶段与粗略工作量
-
-| 阶段 | 内容 | 估算 |
-| --- | --- | --- |
-| 0. 技术验证 | `farwing-protocol`/`rtc-wire` 编译到 `aarch64-linux-android`；登录、设备列表、一条 WebRTC 会话、MediaCodec 出画面 | 1～2 周 |
-| 1. 核心抽取 | `client-core` + 平台 trait；Windows viewer 先切换到 core，验证不回归 | 3～4 周 |
-| 2. 主控 MVP | Compose 登录/设备列表/会话页；H.264 解码；触控鼠标；音频；断线重连 | 4～6 周 |
-| 3. 主控完善 | 多显示器、画质/码率、剪贴板、文件、软键盘、笔、PWA 兜底 | 4～6 周 |
-| 4. 被控（可选） | MediaProjection 采集 + MediaCodec 编码；观看先做，控制依赖 Shizuku/Accessibility | 2～3 个月+ |
-
-> 估算按 1～2 名熟悉 Rust/Android 的开发者计算，实际取决于 WebRTC 在 Android 上的验证结果。
-
-### 2.6 技术风险
-
-| 风险 | 影响 | 缓解 |
-| --- | --- | --- |
-| webrtc-rs 在 Android 的 DTLS/ICE 兼容性 | 阻塞核心链路 | 阶段 0 先做最小会话；必要时评估 org.webrtc |
-| MediaCodec 延迟/兼容性 | 体验差 | H.264 起步；异步模式；按设备能力降级 |
-| 触控映射复杂 | 操作不自然 | 直接触控/触控板双模式；可配置 |
-| 后台保活/电量 | 连接易断 | ForegroundService；连接状态提示 |
-| 被控输入注入 | 功能不完整 | 先看屏幕；控制依赖 Shizuku/企业方案 |
-| Play 政策 | 无法上架 | 先 sideload；上架前做合规评估 |
-
-### 2.7 Android CI
-
-- 用 `cargo-ndk` 构建 `aarch64-linux-android` / `armv7-linux-androideabi` / `x86_64-linux-android`。
-- Gradle 构建 APK/AAB；JDK 17；Android SDK/NDK 固定在 CI 镜像或 runner 上。
-- 签名 keystore 放 CNB 密钥仓库；`versionCode` 由 semver 生成。
-- CNB 官方 Linux runner 足够；不需要 Windows runner。
-- 产物命名建议 `Farwing-vX.Y.Z-android.apk`，并在 release notes 标注最低 Android 版本、ABI、是否签名。
+主控接入和真机验收见 [Android 主控设计](android-controller-plan.md)，跨端复用见[客户端接入边界](client-core-plan.md)。支持范围及构建以 [Android 说明](../../android/README.md)为准。
 
 ---
 
@@ -329,17 +233,9 @@ Android 平台实现
 - `CNB_TOKEN` 在可信事件（push/tag/cron）有仓库读写；PR 事件是只读，适合做检查，不适合发布。
 - Fork 仓库默认不自动触发流水线，需要在仓库设置里打开“允许自动触发”。
 
-### 3.2 推荐流水线矩阵
+### 3.2 平台验证
 
-| 触发 | Runner | 内容 |
-| --- | --- | --- |
-| PR / push main | Linux 官方 | `cargo fmt --check`、协议 crate 测试、服务端 `cargo test`、网页 `npm run check/build`、Android Rust 编译（有工程后） |
-| PR / push main | GitHub Actions Windows（可选） | `cargo fast-test --lib`、客户端 `cargo check`、格式检查 |
-| 每日/夜间 | Linux 官方 | 全量测试、`cargo audit` / `cargo deny`、网页测试、上游 dry-run |
-| 每周一 | Linux 官方 | 上游同步 PR |
-| 每周一 | Linux 官方 | 发布准备 PR（版本号 + changelog） |
-| tag `v*` | GitHub Actions Windows | 构建客户端/服务端/Android、签名、打包、发布 |
-| 手动按钮 | 各自 | 立即同步、准备发布、发布当前版本、Windows 构建检查、Android 构建 |
+检查范围见[跨平台验证](../../README.md#跨平台验证)。[CNB 流水线](../../.cnb.yml)负责主仓检查和发行，[镜像验证](../../.github/workflows/platform-checks.yml)与[发布构建](../../.github/workflows/windows-build.yml)分开运行。
 
 ### 3.3 版本与 tag
 

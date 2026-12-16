@@ -80,7 +80,7 @@ cargo fast-test --lib          # 本地迭代的单元测试
 在 x86-64 Linux 上使用 Rust stable、C/C++ 工具链、CMake、NASM、`pkg-config` 和 ALSA 开发库构建：
 
 ```sh
-cargo build --locked --release --bin Yonder
+cargo build --locked --release --no-default-features --features controller --bin Yonder
 ./target/release/Yonder
 ```
 
@@ -95,6 +95,10 @@ Linux 主控支持桌面和声音、键鼠、串流设置及多屏观看。x86-6
 Linux 主控的剪贴板支持纯文本、HTML、RTF、图片和文件。自动同步默认开启，按远端设备保存；「高级设置 → 获取被控剪贴板」可在仅观看时取回当前内容。支持 X11 和提供剪贴板数据控制协议的 Wayland。接收文件需要可用的 FUSE，实际粘贴时读取文件内容。跨桌面文件拖放待适配。
 
 服务端是独立的 Cargo 工作区，构建方法见 [server/README.md](server/README.md)。
+
+### 跨平台验证
+
+CNB 的推送与 PR 检查分别运行 [Linux 主控构建与测试、Android 宿主机测试、公共库测试](scripts/ci/check_client.sh)。镜像主线的[平台工作流](.github/workflows/platform-checks.yml)单独验证 Windows 客户端及 Android ARM64 原生库。Android 的设备验收见[主控接入与验收](docs/dev/android-controller-plan.md)，跨端依赖见[客户端接入边界](docs/dev/client-core-plan.md)。
 
 ### 品牌资源维护
 
