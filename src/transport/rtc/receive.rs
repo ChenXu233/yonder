@@ -6,7 +6,7 @@ use super::feedback::{
 };
 use super::ingress::{
     MediaRecoveryFlags, OrderedVideoIngress, PendingMediaPacket, VideoIngressOrigin,
-    VideoInterceptorDrainers, parse_rsfec_recovered_packets, recover_rtx_packet,
+    VideoInterceptorDrainers, parse_rsfec_recovered_packets,
     remember_fec_source,
 };
 use super::negotiation::{
@@ -25,6 +25,7 @@ use crate::transport::video_receiver::{
     ReceiverResult, VideoCodecKind, VideoHeaderExtensions, VideoStreamReceiver,
 };
 use bytes::Bytes;
+use farwing_rtc_wire::recover_rtx_packet;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};

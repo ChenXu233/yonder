@@ -464,7 +464,7 @@ impl Encoder {
                     nv::NV_ENC_HEVC_PROFILE_MAIN_GUID
                 };
             }
-            config.gopLength = u32::MAX;
+            config.gopLength = 120;
             config.frameIntervalP = 1;
             config.frameFieldMode =
                 nv::NV_ENC_PARAMS_FRAME_FIELD_MODE::NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
@@ -528,12 +528,12 @@ impl Encoder {
             } else {
                 let vui = if format.codec == Codec::H264 {
                     let h264 = &mut config.encodeCodecConfig.h264Config;
-                    h264.idrPeriod = u32::MAX;
+                    h264.idrPeriod = 120;
                     h264.maxNumRefFrames = 1;
                     h264.chromaFormatIDC = u32::from(format.chroma);
                     h264.sliceMode = 3;
                     h264.sliceModeData = 1;
-                    h264.set_repeatSPSPPS(0);
+                    h264.set_repeatSPSPPS(1);
                     h264.set_outputAUD(0);
                     h264.set_enableFillerDataInsertion(0);
                     // Without this, decoders may infer a full DPB of reorder

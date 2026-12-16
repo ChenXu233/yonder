@@ -12,6 +12,8 @@ use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
 };
 
+pub mod h264;
+
 pub const TRANSPORT_CC_URI: &str =
     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 pub const MID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
@@ -33,6 +35,11 @@ pub const RSFEC_MIME_TYPE: &str = webrtc::RSFEC_MIME_TYPE;
 pub const RSFEC_FMTP: &str = "max-k=109;repair-window=10000000;rtx-as-source=1";
 pub const OPUS_FMTP: &str = "minptime=10;stereo=1;useinbandfec=1";
 pub const OPUS_PAYLOAD_TYPE: u8 = 111;
+
+/// The largest data channel message both ends accept (`a=max-message-size`,
+/// RFC 8841). Farwing frames are bounded by it; a peer that never raises
+/// `max-message-size` keeps the 64 KiB default and drops the larger ones.
+pub const MAX_DATA_CHANNEL_MESSAGE_SIZE: u32 = 524_288;
 
 pub const AUDIO_EXTENSIONS: [&str; 3] = [TRANSPORT_CC_URI, MID_URI, AUDIO_LEVEL_URI];
 /// Only what a Farwing host sends and a viewer reads. Eight IDs keep every
@@ -129,6 +136,23 @@ pub fn rtx_payload_type(payload_type: u8) -> Option<u8> {
         .iter()
         .find(|c| c.mime_type == "video/rtx" && c.fmtp == apt)
         .map(|c| c.payload_type)
+}
+
+/// Restore the original RTP packet from a negotiated RTX payload (RFC 4588).
+pub fn recover_rtx_packet(
+    mut packet: webrtc::rtp::packet::Packet,
+    primary_payload_type: u8,
+    primary_ssrc: u32,
+) -> Option<webrtc::rtp::packet::Packet> {
+    if packet.payload.len() < 2 {
+        return None;
+    }
+    packet.header.sequence_number = u16::from_be_bytes([packet.payload[0], packet.payload[1]]);
+    packet.header.payload_type = primary_payload_type;
+    packet.header.ssrc = primary_ssrc;
+    packet.header.padding = false;
+    packet.payload = packet.payload.slice(2..);
+    Some(packet)
 }
 
 /// Opus and every video codec of [`VIDEO_CODECS`].
