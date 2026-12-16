@@ -4,7 +4,7 @@ use crate::features::chat::markdown::{Block, Inline, Names};
 use crate::features::chat::state::ChatState;
 use crate::features::chat::{ChatService, ImageKey, emoji};
 use crate::i18n::t;
-use crate::ui::theme::{ACCENT, LINE, MUTED, SURFACE, TEXT};
+use crate::ui::theme::{ACCENT, ACCENT_TEXT, LINE, MUTED, SURFACE, TEXT};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, vec2};
 use farwing_protocol::chat::{ChatUser, GroupState, Id, Status};
 
@@ -477,7 +477,7 @@ fn chip(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) -> egui::Respo
             RichText::new(text)
                 .size(size)
                 .color(color)
-                .background_color(Color32::from_rgba_unmultiplied(75, 136, 235, 46)),
+                .background_color(ACCENT.gamma_multiply(0.18)),
         )
         .sense(Sense::click()),
     )
@@ -514,7 +514,7 @@ fn inline(ui: &mut egui::Ui, cx: &mut Ctx<'_>, nodes: &[Inline], style: Style) {
             Inline::Link { href, children } => {
                 let label: String = crate::features::chat::markdown::plain(children, &cx.state.names(cx.group));
                 let response = ui
-                    .add(egui::Label::new(RichText::new(label).size(cx.size).color(ACCENT).underline()).sense(Sense::click()))
+                    .add(egui::Label::new(RichText::new(label).size(cx.size).color(ACCENT_TEXT).underline()).sense(Sense::click()))
                     .on_hover_text(href.as_str());
                 if response.clicked() {
                     cx.action = Some(RichAction::Link(href.clone()));
@@ -522,7 +522,7 @@ fn inline(ui: &mut egui::Ui, cx: &mut Ctx<'_>, nodes: &[Inline], style: Style) {
             }
             Inline::User(id) => {
                 let name = cx.state.names(cx.group).user(id);
-                let response = chip(ui, &format!("@{name}"), Color32::from_rgb(156, 192, 255), cx.size);
+                let response = chip(ui, &format!("@{name}"), ACCENT_TEXT, cx.size);
                 if response.clicked() {
                     cx.action = Some(RichAction::User(id.clone(), response.rect.left_bottom()));
                 }
@@ -531,17 +531,17 @@ fn inline(ui: &mut egui::Ui, cx: &mut Ctx<'_>, nodes: &[Inline], style: Style) {
                 let role = cx.group.and_then(|g| g.roles.iter().find(|r| r.id.to_string() == *id));
                 let color = role
                     .filter(|r| r.color != 0)
-                    .map_or(Color32::from_rgb(156, 192, 255), |r| rgb(r.color));
+                    .map_or(ACCENT_TEXT, |r| rgb(r.color));
                 chip(ui, &format!("@{}", cx.state.names(cx.group).role(id)), color, cx.size);
             }
             Inline::Channel(id) => {
-                chip(ui, &format!("#{}", cx.state.names(cx.group).channel(id)), Color32::from_rgb(156, 192, 255), cx.size);
+                chip(ui, &format!("#{}", cx.state.names(cx.group).channel(id)), ACCENT_TEXT, cx.size);
             }
             Inline::Everyone => {
-                chip(ui, &format!("@{}", t().chat.mention_all), Color32::from_rgb(156, 192, 255), cx.size);
+                chip(ui, &format!("@{}", t().chat.mention_all), ACCENT_TEXT, cx.size);
             }
             Inline::Here => {
-                chip(ui, &format!("@{}", t().chat.mention_here), Color32::from_rgb(156, 192, 255), cx.size);
+                chip(ui, &format!("@{}", t().chat.mention_here), ACCENT_TEXT, cx.size);
             }
         }
     }

@@ -1,19 +1,19 @@
-# systemd unit for Farwing Server. `sudo sh deploy/install.sh` does all of
+# systemd unit for Yonder Server. `sudo sh deploy/install.sh` does all of
 # the following and listens on 443; by hand:
 #
 #   sudo useradd --system --home-dir /var/lib/farwing-server --shell /usr/sbin/nologin farwing
-#   sudo install -m 0755 target/release/farwing-server /usr/local/bin/
-#   sudo cp deploy/farwing-server.service /etc/systemd/system/
-#   sudo systemctl daemon-reload && sudo systemctl enable --now farwing-server
-#   journalctl -u farwing-server | grep "setup code"    # then open https://<host>:8443/setup
+#   sudo install -m 0755 target/release/yonder-server /usr/local/bin/
+#   sudo cp deploy/yonder-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now yonder-server
+#   journalctl -u yonder-server | grep "setup code"    # then open https://<host>:8443/setup
 #
 # Everything else is set up in the web console. A new setup code (recovering
 # an administrator) is printed by, as the service user:
-#   sudo -u farwing farwing-server --data-dir /var/lib/farwing-server setup-code
+#   sudo -u farwing yonder-server --data-dir /var/lib/farwing-server setup-code
 
 [Unit]
-Description=Farwing Server (self-hosted remote desktop backend)
-Documentation=file:///usr/local/share/doc/farwing-server/README.md
+Description=Yonder Server (self-hosted remote desktop backend)
+Documentation=file:///usr/local/share/doc/yonder-server/README.md
 After=network-online.target
 Wants=network-online.target
 
@@ -21,8 +21,8 @@ Wants=network-online.target
 Type=simple
 User=farwing
 Group=farwing
-Environment=FARWING_DATA_DIR=/var/lib/farwing-server
-ExecStart=/usr/local/bin/farwing-server
+Environment=YONDER_DATA_DIR=/var/lib/farwing-server
+ExecStart=/usr/local/bin/yonder-server
 Restart=on-failure
 RestartSec=3
 KillSignal=SIGTERM

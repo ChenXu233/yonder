@@ -1,4 +1,4 @@
-//! Native Linux device center. Authentication and sessions use the Farwing client stack.
+//! Native Linux device center. Authentication and sessions use the Yonder client stack.
 #[path = "linux/center.rs"]
 mod center;
 #[path = "linux/cli.rs"]
@@ -38,11 +38,12 @@ use std::sync::{Arc, mpsc};
 
 #[derive(Parser)]
 #[command(
-    name = "Farwing",
+    name = crate::product::PRODUCT_NAME,
     version,
-    about = "Farwing remote desktop client for Linux"
+    about = "Yonder remote desktop client for Linux"
 )]
 struct Arguments {
+    /// Isolated client profile. Defaults to YONDER_PROFILE, then FARWING_PROFILE, then default.
     #[arg(long)]
     profile: Option<String>,
     #[arg(long)]
@@ -72,7 +73,7 @@ pub fn run() -> Result<()> {
             .with_inner_size([1000.0, 680.0])
             .with_min_inner_size([720.0, 560.0])
             .with_icon(branding::icon())
-            .with_app_id("farwing"),
+            .with_app_id(crate::product::PRODUCT_PREFIX),
         ..Default::default()
     };
     let entered = runtime.enter();

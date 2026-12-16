@@ -21,7 +21,7 @@ thread_local! {
     static DISPLAY_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-const CLASS: PCWSTR = w!("Farwing.Participant.Overlay");
+const CLASS: PCWSTR = w!("Yonder.Participant.Overlay");
 /// 32bpp premultiplied ARGB, as `UpdateLayeredWindow` expects.
 const PARGB: i32 = 0x000e200b;
 
@@ -406,7 +406,7 @@ impl Surface {
                     | WS_EX_TOOLWINDOW
                     | WS_EX_TOPMOST,
                 CLASS,
-                w!("Farwing 参与者指针"),
+                w!("Yonder 参与者指针"),
                 WS_POPUP,
                 at.0,
                 at.1,

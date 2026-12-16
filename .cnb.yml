@@ -269,11 +269,13 @@ $:
         GITHUB_REPO: ChenXu233/farwing
         GITHUB_WORKFLOW: windows-build.yml
       stages:
-        - name: check version
+        - name: check version and release layout
           timeout: 10m
           image: python:3.12-bookworm
           script: |
+            set -e
             python3 scripts/ci/check_version.py --tag "$CNB_BRANCH"
+            python3 -m unittest discover -s scripts/ci
         - name: build web console
           timeout: 20m
           image: node:22-bookworm
@@ -326,7 +328,7 @@ $:
         - name: create cnb release
           type: git:release
           options:
-            title: Farwing $CNB_BRANCH
+            title: Yonder · 彼方 $CNB_BRANCH
             descriptionFromFile: release-assets/release-notes.md
             latest: true
         - name: upload release assets

@@ -1,6 +1,6 @@
 #![allow(
     non_snake_case,
-    reason = "The executable uses the Farwing product name."
+    reason = "The executable uses the Yonder product name."
 )]
 
 use std::path::PathBuf;
@@ -18,14 +18,14 @@ use farwing::session::controller;
 
 #[derive(Parser)]
 #[command(
-    name = "Farwing",
+    name = product::PRODUCT_NAME,
     version,
-    about = "Farwing Client — 自建远程桌面与串流客户端"
+    about = "Yonder Client — 自建远程桌面与串流客户端"
 )]
 struct Cli {
     #[arg(long, hide = true)]
     bootstrap_version: bool,
-    /// 配置档名称，隔离身份、配置和凭据（开发时多实例并行）；未指定时读取 FARWING_PROFILE，否则为 default
+    /// 配置档名称，隔离身份、配置和凭据。依次读取 YONDER_PROFILE、FARWING_PROFILE，默认 default
     #[arg(long, global = true, value_name = "NAME")]
     profile: Option<String>,
     /// 日志过滤器，例如 info、debug、trace 或 farwing=trace
@@ -140,7 +140,7 @@ enum Commands {
         #[arg(long)]
         transport: Option<media::TransportChoice>,
     },
-    /// 设置或查看本 profile 使用的 Farwing 服务器
+    /// 设置或查看本 profile 使用的 Yonder 服务器
     Server {
         #[command(subcommand)]
         action: ServerAction,
@@ -185,7 +185,7 @@ enum Commands {
     },
     /// 显示本机的设备 ID 与设备公钥（信任本机时对方需要）
     Id,
-    /// 发现局域网中的 Farwing 被控端
+    /// 发现局域网中的 Yonder 被控端
     Lan {
         /// 等待应答的秒数
         #[arg(long, default_value_t = 2)]
@@ -535,7 +535,7 @@ enum GrantAction {
 enum TrustedAction {
     /// 列出本机信任的设备，以及信任本机的设备
     List,
-    /// 信任一台设备（对方用 `Farwing id` 查看设备 ID 与公钥）
+    /// 信任一台设备（对方用 `Yonder id` 查看设备 ID 与公钥）
     Add {
         /// 对方的设备 ID
         device_id: String,
@@ -559,7 +559,7 @@ enum TrustedAction {
 enum ServerAction {
     /// 保存服务器地址（可选固定证书指纹或导入自定义 CA）
     Set {
-        /// 例如 farwing.example.com:8443 或 https://farwing.example.com
+        /// 例如 yonder.example.com:8443 或 https://yonder.example.com
         address: String,
         /// 自签名证书的 SHA-256 指纹（`server probe` 可查看）
         #[arg(long)]

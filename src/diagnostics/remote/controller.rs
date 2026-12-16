@@ -216,7 +216,8 @@ async fn download(
 ) -> Result<(PathBuf, usize)> {
     let directory = bundle::output_directory()?;
     let path = directory.join(format!(
-        "Farwing-remote-diagnostics-{}-{}.zip",
+        "{}-remote-diagnostics-{}-{}.zip",
+        crate::APP_NAME,
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
         uuid::Uuid::new_v4().simple()
     ));

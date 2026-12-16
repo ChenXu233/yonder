@@ -180,6 +180,7 @@ fn export(
     roots.dedup();
     let mut warnings = Vec::new();
     let mut candidates = Vec::new();
+    let log_prefix = format!("{}-", crate::product::PRODUCT_PREFIX);
     for root in roots {
         cancelled(cancel)?;
         use std::os::windows::fs::MetadataExt;
@@ -200,7 +201,7 @@ fn export(
             let path = entry.path();
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if !(name.starts_with("farwing-") && name.ends_with(".log") || path == snapshot.file)
+            if !(name.starts_with(&log_prefix) && name.ends_with(".log") || path == snapshot.file)
                 || !regular(&path)
             {
                 continue;
@@ -277,7 +278,8 @@ fn export(
     let output = output_directory()?;
     fs::create_dir_all(&output)?;
     let name = format!(
-        "Farwing-diagnostics-{}-{}.zip",
+        "{}-diagnostics-{}-{}.zip",
+        crate::APP_NAME,
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     );

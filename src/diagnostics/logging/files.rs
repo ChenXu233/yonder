@@ -385,7 +385,7 @@ pub(super) fn managed_name(name: &str) -> bool {
     };
     let parts: Vec<_> = stem.split('-').collect();
     parts.len() == 4
-        && parts[0] == "farwing"
+        && parts[0] == crate::product::PRODUCT_PREFIX
         && chrono::NaiveDateTime::parse_from_str(parts[1], "%Y%m%dT%H%M%SZ").is_ok()
         && parts[2].parse::<u32>().is_ok()
         && parts[3].len() == 32
@@ -450,4 +450,11 @@ fn prune(directory: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn managed_logs_belong_only_to_this_distribution() {
+    let suffix = "20261020T123000Z-42-0123456789abcdef0123456789abcdef.0000.log";
+    assert!(managed_name(&format!("yonder-{suffix}")));
+    assert!(!managed_name(&format!("farwing-{suffix}")));
 }

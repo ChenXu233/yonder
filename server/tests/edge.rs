@@ -51,7 +51,7 @@ async fn an_edge_node_joins_and_relays() {
         .await;
     let id = created.ok()["node"]["id"].as_str().unwrap().to_owned();
     let link = created.ok()["link"].as_str().unwrap().to_owned();
-    assert!(created.ok()["command"].as_str().unwrap().starts_with("farwing-server edge --join "));
+    assert!(created.ok()["command"].as_str().unwrap().starts_with("yonder-server edge --join "));
     assert!(link.starts_with(&format!("https://127.0.0.1:{}/edge/fwj_", srv.port)), "{link}");
     // Loopback ports for the test.
     srv.admin_call(

@@ -1,7 +1,16 @@
 // Server overview: live counts, server facts and the latest audit events.
 import { auditDetail } from '../../i18n/audit';
 import { useLang, useT } from '../../i18n/react';
-import { auditKindText, bitrate, bytes, dateTime, displayName, duration, listText } from '../../lib/format';
+import {
+  auditKindText,
+  bitrate,
+  bytes,
+  dateTime,
+  displayName,
+  duration,
+  instanceText,
+  listText,
+} from '../../lib/format';
 import { Link } from '../../lib/router';
 import type { Overview } from '../../lib/types';
 import { useApi } from '../../lib/useApi';
@@ -13,10 +22,14 @@ export default function AdminOverview() {
   const m = t.admin.overview;
   const { data, error } = useApi<Overview>('/api/v2/admin/overview', 5000);
   if (!data) return <PageState title={t.nav.adminHome} error={error} />;
+  const instance = instanceText(data.instance_name);
   const onOff = (on: boolean) => (on ? <Badge tone="green">{t.common.on}</Badge> : <Badge>{t.common.off}</Badge>);
   return (
     <div className="stack">
-      <PageHeader title={t.nav.adminHome} subtitle={`${data.instance_name} · Farwing Server ${data.version}`} />
+      <PageHeader
+        title={t.nav.adminHome}
+        subtitle={[instance, `Yonder Server ${data.version}`].filter(Boolean).join(' · ')}
+      />
       {error && <Alert tone="amber">{t.common.refreshFailed(error)}</Alert>}
       <div className="grid grid-stats">
         <Stat

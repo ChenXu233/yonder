@@ -1,4 +1,4 @@
-//! The shared brand artwork: the Farwing mark and wordmark, drawn from the
+//! The shared Yonder mark and wordmark, drawn from the
 //! same PNGs as the desktop client (`assets/brand`), resampled to the size
 //! they are drawn at so small sizes stay sharp.
 
@@ -8,9 +8,9 @@ use egui::{Color32, Rect, TextureHandle, TextureOptions, pos2, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Art {
-    /// The winged F alone.
+    /// The full-colour bird from the distribution artwork.
     Mark,
-    /// `farwing` in the logo's lettering.
+    /// The Yonder lettering.
     Wordmark,
 }
 
@@ -33,7 +33,7 @@ fn source(art: Art) -> &'static image::RgbaImage {
     static SOURCES: [OnceLock<image::RgbaImage>; 2] = [const { OnceLock::new() }; 2];
     SOURCES[art as usize].get_or_init(|| {
         let mut pixels = decode(match art {
-            Art::Mark => include_bytes!("../../../../assets/brand/mark.png"),
+            Art::Mark => include_bytes!("../../../../assets/brand/yonder-mark-1024.png"),
             Art::Wordmark => include_bytes!("../../../../assets/brand/wordmark.png"),
         });
         for pixel in pixels.pixels_mut() {
@@ -47,7 +47,7 @@ fn source(art: Art) -> &'static image::RgbaImage {
 }
 
 /// Draw `art` into `rect` (of the artwork's aspect ratio), aligned to whole
-/// pixels. `tint` colours the white mark and wordmark.
+/// pixels. Use white to preserve the colours of the mark.
 pub fn paint(painter: &egui::Painter, rect: Rect, art: Art, tint: Color32) {
     let ctx = painter.ctx();
     let scale = ctx.pixels_per_point();
@@ -55,7 +55,7 @@ pub fn paint(painter: &egui::Painter, rect: Rect, art: Art, tint: Color32) {
         ((rect.width() * scale).round() as u32).max(1),
         ((rect.height() * scale).round() as u32).max(1),
     ];
-    let id = egui::Id::new(("farwing-artwork", art, size));
+    let id = egui::Id::new(("yonder-artwork", art, size));
     let texture = ctx
         .data(|data| data.get_temp::<TextureHandle>(id))
         .unwrap_or_else(|| {
@@ -72,7 +72,7 @@ pub fn paint(painter: &egui::Painter, rect: Rect, art: Art, tint: Color32) {
                 }
             }
             let texture = ctx.load_texture(
-                format!("farwing-{art:?}-{}x{}", size[0], size[1]),
+                format!("yonder-{art:?}-{}x{}", size[0], size[1]),
                 egui::ColorImage::from_rgba_premultiplied(
                     [size[0] as usize, size[1] as usize],
                     pixels.as_raw(),
@@ -107,12 +107,12 @@ pub fn paint_logo(
         pos2(left, top),
         vec2(mark_height * Art::Mark.aspect(), mark_height),
     );
-    paint(painter, mark, Art::Mark, super::theme::ACCENT);
+    paint(painter, mark, Art::Mark, Color32::WHITE);
     let height = mark_height * WORDMARK_HEIGHT;
     let word = Rect::from_min_size(
         pos2(
             mark.right() + mark_height * LOGO_GAP,
-            top + mark_height * WORDMARK_TOP,
+            center_y - height * 0.5,
         ),
         vec2(height * Art::Wordmark.aspect(), height),
     );
@@ -125,11 +125,10 @@ pub fn logo_size(mark_height: f32) -> egui::Vec2 {
     let wordmark = mark_height * WORDMARK_HEIGHT;
     vec2(
         mark_height * (Art::Mark.aspect() + LOGO_GAP) + wordmark * Art::Wordmark.aspect(),
-        mark_height * (WORDMARK_TOP + WORDMARK_HEIGHT),
+        mark_height,
     )
 }
 
-// The horizontal lockup, relative to the mark's height.
-const LOGO_GAP: f32 = 0.283;
-const WORDMARK_HEIGHT: f32 = 0.985;
-const WORDMARK_TOP: f32 = 0.12;
+// Dimensions in assets/brand/horizontal-dark.svg, relative to the mark.
+const LOGO_GAP: f32 = 48.0 / 204.0;
+const WORDMARK_HEIGHT: f32 = 140.0 / 204.0;

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"
+     role="img" aria-labelledby="yonder-title yonder-desc">
+  <title id="yonder-title">Yonder · 彼方</title>
+  <desc id="yonder-desc">单翼侧飞的毕方，鸟身向上转 24 度，头喙与分叉尾羽同为青色剪影，朱金火翼从肩背扬起。</desc>
+  <g transform="translate(0 8)">
+  <path fill="#009993" transform="rotate(-24 128 124)" d="M9 191C65 166 64 110 121 106C155 103 163 59 196 59Q209 59 219 69L248 64L210 87C183 98 184 142 136 161Q105 174 77 172Q55 196 28 205L52 171Q28 186 9 191Z"/>
+  <g id="yonder-fire-wing">
+  <path fill="#F44430" d="M154 114C125 58 64 63 23 16C24 62 46 95 88 112Q50 110 22 92C44 136 80 152 126 137Q143 129 154 114Z"/>
+  <path fill="#FF761F" d="M23 16C64 63 125 58 154 114Q143 129 126 137C127 92 45 98 23 16Z"/>
+  <path fill="#FFBC36" d="M23 16Q40 51 83 69Q115 82 132 108Q109 86 72 77Q33 67 23 16Z"/>
+  </g>
+  </g>
+</svg>

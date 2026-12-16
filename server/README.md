@@ -1,19 +1,21 @@
-# Farwing Server
+# Yonder Server
 
-Farwing Server 是 Farwing（自托管远程桌面）的服务端：账号、设备身份与设备管理、好友与授权、HTTPS 控制面（`/api/v2/...`）、WSS 实时面（`/api/v2/ws`，设备在线、会话协调、SDP/ICE 中转、推送）、远程协助（PAKE 中转）、电源与网络唤醒、TURN 临时凭据、可选的内置 STUN/TURN，以及同一端口上的**网页端**（用户中心、管理后台、浏览器里的远程桌面，见下文“网页端”）。服务端实现 **Farwing Protocol v2**：规范见 `docs/protocol/farwing-protocol.md` 与 `docs/protocol/peer-messages.md`（设计与决策记录见 `docs/protocol/v2-design.md`），线上类型来自 `crates/protocol`（crate `farwing-protocol`，服务端启用 `crypto` 特性）。不提供与旧版本（包括 v1）的兼容，客户端与服务端须使用同一版本（见下文“升级”）。
+Yonder · 彼方是基于 Farwing 的独立发行版，非上游官方版本。[发行说明与许可](../FORK.md) · [对应源码](https://cnb.cool/ChenXu233/farwing) · [GitHub 镜像](https://github.com/ChenXu233/farwing)。
+
+Yonder Server 是 Yonder（自托管远程桌面）的服务端：账号、设备身份与设备管理、好友与授权、HTTPS 控制面（`/api/v2/...`）、WSS 实时面（`/api/v2/ws`，设备在线、会话协调、SDP/ICE 中转、推送）、远程协助（PAKE 中转）、电源与网络唤醒、TURN 临时凭据、可选的内置 STUN/TURN，以及同一端口上的**网页端**（用户中心、管理后台、浏览器里的远程桌面，见下文“网页端”）。服务端实现 **Farwing Protocol**：规范见 `docs/protocol/farwing-protocol.md` 与 `docs/protocol/peer-messages.md`（设计与决策记录见 `docs/protocol/v2-design.md`），线上类型来自 [`crates/protocol`](../crates/protocol/src/lib.rs)（crate `farwing-protocol`，服务端启用 `crypto` 特性）。客户端与服务端须使用兼容的协议版本（见下文“升级”）。
 
 服务端不转码音视频：两人会话的媒体经 WebRTC（DTLS-SRTP）端到端加密，TURN 只转发密文；多人观看时可经服务端的转发器（见“多人转发”），默认对每一帧另做端到端加密，转发器只看得到包头。远程协助的验证码也不经过服务端：双方通过服务端中转 SPAKE2 消息，服务端看不到协助码。
 
-> **未验证事项**：本服务端在 Windows 上开发和测试（`cargo test` 全部通过，测试在进程内启动服务并通过真实 HTTPS/WSS 与 TURN 连接验证；初始化、设置在运行中生效、监听地址确认与恢复、证书上传、API 令牌也由测试与本机网页端验证）。开发环境中**无法运行 Linux、Docker 和 coturn**，因此以下内容**均未实际验证**：在 Linux 上构建与运行（Linux 程序由 Windows 上的 `cargo zigbuild` 交叉编译，确认是静态链接的 x86_64 / AArch64 ELF，未在 Linux 上运行过）、`Dockerfile`、`docker-compose.yml`、`deploy/farwing-server.service`（systemd）与 `deploy/install.sh`（只在 Windows 上用替身命令走过流程）、coturn 配置及其与本服务的互通、真实进程中的 SIGTERM/Ctrl-C 信号处理（优雅退出逻辑本身由测试覆盖）。部署前请自行验证。自动证书（ACME）用 Let's Encrypt 的测试 CA Pebble 在本机验证过 TLS-ALPN-01、HTTP-01、重启复用与失败重试，没有对真实的 Let's Encrypt 与公网域名验证。网页端只在本机 Chrome 中验证过（直连、经内置 TURN 中继、经带路径前缀的反向代理观看本机被控，访问码与“请对方确认”的访客观看；网页控制的键鼠注入、锁定键同步、剪贴板、文件上传下载与权限上限）；Firefox / Safari、手机实机触屏、指针锁定与全屏键盘锁定的真实操作、装有虚拟声卡时的麦克风、跨公网与真实证书、`build-web.sh` 与 Dockerfile 中的前端构建阶段未实际验证。
+> **未验证事项**：本服务端在 Windows 上开发和测试（`cargo test` 全部通过，测试在进程内启动服务并通过真实 HTTPS/WSS 与 TURN 连接验证；初始化、设置在运行中生效、监听地址确认与恢复、证书上传、API 令牌也由测试与本机网页端验证）。开发环境中**无法运行 Linux、Docker 和 coturn**，因此以下内容**均未实际验证**：在 Linux 上构建与运行（Linux 程序由 Windows 上的 `cargo zigbuild` 交叉编译，确认是静态链接的 x86_64 / AArch64 ELF，未在 Linux 上运行过）、`Dockerfile`、`docker-compose.yml`、`deploy/yonder-server.service`（systemd）与 `deploy/install.sh`（只在 Windows 上用替身命令走过流程）、coturn 配置及其与本服务的互通、真实进程中的 SIGTERM/Ctrl-C 信号处理（优雅退出逻辑本身由测试覆盖）。部署前请自行验证。自动证书（ACME）用 Let's Encrypt 的测试 CA Pebble 在本机验证过 TLS-ALPN-01、HTTP-01、重启复用与失败重试，没有对真实的 Let's Encrypt 与公网域名验证。网页端只在本机 Chrome 中验证过（直连、经内置 TURN 中继、经带路径前缀的反向代理观看本机被控，访问码与“请对方确认”的访客观看；网页控制的键鼠注入、锁定键同步、剪贴板、文件上传下载与权限上限）；Firefox / Safari、手机实机触屏、指针锁定与全屏键盘锁定的真实操作、装有虚拟声卡时的麦克风、跨公网与真实证书、`build-web.sh` 与 Dockerfile 中的前端构建阶段未实际验证。
 
 ## 构建
 
-需要 Rust 1.88 或更新版本（开发时使用 1.95）。服务端是独立的 Cargo 工作区，有自己的 `Cargo.lock` 和 `target/`：
+需要 Rust 1.88 或更新版本（开发时使用 1.95）。服务端是独立的 Cargo 工作区，有自己的 `Cargo.lock` 和 `target/`。Cargo 包名 `farwing-server` 和库名 `farwing_server` 保持兼容，发布的可执行文件名为 `yonder-server`：
 
 ```sh
 cd server
 cargo build --release
-# 产物：server/target/release/farwing-server
+# 产物：server/target/release/yonder-server
 cargo test          # 集成测试：进程内启动服务，HTTPS/WSS/TURN 全流程
 ```
 
@@ -36,18 +38,18 @@ cd server
 cargo zigbuild --release --locked --target x86_64-unknown-linux-musl    # 或 aarch64-unknown-linux-musl
 ```
 
-程序在 `target/<目标>/release/farwing-server`。
+程序在 `target/<目标>/release/yonder-server`。
 
 Docker 镜像必须**在仓库根目录**构建（构建上下文需要 `crates/protocol`）：
 
 ```sh
-docker build -f server/Dockerfile -t farwing-server .
+docker build -f server/Dockerfile -t yonder-server .
 ```
 
 ## 首次启动
 
 ```sh
-farwing-server --data-dir /var/lib/farwing-server
+yonder-server --data-dir /var/lib/farwing-server
 ```
 
 第一次启动时服务端用默认设置运行（自签证书、内置中转、`0.0.0.0:8443`），并在控制台打印一次性初始化码：
@@ -64,9 +66,11 @@ This server has not been set up. Open https://<this server>:8443/setup and enter
 
 | 用法 | 说明 |
 | --- | --- |
-| `farwing-server [--data-dir DIR] [--listen ADDR]` | 运行服务；Ctrl-C / SIGTERM 时优雅退出（通知会话 `server_shutdown`，关闭连接）。数据目录默认为程序旁的 `data/`（环境变量 `FARWING_DATA_DIR`）。`--listen`（`FARWING_LISTEN`）固定网页与接口的监听地址，此时不能在线修改（容器中使用） |
-| `farwing-server edge [--data-dir DIR] [--join LINK]` | 以边缘中转节点运行（见“中转节点”）：第一次带上网页端“中转节点”页给出的加入链接，之后只需 `--data-dir` |
-| `farwing-server setup-code [--data-dir DIR]` | 打印新的一次性初始化码（24 小时有效，取代之前的码）。未初始化时用于 `/setup`；之后用于恢复管理员：在 `/setup` 页输入它，把某个账号设为管理员并重设密码（同时关闭其二次验证、吊销其登录；账号不存在时新建） |
+| `yonder-server [--data-dir DIR] [--listen ADDR]` | 运行服务；Ctrl-C / SIGTERM 时优雅退出（通知会话 `server_shutdown`，关闭连接）。数据目录默认为程序旁的 `data/`（环境变量 `YONDER_DATA_DIR`）。`--listen`（`YONDER_LISTEN`）固定网页与接口的监听地址，此时不能在线修改（容器中使用） |
+| `yonder-server edge [--data-dir DIR] [--join LINK]` | 以边缘中转节点运行（见“中转节点”）：第一次带上网页端“中转节点”页给出的加入链接，之后只需 `--data-dir` |
+| `yonder-server setup-code [--data-dir DIR]` | 打印新的一次性初始化码（24 小时有效，取代之前的码）。未初始化时用于 `/setup`；之后用于恢复管理员：在 `/setup` 页输入它，把某个账号设为管理员并重设密码（同时关闭其二次验证、吊销其登录；账号不存在时新建） |
+
+命令行参数优先，其次是 `YONDER_DATA_DIR`、`YONDER_LISTEN`。对应的新变量未设置时，分别读取 `FARWING_DATA_DIR`、`FARWING_LISTEN`。开发网页端的 Vite 代理同样先读 `YONDER_SERVER`，再读 `FARWING_SERVER`。
 
 其他管理（账号、设备、会话、好友、设置）都在网页端完成，或用 API 令牌调用管理接口（[`docs/server-admin-api.md`](../docs/server-admin-api.md)）。`setup-code` 直接写数据库，可以在服务运行时执行；请以服务运行的同一系统用户执行（数据库文件权限）。
 
@@ -74,6 +78,7 @@ This server has not been set up. Open https://<this server>:8443/setup and enter
 
 设置是一份 JSON 文档，保存在数据库（`settings` 表），没有配置文件。网页端“服务器设置”分为基本、证书、中转与探测、账号与网页端、限额与超时、备份六组；全部键、默认值与各项的生效方式见 [`docs/server-admin-api.md`](../docs/server-admin-api.md) §4。要点：
 
+- 新实例默认名为 `Yonder`。网页在标志旁省略默认名（包括兼容值 `farwing`），不改写保存的实例名。
 - 保存前整份校验，被拒绝时不改变任何设置，网页上指出是哪一项（接口返回 `setting_invalid` 与 `field`、`problem`）。
 - 实例名称、注册、游客、码率上限、网页端、日志级别与限额立即生效；证书在新连接上更换；中转与 NAT 探测端点按新设置重启（经中转的连接自动重连）；监听地址与反向代理模式启动新监听后须在 60 秒内确认，未确认则恢复原地址。
 - 备份页可以导出设置（可选含密钥）并导入。
@@ -107,7 +112,7 @@ This server has not been set up. Open https://<this server>:8443/setup and enter
 - 网页控制需要服务端与被控都是本版本（被控要能识别服务端发来的权限上限）。
 - 不需要网页端时关闭“网页控制台”（`web.enabled = false`）：页面返回 404，接口不受影响，之后用 API 令牌或在服务器上恢复（见 `setup-code`）。
 
-## 协议 v2 要点
+## Farwing Protocol 要点
 
 ### 设备身份与请求签名
 
@@ -179,7 +184,7 @@ location / {
 “服务器设置 → 中转与探测”（`turn.mode`）：
 
 - **内置（`builtin`，默认）**：内置 STUN/TURN（webrtc-rs `turn` crate），同样使用上述 REST 凭据校验（过期即拒绝）。需要公网 IP（`public_ip`，写入中继候选；网页上可一键填入本机地址）；监听默认 UDP 与 TCP `0.0.0.0:3478`、TLS `0.0.0.0:5349`（`listen_tls`，可改端口，使用网页端的证书；反向代理模式下没有证书，不提供 TLS 中转），中转端口范围默认 49160–49200，`relay_bind`（中继套接字绑定地址，默认 `0.0.0.0`）、`relay_ip`（默认等于 `public_ip`）。`urls` 留空时自动生成 `stun:`/`turn:`/`turns:` 地址：TLS 地址用公开地址的域名（证书上的名字），公开地址是 IP 时用公网 IP。关闭“提供中转”（`relay = false`）时只运行 NAT 探测端点，客户端只拿到 STUN 地址。内置实现暂不支持 IPv6 中继。
-  客户端按实测在直连、UDP 中转、TCP / TLS 中转之间选择（`docs/protocol/v2-design.md` §11）；Farwing 客户端连接 TLS 中转时不校验证书（中转凭据另有签名，媒体端到端加密），浏览器只在证书受信任（上传或自动申请）时使用它。
+  客户端按实测在直连、UDP 中转、TCP / TLS 中转之间选择（`docs/protocol/v2-design.md` §11）；Yonder 客户端连接 TLS 中转时不校验证书（中转凭据另有签名，媒体端到端加密），浏览器只在证书受信任（上传或自动申请）时使用它。
 - **外部（`external`）**：使用 coturn 等，配置要点：
 
   ```
@@ -207,7 +212,7 @@ location / {
 
 - **行为**：端点只应答 STUN Binding 请求（RFC 5389，必须带 magic cookie），成功响应包含 `XOR-MAPPED-ADDRESS`、`RESPONSE-ORIGIN`（实际发出响应的端点的公网地址）与 `FINGERPRINT`；请求中的 `FINGERPRINT` 会被校验。无需认证。其他方法、指示、响应、无 cookie 的 RFC 3489 请求、格式错误或指纹错误的报文一律静默丢弃。
 - **`OTHER-ADDRESS`**：只有当端点属于完整的一组时才携带——即第二个公网 IP 上有相同的两个端口（A:p、A:q、B:p、B:q），取 IP 与端口都不同的那个端点。只有一个公网 IP 时**不发送** `OTHER-ADDRESS`（RFC 5780 7.4 的要求；否则标准客户端会把同一地址当作“另一 IP”，误判为与端点无关的映射）。
-- **`CHANGE-REQUEST`**（`0x0003`，change IP `0x04`、change port `0x02`）：从相应的另一个端点套接字发出响应（同 IP 另一端口 / 另一 IP 同端口 / 另一 IP 另一端口），优先与 `OTHER-ADDRESS` 一致的端点。没有这样的端点时回复 `420 Unknown Attribute`，`UNKNOWN-ATTRIBUTES` 中列出 `CHANGE-REQUEST`（RFC 5780 第 6 节的做法，不选择静默忽略，客户端可立即得到结论）。与 RFC 5780 略有不同：单 IP 双端口时也执行 change port（标准客户端在没有 `OTHER-ADDRESS` 时不会发送该请求，Farwing 客户端可借此检测端口相关的过滤）。
+- **`CHANGE-REQUEST`**（`0x0003`，change IP `0x04`、change port `0x02`）：从相应的另一个端点套接字发出响应（同 IP 另一端口 / 另一 IP 同端口 / 另一 IP 另一端口），优先与 `OTHER-ADDRESS` 一致的端点。没有这样的端点时回复 `420 Unknown Attribute`，`UNKNOWN-ATTRIBUTES` 中列出 `CHANGE-REQUEST`（RFC 5780 第 6 节的做法，不选择静默忽略，客户端可立即得到结论）。与 RFC 5780 略有不同：单 IP 双端口时也执行 change port（标准客户端在没有 `OTHER-ADDRESS` 时不会发送该请求，Yonder 客户端可借此检测端口相关的过滤）。
 - **不支持** `RESPONSE-PORT` 与 `PADDING`（二者可把响应引向其他端口或放大响应），与其他不认识的必须理解属性一样回复 `420`。
 - **限速**：按来源 IP（IPv6 按 /64）每秒 20 个响应、突发 40 个，超出的请求静默丢弃；跟踪的来源数有上限。响应只比请求略大（无 `SOFTWARE` 属性），反射放大有限。
 - **主 STUN/TURN 端口**（`listen_udp`，由 `turn` crate 处理）照常应答 Binding，但不支持 `CHANGE-REQUEST`，也不参与 `OTHER-ADDRESS` 的配对；它算作第一个端点（公网地址不得与额外端点重复）。端点列表为空时不额外开启任何端口。
@@ -230,7 +235,7 @@ location / {
 一台服务器即可完整运行（单机部署）。用户分布较广时，可以在各地加几台**边缘中转节点**：它们只提供 STUN、TURN（UDP / TCP / TLS）与 NAT 探测，没有数据库与账号，设置都由本服务器下发（`docs/protocol/deployment-design.md` §4）。
 
 1. 网页端“中转节点” → “添加节点”，填写名称与地区，得到一条加入命令（1 小时内有效，只能用一次）。
-2. 在节点机器上运行它（与本服务器相同的程序）：`farwing-server edge --join "https://<本服务器>/edge/<令牌>#<证书指纹>"`。节点生成自己的密钥、凭指纹核对本服务器（使用受信任的证书时按系统信任校验），身份保存在数据目录的 `edge.json`；以后用 `farwing-server edge --data-dir <目录>` 启动（systemd / Docker 同样）。
+2. 在节点机器上运行它（与本服务器相同的程序）：`yonder-server edge --join "https://<本服务器>/edge/<令牌>#<证书指纹>"`。节点生成自己的密钥、凭指纹核对本服务器（使用受信任的证书时按系统信任校验），身份保存在数据目录的 `edge.json`；以后用 `yonder-server edge --data-dir <目录>` 启动（systemd / Docker 同样）。
 3. 节点与本服务器保持一条签名的 WebSocket（`/api/v2/edge/ws`），断开后自动重连，中转在断开期间照常工作。网页上可以编辑节点的公网 IP（默认取它连接本服务器的地址）、监听端口、中转端口范围与带宽上限，停用、重新加入或移除节点。
 
 客户端在线时测量到各节点的往返时间（STUN，每 30 分钟一次）并上报；每个会话两端各拿到本服务器的中转（开启时）与离自己最近的 2 个可用节点，按实测在直连与各条中转之间选择。节点的中转凭据由中转密钥按节点派生，只在该节点有效；更换中转密钥时所有节点随之更新。概览显示经中转的会话数，会话页标注每个会话经过的中转。节点需要开放的端口与本服务器的中转相同（TCP / UDP 3478、TCP 5349、UDP 3479–3481 与中转端口范围），不需要开放网页端口。节点同时运行多人转发：被控测速后离它最近的节点承担它的转发房间。
@@ -260,15 +265,15 @@ location / {
 
 ```sh
 # 在仓库根目录构建镜像
-docker build -f server/Dockerfile -t farwing-server .
+docker build -f server/Dockerfile -t yonder-server .
 
 cd server
 docker compose up -d
-docker compose logs farwing-server | grep "setup code"     # 首次启动的初始化码
-docker compose exec farwing-server farwing-server setup-code   # 需要新的初始化码时
+docker compose logs yonder-server | grep "setup code"     # 首次启动的初始化码
+docker compose exec yonder-server yonder-server setup-code   # 需要新的初始化码时
 ```
 
-镜像以非 root 用户（uid 10001）运行，数据卷为 `/var/lib/farwing-server`（`FARWING_DATA_DIR`），监听地址由 `FARWING_LISTEN=0.0.0.0:8443` 固定。Compose 使用 host 网络：内置中转的端口范围直接可达，服务端也能看到客户端的真实地址（限速与网络唤醒的“同一网络”判断依赖它）。需要映射端口时改用 `ports`，并发布 8443/tcp、3478/udp+tcp、5349/tcp、3479–3481/udp 与中转端口范围；Docker 的 userland-proxy 若把来源地址改写成网桥地址，请在前面放反向代理并设置“受信任的代理”。
+镜像以非 root 用户 `farwing`（uid 10001）运行。Compose 将 `farwing-data` 卷挂载到 `/var/lib/farwing-server`。镜像用兼容变量设置数据目录和固定监听地址 `0.0.0.0:8443` 的默认值，显式指定 `YONDER_DATA_DIR`、`YONDER_LISTEN` 可覆盖它们。Compose 使用 host 网络：内置中转的端口范围直接可达，服务端也能看到客户端的真实地址（限速与网络唤醒的“同一网络”判断依赖它）。需要映射端口时改用 `ports`，并发布 8443/tcp、3478/udp+tcp、5349/tcp、3479–3481/udp 与中转端口范围；Docker 的 userland-proxy 若把来源地址改写成网桥地址，请在前面放反向代理并设置“受信任的代理”。
 
 ### 发布镜像与生产部署
 
@@ -284,17 +289,17 @@ docker compose exec farwing-server farwing-server setup-code   # 需要新的初
 
 ## systemd
 
-`sudo sh deploy/install.sh` 一步完成下面的安装（程序取自脚本旁边的 `x86_64/` 或 `aarch64/farwing-server`，或同目录的 `farwing-server`）：监听 TCP 443（用 drop-in 授予 `CAP_NET_BIND_SERVICE`，`--port` 改端口），在运行中的 ufw / firewalld 中放行端口，启动服务并打印初始化码；再次运行即升级，沿用原端口与数据。完整包中的教程 `packaging/release/GUIDE.md` 按这个方式部署。
+`sudo sh deploy/install.sh` 一步完成下面的安装（程序取自脚本旁边的 `x86_64/yonder-server` 或 `aarch64/yonder-server`，或同目录的 `yonder-server`）：监听 TCP 443（用 drop-in 授予 `CAP_NET_BIND_SERVICE`，`--port` 改端口），在运行中的 ufw / firewalld 中放行端口，启动服务并打印初始化码；再次运行即升级，沿用原端口与数据。完整包中的教程 `packaging/release/GUIDE.md` 按这个方式部署。
 
-手动安装见 `deploy/farwing-server.service` 文件头部的步骤。要点：
+全新手动安装见 `deploy/yonder-server.service` 文件头部的步骤。要点：
 
 ```sh
 sudo useradd --system --home-dir /var/lib/farwing-server --shell /usr/sbin/nologin farwing
-sudo install -m 0755 target/release/farwing-server /usr/local/bin/
-sudo cp deploy/farwing-server.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now farwing-server
-journalctl -u farwing-server | grep "setup code"                       # 首次启动的初始化码
-sudo -u farwing farwing-server --data-dir /var/lib/farwing-server setup-code   # 需要新的初始化码时
+sudo install -m 0755 target/release/yonder-server /usr/local/bin/
+sudo cp deploy/yonder-server.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now yonder-server
+journalctl -u yonder-server | grep "setup code"                       # 首次启动的初始化码
+sudo -u farwing yonder-server --data-dir /var/lib/farwing-server setup-code   # 需要新的初始化码时
 ```
 
 ## 备份
@@ -309,12 +314,18 @@ sudo -u farwing farwing-server --data-dir /var/lib/farwing-server setup-code   #
 
 ## 升级
 
+升级时保持数据目录、卷名和服务用户不变。`farwing.db` 是兼容文件名，**无需重命名**。同一数据目录只能运行一个服务实例。
+
+- **systemd**：如已启用或正在运行 `farwing-server.service`，先用 `sudo systemctl disable --now farwing-server` 停用旧单元，再安装 `yonder-server.service`。安装脚本复用 `farwing` 用户、`/var/lib/farwing-server` 和默认安装脚本生成的监听端口；自定义的 unit 覆盖项需自行核对并应用到新单元。
+- **Compose**：用原 Compose 文件执行 `docker compose down`（保留数据卷），再在同一项目名下用新文件启动 `yonder-server`。更改项目名会改变实际卷名；请核对挂载的是原卷。
+- **网页**：同一浏览器和站点来源继续使用原来的 IndexedDB 设备密钥及本地设置；清除站点数据会丢失设备身份。
+
 1. 备份（见上）。
 2. 停止服务，替换二进制（或重新构建镜像），启动服务。
-3. 数据库结构版本记录在 `meta` 表（当前为 5）。服务端只打开当前结构版本的数据库，**没有迁移**：其他版本的数据库（更旧或更新）一律拒绝启动并提示 `no migration: move the file aside to start with an empty database`，此时把旧文件移走后重新启动即得到空数据库（需重新创建账号，客户端重新登录）；新数据库直接按当前结构创建。回退版本时请使用升级前的备份。
+3. 数据库结构版本记录在 `meta` 表（以 [`SCHEMA_VERSION`](src/db.rs) 为准）。服务端只打开当前结构版本的数据库，**没有迁移**：其他版本的数据库（更旧或更新）一律拒绝启动并提示 `no migration: move the file aside to start with an empty database`，此时把旧文件移走后重新启动即得到空数据库（需重新创建账号，客户端重新登录）；新数据库直接按当前结构创建。回退版本时请使用升级前的备份。
 4. 会话与实时连接状态只在内存中：重启会结束所有会话（`server_shutdown`），客户端按协议重连（恢复令牌在重启后失效，客户端重新获取入场券）；账号登录与设备身份不受影响。
 
-**旧版本**：Farwing 尚未发布，不提供与旧版本的兼容（以后需要时另行设计）。客户端与服务端须使用同一版本；旧数据库按上面第 3 条处理。
+**版本兼容**：客户端与服务端须使用兼容的 Farwing Protocol 版本；保留数据路径不表示可跨数据库结构版本运行。
 
 ## 日志与隐私
 

@@ -15,7 +15,7 @@ use crate::session::device_session::DeviceRuntime;
 #[cfg(feature = "host")]
 use crate::session::presence::{ActivePresence, PresenceEvent, PresenceMode, PresenceState};
 
-/// `server set`: save the Farwing Server of this profile, unless it answers
+/// `server set`: save the Yonder Server of this profile, unless it answers
 /// that this build cannot use it.
 pub async fn server_set(address: &str, pin: Option<&str>, ca_file: Option<&std::path::Path>) -> Result<()> {
     let ca = ca_file
@@ -1198,7 +1198,7 @@ fn clipboard_checks(
         Ok(())
     };
     println!("1. 主控 → 被控：文本、HTML、图像（DIB）与 24 MiB 自定义格式");
-    let text = utf16("Farwing 剪贴板 v2 测试 ✓ 0123456789");
+    let text = utf16("Yonder 剪贴板 v2 测试 ✓ 0123456789");
     let html_id = system::register("HTML Format");
     let html = b"Version:0.9\r\nStartHTML:0000000105\r\nEndHTML:0000000175\r\nStartFragment:0000000141\r\nEndFragment:0000000139\r\n<html><body><!--StartFragment--><b>rich</b><!--EndFragment--></body></html>\0".to_vec();
     let mut dib = Vec::new();
@@ -1230,11 +1230,11 @@ fn clipboard_checks(
 
     println!("2. 主控 → 被控：文件（含空文件、空目录与 40 MiB 文件）");
     let files = vec![
-        (FileItem { path: "Farwing剪贴板".into(), attributes: 0x10, mtime: 133_700_000_000_000_000, size: 0 }, Vec::new()),
-        (FileItem { path: "Farwing剪贴板\\空目录".into(), attributes: 0x10, mtime: 133_700_000_000_000_000, size: 0 }, Vec::new()),
-        (FileItem { path: "Farwing剪贴板\\空文件.txt".into(), attributes: 0x20, mtime: 133_700_000_000_000_000, size: 0 }, Vec::new()),
-        (FileItem { path: "Farwing剪贴板\\小文件.txt".into(), attributes: 0x20, mtime: 133_700_000_000_000_000, size: 13 }, b"hello, world!".to_vec()),
-        (FileItem { path: "Farwing剪贴板\\大文件.bin".into(), attributes: 0x20, mtime: 133_700_000_000_000_000, size: 40 * 1024 * 1024 + 5 }, pattern(40 * 1024 * 1024 + 5, 9)),
+        (FileItem { path: "Yonder剪贴板".into(), attributes: 0x10, mtime: 133_700_000_000_000_000, size: 0 }, Vec::new()),
+        (FileItem { path: "Yonder剪贴板\\空目录".into(), attributes: 0x10, mtime: 133_700_000_000_000_000, size: 0 }, Vec::new()),
+        (FileItem { path: "Yonder剪贴板\\空文件.txt".into(), attributes: 0x20, mtime: 133_700_000_000_000_000, size: 0 }, Vec::new()),
+        (FileItem { path: "Yonder剪贴板\\小文件.txt".into(), attributes: 0x20, mtime: 133_700_000_000_000_000, size: 13 }, b"hello, world!".to_vec()),
+        (FileItem { path: "Yonder剪贴板\\大文件.bin".into(), attributes: 0x20, mtime: 133_700_000_000_000_000, size: 40 * 1024 * 1024 + 5 }, pattern(40 * 1024 * 1024 + 5, 9)),
     ];
     exchange.memory_offer(Vec::new(), files.clone())?;
     wait_format(system::register("FileGroupDescriptorW"))?;
@@ -1347,7 +1347,8 @@ pub fn id() -> Result<()> {
     println!("设备 ID：{}", device.identity.device_id);
     println!("设备公钥：{}", device.identity.public_key());
     println!(
-        "对方信任本机：Farwing trusted add {} --key {} --name \"{}\"",
+        "对方信任本机：{} trusted add {} --key {} --name \"{}\"",
+        crate::APP_NAME,
         device.identity.device_id,
         device.identity.public_key(),
         device.name
@@ -1361,7 +1362,7 @@ pub async fn lan(seconds: u64) -> Result<()> {
     use crate::transport::direct::store;
     let found = crate::transport::direct::lan::discover(Duration::from_secs(seconds.clamp(1, 30))).await?;
     if found.is_empty() {
-        println!("局域网中没有发现 Farwing 设备");
+        println!("局域网中没有发现 {} 设备", crate::APP_NAME);
         return Ok(());
     }
     let own = store::own_devices_account()

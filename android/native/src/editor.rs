@@ -59,7 +59,7 @@ impl Editor {
                     jni_sig!("(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
                     &[JValue::Object(&bytes), JValue::Object(&parent)],
                 )?;
-                let name = env.new_string("cool.cnb.farwing.RemoteEditor")?;
+                let name = env.new_string(concat!(env!("ANDROID_PACKAGE"), ".RemoteEditor"))?;
                 let class = env
                     .call_method(
                         &loader,

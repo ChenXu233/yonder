@@ -97,7 +97,7 @@ impl Overlay {
                 let class = WNDCLASSW {
                     lpfnWndProc: Some(window_proc),
                     hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
-                    lpszClassName: w!("Farwing.Annotation.Overlay"),
+                    lpszClassName: w!("Yonder.Annotation.Overlay"),
                     ..Default::default()
                 };
                 RegisterClassW(&class) != 0
@@ -311,8 +311,8 @@ impl Layer {
                     | WS_EX_NOACTIVATE
                     | WS_EX_TOOLWINDOW
                     | WS_EX_TOPMOST,
-                w!("Farwing.Annotation.Overlay"),
-                w!("Farwing 批注"),
+                w!("Yonder.Annotation.Overlay"),
+                w!("Yonder 批注"),
                 WS_POPUP,
                 screen.left,
                 screen.top,

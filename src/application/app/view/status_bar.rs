@@ -34,7 +34,7 @@ impl ServerState {
     fn color(self) -> Color32 {
         match self {
             Self::NotSet | Self::SignedOut => MUTED,
-            Self::Connecting => BLUE,
+            Self::Connecting => ACCENT_TEXT,
             Self::Online => GREEN,
             Self::Unreachable => AMBER,
         }
@@ -144,7 +144,7 @@ impl DeviceCenterApp {
 /// A small text action in the bar.
 fn link(ui: &mut egui::Ui, text: &str) -> bool {
     ui.add(
-        egui::Label::new(RichText::new(text).size(theme::TINY).color(BLUE))
+        egui::Label::new(RichText::new(text).size(theme::TINY).color(ACCENT_TEXT))
             .sense(Sense::click()),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)

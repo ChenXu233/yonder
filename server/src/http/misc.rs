@@ -26,7 +26,7 @@ pub async fn server_info(State(app): State<App>) -> Json<ServerInfo> {
             max: farwing_protocol::PROTOCOL_VERSION,
         },
         server: ServerIdentity {
-            name: "Farwing Server".to_owned(),
+            name: crate::SERVER_NAME.to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             instance_name: app.cfg().instance_name.clone(),
         },

@@ -1,18 +1,18 @@
-# Farwing Client 使用说明（Windows）
+# Yonder Client 使用说明（Windows）
 
-Farwing Client 是 Farwing 的 Windows 客户端，可作为主控（观看、控制其他设备）和被控（被其他设备连接）。所有账号、设备与会话协调都通过你自建的 Farwing Server 完成，客户端不连接任何第三方服务。
+Yonder Client 是本发行版的 Windows 客户端，可作为主控（观看、控制其他设备）和被控（被其他设备连接）。所有账号、设备与会话协调都通过你自建的 Yonder Server 完成，客户端不连接任何第三方服务。
 
 ## 1. 准备
 
 - Windows 10/11 x64。
-- 一台可访问的 Farwing Server（部署见 [server/README.md](../server/README.md)），以及管理员在网页端为你创建的账号（或邀请码注册）。
+- 一台可访问的 Yonder Server（部署见 [server/README.md](../server/README.md)），以及管理员在网页端为你创建的账号（或邀请码注册）。
 - 服务器使用自签名证书时，向管理员索取证书 SHA-256 指纹（服务器启动日志会打印）。
 
 ## 2. 首次登录（图形界面）
 
 登录分两步：先选服务器，再登录账号。两步都不是必须的。
 
-1. 运行 `Farwing.exe`。第一步“连接服务器”：填写服务器地址，例如 `farwing.example.com`（服务器不用 443 端口时带上端口，如 `farwing.example.com:8443`），点“检查证书”。
+1. 运行 `Yonder.exe`。第一步“连接服务器”：填写服务器地址，例如 `yonder.example.com`（服务器不用 443 端口时带上端口，如 `yonder.example.com:8443`），点“检查证书”。
    - 证书受系统信任或与填写的指纹一致时，直接进入下一步。
    - 不受信任时会显示服务器证书的 SHA-256 指纹，与管理员提供的核对无误后，点“信任此证书并继续”（也可以事先在“证书指纹”栏粘贴）。
    - 不使用服务器时，点“不使用服务器 · 局域网直连”。
@@ -36,13 +36,15 @@ Farwing Client 是 Farwing 的 Windows 客户端，可作为主控（观看、�
 
 已经保存过服务器时，启动后直接从第二步开始。登录后要换服务器，在“设置 → 账号与服务器”中点“更换服务器…”：确认后退出当前账号，回到第一步填写新的地址。
 
-服务器地址与证书指纹按 profile 保存在 `%LOCALAPPDATA%\Farwing\server.json`；账号与设备凭据只保存在 Windows 凭据管理器中（安装后台服务后为 DPAPI 保护的服务保险库）。
+服务器地址与证书指纹按 profile 保存在 `%LOCALAPPDATA%\Yonder\server.json`；账号与设备凭据只保存在 Windows 凭据管理器中（安装后台服务后为 DPAPI 保护的服务保险库）。
+
+桌面应用使用独立的 Yonder 数据目录和凭据服务，可与 Farwing 上游版并存。更名不会自动搬迁或删除旧的 Farwing 数据，具体系统标识见 [系统组件身份](dev/identity.md)。
 
 ## 3. 设备身份、访问与连接方式
 
 完整的设计见 [access-model.md](access-model.md)。三个概念：
 
-- **设备 ID**：由本机设备密钥推导的 16 位 ID（显示为 `abcd efgh ijkl mnop`）。同一台设备在任何服务器、局域网、直连中都是同一个 ID，它本身就是设备指纹：对方出示的密钥与 ID 不符时连接会被拒绝。`Farwing id` 显示本机的设备 ID 与公钥。
+- **设备 ID**：由本机设备密钥推导的 16 位 ID（显示为 `abcd efgh ijkl mnop`）。同一台设备在任何服务器、局域网、直连中都是同一个 ID，它本身就是设备指纹：对方出示的密钥与 ID 不符时连接会被拒绝。`Yonder id` 显示本机的设备 ID 与公钥。
 - **短号**：服务器分配的 9 位号码，只是方便口头告诉别人的“拨号别名”，需要服务器。
 - **谁可以连接本机**（本机判定，所有权限再与本机上限取交集）：
 
@@ -53,43 +55,43 @@ Farwing Client 是 Farwing 的 Windows 客户端，可作为主控（观看、�
 | 受信任设备 | 设备密钥 | 信任时选定，可修改 | ✓ | ✓ |
 | 访客 | 访问码，或你在本机确认 | 访客权限 | ✓ | ✓ |
 
-连接时只需要告诉 Farwing 连谁（设备 ID、短号或地址），怎么连（局域网直连、经服务器 P2P、TURN 中转）自动选择。
+连接时只需要告诉 Yonder 连谁（设备 ID、短号或地址），怎么连（局域网直连、经服务器 P2P、TURN 中转）自动选择。
 
 ## 4. 命令行
 
 ```powershell
-Farwing.exe server probe farwing.example.com:8443     # 查看证书指纹与服务器信息（不保存）
-Farwing.exe server set farwing.example.com:8443 --pin <SHA-256 指纹>
-Farwing.exe server show
-Farwing.exe login --username alice                       # 交互输入密码（不回显）
-Get-Content pw.txt | Farwing.exe login --username alice --password-stdin
-Farwing.exe id                                           # 本机的设备 ID 与公钥
-Farwing.exe devices                                      # 列出账号设备与好友共享的设备
-Farwing.exe connect --device-id <设备ID>                 # 打开观看窗口
-Farwing.exe connect --device-id <设备ID> --transport relay   # 强制经 TURN 中继
-Farwing.exe connect --device-id <设备ID> --audio-only        # 仅接收声音
-Farwing.exe host --allow                                 # 无窗口被控：开启“允许连接本机”并保持在线，Ctrl+C 退出
-Farwing.exe host --allow --allow-ports                   # 同时允许端口转发
-Farwing.exe host --allow --access-code <访问码>          # 同时开启访问码，输出短号
-Farwing.exe assist <短号或设备ID> [--code <访问码>]      # 经服务器连接（无需登录；对方信任本机时不用访问码）
-Farwing.exe friend list                                  # 好友与待处理申请
-Farwing.exe friend add <用户名>                          # 发送好友申请；accept/reject/cancel <申请ID>，remove <用户ID>
-Farwing.exe grant show <好友用户ID>                      # 给某位好友的权限
-Farwing.exe grant set <好友用户ID> --default view,annotation --device <设备ID>=view,control,clipboard
-Farwing.exe sessions [--revoke <设备ID>]                 # 本账号的登录设备，可注销
-Farwing.exe logout
+Yonder.exe server probe yonder.example.com:8443     # 查看证书指纹与服务器信息（不保存）
+Yonder.exe server set yonder.example.com:8443 --pin <SHA-256 指纹>
+Yonder.exe server show
+Yonder.exe login --username alice                       # 交互输入密码（不回显）
+Get-Content pw.txt | Yonder.exe login --username alice --password-stdin
+Yonder.exe id                                           # 本机的设备 ID 与公钥
+Yonder.exe devices                                      # 列出账号设备与好友共享的设备
+Yonder.exe connect --device-id <设备ID>                 # 打开观看窗口
+Yonder.exe connect --device-id <设备ID> --transport relay   # 强制经 TURN 中继
+Yonder.exe connect --device-id <设备ID> --audio-only        # 仅接收声音
+Yonder.exe host --allow                                 # 无窗口被控：开启“允许连接本机”并保持在线，Ctrl+C 退出
+Yonder.exe host --allow --allow-ports                   # 同时允许端口转发
+Yonder.exe host --allow --access-code <访问码>          # 同时开启访问码，输出短号
+Yonder.exe assist <短号或设备ID> [--code <访问码>]      # 经服务器连接（无需登录；对方信任本机时不用访问码）
+Yonder.exe friend list                                  # 好友与待处理申请
+Yonder.exe friend add <用户名>                          # 发送好友申请；accept/reject/cancel <申请ID>，remove <用户ID>
+Yonder.exe grant show <好友用户ID>                      # 给某位好友的权限
+Yonder.exe grant set <好友用户ID> --default view,annotation --device <设备ID>=view,control,clipboard
+Yonder.exe sessions [--revoke <设备ID>]                 # 本账号的登录设备，可注销
+Yonder.exe logout
 
 # 受信任设备
-Farwing.exe trusted list                                 # 本机信任的设备，以及信任本机的设备
-Farwing.exe trusted add <设备ID> --key <公钥> [--name 名称] [--grants view,control]
-Farwing.exe trusted grant <设备ID> view,control,files    # 修改它能做什么
-Farwing.exe trusted remove <设备ID>                      # 不再信任（断开它的连接）
+Yonder.exe trusted list                                 # 本机信任的设备，以及信任本机的设备
+Yonder.exe trusted add <设备ID> --key <公钥> [--name 名称] [--grants view,control]
+Yonder.exe trusted grant <设备ID> view,control,files    # 修改它能做什么
+Yonder.exe trusted remove <设备ID>                      # 不再信任（断开它的连接）
 
 # 直连（不经服务器）
-Farwing.exe lan                                          # 发现局域网中的设备
-Farwing.exe connect --direct 192.168.1.20                # 本账号设备、好友、信任本机的设备（默认端口 28890）
-Farwing.exe connect --direct 192.168.1.20 --code <访问码>    # 作为访客（--ask：请对方确认）
-Farwing.exe host --serverless --allow [--access-code <访问码>]   # 不登录、不连接服务器，只接受直连
+Yonder.exe lan                                          # 发现局域网中的设备
+Yonder.exe connect --direct 192.168.1.20                # 本账号设备、好友、信任本机的设备（默认端口 28890）
+Yonder.exe connect --direct 192.168.1.20 --code <访问码>    # 作为访客（--ask：请对方确认）
+Yonder.exe host --serverless --allow [--access-code <访问码>]   # 不登录、不连接服务器，只接受直连
 ```
 
 `--profile <名称>` 可用于任意命令（见第 7 节）。`host` 启动时会先预检本机采集与编码能力（首次约 10 秒），然后上线，避免第一次连接超时。
@@ -98,7 +100,7 @@ Farwing.exe host --serverless --allow [--access-code <访问码>]   # 不登录�
 
 Linux 主控同样在观看窗口的“高级设置”按远端设备保存自动同步和文件复制开关，支持纯文本、HTML、RTF、图片和文件。自动同步需要“剪贴板”和“键鼠”两项权限；多人会话中由当前持有控制权的人同步。手动“获取被控剪贴板”可在仅观看或关闭自动同步时使用，需要“剪贴板”权限。文件还受双方的文件复制开关与“文件”权限约束。
 
-Linux 支持 X11 和向 Farwing 提供剪贴板数据控制协议的 Wayland。来自 Windows 的文件以只读路径提供给本地文件管理器，需要用户可用的 FUSE；粘贴读取文件时才传输，断线或撤权后读取终止。带 KDE 密码管理器标记的 Linux 剪贴板内容不会同步。关闭自动同步时，在远端画面内使用 `Ctrl+C`、`Ctrl+X`、`Ctrl+V` 仍会操作远端剪贴板。
+Linux 支持 X11 和向 Yonder 提供剪贴板数据控制协议的 Wayland。来自 Windows 的文件以只读路径提供给本地文件管理器，需要用户可用的 FUSE；粘贴读取文件时才传输，断线或撤权后读取终止。带 KDE 密码管理器标记的 Linux 剪贴板内容不会同步。关闭自动同步时，在远端画面内使用 `Ctrl+C`、`Ctrl+X`、`Ctrl+V` 仍会操作远端剪贴板。
 
 观看窗口标题栏的“小窗”按钮（或快捷键，默认 Ctrl+Alt+Shift+M）把窗口缩成置顶的小窗，只显示画面：进入时释放键鼠控制，码流与画质不变；拖动小窗任意位置移动它，拖边缘调整大小（保持画面比例）；鼠标移到小窗上时右上角出现“退出小窗”和“关闭”，双击小窗也会还原。还原后窗口回到进入前的位置、大小与最大化状态。小窗的位置和宽度会记住，下次进入时沿用；那块屏幕已不存在时放回当前屏幕右下角。
 
@@ -114,7 +116,7 @@ Linux 支持 X11 和向 Farwing 提供剪贴板数据控制协议的 Wayland。�
 - **受信任设备**：无需访问码和确认即可连接本机，经服务器或直连都可以，按各自的权限（可修改、移除）。信任一台设备的方式：
   - 它作为访客连接时，在“正在连接”中点“信任”；
   - 连接请求（需要本机确认时）中选“允许并信任”；
-  - 命令行 `trusted add <设备ID> --key <公钥>`（对方用 `Farwing id` 查看）。
+  - 命令行 `trusted add <设备ID> --key <公钥>`（对方用 `Yonder id` 查看）。
   信任时的权限为当前的访客权限。
 - **本账号的设备与好友**：本账号的其他设备可以完全控制本机；好友按你在“好友”页给的权限（接受好友申请时选择给对方的权限，预选“观看”“声音”“批注”；对方给你的默认也是这三项；“默认都不共享”时，没有单独设置的设备对好友完全不可见）。两者在同一局域网时也可以直连本机：本机缓存账号设备与好友授权（好友授权的缓存在服务器可达时随时更新，撤销立即生效）。
 - **正在连接**：所有参与者，可以单独断开、“禁止控制”或“信任”（访客）。
@@ -134,7 +136,7 @@ Linux 支持 X11 和向 Farwing 提供剪贴板数据控制协议的 Wayland。�
 - 本机即将睡眠 / 休眠、或切换 Windows 用户时，已连接的主控会收到提示并等待本机恢复。远程重启 / 关机前，已连接的主控会收到通知，并在本机重新上线后自动重连。
 - 直连：允许连接时，本机在 TCP 28890（被占用时顺延到 28891…）接受直连，并在局域网中广播自己（“设置 → 被控设置 → 直连与局域网”可关闭或改端口）。
   - 服务器不可达时，本机仍接受直连，并在后台继续重连服务器。“仅直连（不连接服务器）”或 `host --serverless` 让被控完全不使用服务器。
-  - 从公网直连：在路由器上转发 TCP 28890 与 UDP 28890 到本机（端口按设置；所有直连会话共用这一个 UDP 端口），并在 Windows 防火墙中允许 Farwing。
+  - 从公网直连：在路由器上转发 TCP 28890 与 UDP 28890 到本机（端口按设置；所有直连会话共用这一个 UDP 端口），并在 Windows 防火墙中允许 Yonder。
   - 直连开关（允许直连、端口、局域网发现）与“仅直连”修改后立即生效：被控端按新设置重新连接（安装了后台服务时由服务完成）。
 
 ## 6. 作为主控端（“设备”页）
@@ -177,11 +179,11 @@ Linux 支持 X11 和向 Farwing 提供剪贴板数据控制协议的 Wayland。�
 每个 profile 拥有独立的数据目录、凭据、设备身份与单实例锁：
 
 ```powershell
-Farwing.exe --profile a gui
-Farwing.exe --profile b gui
+Yonder.exe --profile a gui
+Yonder.exe --profile b gui
 ```
 
-或设置环境变量 `FARWING_PROFILE=b`。默认 profile 为 `default`，数据在 `%LOCALAPPDATA%\Farwing`；其他 profile 的数据在 `%LOCALAPPDATA%\Farwing\profiles\<名称>`。后台服务、驱动等全机组件只属于默认 profile；非默认 profile 以便携模式运行（不使用后台服务提供的锁屏接入、服务端输入注入等能力），也不会显示或执行“安装服务”；从哪个程序文件启动就运行哪个，不转交给已安装的版本。
+或设置环境变量 `YONDER_PROFILE=b`（也接受旧的 `FARWING_PROFILE`）。默认 profile 为 `default`，数据在 `%LOCALAPPDATA%\Yonder`；其他 profile 的数据在 `%LOCALAPPDATA%\Yonder\profiles\<名称>`。后台服务、驱动等全机组件只属于默认 profile；非默认 profile 以便携模式运行（不使用后台服务提供的锁屏接入、服务端输入注入等能力），也不会显示或执行“安装服务”；从哪个程序文件启动就运行哪个，不转交给已安装的版本。
 
 同一台电脑上一个 profile 作为被控、另一个作为主控时，被控画面就是本机桌面，观看窗口会出现“画中画”；本机声音也会被播放两遍，测试时可加 `--mute`。
 
@@ -194,19 +196,19 @@ Farwing.exe --profile b gui
 用于验收和排查，不打开窗口，直接调用与设备中心相同的功能服务：
 
 ```powershell
-Farwing.exe dev ports --device-id <ID> --local 127.0.0.1:28090 --remote 127.0.0.1:80 [--udp] [--seconds 30]   # --remote 也可填 主机名:端口，在被控端解析
-Farwing.exe dev files --device-id <ID> --list "D:\data" [--download "D:\data\a.bin" --to "C:\tmp"] [--upload "C:\tmp\b.txt" --remote-dir "D:\data"]
-Farwing.exe dev diagnostics --device-id <ID> [--cancel-after-ms 800]   # 取消后不应留下 .zip.partial
-Farwing.exe dev power --device-id <ID> [--shutdown]       # 真实发送电源请求；被控端开启“远程电源”时会实际执行
+Yonder.exe dev ports --device-id <ID> --local 127.0.0.1:28090 --remote 127.0.0.1:80 [--udp] [--seconds 30]   # --remote 也可填 主机名:端口，在被控端解析
+Yonder.exe dev files --device-id <ID> --list "D:\data" [--download "D:\data\a.bin" --to "C:\tmp"] [--upload "C:\tmp\b.txt" --remote-dir "D:\data"]
+Yonder.exe dev diagnostics --device-id <ID> [--cancel-after-ms 800]   # 取消后不应留下 .zip.partial
+Yonder.exe dev power --device-id <ID> [--shutdown]       # 真实发送电源请求；被控端开启“远程电源”时会实际执行
 ```
 
 `dev video` 不开窗口地解码被控主屏，可在主控收包处注入丢包与延迟，结束时输出 JSON：解码帧数、关键帧数、PLI 数、每次丢包后的恢复时长与冻结时长（p50 / p95）、恢复用的帧的大小等，用来量丢包恢复（[rfi-ltr-brief.md](protocol/rfi-ltr-brief.md) §6.10）：
 
 ```powershell
-Farwing.exe dev video --device-id <ID> [--seconds 60] [--codec h264|h265|av1] [--software] [--no-recovery] [--recovery-late] [--fps 60] [--loss "frame:300,every=120;delay:40"]
+Yonder.exe dev video --device-id <ID> [--seconds 60] [--codec h264|h265|av1] [--software] [--no-recovery] [--recovery-late] [--fps 60] [--loss "frame:300,every=120;delay:40"]
 ```
 
-`--loss` 的规则用分号分隔：`frame:N[,every=M]` 丢掉第 N 帧及之后每第 M 帧的全部包；`burst:起点毫秒+时长毫秒` 丢掉这段时间内的全部视频包；`ge:P,R[,seed=S]` 为 Gilbert–Elliott 随机丢包（P 好→坏，R 坏→好）；`delay:毫秒` 让所有视频包晚到这么久（主控的 RTT 估计同样加上）。`frame`、`burst`、`ge` 的丢包发生在 RTX 与 FEC 恢复之后、按原始序号过滤，所以修不回来，用来量恢复路径。另有三条作用在收包入口、重传与 FEC 可以修复的规则，用来模拟真实网络：`net:P,R[,seed=S]` 为同样参数的随机丢包（媒体、RTX、FEC 包都会丢）；`outage:起点毫秒+时长毫秒` 为断网，这段时间内的媒体、RTX、FEC 包全部丢失，网络回来后可以重传；`rate:Mbps[,queue=毫秒]` 为瓶颈带宽，队列最多积压这么久的数据（默认 200 ms），超出的包丢弃，大帧因此要花真实的传输时间。注意被控的拥塞控制看不到这些规则造成的延迟与丢包（反馈在注入之前生成），所以它们相当于“发送端没有察觉的链路变化”。报告中的 `smoothness` 给出解码帧间隔分位数、所有超过 100 / 250 / 500 ms 的间隔（`gaps_over_*`）与冻结总时长（`frozen_ms`）、丢包以外的停顿次数（`stalls_over_*`：间隔超出采集间隔）和解码时间相对采集时间的抖动，`network_drops`、`queue_drops`、`max_queue_ms` 记录 `net:` 与 `rate:` 规则的效果，`frame_bytes` 分别给出普通帧、长期参考标记帧与关键帧的大小；量流畅性时让被控画面持续变化。`--no-recovery` 让主控不声明 `video.recovery`，只用关键帧恢复；`--recovery-late` 让恢复帧也等到“修不好”才请求（不提前判定）；两者都用于 A/B 对照。被控的编码方式可以用 `Farwing.exe host --allow --encoder software`（或 `hardware`、`auto`）设置并保存，例如对比软件编码。调试构建也可以用环境变量 `FARWING_DEV_VIDEO_LOSS` 对普通观看窗口注入。
+`--loss` 的规则用分号分隔：`frame:N[,every=M]` 丢掉第 N 帧及之后每第 M 帧的全部包；`burst:起点毫秒+时长毫秒` 丢掉这段时间内的全部视频包；`ge:P,R[,seed=S]` 为 Gilbert–Elliott 随机丢包（P 好→坏，R 坏→好）；`delay:毫秒` 让所有视频包晚到这么久（主控的 RTT 估计同样加上）。`frame`、`burst`、`ge` 的丢包发生在 RTX 与 FEC 恢复之后、按原始序号过滤，所以修不回来，用来量恢复路径。另有三条作用在收包入口、重传与 FEC 可以修复的规则，用来模拟真实网络：`net:P,R[,seed=S]` 为同样参数的随机丢包（媒体、RTX、FEC 包都会丢）；`outage:起点毫秒+时长毫秒` 为断网，这段时间内的媒体、RTX、FEC 包全部丢失，网络回来后可以重传；`rate:Mbps[,queue=毫秒]` 为瓶颈带宽，队列最多积压这么久的数据（默认 200 ms），超出的包丢弃，大帧因此要花真实的传输时间。注意被控的拥塞控制看不到这些规则造成的延迟与丢包（反馈在注入之前生成），所以它们相当于“发送端没有察觉的链路变化”。报告中的 `smoothness` 给出解码帧间隔分位数、所有超过 100 / 250 / 500 ms 的间隔（`gaps_over_*`）与冻结总时长（`frozen_ms`）、丢包以外的停顿次数（`stalls_over_*`：间隔超出采集间隔）和解码时间相对采集时间的抖动，`network_drops`、`queue_drops`、`max_queue_ms` 记录 `net:` 与 `rate:` 规则的效果，`frame_bytes` 分别给出普通帧、长期参考标记帧与关键帧的大小；量流畅性时让被控画面持续变化。`--no-recovery` 让主控不声明 `video.recovery`，只用关键帧恢复；`--recovery-late` 让恢复帧也等到“修不好”才请求（不提前判定）；两者都用于 A/B 对照。被控的编码方式可以用 `Yonder.exe host --allow --encoder software`（或 `hardware`、`auto`）设置并保存，例如对比软件编码。调试构建也可以用环境变量 `FARWING_DEV_VIDEO_LOSS` 对普通观看窗口注入。
 
 要让丢包、排队和延迟像真实网络一样作用在双方（被控的拥塞控制能看到，重传可以修复，浏览器观看者也受影响），在被控端设 `FARWING_HOST_LINK`，规则同 `--loss` 的 `net:`、`rate:`、`delay:`，例如 `FARWING_HOST_LINK="net:0.02,0.3;rate:12;delay:30"`。另有 `mtu:N`：在线路上（含 IP、UDP 与 SRTP）超过 N 字节的包全部丢失，模拟 MTU 比 1500 小的路径。被控端设 `FARWING_HOST_ENCODER=nvidia|amd|intel|software` 时只用这一类编码器，用于对比。每次连接结束时两端日志各有一行 `connection path summary`：最终路径（`route` 为 LAN / P2P / relay 等，`pair` 为候选对类型与协议）、两端的 NAT 行为（`local_nat` / `remote_nat`）、是否开启激进打洞与是否预测端口、网关端口映射的结果（`gateway_mapping`）；打洞过程（`NAT groups`、`punch round`）也记入日志。诊断包带有这些日志。`FARWING_DEV_HOST_PREPARE_MS=<毫秒>` 让被控在准备画面前多等这么久，用来模拟显示器变化后重新检查编码器（约 10–15 秒）时的首次连接。`FARWING_RECEIVE_MTU=<字节>` 设定每个收到的 UDP 包的读缓冲区（默认 2048），更长的包会被丢弃，用于模拟接收端缓冲区过小。被控发出的包按所选线路限定大小：局域网内按网卡 MTU（最多 1500 字节），经过公网、打洞或中继时为 1280 字节；`FARWING_PATH_MTU=<字节>` 可在被控端改为固定值。它作用在被控对每个包记下发送时间之后（视频、RTX、FEC、声音都经过同一条模拟链路），被控照常保留这些包用于重传。
 
@@ -222,17 +224,17 @@ Farwing.exe dev video --device-id <ID> [--seconds 60] [--codec h264|h265|av1] [-
 
 量播放窗口本身（画面上屏节奏）时，`connect` 有几个不在帮助中显示的测量参数：`--dev-loss "<规则>"`（同 `--loss`）、`--dev-no-recovery`、`--dev-cinema true|false`（以观影模式或非观影模式开始，不保存）。关闭窗口时日志写出 `native viewer session performance summary`（渲染帧率、渲染间隔、≥100 / 180 / 500 ms 的停顿次数、因新帧到达而未显示的帧数、相邻两张上屏画面的内容间隔 `content_steps_over_50ms` / `content_step_max_ms` 等）。播放窗口在低延迟播放时默认“追帧”：解码器停顿后成批解出的画面最多两张排队，按屏幕刷新依次显示，而不是直接跳到最新一张；只在屏幕刷新率不低于码流帧率 1.5 倍、且画面是被压住（不是丢掉）时生效。观影模式下自动关闭（播放缓冲已让画面均匀输出）。设 `FARWING_VIEWER_CATCHUP=0` / `=1` 强制关闭 / 开启（见 [selftest-results.md](selftest-results.md) §19）。
 
-`dev plugins` 检查已安装的插件：按观看窗口相同的方式（独立宿主进程、ABI 校验、节点程序描述）加载每个视频节点，确认超出范围的参数被拒绝；装有画面滤镜示例时，再在显卡上用已知画面运行色彩调整、像素化与锐化并检查结果。插件目录与运行时相同（程序旁的 `plugins/`，没有时用 `%LOCALAPPDATA%/Farwing/plugins/`）。
+`dev plugins` 检查已安装的插件：按观看窗口相同的方式（独立宿主进程、ABI 校验、节点程序描述）加载每个视频节点，确认超出范围的参数被拒绝；装有画面滤镜示例时，再在显卡上用已知画面运行色彩调整、像素化与锐化并检查结果。插件目录与运行时相同（程序旁的 `plugins/`，没有时用 `%LOCALAPPDATA%/Yonder/plugins/`）。
 
 ```powershell
-Farwing.exe dev plugins
+Yonder.exe dev plugins
 ```
 
 `dev input` 按脚本向被控端发送键鼠（与观看窗口相同的输入通道，但没有窗口），用于验证被控端注入：
 
 ```powershell
-Farwing.exe dev input --device-id <ID> --script keys.txt [--screen <屏幕编号>] [--hold-ms 40]
-Farwing.exe dev input --direct 192.168.1.20 --script keys.txt
+Yonder.exe dev input --device-id <ID> --script keys.txt [--screen <屏幕编号>] [--hold-ms 40]
+Yonder.exe dev input --direct 192.168.1.20 --script keys.txt
 ```
 
 脚本每行一步，`#` 开头为注释。按键按美式键盘的物理位置发送，被控端的布局与输入法决定最终字符。

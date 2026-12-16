@@ -3,7 +3,7 @@ name = "farwing-server"
 version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
-description = "Farwing Server: self-hosted signaling, account and TURN credential service for Farwing"
+description = "Yonder Server: self-hosted signaling, account and TURN credential service based on Farwing"
 license = "AGPL-3.0-only"
 publish = false
 
@@ -16,7 +16,7 @@ name = "farwing_server"
 path = "src/lib.rs"
 
 [[bin]]
-name = "farwing-server"
+name = "yonder-server"
 path = "src/main.rs"
 
 [dependencies]

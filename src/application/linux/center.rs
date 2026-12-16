@@ -395,7 +395,7 @@ impl DeviceCenter {
         let checking = self.center.reconnecting || self.login_status.is_some();
         let text = &t().center;
         let (label, color) = if checking {
-            (text.status_connecting, theme::ACCENT)
+            (text.status_connecting, theme::ACCENT_TEXT)
         } else if unreachable {
             (text.status_unreachable, theme::AMBER)
         } else if client.is_some_and(|client| client.is_active()) {
@@ -706,7 +706,7 @@ impl DeviceCenter {
                     egui::Align2::RIGHT_CENTER,
                     unread.to_string(),
                     egui::FontId::proportional(theme::SMALL),
-                    theme::ACCENT,
+                    theme::ACCENT_TEXT,
                 );
             }
             if response.clicked() && (!selected || self.center.detail.is_some()) {

@@ -1,9 +1,9 @@
 {
-  "name": "farwing-web",
+  "name": "yonder-web",
   "private": true,
   "version": "0.2.1",
   "license": "AGPL-3.0-only",
-  "description": "Farwing Server web console (user centre, administration, view-only browser viewer)",
+  "description": "Yonder Server web console (user centre, administration, browser remote desktop)",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -7,7 +7,7 @@ use crate::features::chat::list::Heights;
 use crate::features::chat::state::{ChatState, Entry, id_after};
 use crate::features::chat::{ChatService, ImageKey};
 use crate::i18n::t;
-use crate::ui::theme::{AMBER, HOVER, LINE, MUTED, RED, SURFACE, TEXT};
+use crate::ui::theme::{ACCENT, AMBER, HOVER, LINE, MUTED, RED, SURFACE, TEXT};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, vec2};
 use farwing_protocol::chat::{Attachment, Channel, Dm, GroupState, Id, perm};
 use std::time::Duration;
@@ -411,7 +411,7 @@ fn message(
     }
     let row = Rect::from_min_max(egui::pos2(ui.max_rect().left(), top), egui::pos2(ui.max_rect().left() + full, ui.cursor().min.y));
     if lit {
-        ui.painter().rect_filled(row, 0.0, Color32::from_rgba_unmultiplied(75, 136, 235, 30));
+        ui.painter().rect_filled(row, 0.0, ACCENT.gamma_multiply(0.12));
     } else if hovered {
         ui.painter().rect_filled(row, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 5));
     }

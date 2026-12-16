@@ -1,4 +1,4 @@
-# Farwing Server 网页端
+# Yonder Server 网页端
 
 状态：已实施（2026-10-17，阶段 0–6）。范围：服务器自带的网页端——用户中心、管理后台与浏览器里的远程桌面（观看，以及按授权的键鼠、剪贴板、文件与麦克风）。本机验证结果见 [selftest-results.md](selftest-results.md) §11，需要其他环境的检查见 [manual-test-checklist.md](manual-test-checklist.md) 第 22 节，部署说明见 `server/README.md`“网页端”。浏览器端的协议依据见 [protocol/web-viewer-brief.md](protocol/web-viewer-brief.md) 与 [protocol/web-control-brief.md](protocol/web-control-brief.md)。
 
@@ -43,7 +43,7 @@
 
 ### 4.2 角色与二次验证
 
-- `users.role`：`user` / `admin`。第一个管理员在初始化页 `/setup` 创建（凭服务端控制台打印的一次性初始化码，见 `server/README.md`“首次启动”）；不能取消或禁用最后一个管理员，网页上不能降级、禁用或删除自己。管理员账号丢失时，服务器上运行 `farwing-server setup-code` 得到恢复码，在 `/setup` 把某个账号设为管理员并重设密码（关闭其二次验证、吊销其登录）。
+- `users.role`：`user` / `admin`。第一个管理员在初始化页 `/setup` 创建（凭服务端控制台打印的一次性初始化码，见 `server/README.md`“首次启动”）；不能取消或禁用最后一个管理员，网页上不能降级、禁用或删除自己。管理员账号丢失时，服务器上运行 `yonder-server setup-code` 得到恢复码，在 `/setup` 把某个账号设为管理员并重设密码（关闭其二次验证、吊销其登录）。
 - 管理接口要求：管理员角色、来源地址在 `admin_allow` 内（为空则不限）、开启 TOTP 时本次登录已通过第二步（`access_tokens.mfa_at`）。
 - TOTP（RFC 6238，30 秒，6 位，SHA-1，前后各容忍一步）：只有管理员可以开启（密码确认 → 扫码 → 输入验证码），同时生成 10 个一次性恢复码（只存哈希）；开启后网页登录需要第二步。其他管理员在后台重置，或用恢复码（见上）。客户端登录没有第二步，TOTP 保护的是管理后台。
 - 管理员的敏感操作需要二次确认（删除账号需输入用户名），全部写入审计日志。

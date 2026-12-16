@@ -1,7 +1,7 @@
 //! First start and recovery (`docs/protocol/deployment-design.md` §2.2): a
 //! one-time code, printed on the server's console, unlocks the setup page
 //! while no administrator exists, and the recovery of an administrator
-//! account afterwards (`farwing-server setup-code`).
+//! account afterwards (`yonder-server setup-code`).
 
 use crate::db::{R, now_s};
 use rusqlite::Connection;

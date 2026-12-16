@@ -213,7 +213,7 @@ impl Tray {
             let class = WNDCLASSW {
                 lpfnWndProc: Some(procedure),
                 hInstance: instance,
-                lpszClassName: w!("Farwing.Tray.v1"),
+                lpszClassName: w!("Yonder.Tray.v1"),
                 ..Default::default()
             };
             RegisterClassW(&class);
@@ -221,7 +221,7 @@ impl Tray {
             let window = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 class.lpszClassName,
-                w!("Farwing Tray"),
+                w!("Yonder Tray"),
                 WS_POPUP,
                 0,
                 0,

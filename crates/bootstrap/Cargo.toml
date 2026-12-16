@@ -8,6 +8,9 @@ license = "AGPL-3.0-only"
 [features]
 extract = ["dep:zstd"]
 
+[dev-dependencies]
+tempfile = "3"
+
 [dependencies]
 anyhow = "1.0"
 dunce = "1.0"

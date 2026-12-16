@@ -27,7 +27,7 @@ fn windows_resources() {
         .expect("compile Windows application icon");
 }
 
-/// Signed driver packages are optional build inputs. Farwing does not ship
+/// Signed driver packages are optional build inputs. Yonder does not ship
 /// prebuilt driver binaries; a package is embedded only when all of its files
 /// are present (see drivers/README.md), otherwise the installer reports that
 /// this build has no driver package and the rest of the client is unaffected.

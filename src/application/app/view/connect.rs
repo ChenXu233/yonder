@@ -605,7 +605,7 @@ impl DeviceCenterApp {
                 } else if paired {
                     chips.push((text.paired, GREEN));
                 } else if admits {
-                    chips.push((text.trusts_this_device, BLUE));
+                    chips.push((text.trusts_this_device, ACCENT_TEXT));
                 } else {
                     chips.push((
                         if methods(farwing_protocol::direct::method::ASSIST) {
@@ -618,8 +618,9 @@ impl DeviceCenterApp {
                 }
                 let accepts_code = methods(farwing_protocol::direct::method::ASSIST);
                 let detail = format!(
-                    "ID {} · {target} · Farwing {}",
+                    "ID {} · {target} · {} {}",
                     crate::account::api::device_id_text(&announce.device_id),
+                    crate::APP_NAME,
                     announce.version
                 );
                 ui.push_id(&announce.device_id, |ui| {
@@ -778,7 +779,7 @@ impl DeviceCenterApp {
                                 RichText::new(format!("{} {}", &code[..split], &code[split..]))
                                     .size(theme::DIALOG_TITLE)
                                     .strong()
-                                    .color(BLUE),
+                                    .color(ACCENT_TEXT),
                             );
                             detail(
                                 ui,
@@ -992,7 +993,7 @@ impl DeviceCenterApp {
                     chips.push(if paired {
                         (text.paired, GREEN)
                     } else {
-                        (text.trusts_this_device, BLUE)
+                        (text.trusts_this_device, ACCENT_TEXT)
                     });
                 }
                 if row.saved.as_ref().is_some_and(|s| s.is_favorite) {

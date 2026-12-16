@@ -28,7 +28,7 @@ const MAX_MAPPINGS: usize = 2;
 const GATEWAY_TTL: Duration = Duration::from_secs(10 * 60);
 /// Deletion wait when a session closes.
 const CLOSE_BUDGET: Duration = Duration::from_secs(2);
-const DESCRIPTION: &str = "Farwing";
+const DESCRIPTION: &str = crate::APP_NAME;
 
 /// PCP MAP (RFC 6887 §11) for UDP.
 mod pcp {
@@ -1077,7 +1077,7 @@ mod tests {
         assert!(body.contains(
             "<u:AddPortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">"
         ));
-        assert!(body.contains("<NewRemoteHost></NewRemoteHost><NewExternalPort>50000</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>50000</NewInternalPort><NewInternalClient>192.168.1.5</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>Farwing</NewPortMappingDescription><NewLeaseDuration>7200</NewLeaseDuration>"));
+        assert!(body.contains("<NewRemoteHost></NewRemoteHost><NewExternalPort>50000</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>50000</NewInternalPort><NewInternalClient>192.168.1.5</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>Yonder</NewPortMappingDescription><NewLeaseDuration>7200</NewLeaseDuration>"));
         let reply = r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetExternalIPAddressResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewExternalIPAddress>203.0.113.7</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"#;
         assert_eq!(
             upnp::element(reply, "NewExternalIPAddress"),

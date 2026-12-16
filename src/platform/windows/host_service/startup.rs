@@ -1,10 +1,8 @@
 //! Installing user's ordinary-permission tray startup; no Windows password.
 use crate::i18n::t;
+use crate::product::PRODUCT_NAME_WIDE;
 use anyhow::{Result, ensure};
-use windows::{
-    Win32::System::Registry::*,
-    core::{PCWSTR, w},
-};
+use windows::{Win32::System::Registry::*, core::w};
 #[cfg(feature = "desktop")]
 pub(crate) fn set(enabled: bool) -> Result<()> {
     set_image(
@@ -42,7 +40,7 @@ pub(crate) fn set_image(enabled: bool, path: &std::path::Path) -> Result<()> {
             unsafe {
                 RegSetValueExW(
                     key,
-                    w!("Farwing"),
+                    PRODUCT_NAME_WIDE.pcwstr(),
                     None,
                     REG_SZ,
                     Some(std::slice::from_raw_parts(
@@ -53,7 +51,7 @@ pub(crate) fn set_image(enabled: bool, path: &std::path::Path) -> Result<()> {
                 .ok()?;
             }
         } else {
-            let result = unsafe { RegDeleteValueW(key, PCWSTR(w!("Farwing").as_ptr())) };
+            let result = unsafe { RegDeleteValueW(key, PRODUCT_NAME_WIDE.pcwstr()) };
             ensure!(
                 result.is_ok() || result == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND,
                 "{}",

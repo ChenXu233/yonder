@@ -1,7 +1,8 @@
-// How to point a Farwing client at this server, and where to get it.
+// How to point a Yonder client at this server, and where to get it.
 import { useT } from '../../i18n/react';
 import { useAuth } from '../../lib/auth';
 import { dateTime, platformText } from '../../lib/format';
+import { SourceLink } from '../../ui/BrandLogo';
 import { Alert, Button, Card, Copy, Empty, PageHeader, Row, Rows } from '../../ui/kit';
 
 export default function Connect() {
@@ -19,7 +20,7 @@ export default function Connect() {
               <Copy text={info.public_url} />
             </Row>
             <Row label={t.account.name}>{info.instance_name}</Row>
-            <Row label={t.account.version}>Farwing Server {info.version}</Row>
+            <Row label={t.account.version}>Yonder Server {info.version}</Row>
             {info.tls_fingerprint && (
               <Row label={m.fingerprint}>
                 <Copy text={info.tls_fingerprint} display={<span className="small">{info.tls_fingerprint}</span>} />
@@ -36,7 +37,7 @@ export default function Connect() {
                 <div className="list-item" key={d.id}>
                   <div className="grow">
                     <div>
-                      Farwing {platformText(d.platform)} {d.version}
+                      Yonder {platformText(d.platform)} {d.version}
                     </div>
                     <div className="small muted">{m.published(dateTime(d.published_at))}</div>
                   </div>
@@ -51,6 +52,7 @@ export default function Connect() {
           )}
         </Card>
       </div>
+      <SourceLink />
     </div>
   );
 }

@@ -1,4 +1,4 @@
-# Build Farwing Server with its web console embedded: the front end first
+# Build Yonder Server with its web console embedded: the front end first
 # (server/web → server/web/dist), then the server binary that includes it.
 #
 #   pwsh server/build-web.ps1            # release build
@@ -27,7 +27,7 @@ if (-not $SkipCargo) {
     # The shared crates lie outside the server's workspace: their source
     # paths would name this checkout in panic messages.
     $previous = $env:RUSTFLAGS
-    $env:RUSTFLAGS = "--remap-path-prefix=$((Resolve-Path (Join-Path $server '..')).Path)=farwing"
+    $env:RUSTFLAGS = "--remap-path-prefix=$((Resolve-Path (Join-Path $server '..')).Path)=yonder"
     try {
         cargo build --release --locked
         if ($LASTEXITCODE) { throw "cargo build failed ($LASTEXITCODE)" }
@@ -35,5 +35,5 @@ if (-not $SkipCargo) {
         $env:RUSTFLAGS = $previous
         Pop-Location
     }
-    Write-Host "farwing-server with the web console: $server\target\release\farwing-server.exe"
+    Write-Host "yonder-server with the web console: $server\target\release\yonder-server.exe"
 }

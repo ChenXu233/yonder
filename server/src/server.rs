@@ -286,7 +286,8 @@ pub async fn start(cfg: Config, listener: Option<std::net::TcpListener>) -> Resu
         endpoint = %cfg.ws_endpoint(),
         turn = ?cfg.turn.mode,
         guests = cfg.guest.enabled,
-        "Farwing Server {} started",
+        "{} {} started",
+        crate::SERVER_NAME,
         env!("CARGO_PKG_VERSION")
     );
     if let Some(code) = &setup_code {

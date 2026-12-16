@@ -1,4 +1,5 @@
 use crate::i18n::t;
+use crate::product::SERVICE_NAME_WIDE;
 use anyhow::Result;
 use windows::{Win32::Foundation::FreeLibrary, core::w};
 

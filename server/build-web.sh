@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build Farwing Server with its web console embedded: the front end first
+# Build Yonder Server with its web console embedded: the front end first
 # (server/web -> server/web/dist), then the server binary that includes it.
 #
 #   sh server/build-web.sh               # release build
@@ -15,5 +15,5 @@ npm run build
 if [ "${1:-}" != "--skip-cargo" ]; then
     cd "$server"
     cargo build --release --locked
-    echo "farwing-server with the web console: $server/target/release/farwing-server"
+    echo "yonder-server with the web console: $server/target/release/yonder-server"
 fi

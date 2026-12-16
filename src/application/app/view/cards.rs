@@ -49,7 +49,7 @@ fn preset_title(index: usize) -> &'static str {
 }
 
 const AVATAR_COLORS: [Color32; 6] = [
-    Color32::from_rgb(75, 136, 235),
+    ACCENT_TEXT,
     Color32::from_rgb(102, 207, 156),
     Color32::from_rgb(238, 190, 111),
     Color32::from_rgb(190, 132, 240),
@@ -339,7 +339,7 @@ pub(super) fn locked(
         ui.add_space(12.0);
         ui.vertical_centered(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
-            let color = if offline { AMBER } else { BLUE };
+            let color = if offline { AMBER } else { ACCENT };
             ui.painter()
                 .circle_filled(rect.center(), 20.0, color.gamma_multiply(0.14));
             if offline {
@@ -424,7 +424,7 @@ pub(super) fn caps_icons(ui: &mut egui::Ui, list: &[String], empty: &str) {
     let width = granted.len() as f32 * icon + (granted.len() - 1) as f32 * gap;
     let (rect, _) = ui.allocate_exact_size(vec2(width, icon) + pad * 2.0, Sense::hover());
     ui.painter()
-        .rect_filled(rect, rect.height() / 2.0, BLUE.gamma_multiply(0.16));
+        .rect_filled(rect, rect.height() / 2.0, ACCENT.gamma_multiply(0.16));
     for (index, cap) in granted.into_iter().enumerate() {
         let cell = egui::Rect::from_min_size(
             rect.min + pad + vec2(index as f32 * (icon + gap), 0.0),
@@ -433,7 +433,7 @@ pub(super) fn caps_icons(ui: &mut egui::Ui, list: &[String], empty: &str) {
         let response = ui
             .interact(cell, ui.id().with(("cap-icon", rect.min.x as i32, rect.min.y as i32, index)), Sense::hover())
             .on_hover_text(cap_label(cap));
-        paint_cap(ui.painter(), cell, cap, if response.hovered() { TEXT } else { BLUE });
+        paint_cap(ui.painter(), cell, cap, if response.hovered() { TEXT } else { ACCENT });
     }
 }
 

@@ -13,7 +13,10 @@ pub const SURFACE: Color32 = Color32::from_rgb(31, 37, 47);
 pub const LINE: Color32 = Color32::from_rgb(45, 53, 66);
 pub const TEXT: Color32 = Color32::from_rgb(231, 235, 242);
 pub const MUTED: Color32 = Color32::from_rgb(156, 167, 184);
-pub const ACCENT: Color32 = Color32::from_rgb(75, 136, 235);
+pub const ACCENT: Color32 = Color32::from_rgb(0, 153, 147);
+// Keep small labels readable on dark surfaces and on filled buttons.
+pub const ACCENT_TEXT: Color32 = Color32::from_rgb(84, 216, 206);
+pub const PRIMARY_FILL: Color32 = Color32::from_rgb(0, 119, 114);
 pub const GREEN: Color32 = Color32::from_rgb(102, 207, 156);
 pub const AMBER: Color32 = Color32::from_rgb(238, 190, 111);
 pub const RED: Color32 = Color32::from_rgb(241, 125, 132);
@@ -23,12 +26,12 @@ pub const CONTROLLED_TITLE_LINE: Color32 = Color32::from_rgb(140, 59, 72);
 pub const CONTROLLED_TITLE_TEXT: Color32 = Color32::from_rgb(255, 235, 238);
 pub const CONTROLLED_TITLE_BRAND_MAX: f32 = 210.0;
 pub const CONTROLLED_TITLE_GAP: f32 = 12.0;
-pub const HOVER: Color32 = Color32::from_rgb(44, 54, 69);
-pub const WINDOW_BORDER: Color32 = Color32::from_rgb(78, 101, 139);
-pub const BORDER_FOCUS: Color32 = Color32::from_rgb(81, 107, 142);
-pub const SELECTED: Color32 = Color32::from_rgb(33, 51, 77);
-pub const SELECTION: Color32 = Color32::from_rgb(40, 70, 112);
-pub const ACTIVE: Color32 = Color32::from_rgb(36, 60, 92);
+pub const HOVER: Color32 = Color32::from_rgb(38, 57, 62);
+pub const WINDOW_BORDER: Color32 = Color32::from_rgb(49, 128, 124);
+pub const BORDER_FOCUS: Color32 = Color32::from_rgb(64, 182, 174);
+pub const SELECTED: Color32 = Color32::from_rgb(21, 58, 60);
+pub const SELECTION: Color32 = Color32::from_rgb(18, 81, 79);
+pub const ACTIVE: Color32 = Color32::from_rgb(17, 67, 64);
 pub const DISABLED: Color32 = Color32::from_gray(90);
 pub const VIEWER_SCRIM: Color32 = Color32::from_rgba_premultiplied(8, 10, 14, 232);
 pub const CONNECTION_WALLPAPER_DIM: u8 = 166;
@@ -187,3 +190,37 @@ pub const POINTER_RIGHT_CLICK: Color32 = Color32::from_rgb(0xF9, 0x73, 0x16);
 pub const POINTER_MIDDLE_CLICK: Color32 = Color32::from_rgb(0x9C, 0xA3, 0xAF);
 pub const PARTICIPANTS_MENU_WIDTH: f32 = 300.0;
 pub const PARTICIPANTS_ROW_HEIGHT: f32 = 36.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(color: Color32) -> f32 {
+        let channel = |value: u8| {
+            let value = f32::from(value) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        channel(color.r()) * 0.2126 + channel(color.g()) * 0.7152 + channel(color.b()) * 0.0722
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn brand_colours_keep_text_readable() {
+        assert_eq!(ACCENT, Color32::from_rgb(0, 153, 147));
+        for foreground in [Color32::WHITE, TEXT] {
+            assert!(contrast(foreground, PRIMARY_FILL) >= 4.5);
+        }
+        for background in [BG, SIDEBAR, SURFACE, HOVER, SELECTED, SELECTION, ACTIVE] {
+            assert!(contrast(ACCENT_TEXT, background) >= 4.5);
+            assert!(contrast(TEXT, background) >= 4.5);
+        }
+    }
+}

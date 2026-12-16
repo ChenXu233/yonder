@@ -346,7 +346,8 @@ pub fn init(level: Option<&str>, path: Option<&Path>) -> Result<LoggingGuard> {
         })
         .unwrap_or_else(|| {
             format!(
-                "farwing-{}-{}-{session}",
+                "{}-{}-{}-{session}",
+                crate::product::PRODUCT_PREFIX,
                 chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
                 std::process::id()
             )

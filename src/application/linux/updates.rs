@@ -59,7 +59,7 @@ impl UpdateCheck {
                 } else {
                     (text.update_found_release)(version)
                 },
-                theme::ACCENT,
+                theme::ACCENT_TEXT,
             ),
         };
         ui.colored_label(color, status);

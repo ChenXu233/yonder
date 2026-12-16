@@ -59,16 +59,16 @@ fn main() {
     type Shot = (&'static str, fn(&mut State));
     let shots: &[Shot] = &[
         ("1-sign-in", |s| {
-            s.form.server = "farwing.example.com:8443".into()
+            s.form.server = "yonder.example.com:8443".into()
         }),
         ("2-sign-in-busy", |s| {
-            s.form.server = "farwing.example.com:8443".into();
+            s.form.server = "yonder.example.com:8443".into();
             s.form.username = "alice".into();
             s.form.password = "hunter2".into();
             s.busy = true;
         }),
         ("3-sign-in-error", |s| {
-            s.form.server = "farwing.example.com:8443".into();
+            s.form.server = "yonder.example.com:8443".into();
             s.form.username = "alice".into();
             s.form.password = "wrong".into();
             s.error = "登录失败：HTTP 401: invalid credentials".into();
@@ -502,7 +502,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                             effective_fps: Some(60),
                             max_mbps: prefs::MAX_CUSTOM_MBPS,
                             error: String::new(),
-                            link: format!("farwing://watch/m4rf7w2qk6dt5nxe?quality=custom&fps={}&weak=frame&cursor=1&bitrate={}", state.stream.fps, state.stream.mbps),
+                            link: format!("yonder://watch/m4rf7w2qk6dt5nxe?quality=custom&fps={}&weak=frame&cursor=1&bitrate={}", state.stream.fps, state.stream.mbps),
                             copy_note: String::new(),
                         },
                     );

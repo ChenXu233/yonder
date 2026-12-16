@@ -116,7 +116,7 @@ impl DeviceCenter {
                     ui.label(text.center.no_permissions);
                 }
                 for cap in &device.granted {
-                    controls::chip(ui, &crate::i18n::cap_label(cap), theme::ACCENT);
+                    controls::chip(ui, &crate::i18n::cap_label(cap), theme::ACCENT_TEXT);
                 }
             });
         }

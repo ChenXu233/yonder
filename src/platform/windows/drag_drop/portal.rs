@@ -137,7 +137,7 @@ fn run(
         }
     }
     let _dpi = Dpi(old);
-    let class = windows::core::w!("Farwing.FileHandoff");
+    let class = windows::core::w!("Yonder.FileHandoff");
     let module = unsafe { GetModuleHandleW(None)? };
     unsafe {
         RegisterClassW(&WNDCLASSW {

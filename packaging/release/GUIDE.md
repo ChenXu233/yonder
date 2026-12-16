@@ -1,9 +1,9 @@
-# Farwing 0.2.1 部署与使用教程
+# Yonder · 彼方 {version} 部署与使用教程
 
-Farwing 是自己部署服务器的远程桌面，由两部分组成：
+Yonder 是基于 [Farwing](https://github.com/djkcyl/farwing) 的独立远程桌面发行版。自建部署需要两个程序。
 
-- **服务端** `farwing-server`：账号、设备与连接协调，网页端（管理与浏览器观看），内置中转（TURN），多人转发。一个程序，一个数据目录，所有设置在网页端完成。
-- **客户端** `Farwing-v0.2.1-windows-x86_64.exe`：Windows 10/11 x64，主控（连别人）与被控（被别人连）是同一个程序，免安装。
+- **服务端** `yonder-server`：账号、设备与连接协调，网页端（管理与浏览器观看），内置中转（TURN），多人转发。一个程序，一个数据目录，所有设置在网页端完成。
+- **客户端** `Yonder-v{version}-windows-x86_64.exe`：Windows 10/11 x64，主控（连别人）与被控（被别人连）是同一个程序，免安装。
 
 客户端与服务端必须来自同一个包，不与旧测试版互通。
 
@@ -17,22 +17,24 @@ Farwing 是自己部署服务器的远程桌面，由两部分组成：
 
 ## 二、安装服务端（Linux）
 
-把 `server/farwing-server-0.2.1-linux.tar.gz` 上传到服务器，登录服务器后：
+Yonder 沿用系统用户 `farwing` 和数据目录 `/var/lib/farwing-server`。如已安装 `farwing-server`，请先运行 `sudo systemctl disable --now farwing-server`，避免两个服务同时打开同一数据库。
+
+从完整包中取出 `server/yonder-server-{version}-linux.tar.gz`，上传到服务器。若从发布页单独下载 `yonder-server-v{version}-linux.tar.gz`，请在下面的解压命令中使用下载的文件名，解压后的目录名相同。
 
 ```sh
-tar xzf farwing-server-0.2.1-linux.tar.gz
-cd farwing-server-0.2.1-linux
+tar xzf yonder-server-{version}-linux.tar.gz
+cd yonder-server-{version}-linux
 sudo sh install.sh
 ```
 
 脚本完成这些事：
 
-- 按 CPU 架构安装 `/usr/local/bin/farwing-server`，创建系统用户 `farwing`；
-- 安装并启动 systemd 服务 `farwing-server`（开机自启，异常退出自动重启），网页与接口直接监听 TCP 443，不需要 Nginx 等反向代理；
+- 按 CPU 架构安装 `/usr/local/bin/yonder-server`，创建系统用户 `farwing`；
+- 安装并启动 systemd 服务 `yonder-server`（开机自启，异常退出自动重启），网页与接口直接监听 TCP 443，不需要 Nginx 等反向代理；
 - 本机运行着 ufw 或 firewalld 时放行所需端口；
-- 打印**初始化码**（24 小时有效）。
+- 首次安装时打印**初始化码**（24 小时有效）。
 
-数据目录是 `/var/lib/farwing-server`（数据库、证书、壁纸）。
+数据库、证书和壁纸保存在 `/var/lib/farwing-server`。
 
 选项：`--port 端口` 改用其他端口；`--no-firewall` 不修改本机防火墙。
 
@@ -84,11 +86,11 @@ sudo sh install.sh --port 8443
 
 公开地址填 `https://你的域名:8443`，安全组放行 TCP 8443 代替 443，客户端的服务器地址填 `你的域名:8443`。
 
-证书自动申请时，证书颁发机构只会访问域名的 443 或 80 端口来验证，按外网能到达 Farwing 的端口选择：
+证书自动申请时，证书颁发机构只会访问域名的 443 或 80 端口来验证，按外网能到达 Yonder 的端口选择：
 
 | 外网能到达 | 验证方式 | 设置 |
 | --- | --- | --- |
-| 443（直接监听，或路由器把外网 443 转发到 Farwing 的端口） | TLS-ALPN-01 | 公开地址用 `https://你的域名`（不带端口），不需要其他设置 |
+| 443（直接监听，或路由器把外网 443 转发到 Yonder 的端口） | TLS-ALPN-01 | 公开地址用 `https://你的域名`（不带端口），不需要其他设置 |
 | 80 | HTTP-01 | 初始化时证书先选“自签名”；完成后在“服务器设置 → 证书”改为“自动申请”，“HTTP 监听地址”填 `0.0.0.0:80`，并放行 TCP 80（续期也要用，保持开放） |
 | 都不能（80、443 都被其他程序占用，或宽带封了这两个端口） | — | 用“上传证书”：在别处申请（例如 acme.sh 的 DNS 验证）后上传，到期前重新上传；或者用自签名 |
 
@@ -104,24 +106,24 @@ sudo sh install.sh --port 8443
 
 ## 八、服务端用 Windows
 
-`server/windows/farwing-server.exe` 是同一个服务端的 Windows 版，适合测试或家里的小规模使用。
+`server/windows/yonder-server.exe` 是同一个服务端的 Windows 版，适合测试或家里的小规模使用。
 
-1. 把它放进一个空目录（例如 `C:\Farwing`），在该目录打开 PowerShell 运行：
+1. 把它放进一个空目录（例如 `C:\Yonder`），在该目录打开 PowerShell 运行：
 
    ```powershell
-   .\farwing-server.exe --listen 0.0.0.0:443
+   .\yonder-server.exe --listen 0.0.0.0:443
    ```
 
    不加 `--listen` 时监听 TCP 8443。窗口中打印初始化码；数据保存在程序旁边的 `data` 目录。窗口要一直开着。
 2. Windows 防火墙：首次运行时弹窗选“允许访问”；或在管理员 PowerShell 中运行
 
    ```powershell
-   New-NetFirewallRule -DisplayName "Farwing Server" -Direction Inbound -Program "C:\Farwing\farwing-server.exe" -Action Allow
+   New-NetFirewallRule -DisplayName "Yonder Server" -Direction Inbound -Program "C:\Yonder\yonder-server.exe" -Action Allow
    ```
 
 3. 路由器上转发“三、放行端口”中的端口，然后按“四”或“五”初始化。
 
-需要新的初始化码时：`.\farwing-server.exe setup-code`。
+需要新的初始化码时：`.\yonder-server.exe setup-code`。
 
 ## 九、网页端管理
 
@@ -148,7 +150,7 @@ sudo sh install.sh --port 8443
 
 ### 1. 登录
 
-1. 运行 `Farwing-v0.2.1-windows-x86_64.exe`。Windows 防火墙询问网络访问时选“允许”。
+1. 运行 `Yonder-v{version}-windows-x86_64.exe`。Windows 防火墙询问网络访问时选“允许”。
 2. “连接服务器”：服务器地址填 `你的域名`（用其他端口时 `你的域名:端口`），点“检查证书”。
    - 证书受系统信任（自动申请的证书）时直接进入下一步。
    - 自签名证书会显示指纹，与网页端的证书指纹核对一致后点“信任此证书并继续”。
@@ -186,13 +188,13 @@ sudo sh install.sh --port 8443
 
 | 现象 | 处理 |
 | --- | --- |
-| 网页打不开 | `systemctl status farwing-server` 看服务是否运行；检查安全组与本机防火墙是否放行 TCP 443；`journalctl -u farwing-server -n 50 --no-pager` 看日志 |
+| 网页打不开 | `systemctl status yonder-server` 看服务是否运行；检查安全组与本机防火墙是否放行 TCP 443；`journalctl -u yonder-server -n 50 --no-pager` 看日志 |
 | 证书一直没签发 | “服务器设置 → 证书 → 签发状态”看原因：域名没解析到本机、443 从外网不通、公开地址不是 443 端口又没有设置 HTTP 监听地址（见“六”） |
 | 客户端提示证书不受信任 | 自签名证书时正常，核对指纹后信任；用了自动申请却仍不受信任，说明证书还没签发好 |
 | 能登录但连不上、或画面一直黑 | 检查中转的公网 IP 是否填的是公网 IPv4、UDP 3478 与 49160–49200 是否放行；网页端“服务器设置 → 中转与探测 → 运行状态”应显示监听地址 |
 | 连接只能走中转、画面慢 | 公司或校园网常见；放行 TCP 3478、5349 能让更多网络连上 |
-| 忘了管理员密码 | `sudo runuser -u farwing -- farwing-server --data-dir /var/lib/farwing-server setup-code` 生成新的码，打开 `https://你的域名/setup` 恢复管理员 |
-| 需要反馈问题 | 两台电脑都运行 `client/收集日志.ps1`（右键 → 使用 PowerShell 运行；装了后台服务的电脑以管理员身份运行），把桌面上生成的 zip 发回，写上出问题的大致时间；服务端日志用 `journalctl -u farwing-server --since "1 hour ago" > server.log` 导出 |
+| 忘了管理员密码 | `sudo runuser -u farwing -- yonder-server --data-dir /var/lib/farwing-server setup-code` 生成新的码，打开 `https://你的域名/setup` 恢复管理员 |
+| 需要反馈问题 | 两台电脑都运行 `client/收集日志.ps1`（右键 → 使用 PowerShell 运行；装了后台服务的电脑以管理员身份运行），检查桌面上生成的 `Yonder-logs-*.zip` 后再分享，写上出问题的大致时间；服务端日志用 `journalctl -u yonder-server --since "1 hour ago" > server.log` 导出 |
 
 ## 十二、升级、备份与卸载
 
@@ -201,9 +203,9 @@ sudo sh install.sh --port 8443
 **备份**：
 
 ```sh
-sudo systemctl stop farwing-server
-sudo tar czf farwing-backup-$(date +%F).tar.gz -C /var/lib farwing-server
-sudo systemctl start farwing-server
+sudo systemctl stop yonder-server
+sudo tar czf yonder-backup-$(date +%F).tar.gz -C /var/lib farwing-server
+sudo systemctl start yonder-server
 ```
 
 恢复时停止服务、把目录解压回 `/var/lib`（属主 `farwing`）后启动。网页端“服务器设置 → 备份”可以单独导出 / 导入设置。
@@ -211,18 +213,18 @@ sudo systemctl start farwing-server
 **卸载服务端**：
 
 ```sh
-sudo systemctl disable --now farwing-server
-sudo rm -rf /etc/systemd/system/farwing-server.service /etc/systemd/system/farwing-server.service.d /usr/local/bin/farwing-server
+sudo systemctl disable --now yonder-server
+sudo rm -rf /etc/systemd/system/yonder-server.service /etc/systemd/system/yonder-server.service.d /usr/local/bin/yonder-server
 sudo systemctl daemon-reload
-sudo userdel farwing
-sudo rm -rf /var/lib/farwing-server    # 数据，确认不再需要后再删
 ```
 
-**卸载客户端**：先在“设置 → 后台服务与驱动”中卸载服务与驱动，再删除 exe；数据在 `%LOCALAPPDATA%\Farwing`。
+卸载命令会保留系统用户 `farwing` 和 `/var/lib/farwing-server` 下的全部数据。
+
+**卸载客户端**：先在“设置 → 后台服务与驱动”中卸载服务与驱动，再删除 exe；数据在 `%LOCALAPPDATA%\Yonder`。
 
 ## 十三、已知情况
 
-- 驱动用项目自签名证书签名：安装虚拟显示或输入驱动时，程序请求管理员授权并把证书 `CN=Farwing Drivers` 加入本机信任。虚拟声卡还需要 Windows 测试签名模式。
+- 使用自签名驱动包时，安装虚拟显示或输入驱动会请求管理员授权，将驱动证书 `CN=Farwing Drivers` 加入本机信任。虚拟声卡还需要 Windows 测试签名模式。
 - 新装或换了显卡、驱动的电脑第一次被连接前，被控会花约 10 秒检查编码能力（只做一次）。
-- 客户端日志：便携运行在 `%LOCALAPPDATA%\Farwing\logs`；后台服务在 `%ProgramData%\Farwing\host\logs`。
-- 这一版尚未在真实环境验证：Linux 服务端的实际运行（只验证了交叉编译与安装脚本的流程）、Let's Encrypt 正式签发（只用测试 CA 验证过）、systemd 加固选项在各发行版上的兼容性。遇到问题请附上 `journalctl -u farwing-server` 的输出。
+- 客户端日志保存在 `%LOCALAPPDATA%\Yonder\logs`，后台服务日志保存在 `%ProgramData%\Yonder\host\logs`。`client/收集日志.ps1` 默认只收集 Yonder 日志。诊断旧安装时，在完整包根目录运行 `.\client\收集日志.ps1 -LegacyFarwing` 可单独收集 Farwing 日志。
+- 这一版尚未在真实环境验证：Linux 服务端的实际运行（只验证了交叉编译与安装脚本的流程）、Let's Encrypt 正式签发（只用测试 CA 验证过）、systemd 加固选项在各发行版上的兼容性。遇到问题请附上 `journalctl -u yonder-server` 的输出。
