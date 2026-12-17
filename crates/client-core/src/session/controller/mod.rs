@@ -4,6 +4,7 @@ pub mod channels;
 pub mod progress;
 pub mod senders;
 pub mod shared;
+pub mod statistics;
 pub mod target;
 pub mod video;
 

@@ -112,6 +112,7 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 | 键鼠输入 | `features::remote_input::RemoteInput`：事件队列、按键状态、节流、失败后的释放与恢复 | 把采集到的按键和鼠标事件交给它 |
 | 通道绑定与路由 | `session::controller::channels::bind`：把打开的数据通道接到观看控制、文件传输和端口转发上，按帧类型分发收到的消息，并启动下面的发送循环 | 应用自己的通道功能（`ChannelFeatures`，可以不提供） |
 | 发送 | `session::controller::senders`：会话通道的请求、控制通道的握手、键鼠输入的可靠发送 | 由上一行启动，不需要另外接线 |
+| 连接统计 | `session::controller::statistics::sample_network_performance`：每秒取一次选中的路径和往返时延，供统计显示和重传计时，并驱动观看控制的超时 | 在连接建立后启动它 |
 | 运行与退出 | `SignalSession::run_controller`：服务器推送、中继更新、网络变化后的 ICE 恢复、关闭顺序 | 实现 `NetworkEvents`；一个结束信号 |
 
 几个容易出错的地方：

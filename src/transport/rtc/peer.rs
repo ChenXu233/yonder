@@ -1,4 +1,4 @@
-use super::statistics::sample_network_performance;
+use farwing_client_core::session::controller::statistics::sample_network_performance;
 use super::tracks::{PlaybackOutput, RtpForwardConfig, RtpForwarder, VideoTrackRegistry};
 use super::SessionWorkers;
 use crate::diagnostics::performance::PerformanceMonitor;
@@ -79,11 +79,10 @@ impl NativePeer {
             microphone.feedback(audio_sender).await;
         });
         data_channels.workers.spawn(sample_network_performance(
-            Arc::clone(connection),
+            &rtc,
             performance.clone(),
             Arc::clone(&nack_rtt_micros),
-            rtc.rtcp_timing().clone(),
-            data_channels.stream_control.clone(),
+            (*data_channels.stream_control).clone(),
             video_tracks.clone(),
         ));
         Ok(Self {

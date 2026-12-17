@@ -40,11 +40,11 @@ tracing = "0.1.44"
 unicode-segmentation = { version = "1.13", optional = true }
 url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4"] }
+webrtc = { path = "../../vendor/webrtc" }
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"], optional = true }
 
 [dev-dependencies]
 # Only the test host produces a real encoded video track.
-webrtc = { path = "../../vendor/webrtc" }
 farwing-codec = { path = "../codec", default-features = false, features = ["encoder"] }
 rtp = "0.17.2"
 

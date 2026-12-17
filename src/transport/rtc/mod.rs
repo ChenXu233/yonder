@@ -2,7 +2,6 @@
 
 pub(crate) mod forward;
 mod peer;
-mod statistics;
 mod tracks;
 
 pub(crate) use farwing_net::rtc::{SessionWorkers, impair, recovery};
