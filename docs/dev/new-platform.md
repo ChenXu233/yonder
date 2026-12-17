@@ -110,7 +110,8 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 | 观看 | `ViewerControl`：HELLO、显示列表、选屏、采集请求；`preferred_track` 选轨 | 把 CONTROL 和 SESSION 两条通道的消息交给它 |
 | 完整的观看控制 | `controller::handle::StreamControlHandle`：在上一行之上再管画质与帧率、显示设置、控制权、批注、摄像头、麦克风协商、偏好保存 | 本机设备的接口（第 5 节）；没有的设备用 `NoDevice` |
 | 键鼠输入 | `features::remote_input::RemoteInput`：事件队列、按键状态、节流、失败后的释放与恢复 | 把采集到的按键和鼠标事件交给它 |
-| 发送 | `session::controller::senders`：会话通道的请求、控制通道的握手、键鼠输入的可靠发送 | 两条通道和连接的控制传输 |
+| 通道绑定与路由 | `session::controller::channels::bind`：把打开的数据通道接到观看控制、文件传输和端口转发上，按帧类型分发收到的消息，并启动下面的发送循环 | 应用自己的通道功能（`ChannelFeatures`，可以不提供） |
+| 发送 | `session::controller::senders`：会话通道的请求、控制通道的握手、键鼠输入的可靠发送 | 由上一行启动，不需要另外接线 |
 | 运行与退出 | `SignalSession::run_controller`：服务器推送、中继更新、网络变化后的 ICE 恢复、关闭顺序 | 实现 `NetworkEvents`；一个结束信号 |
 
 几个容易出错的地方：
@@ -144,6 +145,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 | `TrackOutput`、`ReceiveStats` | [`rtc/receive/`](../../crates/net/src/rtc/receive) | 多轨接收时把视频帧和音频交给播放器 | [`src/transport/rtc/tracks.rs`](../../src/transport/rtc/tracks.rs) |
 | `Playback`、`Clipboard`、`Microphone`、`DragDrop`、`Local` | [`controller/handle/endpoints.rs`](../../crates/client-core/src/features/stream_control/controller/handle/endpoints.rs) | 观看控制驱动本机设备时调用的那一小部分：声音播放、剪贴板、麦克风、拖放，以及只有应用知道的本机信息 | [`src/features/stream_control/controller.rs`](../../src/features/stream_control/controller.rs) |
 | `DeadlineTimer` | [`features/remote_input.rs`](../../crates/client-core/src/features/remote_input.rs) | 可选。鼠标节流用的定时器，不提供时用运行时自带的 | [`src/features/remote_input.rs`](../../src/features/remote_input.rs) |
+| `ChannelFeatures` | [`session/controller/channels.rs`](../../crates/client-core/src/session/controller/channels.rs) | 可选。应用自己在会话通道上跑的功能：剪贴板、拖放、远程诊断。不提供时这些帧被丢弃 | [`src/session/controller/channels.rs`](../../src/session/controller/channels.rs) |
 
 存储类接口有两点要照做：
 
@@ -156,7 +158,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 
 ## 6. 仍在 Windows 程序里的部分
 
-观看控制的状态机、键鼠输入的状态机与发送、接收统计、文件传输和端口转发的传输层已经在共享库里。下面这些功能的线上格式也在共享库里，但设备实现、其余状态机或界面还在根包的 [`src/features`](../../src/features) 下：
+观看控制的状态机、键鼠输入的状态机与发送、通道绑定与路由、接收统计、文件传输和端口转发的传输层已经在共享库里。下面这些功能的线上格式也在共享库里，但设备实现、其余状态机或界面还在根包的 [`src/features`](../../src/features) 下：
 
 - 键鼠输入的采集。按键需要映射成线上的键码，网页端的映射在 [`server/web/src/lib/input.ts`](../../server/web/src/lib/input.ts)，消息定义见 [对端消息定义](../protocol/peer-messages.md)。
 - 剪贴板、拖放。

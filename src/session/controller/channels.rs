@@ -2,14 +2,12 @@
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::{NativeEndpoints, StreamControlHandle};
 use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, TransportChoice};
-use crate::protocol::dispatch::{self, Controller};
 use crate::protocol::peer::{self, channel as label, feature};
 use crate::transport::rtc::{DataChannels, IceServer, NativePeer, SessionWorkers};
 use anyhow::Result;
 use bytes::Bytes;
-use farwing_client_core::session::controller::senders;
+use farwing_client_core::session::controller::channels::{self, AppFrame, ChannelFeatures};
 use farwing_net::channel::Channel;
-use farwing_net::fct::FctControl;
 use farwing_net::rtc::ConnectionCore;
 use std::sync::Arc;
 
@@ -100,38 +98,47 @@ impl DataChannels {
         performance: PerformanceMonitor,
         profile: ConnectionMediaProfile,
     ) -> Self {
-        let workers = SessionWorkers::new();
         let (stream_control, control_messages, echo_responses) =
             StreamControlHandle::new(profile, performance, NativeEndpoints::native(), controller_hello());
-        let port_mapping = Arc::new(crate::features::port_mapping::Transport::default());
-        for channel in &local_channels {
-            if matches!(channel.label(), label::TUNNEL | label::DGRAM) {
-                let channel = channel.clone();
-                let mapping = Arc::clone(&port_mapping);
-                workers.spawn(async move { mapping.bind(&channel).await });
-            }
-            stream_control.file_transfer().bind(channel);
-            stream_control.drag_drop().bind(channel);
-            stream_control.diagnostics().bind(channel);
-            Self::install_handlers(
-                channel,
-                stream_control.clone(),
-                core.control.clone(),
-                Arc::clone(&port_mapping),
-            );
+        let bound = channels::bind(
+            core,
+            local_channels,
+            (*stream_control).clone(),
+            control_messages,
+            echo_responses,
+            Arc::new(NativeFeatures(stream_control.clone())),
+        );
+        Self {
+            _local_channels: bound.channels,
+            port_mapping: bound.port_mapping,
+            stream_control,
+            control_receiver: bound.control_receiver,
+            workers: bound.workers,
         }
+    }
+}
+
+/// What this application runs on a session's channels beside the shared
+/// features: clipboard, drag and drop, remote diagnostics.
+struct NativeFeatures(StreamControlHandle);
+
+impl ChannelFeatures for NativeFeatures {
+    fn bind(&self, channel: &Channel) {
+        self.0.drag_drop().bind(channel);
+        self.0.diagnostics().bind(channel);
+    }
+
+    fn start(&self, workers: &Arc<SessionWorkers>, channels: &[Channel]) {
         let channel = |label: &str| {
-            local_channels
+            channels
                 .iter()
                 .find(|channel| channel.label() == label)
                 .expect("the controller opens all Farwing data channels")
                 .clone()
         };
-        let control_channel = channel(label::CONTROL);
-        let text_channel = channel(label::SESSION);
+        let session_channel = channel(label::SESSION);
         let bulk_channel = channel(label::BULK);
-        let clipboard = clipboard_of(&stream_control);
-        let session_channel = text_channel.clone();
+        let clipboard = clipboard_of(&self.0);
         workers.spawn(clipboard.clone().sender(move |epoch, data| {
             let bulk = crate::features::clipboard::is_bulk(&data);
             let channel = if bulk {
@@ -149,191 +156,38 @@ impl DataChannels {
                 }
             }
         }));
-        workers.spawn(senders::send_remote_input(
-            control_channel.clone(),
-            core.control.clone(),
-            (*stream_control).clone(),
-        ));
-        workers.spawn(senders::send_session_messages(
-            text_channel,
-            control_messages,
-            (*stream_control).clone(),
-        ));
-        workers.spawn(senders::send_control_messages(
-            control_channel,
-            echo_responses,
-            (*stream_control).clone(),
-            core.control.clone(),
-        ));
-        let control = stream_control.clone();
-        Self {
-            _local_channels: local_channels,
-            port_mapping,
-            stream_control,
-            control_receiver: Arc::new(move |_, bytes| control.handle_protocol_message(bytes)),
-            workers,
+    }
+
+    fn receive(
+        &self,
+        frame: AppFrame,
+        data: &Bytes,
+        channel: Option<&Channel>,
+    ) -> Result<(), (&'static str, anyhow::Error)> {
+        match frame {
+            AppFrame::Drag { bulk } => match channel {
+                Some(channel) => self
+                    .0
+                    .drag_drop()
+                    .receive(channel, data, bulk)
+                    .map_err(|error| ("native drag", error)),
+                None => Ok(()),
+            },
+            AppFrame::Diagnostics => self
+                .0
+                .diagnostics()
+                .receive(data)
+                .map(drop)
+                .map_err(|error| ("diagnostics", error)),
+            AppFrame::Clipboard => receive_clipboard(&self.0, data),
         }
     }
 
-    fn install_handlers(
-        channel: &Channel,
-        stream_control: StreamControlHandle,
-        fct: FctControl,
-        port_mapping: Arc<crate::features::port_mapping::Transport>,
-    ) {
-        let channel_label = channel.label().to_owned();
-        let opened_channel = channel.downgrade();
-        let open_stream_control = stream_control.clone();
-        let open_kcp = fct.clone();
-        let open_mapping = Arc::clone(&port_mapping);
-        channel.on_open(Box::new(move || {
-            open_mapping.wake();
-            let label = channel_label.clone();
-            let opened_channel = opened_channel.clone();
-            let stream_control = open_stream_control.clone();
-            let fct = open_kcp.clone();
-            Box::pin(async move {
-                let Some(opened_channel) = opened_channel.upgrade() else {
-                    return;
-                };
-                tracing::info!(%label, stream_id = opened_channel.id(), "peer data channel opened");
-                if matches!(label.as_str(), label::CONTROL | label::SESSION) {
-                    stream_control.set_data_channel_open(&label, true);
-                }
-                if label == label::CONTROL {
-                    fct.set_control_stream(opened_channel.id(), true);
-                } else {
-                    fct.bind_stream(opened_channel.id(), false);
-                }
-            })
-        }));
-
-        let label = channel.label().to_owned();
-        let close_stream_control = stream_control.clone();
-        let closed_channel = channel.downgrade();
-        let close_mapping = Arc::clone(&port_mapping);
-        channel.on_close(Box::new(move || {
-            if matches!(label.as_str(), label::SESSION | label::BULK) {
-                close_stream_control.file_transfer().close();
-                if let Some(channel) = closed_channel.upgrade() {
-                    close_stream_control.drag_drop().close(&channel);
-                }
-            }
-            // Forwarded connections live on the tunnel and dgram channels.
-            if matches!(label.as_str(), label::TUNNEL | label::DGRAM) {
-                close_mapping.close();
-            }
-            let label = label.clone();
-            let stream_control = close_stream_control.clone();
-            let closed_channel = closed_channel.clone();
-            let fct = fct.clone();
-            Box::pin(async move {
-                tracing::info!(%label, "peer data channel closed");
-                if label == label::CONTROL
-                    && let Some(channel) = closed_channel.upgrade()
-                {
-                    fct.set_control_stream(channel.id(), false);
-                }
-                if matches!(label.as_str(), label::CONTROL | label::SESSION) {
-                    stream_control.set_data_channel_open(&label, false);
-                }
-            })
-        }));
-
-        let label = channel.label().to_owned();
-        channel.on_error(Box::new(move |error| {
-            let label = label.clone();
-            Box::pin(async move {
-                tracing::warn!(%label, %error, "peer data channel error");
-            })
-        }));
-
-        let channel_label = channel.label().to_owned();
-        let message_stream_control = stream_control;
-        let drag_channel = channel.downgrade();
-        channel.on_message(Box::new(move |message| {
-            let drag_channel = drag_channel.clone();
-            let mapping = Arc::clone(&port_mapping);
-            let label = channel_label.clone();
-            let stream_control = message_stream_control.clone();
-            Box::pin(async move {
-                route_message(
-                    &label,
-                    &message,
-                    &stream_control,
-                    &mapping,
-                    drag_channel.upgrade(),
-                )
-                .await;
-            })
-        }));
+    fn closed(&self, channel: Option<&Channel>) {
+        if let Some(channel) = channel {
+            self.0.drag_drop().close(channel);
+        }
     }
-}
-
-/// Route one received frame by its type. Channels only select delivery
-/// quality; the frame header decides the owner.
-async fn route_message(
-    label: &str,
-    data: &Bytes,
-    stream_control: &StreamControlHandle,
-    mapping: &Arc<crate::features::port_mapping::Transport>,
-    channel: Option<Channel>,
-) {
-    let route = match dispatch::controller(label, data) {
-        Ok(route) => route,
-        Err(error) => {
-            tracing::warn!(%label, %error, bytes = data.len(), "discarded data that is not a Farwing peer frame");
-            return;
-        }
-    };
-    let result = match route {
-        Controller::Drag { bulk } => match channel {
-            Some(channel) => stream_control
-                .drag_drop()
-                .receive(&channel, data, bulk)
-                .map_err(|error| ("native drag", error)),
-            None => Ok(()),
-        },
-        Controller::Port => mapping
-            .receive(data)
-            .map(drop)
-            .map_err(|error| ("port mapping", error)),
-        Controller::Datagram => mapping
-            .receive_datagram(data)
-            .map(drop)
-            .map_err(|error| ("port mapping", error)),
-        Controller::File => stream_control
-            .file_transfer()
-            .receive(data)
-            .await
-            .map(drop)
-            .map_err(|error| ("file transfer", error)),
-        Controller::Diagnostics => stream_control
-            .diagnostics()
-            .receive(data)
-            .map(drop)
-            .map_err(|error| ("diagnostics", error)),
-        Controller::Clipboard => receive_clipboard(stream_control, data),
-        Controller::Session => stream_control
-            .handle_protocol_message(data)
-            .map_err(|error| ("session", error)),
-        Controller::UnknownStream(kind) => {
-            tracing::debug!(kind, "ignored bulk stream without a controller owner");
-            Ok(())
-        }
-        Controller::Unhandled(other) => {
-            tracing::debug!(%label, kind = other.name(), "ignored peer frame without a controller consumer");
-            Ok(())
-        }
-        Controller::UnknownFrame(kind) => {
-            tracing::debug!(%label, kind, "ignored unknown peer frame type");
-            Ok(())
-        }
-    };
-    if let Err((owner, error)) = result {
-        tracing::warn!(%label, owner, %error, bytes = data.len(), "invalid peer frame");
-    }
-    tracing::trace!(%label, bytes = data.len(), "peer frame received");
 }
 
 /// The clipboard exchange of this connection: the viewer's, or the one
@@ -392,7 +246,7 @@ mod tests {
         let local = peer::decode_hello(&control.hello_request(None).unwrap())?.unwrap();
         assert!(local.hello.has(feature::FILES));
         let route = async |label: &str, data: Vec<u8>| {
-            route_message(label, &Bytes::from(data), control, mapping, None).await;
+            channels::route_message(label, &Bytes::from(data), control, mapping, &(), None).await;
         };
         let hello = peer::hello(&[peer::feature::FILES]);
         (channels.control_receiver)(0, &peer::hello_response(&hello, 1))?;
