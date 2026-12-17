@@ -1079,4 +1079,43 @@ impl farwing_client_core::features::stream_control::controller::handle::endpoint
     fn set_cinema(&self, cinema: bool) {
         AudioPlayback::set_cinema(self, cinema)
     }
+    fn video_playout(&self, forwarded: bool) -> farwing_net::rtc::receive::Playout {
+        AudioPlayback::video_playout(self, forwarded)
+    }
+    fn select_source(&self, codec: &str, rate: u32, channels: u16) -> Option<u64> {
+        AudioPlayback::select_source(self, codec, rate, channels)
+    }
+    fn select_forwarded(&self, codec: &str, rate: u32, channels: u16) -> Option<u64> {
+        AudioPlayback::select_forwarded(self, codec, rate, channels)
+    }
+    fn end_forwarded(&self, generation: u64) {
+        AudioPlayback::end_forwarded(self, generation)
+    }
+    fn receive(&self, generation: u64, data: Bytes, timestamp: u32, sequence: u16) {
+        AudioPlayback::receive(self, generation, data, timestamp, sequence)
+    }
+    fn add_voice(
+        &self,
+    ) -> Result<
+        Arc<dyn farwing_client_core::features::stream_control::controller::handle::endpoints::Voice>,
+    > {
+        Ok(AudioPlayback::add_voice(self)?)
+    }
+    fn close(
+        &self,
+    ) -> farwing_client_core::features::stream_control::controller::handle::endpoints::Closing<'_>
+    {
+        Box::pin(AudioPlayback::close(self))
+    }
+}
+
+impl farwing_client_core::features::stream_control::controller::handle::endpoints::Voice
+    for mix::Voice
+{
+    fn receive(&self, data: Bytes, timestamp: u32, sequence: u16) {
+        mix::Voice::receive(self, data, timestamp, sequence)
+    }
+    fn end(&self) {
+        mix::Voice::end(self)
+    }
 }

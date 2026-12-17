@@ -3,37 +3,16 @@ use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::{NativeEndpoints, StreamControlHandle};
 use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, TransportChoice};
 use crate::protocol::peer::{self, channel as label, feature};
-use crate::transport::rtc::{DataChannels, IceServer, NativePeer, SessionWorkers};
+use crate::transport::rtc::{IceServer, NativePeer, SessionWorkers};
 use anyhow::Result;
 use bytes::Bytes;
-use farwing_client_core::session::controller::channels::{self, AppFrame, ChannelFeatures};
+use farwing_client_core::session::controller::channels::{
+    self, AppFrame, ChannelFeatures, SessionChannels,
+};
+use farwing_client_core::session::controller::peer::SessionPeer;
 use farwing_net::channel::Channel;
 use farwing_net::rtc::ConnectionCore;
 use std::sync::Arc;
-
-impl farwing_net::rtc::recovery::RecoveryFeedback for StreamControlHandle {
-    fn enabled(&self) -> bool {
-        crate::features::stream_control::controller_recovery()
-            && self.peer_supports(peer::feature::VIDEO_RECOVERY)
-    }
-
-    fn send(
-        &self,
-        ssrc: u32,
-        snapshot: &farwing_net::rtc::recovery::RecoverySnapshot,
-        request: Option<u32>,
-    ) -> bool {
-        self.video_feedback(crate::features::stream_control::wire::VideoFeedback {
-            ssrc,
-            epoch: u32::from(snapshot.epoch),
-            decoded: u32::from(snapshot.decoded),
-            ltr: snapshot.held.iter().take(4).map(|id| u32::from(*id)).collect(),
-            recover: request.is_some(),
-            request: request.unwrap_or_default(),
-            rtp_timestamp: None,
-        })
-    }
-}
 
 impl NativePeer {
     pub async fn new(ice_servers: Vec<IceServer>, transport: TransportChoice) -> Result<Self> {
@@ -47,16 +26,28 @@ pub(super) async fn connect(
     transport: TransportChoice,
     profile: ConnectionMediaProfile,
 ) -> Result<NativePeer> {
-    NativePeer::with_channels(ice_servers, transport, async move |core: &ConnectionCore, performance| {
-        let channels = core.open_channels().await?;
-        // The controller opens every channel before negotiation.
-        core.on_channel(Box::new(move |channel| {
-            tracing::warn!(label = channel.label(), "ignored a data channel opened by the host");
-            Box::pin(async {})
-        }));
-        Ok(DataChannels::bind(core, channels, performance, profile))
-    })
-    .await
+    // The shared peer is bound with the shared stream controls; the wrapper
+    // of them that carries the devices of this application comes out beside.
+    let mut native = None;
+    let slot = &mut native;
+    let peer = SessionPeer::with_channels(
+        ice_servers,
+        transport,
+        crate::transport::nat::config(),
+        async move |core: &ConnectionCore, performance| {
+            let channels = core.open_channels().await?;
+            // The controller opens every channel before negotiation.
+            core.on_channel(Box::new(move |channel| {
+                tracing::warn!(label = channel.label(), "ignored a data channel opened by the host");
+                Box::pin(async {})
+            }));
+            let (bound, stream_control) = bind(core, channels, performance, profile);
+            *slot = Some(stream_control);
+            Ok(bound)
+        },
+    )
+    .await?;
+    Ok(NativePeer::assemble(peer, native.expect("the channels were bound")))
 }
 
 impl NativeEndpoints {
@@ -91,31 +82,25 @@ fn controller_hello() -> peer::Hello {
     hello
 }
 
-impl DataChannels {
-    fn bind(
-        core: &ConnectionCore,
-        local_channels: Vec<Channel>,
-        performance: PerformanceMonitor,
-        profile: ConnectionMediaProfile,
-    ) -> Self {
-        let (stream_control, control_messages, echo_responses) =
-            StreamControlHandle::new(profile, performance, NativeEndpoints::native(), controller_hello());
-        let bound = channels::bind(
-            core,
-            local_channels,
-            (*stream_control).clone(),
-            control_messages,
-            echo_responses,
-            Arc::new(NativeFeatures(stream_control.clone())),
-        );
-        Self {
-            _local_channels: bound.channels,
-            port_mapping: bound.port_mapping,
-            stream_control,
-            control_receiver: bound.control_receiver,
-            workers: bound.workers,
-        }
-    }
+/// Bind the channels of a session to the shared features and to the ones of
+/// this application; the stream controls come back with its devices.
+fn bind(
+    core: &ConnectionCore,
+    local_channels: Vec<Channel>,
+    performance: PerformanceMonitor,
+    profile: ConnectionMediaProfile,
+) -> (SessionChannels, StreamControlHandle) {
+    let (stream_control, control_messages, echo_responses) =
+        StreamControlHandle::new(profile, performance, NativeEndpoints::native(), controller_hello());
+    let bound = channels::bind(
+        core,
+        local_channels,
+        (*stream_control).clone(),
+        control_messages,
+        echo_responses,
+        Arc::new(NativeFeatures(stream_control.clone())),
+    );
+    (bound, stream_control)
 }
 
 /// What this application runs on a session's channels beside the shared
@@ -188,6 +173,11 @@ impl ChannelFeatures for NativeFeatures {
             self.0.drag_drop().close(channel);
         }
     }
+
+    fn stopped(&self) {
+        self.0.diagnostics().close();
+        self.0.clipboard().suspend();
+    }
 }
 
 /// The clipboard exchange of this connection: the viewer's, or the one
@@ -233,13 +223,13 @@ mod tests {
             },
         )
         .await?;
-        let channels = DataChannels::bind(
+        let (channels, stream_control) = bind(
             &core,
             core.open_channels().await?,
             PerformanceMonitor::new(""),
             ConnectionMediaOptions::default().resolve(LocalDisplayInfo::FALLBACK)?,
         );
-        let control = &channels.stream_control;
+        let control = &stream_control;
         let mapping = &channels.port_mapping;
         control.set_transport_connected(true);
         control.set_data_channel_open(label::CONTROL, true);

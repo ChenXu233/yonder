@@ -4,15 +4,53 @@
 //! [`RemoteInput`], which the application feeds.
 use crate::features::remote_input::RemoteInput;
 use crate::media::audio::AudioSettings;
+use crate::media::audio::encoder::Config as Encoding;
 use crate::media::camera::Params;
 use anyhow::Result;
-use std::sync::Arc;
+use bytes::Bytes;
+use farwing_net::rtc::SessionWorkers;
+use farwing_net::rtc::receive::Playout;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
+use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
+
+/// A device closing; the session waits for it.
+pub type Closing<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 /// Playback of the remote desktop's sound.
 pub trait Playback: Send + Sync {
     fn settings(&self) -> AudioSettings;
     fn set_settings(&self, settings: AudioSettings);
     fn set_cinema(&self, cinema: bool);
+    /// How long the session's video waits so that picture and sound stay
+    /// together; `forwarded`: the video comes through the server.
+    fn video_playout(&self, forwarded: bool) -> Playout;
+    /// A new source of the desktop's sound replaces the one before. The
+    /// number goes with its packets; `None`: this output cannot play the
+    /// format.
+    fn select_source(&self, codec: &str, rate: u32, channels: u16) -> Option<u64>;
+    /// The forwarder's sound replaces the current source until
+    /// [`Self::end_forwarded`].
+    fn select_forwarded(&self, codec: &str, rate: u32, channels: u16) -> Option<u64>;
+    /// The source before forwarded `generation` plays again, unless another
+    /// was selected since.
+    fn end_forwarded(&self, generation: u64);
+    /// A packet of source `generation`; one of an earlier source is dropped.
+    fn receive(&self, generation: u64, data: Bytes, timestamp: u32, sequence: u16);
+    /// Another stream to play with the source (the host's microphone).
+    fn add_voice(&self) -> Result<Arc<dyn Voice>>;
+    /// Stop playing and wait for the output to close.
+    fn close(&self) -> Closing<'_>;
+}
+
+/// A stream played together with the desktop's sound.
+pub trait Voice: Send + Sync {
+    fn receive(&self, data: Bytes, timestamp: u32, sequence: u16);
+    /// The stream ended: it leaves the mix.
+    fn end(&self);
 }
 
 /// Clipboard exchange with the remote desktop.
@@ -38,6 +76,22 @@ pub trait Microphone: Send + Sync {
     /// The host's own report of the microphone's state.
     fn event(&self, state: i32);
     fn needs_cleanup(&self) -> bool;
+    /// The encoding negotiated for this session's microphone track; `None`:
+    /// the session has none.
+    fn configure(&self, encoding: Option<Encoding>);
+    /// Send on the session's microphone track. What this starts runs on
+    /// `workers` and ends with them.
+    fn attach(
+        &self,
+        workers: &SessionWorkers,
+        connection: Weak<RTCPeerConnection>,
+        track: Arc<TrackLocalStaticRTP>,
+        sender: Arc<RTCRtpSender>,
+    );
+    /// Stop capturing now, without waiting for the device.
+    fn stop(&self);
+    /// Stop capturing and wait for the device to close.
+    fn close(&self) -> Closing<'_>;
 }
 
 /// Dragging files between this computer and the remote desktop.
@@ -90,6 +144,29 @@ impl Playback for NoDevice {
     }
     fn set_settings(&self, _settings: AudioSettings) {}
     fn set_cinema(&self, _cinema: bool) {}
+    fn video_playout(&self, _forwarded: bool) -> Playout {
+        Playout {
+            delay: farwing_net::timing::PlayoutDelay {
+                min: std::time::Duration::ZERO,
+                max: std::time::Duration::ZERO,
+            },
+            nack_patience: std::time::Duration::ZERO,
+        }
+    }
+    fn select_source(&self, _codec: &str, _rate: u32, _channels: u16) -> Option<u64> {
+        None
+    }
+    fn select_forwarded(&self, _codec: &str, _rate: u32, _channels: u16) -> Option<u64> {
+        None
+    }
+    fn end_forwarded(&self, _generation: u64) {}
+    fn receive(&self, _generation: u64, _data: Bytes, _timestamp: u32, _sequence: u16) {}
+    fn add_voice(&self) -> Result<Arc<dyn Voice>> {
+        Err(anyhow::anyhow!("no audio output"))
+    }
+    fn close(&self) -> Closing<'_> {
+        Box::pin(async {})
+    }
 }
 
 impl Clipboard for NoDevice {
@@ -118,6 +195,19 @@ impl Microphone for NoDevice {
     fn event(&self, _state: i32) {}
     fn needs_cleanup(&self) -> bool {
         false
+    }
+    fn configure(&self, _encoding: Option<Encoding>) {}
+    fn attach(
+        &self,
+        _workers: &SessionWorkers,
+        _connection: Weak<RTCPeerConnection>,
+        _track: Arc<TrackLocalStaticRTP>,
+        _sender: Arc<RTCRtpSender>,
+    ) {
+    }
+    fn stop(&self) {}
+    fn close(&self) -> Closing<'_> {
+        Box::pin(async {})
     }
 }
 

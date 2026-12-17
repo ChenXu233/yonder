@@ -1,19 +1,20 @@
-//! Application audio output, track statistics and viewing subscriptions.
+//! A session's received tracks: the sound goes to the playback, each video
+//! track to whoever views it.
+use super::statistics::VideoTrackRegistry;
 use crate::diagnostics::performance::PerformanceMonitor;
-use crate::features::stream_control::StreamControlHandle;
+use crate::features::stream_control::controller::handle::StreamControlHandle;
 use crate::media::desktop_tracks;
-pub(crate) use farwing_net::rtc::{EncodedVideoFrame, FrameSenderTiming, VideoFrameSink};
+use farwing_net::rtc::VideoFrameSink;
 use farwing_net::rtc::receive::{AudioTrack, TrackOutput, VideoOutput, VideoRegistry, VideoSource};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-pub use farwing_client_core::session::controller::video::{ForwardedTrack, MediaKind};
+pub use super::video::{ForwardedTrack, MediaKind};
 
-pub(crate) type VideoTrackRegistry = Arc<VideoRegistry<PerformanceMonitor>>;
-pub(crate) type VideoTrackSource = VideoSource<PerformanceMonitor>;
+pub type VideoTrackSource = VideoSource<PerformanceMonitor>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RtpForwardConfig {
@@ -48,7 +49,7 @@ impl TrackOutput for PlaybackOutput {
     fn video(&self, index: i32, track: &ForwardedTrack) -> VideoOutput<PerformanceMonitor> {
         let performance = self.performance.for_video_track(index as u64);
         performance.set_video_codec(format!("{} · RTP PT {}", track.codec, track.payload_type));
-        let audio = self.stream_control.audio();
+        let audio = Arc::clone(self.stream_control.playback());
         VideoOutput {
             performance,
             nack_rtt_micros: self.nack_rtt_micros.load(Ordering::Relaxed),
@@ -63,7 +64,7 @@ impl TrackOutput for PlaybackOutput {
     }
 
     async fn audio(&self, track: AudioTrack) {
-        let audio = self.stream_control.audio();
+        let audio = Arc::clone(self.stream_control.playback());
         match track.metadata.id.as_str() {
             desktop_tracks::MICROPHONE => {
                 let voice = match audio.add_voice() {
@@ -74,21 +75,29 @@ impl TrackOutput for PlaybackOutput {
                     }
                 };
                 let mut packets = 0u64;
-                track.receive(None, Some(|data, timestamp, sequence| {
-                    packets += 1;
-                    if packets == 1 {
-                        tracing::info!("host microphone heard");
-                    }
-                    voice.receive(data, timestamp, sequence);
-                })).await;
+                track
+                    .receive(
+                        None,
+                        Some(|data, timestamp, sequence| {
+                            packets += 1;
+                            if packets == 1 {
+                                tracing::info!("host microphone heard");
+                            }
+                            voice.receive(data, timestamp, sequence);
+                        }),
+                    )
+                    .await;
                 voice.end();
                 tracing::info!(packets, "host microphone track ended");
             }
             desktop_tracks::AUDIO => {
-                let generation = audio.select_source(&track.metadata.codec, track.clock_rate, track.channels);
+                let generation =
+                    audio.select_source(&track.metadata.codec, track.clock_rate, track.channels);
                 self.announced(track.metadata.clone());
-                let deliver = generation.map(|generation| move |data, timestamp, sequence| {
-                    audio.receive(generation, data, timestamp, sequence);
+                let deliver = generation.map(|generation| {
+                    move |data, timestamp, sequence| {
+                        audio.receive(generation, data, timestamp, sequence);
+                    }
                 });
                 track.receive(Some(self.audio_ready.clone()), deliver).await;
             }
@@ -99,20 +108,21 @@ impl TrackOutput for PlaybackOutput {
 
 impl Drop for RtpForwarder {
     fn drop(&mut self) {
-        // Join handles remain with NativePeer until its explicit close, even
-        // when the media consumer disappears before the signaling owner.
+        // Join handles remain with the session's peer until its explicit
+        // close, even when the media consumer disappears before the
+        // signaling owner.
         self.stop.cancel();
     }
 }
 
 impl RtpForwarder {
-    pub(crate) fn select_registered_video(&mut self, index: i32) -> Option<ForwardedTrack> {
+    pub fn select_registered_video(&mut self, index: i32) -> Option<ForwardedTrack> {
         let source = self.output.tracks.get(index)?;
         let metadata = source.metadata.clone();
         self.selected_video = Some(source);
         Some(metadata)
     }
-    pub(crate) fn selected_metadata(&self) -> Option<ForwardedTrack> {
+    pub fn selected_metadata(&self) -> Option<ForwardedTrack> {
         self.selected_video.as_ref().map(|v| v.metadata.clone())
     }
     pub async fn next_track(&mut self) -> Option<ForwardedTrack> {
@@ -122,7 +132,9 @@ impl RtpForwarder {
             track = self.announcements.recv() => track?,
         };
         if track.kind == MediaKind::Video && self.selected_video.is_none() {
-            self.selected_video = track.video_index().and_then(|index| self.output.tracks.get(index));
+            self.selected_video = track
+                .video_index()
+                .and_then(|index| self.output.tracks.get(index));
         }
         Some(track)
     }
@@ -153,7 +165,7 @@ impl RtpForwarder {
         .unwrap_or(false)
     }
 
-    pub(crate) async fn add_video_sink(&self, sink: VideoFrameSink) {
+    pub async fn add_video_sink(&self, sink: VideoFrameSink) {
         self.selected_video
             .as_ref()
             .expect("video selected before attaching sink")
@@ -167,7 +179,7 @@ impl RtpForwarder {
             track.start();
         }
     }
-    pub(crate) fn start_audio(&self) {
+    pub fn start_audio(&self) {
         self.forwarding_started.send_replace(true);
     }
 }

@@ -316,6 +316,16 @@ impl StreamControlHandle {
         &self.endpoints.mouse
     }
 
+    /// This computer's microphone, as the session uses it.
+    pub fn microphone(&self) -> &Arc<dyn endpoints::Microphone> {
+        &self.endpoints.microphone
+    }
+
+    /// The output the session's sound plays on.
+    pub fn playback(&self) -> &Arc<dyn endpoints::Playback> {
+        &self.endpoints.audio
+    }
+
     /// Capabilities the host reported for this participant (`PERMISSIONS`).
     pub fn granted(&self) -> Option<Vec<String>> {
         lock(&self.shared).viewer.handshake.grants().map(<[String]>::to_vec)

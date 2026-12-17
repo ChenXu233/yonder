@@ -49,7 +49,6 @@ pub(crate) fn gui_connection_activity(
 }
 mod assist;
 mod channels;
-mod forwarding;
 pub(crate) mod direct;
 mod record;
 use farwing_client_core::session::controller::shared;
@@ -310,7 +309,9 @@ impl ControllerConnection {
     ) {
         let Some(session) = session_id else { return };
         match client.request(|api| async move { Ok(api) }).await {
-            Ok(api) => self.peer.start_forwarding(api, session),
+            Ok(api) => self.peer.start_forwarding(api, session, || {
+                crate::transport::nat::settings::load().aggressive_punching
+            }),
             Err(error) => tracing::warn!(%error, "no server API for forwarding"),
         }
     }

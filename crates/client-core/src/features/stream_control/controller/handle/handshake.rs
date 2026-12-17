@@ -22,6 +22,29 @@ pub fn controller_recovery() -> bool {
     !RECOVERY_DISABLED.load(Ordering::Relaxed)
 }
 
+impl farwing_net::rtc::recovery::RecoveryFeedback for StreamControlHandle {
+    fn enabled(&self) -> bool {
+        controller_recovery() && self.peer_supports(crate::protocol::peer::feature::VIDEO_RECOVERY)
+    }
+
+    fn send(
+        &self,
+        ssrc: u32,
+        snapshot: &farwing_net::rtc::recovery::RecoverySnapshot,
+        request: Option<u32>,
+    ) -> bool {
+        self.video_feedback(crate::features::stream_control::wire::VideoFeedback {
+            ssrc,
+            epoch: u32::from(snapshot.epoch),
+            decoded: u32::from(snapshot.decoded),
+            ltr: snapshot.held.iter().take(4).map(|id| u32::from(*id)).collect(),
+            recover: request.is_some(),
+            request: request.unwrap_or_default(),
+            rtp_timestamp: None,
+        })
+    }
+}
+
 impl StreamControlHandle {
     pub fn hello_request(&self, color: Option<u32>) -> Option<Vec<u8>> {
         lock(&self.shared).viewer.hello_request(color)

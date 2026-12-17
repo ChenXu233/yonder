@@ -44,6 +44,8 @@ pub trait ChannelFeatures: Send + Sync + 'static {
     }
     /// The session or the bulk channel closed.
     fn closed(&self, _channel: Option<&Channel>) {}
+    /// The session ends: stop what these features run.
+    fn stopped(&self) {}
 }
 
 /// No features of its own: frames for them are dropped.
@@ -53,8 +55,10 @@ impl ChannelFeatures for () {}
 pub struct SessionChannels {
     pub port_mapping: Arc<PortMapping>,
     pub channels: Vec<Channel>,
+    pub stream_control: StreamControlHandle,
     pub control_receiver: ControlReceiver,
     pub workers: Arc<SessionWorkers>,
+    pub features: Arc<dyn ChannelFeatures>,
 }
 
 /// Bind the channels this controller opened to the features and start the
@@ -112,12 +116,14 @@ pub fn bind(
         stream_control.clone(),
         core.control.clone(),
     ));
-    let control = stream_control;
+    let control = stream_control.clone();
     SessionChannels {
         channels,
         port_mapping,
+        stream_control,
         control_receiver: Arc::new(move |_, bytes| control.handle_protocol_message(bytes)),
         workers,
+        features,
     }
 }
 

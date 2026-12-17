@@ -1,13 +1,11 @@
 //! The controller owns forwarding instructions, layer selection and frame keys.
 use crate::account::api::ServerApi;
-use crate::features::stream_control::StreamControlHandle;
+use super::forward::{Active, Forwarding, HostSide};
+use super::peer::SessionPeer;
+use crate::features::stream_control::controller::handle::StreamControlHandle;
+use crate::features::stream_control::controller::handle::endpoints::Playback;
 use crate::features::stream_control::wire::{ForwardStatus, MediaForward};
 use crate::media::frame_crypto::{Decryptor, FrameKey};
-use crate::transport::rtc::{
-    NativePeer,
-    forward::{Active, Forwarding, HostSide},
-    std_mutex_lock,
-};
 use anyhow::{Context, Result, bail};
 use farwing_net::rtc::receive::{
     OpenFrame, ReceiveParameters, VideoTrack, receive_audio, receive_video,
@@ -22,6 +20,10 @@ use tokio::sync::watch;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+
+fn std_mutex_lock<T>(lock: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// The forwarder connection must carry media within this.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,7 +51,7 @@ fn pictures(context: &HostSide, tracks: &[(u32, String)]) -> Vec<Arc<PicturePath
 /// The forwarder's stream this viewer chose (`deployment-design.md` §5.4):
 /// 流畅 is its low layer, another manual tier its main one.
 fn chosen_layer(control: &StreamControlHandle) -> farwing_protocol::api::ForwardLayer {
-    use crate::features::stream_control::StreamQuality;
+    use crate::features::stream_control::controller::StreamQuality;
     use farwing_protocol::api::ForwardLayer;
     match control.snapshot().settings.quality {
         StreamQuality::Auto => ForwardLayer::Auto,
@@ -88,14 +90,23 @@ async fn shown(picture: &PicturePath, source: u64) {
     }
 }
 
-impl NativePeer {
-    pub(crate) fn start_forwarding(&self, api: ServerApi, session: String) {
+impl SessionPeer {
+    /// Follow the host's forwarding instructions for `session` until this
+    /// connection ends. `aggressive_punching` is the user's setting, read
+    /// whenever a forwarder connection opens.
+    pub fn start_forwarding(
+        &self,
+        api: ServerApi,
+        session: String,
+        aggressive_punching: fn() -> bool,
+    ) {
         let (forwarding, context) = self.forwarding_context();
         self.spawn_viewing_task(forwarding.run(
             context,
-            self.stream_control_handle(),
+            self.stream_control().clone(),
             api,
             session,
+            aggressive_punching,
         ));
     }
 }
@@ -108,6 +119,7 @@ impl Forwarding {
         control: StreamControlHandle,
         api: ServerApi,
         session: String,
+        aggressive_punching: fn() -> bool,
     ) {
         let mut instructions = control.forward_instructions();
         tracing::info!("following the host's forwarding instructions");
@@ -195,9 +207,13 @@ impl Forwarding {
                 }
                 let (api, session) = (api.clone(), session.clone());
                 tokio::spawn(async move {
-                    let back = futures_util::future::join_all(
-                        pictures.iter().map(|picture| shown(picture, 0)),
-                    );
+                    // Each wait ends once its picture shows the host's
+                    // frames, so one after another ends when all do.
+                    let back = async {
+                        for picture in &pictures {
+                            shown(picture, 0).await;
+                        }
+                    };
                     let _ = tokio::time::timeout(LEAVE_WAIT, back).await;
                     old.stop.cancel();
                     let _ = old.connection.close().await;
@@ -231,6 +247,7 @@ impl Forwarding {
                     reached,
                     keys,
                     &mut newer,
+                    aggressive_punching,
                 )
                 .await
             {
@@ -320,6 +337,7 @@ impl Forwarding {
         reached: bool,
         keys: Option<Decryptor>,
         newer: &mut watch::Receiver<Option<MediaForward>>,
+        aggressive_punching: fn() -> bool,
     ) -> Result<()> {
         // The forwarder's frames take over at their first keyframe.
         let tracks: Vec<(u32, String)> = instruction
@@ -339,7 +357,7 @@ impl Forwarding {
 
         let (connection, rtcp_timing) = forward::open(
             farwing_net::rtc::controller::rtc_ice_servers(&context.ice_servers),
-            crate::transport::nat::settings::load().aggressive_punching,
+            aggressive_punching(),
             tracks.len(),
             !instruction.audio.is_empty(),
         )
@@ -382,7 +400,7 @@ impl Forwarding {
                     if let Some(owner) = context.workers.upgrade() {
                         let _ = owner.spawn_in(
                             stop.clone(),
-                            play_forwarded_audio(track, control.audio(), decrypt.clone()),
+                            play_forwarded_audio(track, Arc::clone(control.playback()), decrypt.clone()),
                         );
                     }
                     return Box::pin(async {});
@@ -449,7 +467,7 @@ impl Forwarding {
                     tracing::info!(index, ssrc = track.ssrc(), codec = %codec.capability.mime_type,
                         "forwarded video track selected");
                     let _ = send_picture_loss_indication(&connection, track.ssrc()).await;
-                    let audio = control.audio();
+                    let audio = Arc::clone(control.playback());
                     receive_video(
                         track,
                         track_source.started.subscribe(),
@@ -603,7 +621,7 @@ fn open_frame(decrypt: Arc<StdMutex<Decryptor>>) -> OpenFrame {
 /// (`deployment-design.md` §5.4).
 async fn play_forwarded_audio(
     track: Arc<webrtc::track::track_remote::TrackRemote>,
-    audio: crate::media::audio::AudioPlayback,
+    audio: Arc<dyn Playback>,
     decrypt: Option<Arc<StdMutex<Decryptor>>>,
 ) {
     let codec = track.codec().capability;
@@ -614,7 +632,7 @@ async fn play_forwarded_audio(
     };
     tracing::info!(ssrc = track.ssrc(), "forwarded sound selected");
     /// The host's sound plays again however the track ends.
-    struct Restore(crate::media::audio::AudioPlayback, u64);
+    struct Restore(Arc<dyn Playback>, u64);
     impl Drop for Restore {
         fn drop(&mut self) {
             self.0.end_forwarded(self.1);

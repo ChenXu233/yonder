@@ -837,4 +837,37 @@ impl farwing_client_core::features::stream_control::controller::handle::endpoint
     fn needs_cleanup(&self) -> bool {
         Microphone::needs_cleanup(self)
     }
+    fn configure(&self, encoding: Option<Encoding>) {
+        Microphone::configure(self, encoding)
+    }
+    fn attach(
+        &self,
+        workers: &farwing_net::rtc::SessionWorkers,
+        connection: std::sync::Weak<webrtc::peer_connection::RTCPeerConnection>,
+        track: Arc<TrackLocalStaticRTP>,
+        sender: Arc<RTCRtpSender>,
+    ) {
+        let microphone = self.clone();
+        workers.spawn(async move {
+            microphone.send(track).await;
+        });
+        let microphone = self.clone();
+        let reports = sender.clone();
+        workers.spawn(async move {
+            microphone.send_reports(connection, reports).await;
+        });
+        let microphone = self.clone();
+        workers.spawn(async move {
+            microphone.feedback(sender).await;
+        });
+    }
+    fn stop(&self) {
+        Microphone::stop(self)
+    }
+    fn close(
+        &self,
+    ) -> farwing_client_core::features::stream_control::controller::handle::endpoints::Closing<'_>
+    {
+        Box::pin(Microphone::close(self))
+    }
 }

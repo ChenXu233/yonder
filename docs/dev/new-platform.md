@@ -11,7 +11,8 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 | 范围 | 状态 |
 | --- | --- |
 | 主控：登录、连接、观看 | 共享库已覆盖，有可运行的参考（第 4 节） |
-| 主控：键鼠输入、剪贴板、文件、音频、端口转发 | 线上格式和一部分状态在共享库，其余仍在 Windows 程序里。要用到时先把它提取出来（第 6 节） |
+| 主控：键鼠输入、声音与麦克风、文件、端口转发 | 状态机、处理和传输在共享库，应用接上采集、设备选择和界面（第 4、5 节） |
+| 主控：剪贴板、拖放 | 线上格式在共享库，实现仍在 Windows 程序里。要用到时先把它提取出来（第 6 节） |
 | 被控：采集、编码、注入输入 | 尚未拆出，暂不接收 |
 
 共享库目前验证到这一步：Windows 上全部测试通过；已为 Linux x86_64 和 ARM64 交叉链接；还没有在 Windows 以外的系统上实际运行过。第一批接入同时也是这些库在该平台上的第一次运行，遇到库本身的问题请单独报告或单独修复。
@@ -23,6 +24,7 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 ```text
 你的应用（apps/<平台>/）
   ├── 界面、窗口、解码与呈现、输入、凭据存储、系统集成
+  ├── farwing-audio         声音处理、播放与麦克风（依赖 farwing-client-core）
   └── farwing-client-core   账号、会话、功能状态、媒体策略
         ├── farwing-protocol   线上类型、身份算法、版本与能力名
         └── farwing-net        信令、NAT、RTC 连接、数据通道、收发
@@ -35,13 +37,14 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 | [`crates/protocol`](../../crates/protocol) | 双方共用的消息、身份算法、帧格式、版本 | 本机探测、界面、网络任务 |
 | [`crates/net`](../../crates/net) | 建连、分帧、消息路由、传输恢复、拥塞控制、重传与纠错 | 登录、授权、配置文件、文案 |
 | [`crates/client-core`](../../crates/client-core) | 设备与账号、控制面接口、会话编排、权限、功能状态 | 窗口、系统接口、硬件 |
+| [`crates/audio`](../../crates/audio) | Opus 编解码、抖动缓冲、混音、重采样、回声消除，以及用它们的播放和麦克风；经 `cpal` 打开声音设备 | 设备选择的界面与保存；某个系统特有的音频接口，由应用通过挂钩加入（第 5 节） |
 | 应用 | 生命周期、界面、本机资源、系统权限、安装与更新 | 另一套握手、重连、文件协议或码率算法 |
 
 规则：
 
 1. 应用依赖库，库不依赖应用。库需要本机信息时，由应用传入值、事件，或实现库里定义的接口（第 5 节）。
 2. 不在 Windows 根包（仓库根目录的 `src/`）里加其他平台的条件编译。根包顶部的 `compile_error!` 是有意保留的。
-3. 不在 `farwing-net` 和 `farwing-client-core` 里加平台接口、窗口类型或 `unsafe`。`farwing-client-core` 设了 `#![forbid(unsafe_code)]`。
+3. 不在 `farwing-net` 和 `farwing-client-core` 里加平台接口、窗口类型或 `unsafe`。`farwing-client-core` 设了 `#![forbid(unsafe_code)]`。`farwing-audio` 的抖动缓冲是 C++ 库，它的 `unsafe` 只在这一处绑定里；它同样不放平台接口。
 4. 不改 `vendor/`。Windows 客户端和服务端共用这套 WebRTC 补丁，确有问题请先开 issue。
 5. 不另写握手、重连、保活、码率或文件协议。共享实现不够用时，改共享实现。
 
@@ -76,6 +79,7 @@ webrtc-srtp = { path = "../../vendor/webrtc-srtp" }
 webrtc-util = { path = "../../vendor/webrtc-util" }
 ```
 
+- **声音**：要播放声音或发送麦克风时，再加 `farwing-audio = { path = "../../crates/audio", features = ["controller"] }`。它会构建 [`vendor/webrtc_neteq`](../../vendor/webrtc_neteq)，需要 C++ 编译器；声音设备经 `cpal` 访问，Linux 上是 ALSA，构建时要有它的开发文件。这个库目前只在 Windows 上构建和运行过。
 - **角色特性**：`controller` 是主控；`publish` 是在通话中发布摄像头和屏幕；`host` 是被控，包含 `publish`。新平台先只开 `controller`。
 - **确认 WebRTC 来源**：用 `cargo tree` 检查 `webrtc` 和上面八个包都解析到仓库的 `vendor/`。漏掉补丁时版本号仍然相同，但代码不同，连接行为会和 Windows 端不一致。
 - **仓库外的原型**：不想先建目录时，可以在任意位置建工程，每次调用 Cargo 都带上 `--config <farwing>/.cargo/farwing-rtc.toml`，从第一次解析依赖起就要带。[`xtask/tests/rtc_sources.rs`](../../xtask/tests/rtc_sources.rs) 检查的就是这条路径。
@@ -110,6 +114,9 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 | 观看 | `ViewerControl`：HELLO、显示列表、选屏、采集请求；`preferred_track` 选轨 | 把 CONTROL 和 SESSION 两条通道的消息交给它 |
 | 完整的观看控制 | `controller::handle::StreamControlHandle`：在上一行之上再管画质与帧率、显示设置、控制权、批注、摄像头、麦克风协商、偏好保存 | 本机设备的接口（第 5 节）；没有的设备用 `NoDevice` |
 | 键鼠输入 | `features::remote_input::RemoteInput`：事件队列、按键状态、节流、失败后的释放与恢复 | 把采集到的按键和鼠标事件交给它 |
+| 声音与麦克风 | `farwing_audio::playback::AudioPlayback`：收包、抖动缓冲、解码、混音、输出到设备。`farwing_audio::microphone::Microphone`：采集、编码、发送。两者实现了下面两行要用的 `Playback` 和 `Microphone` 接口 | 把它们放进 `ControlEndpoints`；设备选择、音量和电平的界面 |
+| 连接对象 | `session::controller::peer::SessionPeer`：RTC 连接、桌面会话的轨道、麦克风发送、统计和关闭顺序都在里面，并且实现了 `ControllerEndpoint`。`install_rtp_forwarder` 给出收到的轨道，声音直接交给播放 | 在 `bind` 回调里打开并绑定通道；NAT 设置（`farwing_net::nat::Config`） |
+| 经服务器转发 | `SessionPeer::start_forwarding`：跟随被控的转发指示，加入和离开转发房间、选层、更换帧密钥，画面和声音在关键帧处无缝切换 | 服务器接口（`ServerApi`）、会话号，以及读取“积极打洞”设置的函数 |
 | 通道绑定与路由 | `session::controller::channels::bind`：把打开的数据通道接到观看控制、文件传输和端口转发上，按帧类型分发收到的消息，并启动下面的发送循环 | 应用自己的通道功能（`ChannelFeatures`，可以不提供） |
 | 发送 | `session::controller::senders`：会话通道的请求、控制通道的握手、键鼠输入的可靠发送 | 由上一行启动，不需要另外接线 |
 | 连接统计 | `session::controller::statistics::sample_network_performance`：每秒取一次选中的路径和往返时延，供统计显示和重传计时，并驱动观看控制的超时 | 在连接建立后启动它 |
@@ -142,11 +149,12 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 | `AccountDevice` | [`account/client/mod.rs`](../../crates/client-core/src/account/client/mod.rs) | 把登记流程和两种存储交给账号会话 | [`src/account/client/mod.rs`](../../src/account/client/mod.rs) |
 | `AssistCodes` | [`account/assist.rs`](../../crates/client-core/src/account/assist.rs) | 保存远程协助用过的访问码 | [`src/account/auth/assist.rs`](../../src/account/auth/assist.rs) |
 | `HostHistory` | [`transport/direct/client.rs`](../../crates/client-core/src/transport/direct/client.rs) | 记住直连过的被控及其是否受信 | [`src/transport/direct/client.rs`](../../src/transport/direct/client.rs) |
-| `ControllerEndpoint`、`NetworkEvents` | [`session/signal/driver.rs`](../../crates/client-core/src/session/signal/driver.rs) | 协商和保活访问连接的入口；本机网络变化 | [`src/transport/signal/controller.rs`](../../src/transport/signal/controller.rs) |
-| `TrackOutput`、`ReceiveStats` | [`rtc/receive/`](../../crates/net/src/rtc/receive) | 多轨接收时把视频帧和音频交给播放器 | [`src/transport/rtc/tracks.rs`](../../src/transport/rtc/tracks.rs) |
-| `Playback`、`Clipboard`、`Microphone`、`DragDrop`、`Local` | [`controller/handle/endpoints.rs`](../../crates/client-core/src/features/stream_control/controller/handle/endpoints.rs) | 观看控制驱动本机设备时调用的那一小部分：声音播放、剪贴板、麦克风、拖放，以及只有应用知道的本机信息 | [`src/features/stream_control/controller.rs`](../../src/features/stream_control/controller.rs) |
+| `ControllerEndpoint`、`NetworkEvents` | [`session/signal/driver.rs`](../../crates/client-core/src/session/signal/driver.rs) | 协商和保活访问连接的入口；本机网络变化。用 `SessionPeer` 时前者已经实现 | [`src/transport/signal/controller.rs`](../../src/transport/signal/controller.rs) |
+| `TrackOutput`、`ReceiveStats` | [`rtc/receive/`](../../crates/net/src/rtc/receive) | 多轨接收时把视频帧和音频交给播放器。用 `SessionPeer` 时前者已经实现 | [`session/controller/tracks.rs`](../../crates/client-core/src/session/controller/tracks.rs) |
+| `Playback`、`Clipboard`、`Microphone`、`DragDrop`、`Local` | [`controller/handle/endpoints.rs`](../../crates/client-core/src/features/stream_control/controller/handle/endpoints.rs) | 观看控制和连接对象驱动本机设备时调用的那一部分：声音播放、剪贴板、麦克风、拖放，以及只有应用知道的本机信息。`Playback` 和 `Microphone` 已由 `farwing-audio` 实现 | [`src/features/stream_control/controller.rs`](../../src/features/stream_control/controller.rs) |
+| `OutputHooks` | [`crates/audio/src/playback.rs`](../../crates/audio/src/playback.rs) | 可选。平台给声音输出加的东西：系统音量合成器里的会话，以及把通话的声音交给本机的采集去消除。进程启动时用 `set_output_hooks` 登记一次 | [`src/media/audio/mod.rs`](../../src/media/audio/mod.rs) |
 | `DeadlineTimer` | [`features/remote_input.rs`](../../crates/client-core/src/features/remote_input.rs) | 可选。鼠标节流用的定时器，不提供时用运行时自带的 | [`src/features/remote_input.rs`](../../src/features/remote_input.rs) |
-| `ChannelFeatures` | [`session/controller/channels.rs`](../../crates/client-core/src/session/controller/channels.rs) | 可选。应用自己在会话通道上跑的功能：剪贴板、拖放、远程诊断。不提供时这些帧被丢弃 | [`src/session/controller/channels.rs`](../../src/session/controller/channels.rs) |
+| `ChannelFeatures` | [`session/controller/channels.rs`](../../crates/client-core/src/session/controller/channels.rs) | 可选。应用自己在会话通道上跑的功能：剪贴板、拖放、远程诊断；会话结束时也经它通知。不提供时这些帧被丢弃 | [`src/session/controller/channels.rs`](../../src/session/controller/channels.rs) |
 
 存储类接口有两点要照做：
 
@@ -159,12 +167,12 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 
 ## 6. 仍在 Windows 程序里的部分
 
-观看控制的状态机、键鼠输入的状态机与发送、通道绑定与路由、接收统计、文件传输和端口转发的传输层已经在共享库里。下面这些功能的线上格式也在共享库里，但设备实现、其余状态机或界面还在根包的 [`src/features`](../../src/features) 下：
+观看控制的状态机、键鼠输入的状态机与发送、通道绑定与路由、连接对象、经服务器转发时的观看端逻辑、接收统计、声音的处理与播放和麦克风、文件传输和端口转发的传输层已经在共享库里。下面这些功能的线上格式也在共享库里，但设备实现、其余状态机或界面还在根包的 [`src/features`](../../src/features) 下：
 
 - 键鼠输入的采集。按键需要映射成线上的键码，网页端的映射在 [`server/web/src/lib/input.ts`](../../server/web/src/lib/input.ts)，消息定义见 [对端消息定义](../protocol/peer-messages.md)。
 - 剪贴板、拖放。
 - 文件传输的任务与存储，端口转发的规则服务。
-- 音频播放与麦克风。
+- 声音设备的选择与保存、电平显示等界面。
 - 聊天与语音的界面。
 - 桌面界面的公共部分：主题、控件、字体和品牌素材，在 [`src/ui`](../../src/ui) 下。
 - 被控端的全部。
@@ -180,12 +188,13 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 
 ## 8. 验证
 
-在仓库根目录运行。前三条在你的目标平台上运行，第四条检查独立工程能否拿到同一套 WebRTC 来源。
+在仓库根目录运行。前四条在你的目标平台上运行（用不到声音时可以跳过 `crates/audio` 那条），最后一条检查独立工程能否拿到同一套 WebRTC 来源。
 
 ```sh
 cargo test --locked --manifest-path crates/net/Cargo.toml --lib
 cargo test --locked --manifest-path crates/client-core/Cargo.toml --all-features --lib
 cargo test --locked --manifest-path crates/client-core/Cargo.toml --features controller --test portable_controller
+cargo test --locked --manifest-path crates/audio/Cargo.toml --features controller,publish --lib
 cargo test --locked --manifest-path xtask/Cargo.toml --test rtc_sources
 ```
 

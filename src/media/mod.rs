@@ -20,9 +20,11 @@ pub use farwing_client_core::media::{
 };
 #[cfg(feature = "controller")]
 pub(crate) use farwing_client_core::media::{ConnectionMediaProfile, decode_api, decoder_result};
-pub(crate) use farwing_client_core::media::{
-    camera, capture, desktop_tracks, frame_crypto, geometry, video_color,
-};
+pub(crate) use farwing_client_core::media::{camera, capture, desktop_tracks, geometry, video_color};
+// Frame encryption is used by publishing and by the host; a build that only
+// views has it inside the shared session.
+#[allow(unused_imports)]
+pub(crate) use farwing_client_core::media::frame_crypto;
 pub(crate) use farwing_net::{av1, frame_meta, video_format};
 
 /// Probe the local decoders in the background, before a viewer connects
