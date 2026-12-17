@@ -1,6 +1,6 @@
 # Yonder Server
 
-Yonder · 彼方是基于 Farwing 的独立发行版，非上游官方版本。[发行说明与许可](../FORK.md) · [对应源码](https://cnb.cool/ChenXu233/farwing) · [GitHub 镜像](https://github.com/ChenXu233/farwing)。
+Yonder · 彼方是基于 Farwing 的独立发行版，非上游官方版本。[发行说明与许可](../FORK.md) · [对应源码](https://cnb.cool/ChenXu233/yonder) · [GitHub 镜像](https://github.com/ChenXu233/yonder)。
 
 Yonder Server 是 Yonder（自托管远程桌面）的服务端：账号、设备身份与设备管理、好友与授权、HTTPS 控制面（`/api/v2/...`）、WSS 实时面（`/api/v2/ws`，设备在线、会话协调、SDP/ICE 中转、推送）、远程协助（PAKE 中转）、电源与网络唤醒、TURN 临时凭据、可选的内置 STUN/TURN，以及同一端口上的**网页端**（用户中心、管理后台、浏览器里的远程桌面，见下文“网页端”）。服务端实现 **Farwing Protocol**：规范见 `docs/protocol/farwing-protocol.md` 与 `docs/protocol/peer-messages.md`（设计与决策记录见 `docs/protocol/v2-design.md`），线上类型来自 [`crates/protocol`](../crates/protocol/src/lib.rs)（crate `farwing-protocol`，服务端启用 `crypto` 特性）。客户端与服务端须使用兼容的协议版本（见下文“升级”）。
 

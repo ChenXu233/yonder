@@ -67,7 +67,7 @@
 
 ### 何时开 CNB Issue
 
-需要分工、分批提交、等待上游或跨同步窗口清理时，先在 [CNB 主仓](https://cnb.cool/ChenXu233/farwing) 按补丁编号搜索已有 Issue。一次 PR 就能闭环的改动可直接关联 PR。
+需要分工、分批提交、等待上游或跨同步窗口清理时，先在 [CNB 主仓](https://cnb.cool/ChenXu233/yonder) 按补丁编号搜索已有 Issue。一次 PR 就能闭环的改动可直接关联 PR。
 
 用[补丁跟踪表单](../../.cnb/ISSUE_TEMPLATE/upstream-patch.yml)为一批混合改动开一张总单，用编号列出各项。只有负责人、阻塞原因或关闭条件不同的项才另开单。建单后把链接填入登记表的 `cnb_issue`，同一总单可以关联多个编号。涉及未公开问题时先审查可见范围。
 

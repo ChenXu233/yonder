@@ -11,7 +11,7 @@
     {
       "path": "packaging/release/README.md",
       "base": "942dff1d2ae6874668495006a46d7f8aff6723e9",
-      "ours": "cfddaba509f419c4cc2764971455e863109c23d5",
+      "ours": "04815090346f7c04dc291e3725f4803e1e19fa38",
       "theirs": "e74bc66aafb82977fe2f139445a23d32950250f6",
       "resolution": "release-README.md"
     },

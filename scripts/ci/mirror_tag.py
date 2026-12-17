@@ -4,7 +4,7 @@
 import os
 import subprocess
 
-GITHUB = "https://github.com/ChenXu233/farwing.git"
+GITHUB = "https://github.com/ChenXu233/yonder.git"
 
 
 def git(*args: str) -> str:

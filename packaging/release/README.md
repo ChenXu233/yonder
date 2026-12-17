@@ -2,7 +2,7 @@
 
 Yonder 是基于 [Farwing](https://github.com/djkcyl/farwing) 的独立远程桌面发行版，支持自建服务器。客户端与服务端构建自同一提交 `{commit}`，请配套使用。
 
-[对应源码](https://cnb.cool/ChenXu233/farwing) 与本版本的 `Yonder-v{version}-source.zip` 源码包均可在 CNB 获取。
+[对应源码](https://cnb.cool/ChenXu233/yonder) 与本版本的 `Yonder-v{version}-source.zip` 源码包均可在 CNB 获取。
 
 | 路径 | 内容 |
 | --- | --- |
