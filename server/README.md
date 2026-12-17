@@ -277,7 +277,7 @@ docker compose exec yonder-server yonder-server setup-code   # 需要新的初�
 
 ### 发布镜像与生产部署
 
-CNB 的 `v*` tag 流水线在 `build linux servers` 之后，把上一步产出的 x86_64 静态二进制（网页端已内嵌）用 `server/Dockerfile.prebuilt` 打成 `docker.cnb.cool/chenxu233/farwing/farwing-server:<tag>`（同时更新 `:latest`），再由 `scripts/ci/deploy_server.sh` 通过 SSH 部署到腾讯云主机。生产环境的 Compose 是 `server/deploy/compose.yaml`：host 网络、容器只监听回环 `127.0.0.1:8443`（Farwing 的 `tls.mode` 为 `proxy`），公网 TLS 由宿主 Caddy 在 443 终止；镜像由 `/opt/farwing/.env` 的 `FARWING_IMAGE` 固定。部署脚本会先拉取新镜像、停服、把 `/opt/farwing/data` 打包到 `/opt/farwing/backups/`，启动后检查 `/healthz`；失败时换回上一版镜像。首次部署后运行：
+CNB 的 `v*` tag 流水线在 `build linux servers` 之后，把上一步产出的 x86_64 静态二进制（网页端已内嵌）用 `server/Dockerfile.prebuilt` 打成 `docker.cnb.cool/chenxu233/yonder/farwing-server:<tag>`（同时更新 `:latest`），再由 `scripts/ci/deploy_server.sh` 通过 SSH 部署到腾讯云主机。生产环境的 Compose 是 `server/deploy/compose.yaml`：host 网络、容器只监听回环 `127.0.0.1:8443`（Farwing 的 `tls.mode` 为 `proxy`），公网 TLS 由宿主 Caddy 在 443 终止；镜像由 `/opt/farwing/.env` 的 `FARWING_IMAGE` 固定。部署脚本会先拉取新镜像、停服、把 `/opt/farwing/data` 打包到 `/opt/farwing/backups/`，启动后检查 `/healthz`；失败时换回上一版镜像。首次部署后运行：
 
 ```sh
 cd /opt/farwing
