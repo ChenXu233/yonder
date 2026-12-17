@@ -1,0 +1,197 @@
+# 新平台接入说明
+
+Farwing 目前只有 Windows 客户端。从 0.2.0 起，协议、网络和客户端的业务逻辑已经从 Windows 程序里拆成独立的库。新平台的客户端在这些库之上另建一个应用，不改动 Windows 程序。
+
+本文说明现在能接入什么、工程怎么建、一个最小的主控怎么组装，以及提交前要做的检查。
+
+Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证兼容旧版本。按本文接入的代码需要跟着 `next` 分支走。
+
+## 1. 现在能接入什么
+
+| 范围 | 状态 |
+| --- | --- |
+| 主控：登录、连接、观看 | 共享库已覆盖，有可运行的参考（第 4 节） |
+| 主控：键鼠输入、剪贴板、文件、音频、端口转发 | 线上格式和一部分状态在共享库，其余仍在 Windows 程序里。要用到时先把它提取出来（第 6 节） |
+| 被控：采集、编码、注入输入 | 尚未拆出，暂不接收 |
+
+共享库目前验证到这一步：Windows 上全部测试通过；已为 Linux x86_64 和 ARM64 交叉链接；还没有在 Windows 以外的系统上实际运行过。第一批接入同时也是这些库在该平台上的第一次运行，遇到库本身的问题请单独报告或单独修复。
+
+如果你已经有一份在根包里加条件编译做出来的移植：平台部分（窗口、解码、输入、打包）可以保留，接入层需要改成依赖共享库的独立应用。
+
+## 2. 分层
+
+```text
+你的应用（apps/<平台>/）
+  ├── 界面、窗口、解码与呈现、输入、凭据存储、系统集成
+  └── farwing-client-core   账号、会话、功能状态、媒体策略
+        ├── farwing-protocol   线上类型、身份算法、版本与能力名
+        └── farwing-net        信令、NAT、RTC 连接、数据通道、收发
+              ├── farwing-protocol
+              └── farwing-rtc-wire 与 vendor/ 下的 WebRTC
+```
+
+| 位置 | 负责 | 不负责 |
+| --- | --- | --- |
+| [`crates/protocol`](../../crates/protocol) | 双方共用的消息、身份算法、帧格式、版本 | 本机探测、界面、网络任务 |
+| [`crates/net`](../../crates/net) | 建连、分帧、消息路由、传输恢复、拥塞控制、重传与纠错 | 登录、授权、配置文件、文案 |
+| [`crates/client-core`](../../crates/client-core) | 设备与账号、控制面接口、会话编排、权限、功能状态 | 窗口、系统接口、硬件 |
+| 应用 | 生命周期、界面、本机资源、系统权限、安装与更新 | 另一套握手、重连、文件协议或码率算法 |
+
+规则：
+
+1. 应用依赖库，库不依赖应用。库需要本机信息时，由应用传入值、事件，或实现库里定义的接口（第 5 节）。
+2. 不在 Windows 根包（仓库根目录的 `src/`）里加其他平台的条件编译。根包顶部的 `compile_error!` 是有意保留的。
+3. 不在 `farwing-net` 和 `farwing-client-core` 里加平台接口、窗口类型或 `unsafe`。`farwing-client-core` 设了 `#![forbid(unsafe_code)]`。
+4. 不改 `vendor/`。Windows 客户端和服务端共用这套 WebRTC 补丁，确有问题请先开 issue。
+5. 不另写握手、重连、保活、码率或文件协议。共享实现不够用时，改共享实现。
+
+## 3. 建立工程
+
+应用放在 `apps/<平台>/`，是一个独立的 Cargo 根，有自己的锁文件，和 [`server/`](../../server) 的做法一样。
+
+```toml
+[package]
+name = "farwing-linux"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+
+[workspace]
+
+[dependencies]
+farwing-client-core = { path = "../../crates/client-core", default-features = false, features = ["controller"] }
+farwing-net = { path = "../../crates/net" }
+farwing-protocol = { path = "../../crates/protocol" }
+
+# 路径依赖里的补丁不会被继承，每个 Cargo 根都要自己声明。
+[patch.crates-io]
+dtls = { path = "../../vendor/dtls" }
+interceptor = { path = "../../vendor/interceptor" }
+rtcp = { path = "../../vendor/rtcp" }
+turn = { path = "../../vendor/turn" }
+webrtc-ice = { path = "../../vendor/webrtc-ice" }
+webrtc-sctp = { path = "../../vendor/webrtc-sctp" }
+webrtc-srtp = { path = "../../vendor/webrtc-srtp" }
+webrtc-util = { path = "../../vendor/webrtc-util" }
+```
+
+- **角色特性**：`controller` 是主控；`publish` 是在通话中发布摄像头和屏幕；`host` 是被控，包含 `publish`。新平台先只开 `controller`。
+- **确认 WebRTC 来源**：用 `cargo tree` 检查 `webrtc` 和上面八个包都解析到仓库的 `vendor/`。漏掉补丁时版本号仍然相同，但代码不同，连接行为会和 Windows 端不一致。
+- **仓库外的原型**：不想先建目录时，可以在任意位置建工程，每次调用 Cargo 都带上 `--config <farwing>/.cargo/farwing-rtc.toml`，从第一次解析依赖起就要带。[`xtask/tests/rtc_sources.rs`](../../xtask/tests/rtc_sources.rs) 检查的就是这条路径。
+- **工具链**：Rust stable，开发使用 1.95。x86 和 x86_64 上要构建 AV1 软解的汇编内核，需要 NASM；其他架构不构建这部分。
+
+应用启动时先做两件事：
+
+```rust
+// 线上使用的版本号属于可执行程序；不设置时用的是核心库自己的包版本。
+farwing_client_core::product::set_version(env!("CARGO_PKG_VERSION"));
+// 共享文案的语言由应用决定。
+farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
+```
+
+本机平台由核心库按编译目标得出（`product::platform()`），不需要应用传入。
+
+## 4. 最小主控：从连接到出画面
+
+先读并运行参考测试 [`portable_controller.rs`](../../crates/client-core/tests/portable_controller.rs) 和它的两个辅助文件 [`support/control.rs`](../../crates/client-core/tests/support/control.rs)、[`support/host.rs`](../../crates/client-core/tests/support/host.rs)。它不创建窗口、音频设备或输入设备，用和 Windows 客户端相同的代码走完整个过程：开始会话、协商、ICE 连通、HELLO、取显示列表并请求采集、收到 H.264 关键帧并软解、ICE 重启、关闭。
+
+它没有覆盖的部分：登录和取票、真实的直连 TLS、真实网络上的候选、窗口呈现。这些要在目标平台上自己验证。
+
+| 阶段 | 共享库提供 | 应用提供 |
+| --- | --- | --- |
+| 身份与登记 | `account::auth::NativeIdentity`、`account::registration::Registration` | 身份的存储（`IdentityStore`）；登记用的 `DeviceProfile`：设备名、系统版本等可以登记的事实 |
+| 服务器与登录 | `account::server::ServerConfig`、`account::compat::check`、`account::login`、`account::client::AccountSession` | 配置目录；登录信息的存储（`SessionStore`）；把这些接到账号会话上（`AccountDevice`） |
+| 取得信令连接 | 经服务器：`AccountSession::join_device` 得到票据，`SignalSession::connect` 建立连接。直连：`SignalSession::direct` 接管一条已完成认证的流 | 要连接的设备；取消信号 |
+| 开始会话 | `negotiation::build_session_start`、`SignalSession::start_controller`，返回 `ControlSessionInfo` | 本机能解码的格式（`ConnectOptions::decoders`）和用途 |
+| 建立连接 | `farwing_net::rtc::controller::ControllerPeer`；`receive::add_tracks` 按约定的顺序加入音视频段；`open_channels` 打开数据通道 | ICE 策略：先用 `ControlSessionInfo::transport` 把服务器的限制和用户的偏好合并；NAT 配置 |
+| 接收媒体 | 多轨用 `receive::attach`，只看一条视频用 `receive::video_only` | 实现 `TrackOutput`，或直接从 `video_only` 返回的队列取帧 |
+| 协商 | `SignalSession::negotiate`：应答与连接的时限、代次、身份校验、候选交换、错误分类 | 实现 `ControllerEndpoint` |
+| 观看 | `ViewerControl`：HELLO、显示列表、选屏、采集请求；`preferred_track` 选轨 | 把 CONTROL 和 SESSION 两条通道的消息交给它 |
+| 完整的观看控制 | `controller::handle::StreamControlHandle`：在上一行之上再管画质与帧率、显示设置、控制权、批注、摄像头、麦克风协商、偏好保存 | 本机设备的接口（第 5 节）；没有的设备用 `NoDevice` |
+| 键鼠输入 | `features::remote_input::RemoteInput`：事件队列、按键状态、节流、失败后的释放与恢复 | 把采集到的按键和鼠标事件交给它 |
+| 发送 | `session::controller::senders`：会话通道的请求、控制通道的握手、键鼠输入的可靠发送 | 两条通道和连接的控制传输 |
+| 运行与退出 | `SignalSession::run_controller`：服务器推送、中继更新、网络变化后的 ICE 恢复、关闭顺序 | 实现 `NetworkEvents`；一个结束信号 |
+
+几个容易出错的地方：
+
+- **先装接收，再装应答。** `receive::attach` 或 `receive::video_only` 要在安装远端描述之前调用；`ControllerPeer::on_state` 要在发出第一个 Offer 之前注册，只注册一次。
+- **及时取帧并回报。** `video_only` 的队列没有上限，消费方要及时取走。每一帧解码后用 `completion.complete(...)` 报告结果：成功、需要关键帧或出错。接收端靠这个结果做恢复。
+- **收到、解码、呈现是三件事。** 库只知道前两件，画面是否真的显示出来由应用确认。
+- **关闭由 `run_controller` 统一执行。** 它依次停止网络控制、让应用收回本地输入、关闭信令、调用 `ControllerEndpoint::close`。你的 `close` 里先结束自己的任务，再关闭连接，参考测试里的 `Viewer` 就是这样做的。
+- **不要自己计时。** 等待应答 40 秒、应答后连通 12 秒都在共享的协商里，应用只需要显示进度（`NegotiationReporter`）。
+
+本机能解码什么，由应用如实声明。[`farwing-codec`](../../crates/codec) 自带的软解：
+
+| 格式 | 软解 |
+| --- | --- |
+| H.264 | 所有架构 |
+| AV1 | 仅 x86 和 x86_64 |
+| H.265 | 没有，需要平台的硬件解码 |
+
+Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/mod.rs)，可以对照它决定声明哪些格式、尺寸和位深。
+
+## 5. 应用要实现的接口
+
+| 接口 | 定义在 | 用途 | Windows 的实现 |
+| --- | --- | --- | --- |
+| `IdentityStore` | [`account/registration.rs`](../../crates/client-core/src/account/registration.rs) | 保存本机的安装身份，包括设备密钥 | [`src/account/auth/mod.rs`](../../src/account/auth/mod.rs) |
+| `SessionStore` | [`account/auth/mod.rs`](../../crates/client-core/src/account/auth/mod.rs) | 保存登录 | 同上 |
+| `AccountDevice` | [`account/client/mod.rs`](../../crates/client-core/src/account/client/mod.rs) | 把登记流程和两种存储交给账号会话 | [`src/account/client/mod.rs`](../../src/account/client/mod.rs) |
+| `AssistCodes` | [`account/assist.rs`](../../crates/client-core/src/account/assist.rs) | 保存远程协助用过的访问码 | [`src/account/auth/assist.rs`](../../src/account/auth/assist.rs) |
+| `HostHistory` | [`transport/direct/client.rs`](../../crates/client-core/src/transport/direct/client.rs) | 记住直连过的被控及其是否受信 | [`src/transport/direct/client.rs`](../../src/transport/direct/client.rs) |
+| `ControllerEndpoint`、`NetworkEvents` | [`session/signal/driver.rs`](../../crates/client-core/src/session/signal/driver.rs) | 协商和保活访问连接的入口；本机网络变化 | [`src/transport/signal/controller.rs`](../../src/transport/signal/controller.rs) |
+| `TrackOutput`、`ReceiveStats` | [`rtc/receive/`](../../crates/net/src/rtc/receive) | 多轨接收时把视频帧和音频交给播放器 | [`src/transport/rtc/tracks.rs`](../../src/transport/rtc/tracks.rs) |
+| `Playback`、`Clipboard`、`Microphone`、`DragDrop`、`Local` | [`controller/handle/endpoints.rs`](../../crates/client-core/src/features/stream_control/controller/handle/endpoints.rs) | 观看控制驱动本机设备时调用的那一小部分：声音播放、剪贴板、麦克风、拖放，以及只有应用知道的本机信息 | [`src/features/stream_control/controller.rs`](../../src/features/stream_control/controller.rs) |
+| `DeadlineTimer` | [`features/remote_input.rs`](../../crates/client-core/src/features/remote_input.rs) | 可选。鼠标节流用的定时器，不提供时用运行时自带的 | [`src/features/remote_input.rs`](../../src/features/remote_input.rs) |
+
+存储类接口有两点要照做：
+
+- 密钥和令牌放进系统的安全存储，不写进普通配置文件。其余设置用 [`storage`](../../crates/client-core/src/storage.rs) 写到应用选定的配置目录。
+- `clear_if_matches`、`save_if_matches`、`replace_if_matches` 是“比较后更新”。只要同一份配置可能被多个进程使用，例如界面进程和后台进程，比较和写入就必须在同一把锁里完成。
+
+观看控制只通过上表最后一行的接口接触设备。还没有某种设备时，用 `NoDevice` 顶替，或者用 `ControlEndpoints::watching()` 得到一整套替身，先做到纯观看，再逐个换成真实实现。接收统计用 [`diagnostics::performance::PerformanceMonitor`](../../crates/client-core/src/diagnostics/performance.rs)，它实现了 `ReceiveStats`，并给出延迟、卡顿和健康度的快照。
+
+保存服务器地址之前，先调用 `account::compat::check` 和 `account::compat::admit`。它们判断服务器和本客户端的协议版本是否兼容、服务器是否关闭了客户端会用到的功能，并给出可以直接显示的文案。
+
+## 6. 仍在 Windows 程序里的部分
+
+观看控制的状态机、键鼠输入的状态机与发送、接收统计、文件传输和端口转发的传输层已经在共享库里。下面这些功能的线上格式也在共享库里，但设备实现、其余状态机或界面还在根包的 [`src/features`](../../src/features) 下：
+
+- 键鼠输入的采集。按键需要映射成线上的键码，网页端的映射在 [`server/web/src/lib/input.ts`](../../server/web/src/lib/input.ts)，消息定义见 [对端消息定义](../protocol/peer-messages.md)。
+- 剪贴板、拖放。
+- 文件传输的任务与存储，端口转发的规则服务。
+- 音频播放与麦克风。
+- 聊天与语音的界面。
+- 桌面界面的公共部分：主题、控件、字体和品牌素材，在 [`src/ui`](../../src/ui) 下。
+- 被控端的全部。
+
+要用到其中一项时，不要复制代码。先提一个只做提取的 PR：把与平台无关的部分从根包移到共享库，Windows 的行为不变。它合并之后再提平台侧的 PR。提取类的改动越小越容易合并，一次只动一个功能。
+
+## 7. 协议上要注意的
+
+- **版本必须相同。** 客户端和服务端、客户端和客户端之间都要求协议版本一致，见 [Farwing Protocol 规范](../protocol/farwing-protocol.md) 第 1.1 节。协议升级时所有端一起升级。
+- **只声明真正具备的能力。** 设备登记时的能力和 HELLO 里的功能表都是这样。参考测试用空的功能表完成了 HELLO 和选屏，新平台可以从空表开始，做完一项加一项。
+- **被控方向有已知缺口。** 例如直连记录（`DirectRecord`）只带主控的平台，被控会被当成 Windows。接入非 Windows 被控之前要先改协议，这需要单独讨论。
+- **共享文案有两种语言。** [`crates/client-core/src/i18n`](../../crates/client-core/src/i18n) 里每条文字都有简体中文和 English，新增时两种都要写，规则见 [界面语言](../i18n.md)。
+
+## 8. 验证
+
+在仓库根目录运行。前三条在你的目标平台上运行，第四条检查独立工程能否拿到同一套 WebRTC 来源。
+
+```sh
+cargo test --locked --manifest-path crates/net/Cargo.toml --lib
+cargo test --locked --manifest-path crates/client-core/Cargo.toml --all-features --lib
+cargo test --locked --manifest-path crates/client-core/Cargo.toml --features controller --test portable_controller
+cargo test --locked --manifest-path xtask/Cargo.toml --test rtc_sources
+```
+
+然后是应用自己的检查：能登录、能列出设备、连接后出画面、断网再恢复后画面继续、关闭窗口后进程干净退出。
+
+## 9. 提交 PR
+
+- 基于 `next` 分支，一个 PR 只做一件事。
+- 共享库的改动和平台代码分开提交。仓库暂时没有 CI，共享库的改动要在 Windows 上复核，请尽量小，并说明改动的原因。
+- 平台 PR 不改 `vendor/`、`server/` 和 `crates/protocol` 里的线上类型。
+- 说明里写清楚：目标平台与架构、第 8 节的命令各自的结果、手动验证了哪些场景、哪些没有验证。
+- 提交信息用英文：一行标题，正文用完整的句子说明改了什么、为什么。
