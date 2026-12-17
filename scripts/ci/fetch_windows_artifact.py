@@ -3,7 +3,7 @@
 
 Environment:
   GITHUB_TOKEN       fine-grained PAT (Actions write)
-  GITHUB_REPO        default ChenXu233/farwing
+  GITHUB_REPO        default ChenXu233/yonder
   GITHUB_WORKFLOW    default windows-build.yml
   TAG                release tag, default CNB_BRANCH
   CNB_COMMIT         commit SHA for the tag, default git HEAD
@@ -60,7 +60,7 @@ def api(method: str, path: str, body: dict | None = None) -> tuple[int, object]:
 
 
 def repo() -> str:
-    return os.environ.get("GITHUB_REPO", "ChenXu233/farwing")
+    return os.environ.get("GITHUB_REPO", "ChenXu233/yonder")
 
 
 def workflow() -> str:

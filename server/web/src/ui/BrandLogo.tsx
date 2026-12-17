@@ -14,7 +14,7 @@ export function SourceLink() {
   return (
     <div className="small muted">
       {basedOn} ·{' '}
-      <a href="https://cnb.cool/ChenXu233/farwing" target="_blank" rel="noreferrer">
+      <a href="https://cnb.cool/ChenXu233/yonder" target="_blank" rel="noreferrer">
         {source}
       </a>
     </div>

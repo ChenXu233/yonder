@@ -4,7 +4,7 @@
 >
 > 日期：2026-12-01
 >
-> 对象：`ChenXu233/farwing`，上游为 `djkcyl/farwing`
+> 对象：`ChenXu233/yonder`，上游为 `djkcyl/farwing`
 >
 > 说明：本文是工程与合规分析，不构成法律意见；许可问题最终以律师意见为准。
 
@@ -20,7 +20,7 @@
   - `next`：当前为 `3e8bcc7`，偏开发线。
 - 本地 `HEAD` 正好等于上游 `next` 的 `3e8bcc7`，目前没有自己的提交，也没有 tag。
 - 根 `Cargo.toml` 版本是 `0.1.0`，而上游 `main` 已经是 `1.0.2-beta.11`。fork 的版本号必须和上游 tag 分开设计，否则会冲突。
-- 当前 `origin` 指向 `ChenXu233/farwing`，不是上游；同步时需要单独添加上游 remote。
+- 当前 `origin` 指向 `ChenXu233/yonder`，不是上游；同步时需要单独添加上游 remote。
 
 ### 0.2 构建与发布现状
 
@@ -528,7 +528,7 @@ CNB 的“密钥仓库”不是普通仓库：**禁止本地 clone / 本地 push
 
 ```yaml
 # remote-software-gh-wrokflow-token.yml
-allow_slugs: "ChenXu233/farwing"
+allow_slugs: "ChenXu233/yonder"
 allow_events:
   - tag_push
 allow_branches:
@@ -557,7 +557,7 @@ imports:
 
 #### GitHub PAT 权限
 
-fine-grained PAT，仓库选 `ChenXu233/farwing`：
+fine-grained PAT，仓库选 `ChenXu233/yonder`：
 
 - Actions: Read and write（触发 workflow、查询 run、下载 artifact）
 - Contents: Read（流水线不再创建 GitHub tag，直接按 CNB 提交 SHA 构建）
@@ -697,13 +697,13 @@ Android 相关：协议已经有 `Platform::Android`，服务端更新公告表�
 | remote | 地址 | 权限 | 用途 |
 | --- | --- | --- | --- |
 | `origin` | `https://cnb.cool/<org>/<repo>` | 读写 | 唯一主仓，日常 push/PR/tag |
-| `github` | `https://github.com/ChenXu233/farwing` | 只写镜像 | GitHub Actions Windows 构建、只读镜像 |
+| `github` | `https://github.com/ChenXu233/yonder` | 只写镜像 | GitHub Actions Windows 构建、只读镜像 |
 | `upstream` | `https://github.com/djkcyl/farwing` | 只读 | 每周 fetch `next`，不 push |
 
 关于“GitHub 就用现在这个上游”：
 
 - 如果意思是“继续用 `djkcyl/farwing` 作为上游源”：可以，它就是上面的 `upstream`；
-- 如果意思是“把 GitHub Actions 跑在 `djkcyl/farwing` 上”：**不行**，除非你有该仓库写权限并能添加 workflow；更现实的是用你已有的 fork `ChenXu233/farwing` 作为只读镜像，Actions 跑在 fork 上。
+- 如果意思是“把 GitHub Actions 跑在 `djkcyl/farwing` 上”：**不行**，除非你有该仓库写权限并能添加 workflow；更现实的是用你已有的 fork `ChenXu233/yonder` 作为只读镜像，Actions 跑在 fork 上。
 
 ### 7.2 本地备份与分支改名
 
@@ -772,7 +772,7 @@ git push -u origin main
 
 ### 7.6 GitHub 只读镜像
 
-用现有的 `ChenXu233/farwing` fork 作为镜像：
+用现有的 `ChenXu233/yonder` fork 作为镜像：
 
 ~~~sh
 # 把 CNB 的 main 推到 GitHub 的 main
@@ -824,12 +824,12 @@ GitHub 侧：
 
 已完成：
 
-- CNB 仓库 `ChenXu233/farwing` 已存在（Public），`main` 已推送；
+- CNB 仓库 `ChenXu233/yonder` 已存在（Public），`main` 已推送；
 - CNB 默认分支为 `main`（`git get-head` 确认）；
 - 本地分支已由 `next` 改名为 `main`，跟踪 `origin/main`；
 - 本地 remote 已调整为：
-  - `origin` = `https://cnb.cool/ChenXu233/farwing`
-  - `github` = `https://github.com/ChenXu233/farwing`
+  - `origin` = `https://cnb.cool/ChenXu233/yonder`
+  - `github` = `https://github.com/ChenXu233/yonder`
   - `upstream` = `https://github.com/djkcyl/farwing`
 - GitHub 镜像已推送 `main`，保留原有 `next`；
 - CNB 构建设置：`auto_trigger=true`、`cron_auto_trigger=true`；
@@ -862,7 +862,7 @@ GitHub 侧：
 - 已落地 tag 发布流水线：版本校验 → 网页构建 → Linux x86_64/aarch64 服务端 → 按 CNB 提交 SHA 触发 GitHub workflow → 下载 Windows artifact → 打包 → CNB Release；
 - 发布流水线通过 `imports` 引用 `https://cnb.cool/ChenXu233/secrets/-/blob/main/remote-software-gh-wrokflow-token.yml`；
 - 已用 `v0.1.0` 实测通过：CNB 构建 Linux 服务端、按提交 SHA 触发 GitHub Windows 构建、下载 artifact、打包并发布 CNB Release；
-- 发布页：`https://cnb.cool/ChenXu233/farwing/-/releases/tag/v0.1.0`；产物 unsigned；
+- 发布页：`https://cnb.cool/ChenXu233/yonder/-/releases/tag/v0.1.0`；产物 unsigned；
 - 分析文档仍是未跟踪文件，未提交。
 
 ---
