@@ -1,8 +1,8 @@
 //! Native Opus encoder and SDP input.
-pub(crate) use farwing_client_core::media::audio::encoder::{Config, MAX_PACKET, Quality};
+pub use farwing_client_core::media::audio::encoder::{Config, MAX_PACKET, Quality};
 use opusic_c::{Application, Bitrate, Channels, Encoder, InbandFec, SampleRate};
 
-pub(crate) fn create_encoder(config: Config) -> std::result::Result<Encoder, opusic_c::ErrorCode> {
+pub fn create_encoder(config: Config) -> std::result::Result<Encoder, opusic_c::ErrorCode> {
     let mut e = Encoder::new(
         if config.stereo {
             Channels::Stereo
@@ -35,8 +35,8 @@ pub(crate) fn create_encoder(config: Config) -> std::result::Result<Encoder, opu
     Ok(e)
 }
 
-#[cfg(feature = "host")]
-pub(crate) fn remote_config(
+/// The Opus settings the other side asked for in its description.
+pub fn remote_config(
     description: &webrtc::peer_connection::sdp::session_description::RTCSessionDescription,
 ) -> anyhow::Result<Option<Config>> {
     farwing_net::rtc::negotiation::remote_opus(description)?

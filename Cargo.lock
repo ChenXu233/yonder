@@ -1619,6 +1619,7 @@ dependencies = [
  "embed-resource",
  "epaint_default_fonts",
  "farwing-amf-sys",
+ "farwing-audio",
  "farwing-bootstrap",
  "farwing-client-core",
  "farwing-codec",
@@ -1674,6 +1675,24 @@ dependencies = [
 [[package]]
 name = "farwing-amf-sys"
 version = "1.5.2"
+
+[[package]]
+name = "farwing-audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "cc",
+ "cpal",
+ "crossbeam-queue",
+ "farwing-client-core",
+ "farwing-net",
+ "opusic-c",
+ "realfft",
+ "tokio",
+ "tracing",
+ "webrtc",
+]
 
 [[package]]
 name = "farwing-av1"

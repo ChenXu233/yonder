@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Statistics {
+pub struct Statistics {
     pub output_samples: u64,
     pub concealed_samples: u64,
     pub inserted_samples: u64,
@@ -35,7 +35,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-pub(crate) struct Receiver(NonNull<c_void>);
+pub struct Receiver(NonNull<c_void>);
 // One owner on the audio callback thread; no pointers or sample slices escape.
 unsafe impl Send for Receiver {}
 
@@ -43,7 +43,7 @@ impl Receiver {
     pub fn new() -> Result<Self> {
         NonNull::new(unsafe { ou_neteq_create() })
             .map(Self)
-            .ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::t().session.neteq_init_failed))
+            .ok_or_else(|| anyhow::anyhow!("{}", farwing_client_core::i18n::t().session.neteq_init_failed))
     }
 
     /// Insert a packet that arrived at `arrived`; NetEq's jitter estimate
@@ -82,7 +82,7 @@ impl Receiver {
     ) -> Result<()> {
         let result =
             unsafe { ou_neteq_audio(self.0.as_ptr(), output.as_mut_ptr(), output.len(), stats) };
-        ensure!(result >= 0, "{}", (crate::i18n::t().session.neteq_output_failed)(result));
+        ensure!(result >= 0, "{}", (farwing_client_core::i18n::t().session.neteq_output_failed)(result));
         if result == 1 {
             tracing::debug!("NetEq returned a silent block after a recoverable decode error");
         }

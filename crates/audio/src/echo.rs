@@ -15,7 +15,7 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::sync::Arc;
 
 /// 10 ms of stereo at 48 kHz per call.
-pub(crate) const FRAMES: usize = 480;
+pub const FRAMES: usize = 480;
 /// The longest delay looked for (170 ms).
 const MAX_LAG: usize = 8192;
 /// Cross-correlation segments.
@@ -134,7 +134,7 @@ impl Channel {
     }
 }
 
-pub(crate) struct Canceller {
+pub struct Canceller {
     /// Absolute index of the next sample.
     now: u64,
     /// Reference and input per channel, and both as mono (rings).
@@ -158,7 +158,7 @@ impl Default for Canceller {
 }
 
 impl Canceller {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             now: 0,
             reference: [vec![0.0; HISTORY], vec![0.0; HISTORY]],
@@ -174,20 +174,20 @@ impl Canceller {
     }
 
     /// Forget everything (a new stream).
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         *self = Self::new();
     }
 
     /// The gain changed (the volume mixer): the filters start again, the
     /// delay and the history stay.
-    pub(crate) fn relearn(&mut self) {
+    pub fn relearn(&mut self) {
         self.channels = [Channel::new(), Channel::new()];
         self.learned = 0;
     }
 
     /// The delay found (samples), and how much of the input the filters
     /// explain (0–1).
-    pub(crate) fn state(&self) -> (Option<usize>, f32) {
+    pub fn state(&self) -> (Option<usize>, f32) {
         let explained = self
             .channels
             .iter()
@@ -198,7 +198,7 @@ impl Canceller {
 
     /// `near`: 10 ms of interleaved stereo with `far` (the same) in it;
     /// takes `far`'s copy out of `near` in place.
-    pub(crate) fn process(&mut self, near: &mut [f32; FRAMES * 2], far: &[f32; FRAMES * 2]) {
+    pub fn process(&mut self, near: &mut [f32; FRAMES * 2], far: &[f32; FRAMES * 2]) {
         let mut energy = 0.0f32;
         for i in 0..FRAMES {
             let slot = ((self.now + i as u64) % HISTORY as u64) as usize;

@@ -95,7 +95,7 @@ impl DeviceCenterApp {
                 concat!(
                     include_str!("../../../../THIRD_PARTY_NOTICES"),
                     "\n\nAppendix: SpeexDSP BSD license (Rust resampler adaptation)\n\n",
-                    include_str!("../../../media/audio/COPYING.SpeexDSP"),
+                    include_str!("../../../../crates/audio/src/COPYING.SpeexDSP"),
                     "\n\nAppendix: GNU LGPL 2.1 (covered components are licensed LGPL-2.1-or-later)\n\n",
                     include_str!("../../../media/decoder/COPYING.FFmpeg"),
                     "\n\nAppendix: Farwing Display attribution and Microsoft Public License\n\n",

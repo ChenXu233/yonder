@@ -1,5 +1,5 @@
 //! One receive-only audio output per connection, shared by all its windows.
-use super::{BLOCK, MAX_PACKET, MAX_SAMPLES, dsp, mix, neteq, waveform};
+use crate::{BLOCK, MAX_PACKET, MAX_SAMPLES, dsp, mix, neteq, waveform};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -13,16 +13,66 @@ use crossbeam_queue::ArrayQueue;
 use opusic_c::SampleRate;
 
 const RATE: u32 = 48_000;
-pub(crate) use farwing_client_core::media::audio::{AudioSettings, AudioSnapshot, MAX_VOLUME};
+pub use farwing_client_core::media::audio::{AudioSettings, AudioSnapshot, MAX_VOLUME};
+
+/// What a platform adds to the outputs of this process
+/// ([`set_output_hooks`]). Without it an output only plays.
+pub trait OutputHooks: Send + Sync + 'static {
+    /// On an output's worker thread, before it opens a device.
+    fn worker_started(&self) {}
+    /// Where a call's sound goes for this device's own captures to take out.
+    fn call_sound(&self) -> Option<&'static dyn CallSound> {
+        None
+    }
+    /// This program's session in the system's volume mixer on output `id`.
+    /// It stays on the worker thread that asked for it.
+    fn mixer(&self, _id: &str) -> Option<Box<dyn MixerSession>> {
+        None
+    }
+}
+
+/// A call output's sound, as it is handed to the device.
+pub trait CallSound: Send + Sync {
+    /// A new output stream on `endpoint` (its ID).
+    fn begin(&self, endpoint: &str);
+    /// The output stream closed.
+    fn end(&self);
+    /// At a callback's start: the device takes the frame `unconsumed` before
+    /// the last pushed one next, at `time` (the output's clock, 100 ns).
+    /// Called on the device's callback: it must not block.
+    fn anchor(&self, time: u64, unconsumed: u64);
+    /// 10 ms of the call at 48 kHz stereo, with the output's gain. Called on
+    /// the device's callback: it must not block.
+    fn push(&self, block: &[f32; BLOCK * 2], gain: f32);
+}
+
+/// This program's volume in the system's mixer on one output.
+pub trait MixerSession {
+    /// Whether the mixer mutes this program there; `call` is whether the
+    /// output plays a call.
+    fn muted(&mut self, call: bool) -> bool;
+}
+
+static HOOKS: OnceLock<Box<dyn OutputHooks>> = OnceLock::new();
+
+/// Set what this platform adds to an output; the first call counts. Outputs
+/// opened before it play without.
+pub fn set_output_hooks(hooks: impl OutputHooks) {
+    let _ = HOOKS.set(Box::new(hooks));
+}
+
+fn hooks() -> Option<&'static dyn OutputHooks> {
+    HOOKS.get().map(|hooks| &**hooks)
+}
 
 #[derive(Clone)]
-pub(crate) struct OutputDevice {
+pub struct OutputDevice {
     pub id: cpal::DeviceId,
     pub name: String,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct OutputDevices {
+pub struct OutputDevices {
     pub devices: Vec<OutputDevice>,
     pub error: Option<String>,
     pub loaded: bool,
@@ -86,14 +136,14 @@ struct Shared {
 /// Cinema-mode playout buffers. Video waits this long after its expected
 /// arrival; audio keeps a similar buffer minus the video decode and render
 /// time, so both reach the viewer together.
-pub(crate) const CINEMA_VIDEO_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
-pub(crate) const CINEMA_VIDEO_MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+pub const CINEMA_VIDEO_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
+pub const CINEMA_VIDEO_MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 /// A forwarded stream in cinema mode is watched like a live stream: the
 /// playout buffer grows up to this, and a missing packet is lost only after
 /// [`FORWARDED_PATIENCE`] (`deployment-design.md` §5.4).
-pub(crate) const FORWARDED_CINEMA_MAX_DELAY: std::time::Duration =
+pub const FORWARDED_CINEMA_MAX_DELAY: std::time::Duration =
     std::time::Duration::from_millis(1200);
-pub(crate) const FORWARDED_PATIENCE: std::time::Duration = std::time::Duration::from_millis(1000);
+pub const FORWARDED_PATIENCE: std::time::Duration = std::time::Duration::from_millis(1000);
 const CINEMA_AUDIO_DELAY_MS: u32 = 100;
 
 impl Shared {
@@ -161,7 +211,7 @@ struct Owner {
 }
 
 #[derive(Clone)]
-pub(crate) struct AudioPlayback(Arc<Owner>);
+pub struct AudioPlayback(Arc<Owner>);
 
 fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     value
@@ -208,16 +258,16 @@ impl AudioPlayback {
 
     /// This output plays a call: its sound is published for this device's
     /// loopback captures to take out.
-    pub(crate) fn publish_call_sound(&self) {
+    pub fn publish_call_sound(&self) {
         self.0.shared.call.store(true, Ordering::Release);
     }
 
     /// Cinema mode for this session's audio and video playout.
-    pub(crate) fn set_cinema(&self, cinema: bool) {
+    pub fn set_cinema(&self, cinema: bool) {
         self.0.shared.cinema.store(cinema, Ordering::Relaxed);
     }
 
-    pub(crate) fn video_playout(&self, forwarded: bool) -> farwing_net::rtc::receive::Playout {
+    pub fn video_playout(&self, forwarded: bool) -> farwing_net::rtc::receive::Playout {
         use farwing_net::{rtc::receive::Playout, timing::PlayoutDelay};
         if !self.cinema() {
             return Playout {
@@ -234,7 +284,7 @@ impl AudioPlayback {
         }
     }
 
-    pub(crate) fn cinema(&self) -> bool {
+    pub fn cinema(&self) -> bool {
         self.0.shared.cinema.load(Ordering::Relaxed)
     }
 
@@ -264,13 +314,13 @@ impl AudioPlayback {
         }
     }
 
-    pub(crate) fn preference_updates(&self) -> tokio::sync::watch::Receiver<Option<AudioSettings>> {
+    pub fn preference_updates(&self) -> tokio::sync::watch::Receiver<Option<AudioSettings>> {
         self.0.shared.preference_updates.subscribe()
     }
 
     /// Unity-gain reference at the device-channel mix, before volume/mute.
     /// This is a current display peak, not the lifetime diagnostic `peak`.
-    pub(crate) fn waveform(&self) -> waveform::Reader {
+    pub fn waveform(&self) -> waveform::Reader {
         self.0.shared.waveform.subscribe()
     }
 
@@ -345,7 +395,7 @@ impl AudioPlayback {
         shared.receiving.store(false, Ordering::Relaxed);
         shared.clear_levels();
         if !codec.eq_ignore_ascii_case("audio/opus") || rate != RATE || channels != 2 {
-            lock(&shared.status).1 = Some((crate::i18n::t().session.audio_format_unsupported)(codec, rate, channels));
+            lock(&shared.status).1 = Some((farwing_client_core::i18n::t().session.audio_format_unsupported)(codec, rate, channels));
             shared.notify_output();
             return None;
         }
@@ -421,7 +471,7 @@ impl AudioPlayback {
 
     /// Another stream to play with the source (a host's microphone); it
     /// leaves the mix when ended.
-    pub(crate) fn add_voice(&self) -> Result<Arc<mix::Voice>> {
+    pub fn add_voice(&self) -> Result<Arc<mix::Voice>> {
         let voice = mix::Voice::new();
         lock(&self.0.shared.added_voices).push(voice.clone());
         self.start()?;
@@ -441,7 +491,7 @@ impl AudioPlayback {
         let thread = std::thread::Builder::new()
             .name("audio-output".into())
             .spawn(move || output_worker(shared))
-            .context(crate::i18n::t().session.audio_output_thread_failed);
+            .context(farwing_client_core::i18n::t().session.audio_output_thread_failed);
         match thread {
             Ok(thread) => *worker = Some(thread),
             Err(error) => {
@@ -462,7 +512,7 @@ impl AudioPlayback {
             let _ = tokio::task::spawn_blocking(move || worker.join()).await;
         }
     }
-    pub(crate) fn suspend(&self) {
+    pub fn suspend(&self) {
         self.0.shared.audible.store(false, Ordering::Release);
         self.0.shared.clear_levels();
     }
@@ -627,7 +677,7 @@ impl Drop for Engine {
 struct Renderer {
     engine: Engine,
     /// Where the call's blocks go, with this callback's output gain.
-    published: Option<&'static crate::platform::call_sound::Writer>,
+    published: Option<&'static dyn CallSound>,
     gain: f32,
     resampler: Option<dsp::Resampler>,
     input: [f32; BLOCK * 2],
@@ -642,10 +692,10 @@ impl Renderer {
         ensure!(
             (8_000..=384_000).contains(&rate),
             "{}",
-            (crate::i18n::t().session.audio_output_rate_unsupported)(rate)
+            (farwing_client_core::i18n::t().session.audio_output_rate_unsupported)(rate)
         );
         let published = if shared.call.load(Ordering::Acquire) {
-            crate::platform::call_sound::writer()
+            hooks().and_then(|hooks| hooks.call_sound())
         } else {
             None
         };
@@ -678,7 +728,7 @@ impl Renderer {
             if let Some(resampler) = self.resampler.as_mut() {
                 let (used, written) =
                     resampler.process(&self.input[self.input_offset..], &mut self.output)?;
-                ensure!(used != 0 || written != 0, "{}", crate::i18n::t().session.audio_resample_stalled);
+                ensure!(used != 0 || written != 0, "{}", farwing_client_core::i18n::t().session.audio_resample_stalled);
                 self.input_offset += used;
                 self.output_len = written;
             } else {
@@ -705,14 +755,12 @@ impl Renderer {
 /// An open output stream; a call output's ends its published sound.
 struct Playing {
     _stream: cpal::Stream,
-    call: bool,
+    call: Option<&'static dyn CallSound>,
 }
 
 impl Drop for Playing {
     fn drop(&mut self) {
-        if self.call
-            && let Some(writer) = crate::platform::call_sound::writer()
-        {
+        if let Some(writer) = self.call {
             writer.end();
         }
     }
@@ -725,7 +773,7 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     failed: Arc<AtomicBool>,
 ) -> Result<Playing> {
     let channels = config.channels as usize;
-    ensure!(channels > 0, "{}", crate::i18n::t().session.audio_output_no_channels);
+    ensure!(channels > 0, "{}", farwing_client_core::i18n::t().session.audio_output_no_channels);
     let mut renderer = Renderer::new(Arc::clone(&shared), config.sample_rate)?;
     let published = renderer.published;
     let errors = Arc::clone(&shared);
@@ -786,22 +834,22 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
             },
             move |error| {
                 // Only an actual endpoint/stream error triggers rebuild; video is unaffected.
-                *lock(&errors.lost) = Some((crate::i18n::t().session.audio_output_interrupted)(&error.to_string()));
+                *lock(&errors.lost) = Some((farwing_client_core::i18n::t().session.audio_output_interrupted)(&error.to_string()));
                 errors.clear_levels();
                 failed.store(true, Ordering::Release);
                 errors.notify_output();
             },
             None,
         )
-        .context(crate::i18n::t().session.audio_output_open_failed)?;
+        .context(farwing_client_core::i18n::t().session.audio_output_open_failed)?;
     let playing = Playing {
         _stream: stream,
-        call: published.is_some(),
+        call: published,
     };
     if let Some(writer) = published {
         writer.begin(device.id().map(|id| id.id().to_owned()).unwrap_or_default().as_str());
     }
-    playing._stream.play().context(crate::i18n::t().session.audio_output_start_failed)?;
+    playing._stream.play().context(farwing_client_core::i18n::t().session.audio_output_start_failed)?;
     Ok(playing)
 }
 
@@ -812,7 +860,7 @@ fn open_output(
 ) -> Result<Playing> {
     let config = device
         .default_output_config()
-        .context(crate::i18n::t().session.audio_output_format_unreadable)?;
+        .context(farwing_client_core::i18n::t().session.audio_output_format_unreadable)?;
     let format = config.sample_format();
     let config = config.config();
     match format {
@@ -822,12 +870,9 @@ fn open_output(
         cpal::SampleFormat::I24 => build_stream::<cpal::I24>(device, &config, shared, failed),
         cpal::SampleFormat::I32 => build_stream::<i32>(device, &config, shared, failed),
         cpal::SampleFormat::U16 => build_stream::<u16>(device, &config, shared, failed),
-        _ => Err(anyhow!("{}", (crate::i18n::t().session.audio_output_format_unsupported)(&format.to_string()))),
+        _ => Err(anyhow!("{}", (farwing_client_core::i18n::t().session.audio_output_format_unsupported)(&format.to_string()))),
     }
 }
-
-#[cfg(feature = "publish")]
-pub(crate) use crate::platform::mixer::set_mixer;
 
 /// How long the output may stay lost before its failure is shown.
 const OUTPUT_GRACE: Duration = Duration::from_secs(3);
@@ -839,7 +884,9 @@ fn output_worker(shared: Arc<Shared>) {
     // DeviceNotAvailable to the error callback. Wake this owner immediately;
     // the periodic check is only a fallback while no stream can report events.
     let _ = shared.output_thread.set(std::thread::current());
-    crate::platform::mixer::initialize();
+    if let Some(hooks) = hooks() {
+        hooks.worker_started();
+    }
     let host = cpal::default_host();
     let failed = Arc::new(AtomicBool::new(false));
     let mut stream = None;
@@ -901,7 +948,7 @@ fn output_worker(shared: Arc<Shared>) {
                     loaded: true,
                 },
                 Err(error) => OutputDevices {
-                    error: Some((crate::i18n::t().session.audio_output_devices_unreadable)(&error.to_string())),
+                    error: Some((farwing_client_core::i18n::t().session.audio_output_devices_unreadable)(&error.to_string())),
                     loaded: true,
                     ..Default::default()
                 },
@@ -930,7 +977,7 @@ fn output_worker(shared: Arc<Shared>) {
                 shared.clear_levels();
                 failures += 1;
                 lock(&shared.lost)
-                    .get_or_insert_with(|| crate::i18n::t().session.audio_processing_failed.into());
+                    .get_or_insert_with(|| farwing_client_core::i18n::t().session.audio_processing_failed.into());
             }
             if stream.is_none()
                 && (failures < 3 || Instant::now() >= next_attempt)
@@ -943,9 +990,9 @@ fn output_worker(shared: Arc<Shared>) {
                         Err(anyhow!(
                             "{}",
                             if selection.is_some() {
-                                crate::i18n::t().session.audio_output_selected_unavailable
+                                farwing_client_core::i18n::t().session.audio_output_selected_unavailable
                             } else {
-                                crate::i18n::t().session.audio_output_none
+                                farwing_client_core::i18n::t().session.audio_output_none
                             }
                         ))
                     },
@@ -961,7 +1008,7 @@ fn output_worker(shared: Arc<Shared>) {
                         session = device
                             .as_ref()
                             .and_then(|d| d.id().ok())
-                            .and_then(|id| crate::platform::mixer::Mixer::open(id.id()));
+                            .and_then(|id| hooks()?.mixer(id.id()));
                         let name = device
                             .as_ref()
                             .and_then(|device| device.description().ok())
@@ -1016,4 +1063,20 @@ fn output_worker(shared: Arc<Shared>) {
         peak = f32::from_bits(shared.peak.load(Ordering::Relaxed)),
         "native audio output closed"
     );
+}
+
+// Each method names the output's own one, so that a missing one fails to
+// compile here instead of calling itself.
+impl farwing_client_core::features::stream_control::controller::handle::endpoints::Playback
+    for AudioPlayback
+{
+    fn settings(&self) -> AudioSettings {
+        AudioPlayback::settings(self)
+    }
+    fn set_settings(&self, settings: AudioSettings) {
+        AudioPlayback::set_settings(self, settings)
+    }
+    fn set_cinema(&self, cinema: bool) {
+        AudioPlayback::set_cinema(self, cinema)
+    }
 }

@@ -12,7 +12,7 @@ const INPUT_RATE: usize = 48_000;
 const INPUT_CHUNK: usize = 160;
 const BASE_TAPS: usize = 80;
 
-pub(crate) struct Resampler {
+pub struct Resampler {
     taps: usize,
     denominator: usize,
     integer_step: usize,
@@ -33,11 +33,11 @@ impl Resampler {
         Self::with_rates(INPUT_RATE as u32, output_rate)
     }
 
-    pub(crate) fn with_rates(input_rate: u32, output_rate: u32) -> Result<Self> {
+    pub fn with_rates(input_rate: u32, output_rate: u32) -> Result<Self> {
         ensure!(
             (8_000..=384_000).contains(&output_rate) && (8_000..=384_000).contains(&input_rate),
             "{}",
-            (crate::i18n::t().session.resample_rates_unsupported)(input_rate, output_rate)
+            (farwing_client_core::i18n::t().session.resample_rates_unsupported)(input_rate, output_rate)
         );
         let input_rate = input_rate as usize;
         let output_rate = output_rate as usize;
@@ -99,7 +99,7 @@ impl Resampler {
         ensure!(
             input.len().is_multiple_of(2) && output.len().is_multiple_of(2),
             "{}",
-            crate::i18n::t().session.resample_channels_incomplete
+            farwing_client_core::i18n::t().session.resample_channels_incomplete
         );
         let mut consumed = 0;
         let mut produced = 0;

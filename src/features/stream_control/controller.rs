@@ -6,7 +6,7 @@ use crate::features::remote_input::RemoteInput;
 use crate::features::remote_upgrade::RemoteUpgrade;
 use crate::features::viewing_settings::ViewingSettingsStore;
 use crate::media::ConnectionMediaProfile;
-use crate::media::audio::{AudioPlayback, AudioSettings};
+use crate::media::audio::AudioPlayback;
 use crate::media::camera::Params;
 use crate::media::microphone::Microphone;
 use anyhow::Result;
@@ -167,18 +167,6 @@ impl shared::endpoints::Local for Local {
 
 // Each method names the device's own one, so that a missing one fails to
 // compile here instead of calling itself.
-impl shared::endpoints::Playback for AudioPlayback {
-    fn settings(&self) -> AudioSettings {
-        AudioPlayback::settings(self)
-    }
-    fn set_settings(&self, settings: AudioSettings) {
-        AudioPlayback::set_settings(self, settings)
-    }
-    fn set_cinema(&self, cinema: bool) {
-        AudioPlayback::set_cinema(self, cinema)
-    }
-}
-
 impl shared::endpoints::Clipboard for crate::features::clipboard::Clipboard {
     fn set_enabled(&self, enabled: bool) -> Result<()> {
         crate::features::clipboard::Clipboard::set_enabled(self, enabled)
@@ -194,33 +182,6 @@ impl shared::endpoints::Clipboard for crate::features::clipboard::Clipboard {
     }
     fn protocol_error(&self, error: String) {
         crate::features::clipboard::Clipboard::protocol_error(self, error)
-    }
-}
-
-impl shared::endpoints::Microphone for Microphone {
-    fn configured(&self) -> bool {
-        Microphone::configured(self)
-    }
-    fn enabled(&self) -> bool {
-        self.snapshot().enabled
-    }
-    fn start(&self) -> Result<()> {
-        Microphone::start(self)
-    }
-    fn disconnect(&self) {
-        Microphone::disconnect(self)
-    }
-    fn request(&self, seq: i64, enabled: bool) {
-        Microphone::request(self, seq, enabled)
-    }
-    fn answered(&self, seq: i64, result: Result<(), String>) {
-        Microphone::answered(self, seq, result)
-    }
-    fn event(&self, state: i32) {
-        Microphone::event(self, state)
-    }
-    fn needs_cleanup(&self) -> bool {
-        Microphone::needs_cleanup(self)
     }
 }
 

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 /// One 10-ms stereo block at 48 kHz.
-pub(crate) const BLOCK_SAMPLES: usize = super::BLOCK * 2;
+pub const BLOCK_SAMPLES: usize = super::BLOCK * 2;
 
 /// Packets remembered to drop duplicates.
 const SEEN: usize = 128;
@@ -27,7 +27,7 @@ struct Packet {
 }
 
 /// One stream's packets on their way from the network to the mixing thread.
-pub(crate) struct Voice {
+pub struct Voice {
     packets: ArrayQueue<Packet>,
     generation: AtomicU64,
     ended: AtomicBool,
@@ -38,7 +38,7 @@ pub(crate) struct Voice {
 }
 
 impl Voice {
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
             packets: ArrayQueue::new(256),
             generation: AtomicU64::new(1),
@@ -48,18 +48,18 @@ impl Voice {
         })
     }
     /// The last decoded 10 ms's peak (0–1).
-    pub(crate) fn peak(&self) -> f32 {
+    pub fn peak(&self) -> f32 {
         f32::from_bits(self.peak.load(Ordering::Relaxed))
     }
     /// 0–2: silent to twice as loud; the stream keeps being decoded.
-    pub(crate) fn set_gain(&self, gain: f32) {
+    pub fn set_gain(&self, gain: f32) {
         self.gain.store(gain.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
     }
     fn gain(&self) -> f32 {
         f32::from_bits(self.gain.load(Ordering::Relaxed))
     }
     /// A packet of the stream (Opus at 48 kHz, 10–120 ms).
-    pub(crate) fn receive(&self, data: Bytes, timestamp: u32, sequence: u16) {
+    pub fn receive(&self, data: Bytes, timestamp: u32, sequence: u16) {
         if self.ended.load(Ordering::Acquire) {
             return;
         }
@@ -78,16 +78,16 @@ impl Voice {
         });
     }
     /// The stream ended; its decoder leaves the mix.
-    pub(crate) fn end(&self) {
+    pub fn end(&self) {
         self.ended.store(true, Ordering::Release);
     }
-    pub(crate) fn ended(&self) -> bool {
+    pub fn ended(&self) -> bool {
         self.ended.load(Ordering::Acquire)
     }
 }
 
 /// A stream's decoder in a mix.
-pub(crate) struct Decoder {
+pub struct Decoder {
     neteq: neteq::Receiver,
     generation: u64,
     seen: VecDeque<(u16, u32)>,
@@ -96,7 +96,7 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    pub(crate) fn new(generation: u64) -> Result<Self> {
+    pub fn new(generation: u64) -> Result<Self> {
         Ok(Self {
             neteq: neteq::Receiver::new()?,
             generation,
@@ -105,11 +105,11 @@ impl Decoder {
             stats: Default::default(),
         })
     }
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation
     }
     /// One packet; duplicates are dropped.
-    pub(crate) fn insert(&mut self, data: &[u8], timestamp: u32, sequence: u16, arrived: Instant) {
+    pub fn insert(&mut self, data: &[u8], timestamp: u32, sequence: u16, arrived: Instant) {
         if self.seen.contains(&(sequence, timestamp)) {
             return;
         }
@@ -120,7 +120,7 @@ impl Decoder {
         self.started |= self.neteq.insert(data, timestamp, sequence, arrived);
     }
     /// Add the next 10 ms to `mix` (nothing before the first packet).
-    pub(crate) fn add_to(&mut self, mix: &mut [f32; BLOCK_SAMPLES], scratch: &mut [f32; BLOCK_SAMPLES]) -> Result<()> {
+    pub fn add_to(&mut self, mix: &mut [f32; BLOCK_SAMPLES], scratch: &mut [f32; BLOCK_SAMPLES]) -> Result<()> {
         self.add_scaled(mix, scratch, 1.0)
     }
     fn add_scaled(&mut self, mix: &mut [f32; BLOCK_SAMPLES], scratch: &mut [f32; BLOCK_SAMPLES], gain: f32) -> Result<()> {
@@ -137,7 +137,7 @@ impl Decoder {
 }
 
 /// The streams a playback mixes in besides its own.
-pub(crate) struct Voices {
+pub struct Voices {
     voices: Vec<(Arc<Voice>, Option<Decoder>)>,
     scratch: Box<[f32; BLOCK_SAMPLES]>,
 }
@@ -152,14 +152,14 @@ impl Default for Voices {
 }
 
 impl Voices {
-    pub(crate) fn add(&mut self, voice: Arc<Voice>) {
+    pub fn add(&mut self, voice: Arc<Voice>) {
         self.voices.push((voice, None));
     }
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.voices.is_empty()
     }
     /// Add each stream's next 10 ms to `mix`; ended streams leave.
-    pub(crate) fn mix_into(&mut self, mix: &mut [f32; BLOCK_SAMPLES]) -> Result<()> {
+    pub fn mix_into(&mut self, mix: &mut [f32; BLOCK_SAMPLES]) -> Result<()> {
         self.voices.retain(|(voice, _)| !voice.ended());
         for (voice, decoder) in &mut self.voices {
             let generation = voice.generation.load(Ordering::Acquire);
@@ -185,7 +185,7 @@ impl Voices {
 
 /// Keep the sum of several streams within range without hard clipping
 /// quiet ones.
-pub(crate) fn limit(sample: f32) -> f32 {
+pub fn limit(sample: f32) -> f32 {
     const KNEE: f32 = 0.8;
     let magnitude = sample.abs();
     if magnitude <= KNEE {

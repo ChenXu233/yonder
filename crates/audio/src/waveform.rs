@@ -9,11 +9,11 @@ use std::{
     time::Instant,
 };
 
-pub(crate) const SECONDS: f32 = 8.0;
+pub const SECONDS: f32 = 8.0;
 const CAPACITY: usize = 1024;
 
 #[derive(Clone, Copy)]
-pub(crate) struct Block {
+pub struct Block {
     pub min: [f32; 2],
     pub max: [f32; 2],
     pub sequence: u64,
@@ -21,7 +21,7 @@ pub(crate) struct Block {
     epoch: u64,
 }
 
-pub(super) struct Waveform {
+pub struct Waveform {
     readers: AtomicUsize,
     epoch: AtomicU64,
     blocks: ArrayQueue<Block>,
@@ -82,7 +82,7 @@ impl Waveform {
 }
 
 // The audio-only window owns the single visualization consumer for its session.
-pub(crate) struct Reader {
+pub struct Reader {
     shared: Arc<Waveform>,
     started: Instant,
     epoch: u64,

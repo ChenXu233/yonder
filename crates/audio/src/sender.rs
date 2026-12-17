@@ -2,7 +2,7 @@
 use super::encoder::{Config as Encoding, create_encoder as make_encoder};
 use bytes::Bytes;
 use crossbeam_queue::ArrayQueue;
-pub(crate) use farwing_net::send::audio::RATE;
+pub use farwing_net::send::audio::RATE;
 use farwing_net::send::audio::{AudioSender, OpusFrame};
 use std::sync::{
     Arc,
@@ -14,14 +14,14 @@ use webrtc::{
     rtp_transceiver::rtp_sender::RTCRtpSender,
     track::track_local::track_local_static_rtp::TrackLocalStaticRTP,
 };
-pub(crate) const BLOCK: usize = 480;
-pub(crate) struct Frame {
+pub const BLOCK: usize = 480;
+pub struct Frame {
     pub samples: [f32; BLOCK * 2],
     pub timestamp: u32,
     pub generation: u64,
     pub created: Instant,
 }
-pub(crate) trait Source: Send + Sync {
+pub trait Source: Send + Sync {
     fn current(&self, generation: u64) -> bool;
     fn stopped(&self) -> &AtomicBool;
     fn encoding(&self) -> Option<Encoding>;
@@ -36,12 +36,12 @@ pub(crate) trait Source: Send + Sync {
     }
 }
 #[derive(Default)]
-pub(crate) struct Transmitter {
+pub struct Transmitter {
     pub rtp: AudioSender,
 }
 
 impl Transmitter {
-    pub(crate) async fn send_reports(
+    pub async fn send_reports(
         &self,
         source: &impl Source,
         connection: std::sync::Weak<webrtc::peer_connection::RTCPeerConnection>,
@@ -57,7 +57,7 @@ impl Transmitter {
             )
             .await;
     }
-    pub(crate) async fn send(&self, source: &impl Source, track: Arc<TrackLocalStaticRTP>) {
+    pub async fn send(&self, source: &impl Source, track: Arc<TrackLocalStaticRTP>) {
         let mut packets = self.rtp.packets(Arc::clone(&track));
         let mut generation = u64::MAX;
         let mut encoder = None;
@@ -98,7 +98,7 @@ impl Transmitter {
                 encoder = match make_encoder(config) {
                     Ok(e) => Some(e),
                     Err(e) => {
-                        source.fault((crate::i18n::t().session.audio_encoder_init_failed)(
+                        source.fault((farwing_client_core::i18n::t().session.audio_encoder_init_failed)(
                             &format!("{e:?}"),
                         ));
                         None
@@ -114,7 +114,7 @@ impl Transmitter {
                     if let Err(error) =
                         encoder.set_bitrate(opusic_c::Bitrate::Value(config.bitrate))
                     {
-                        source.fault((crate::i18n::t().session.audio_bitrate_failed)(&format!(
+                        source.fault((farwing_client_core::i18n::t().session.audio_bitrate_failed)(&format!(
                             "{error:?}"
                         )));
                         continue;
@@ -159,7 +159,7 @@ impl Transmitter {
             let length = match encoded {
                 Ok(n) => n,
                 Err(e) => {
-                    source.fault((crate::i18n::t().session.audio_encode_failed)(&format!(
+                    source.fault((farwing_client_core::i18n::t().session.audio_encode_failed)(&format!(
                         "{e:?}"
                     )));
                     continue;
@@ -193,7 +193,7 @@ impl Transmitter {
                 }
                 Ok(_) => marker = true,
                 Err(e) => {
-                    source.send_error((crate::i18n::t().session.audio_send_failed)(&e.to_string()));
+                    source.send_error((farwing_client_core::i18n::t().session.audio_send_failed)(&e.to_string()));
                     marker = true;
                 }
             }
