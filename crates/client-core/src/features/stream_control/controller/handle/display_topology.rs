@@ -236,7 +236,7 @@ pub(super) fn support(state: &StreamControlState) -> DisplayTopologySupport {
 }
 
 impl StreamControlHandle {
-    pub(crate) fn display_input_blocked(&self, track: i32, binding: u64) -> bool {
+    pub fn display_input_blocked(&self, track: i32, binding: u64) -> bool {
         let state = lock(&self.shared);
         state.topology.status.blocks(binding as u32 as i32)
             || state.topology.status.error && !state.topology.status.dismissed
@@ -245,7 +245,7 @@ impl StreamControlHandle {
             })
     }
 
-    pub(crate) fn topology_frame_presented(&self, screen_id: i32, received_at: Instant) {
+    pub fn topology_frame_presented(&self, screen_id: i32, received_at: Instant) {
         let mut state = lock(&self.shared);
         if state.topology.status.pending
             && state.topology.status.reported

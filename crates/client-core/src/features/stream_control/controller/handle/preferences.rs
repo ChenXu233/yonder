@@ -5,14 +5,14 @@ use crate::i18n::t;
 use anyhow::Result;
 
 impl StreamControlHandle {
-    pub(crate) fn set_display_aspect(&self, aspect: crate::media::geometry::DisplayAspect) {
+    pub fn set_display_aspect(&self, aspect: crate::media::geometry::DisplayAspect) {
         let mut state = lock(&self.shared);
         if state.device_preferences.display_aspect != aspect {
             state.device_preferences.display_aspect = aspect;
             self.publish_device_preferences(&mut state);
         }
     }
-    pub(crate) fn display_aspect(&self, track: i32) -> Option<(u32, u32)> {
+    pub fn display_aspect(&self, track: i32) -> Option<(u32, u32)> {
         let state = lock(&self.shared);
         let preferred = state
             .viewer.screens
@@ -21,11 +21,11 @@ impl StreamControlHandle {
             .and_then(|s| s.display.preferred);
         state.device_preferences.display_aspect.ratio(preferred)
     }
-    pub(crate) fn presentation_size(&self, track: i32, size: (u32, u32)) -> (u32, u32) {
+    pub fn presentation_size(&self, track: i32, size: (u32, u32)) -> (u32, u32) {
         self.display_aspect(track).unwrap_or(size)
     }
     /// How track `track`'s picture is turned for display.
-    pub(crate) fn orientation(&self, track: i32) -> crate::media::geometry::Orientation {
+    pub fn orientation(&self, track: i32) -> crate::media::geometry::Orientation {
         lock(&self.shared)
             .viewer.screens
             .iter()
@@ -34,7 +34,7 @@ impl StreamControlHandle {
             .unwrap_or_default()
     }
     /// Track `track` shows a camera: no input, menus or drops go to it.
-    pub(crate) fn shows_camera(&self, track: i32) -> bool {
+    pub fn shows_camera(&self, track: i32) -> bool {
         lock(&self.shared)
             .viewer.screens
             .iter()
@@ -44,7 +44,7 @@ impl StreamControlHandle {
     /// Remember this device's codec preference and switch the running
     /// stream to it when both sides support it (`None` follows the global
     /// setting). The shared stream of several viewers keeps its codec.
-    pub(crate) fn set_codec_preference(&self, codec: Option<crate::media::CodecPreference>) -> Result<()> {
+    pub fn set_codec_preference(&self, codec: Option<crate::media::CodecPreference>) -> Result<()> {
         let mut state = lock(&self.shared);
         if state.device_preferences.codec == codec {
             return Ok(());
@@ -52,9 +52,7 @@ impl StreamControlHandle {
         state.device_preferences.codec = codec;
         self.publish_device_preferences(&mut state);
         let effective = codec.unwrap_or_else(|| {
-            crate::media::preferences::load()
-                .map(|options| options.codec)
-                .unwrap_or_default()
+            self.endpoints.local.codec_preference()
         });
         state.codec_preference = effective.preferred();
         if self.participants.shared_view() {
@@ -63,18 +61,18 @@ impl StreamControlHandle {
         self.request_stream_locked(&mut state, None).map(drop)
     }
 
-    pub(crate) fn device_preferences(&self) -> DevicePreferences {
+    pub fn device_preferences(&self) -> DevicePreferences {
         lock(&self.shared).device_preferences
     }
-    pub(crate) fn device_preferences_loaded(&self) -> bool {
+    pub fn device_preferences_loaded(&self) -> bool {
         lock(&self.shared).device_preferences_loaded
     }
-    pub(crate) fn device_preference_updates(
+    pub fn device_preference_updates(
         &self,
     ) -> tokio::sync::watch::Receiver<Option<DevicePreferences>> {
         lock(&self.shared).device_preference_updates.subscribe()
     }
-    pub(crate) fn set_device_persistence_error(&self, error: Option<String>) {
+    pub fn set_device_persistence_error(&self, error: Option<String>) {
         lock(&self.shared).device_persistence_error = error;
     }
     pub(super) fn publish_device_preferences(&self, state: &mut StreamControlState) {
@@ -83,7 +81,7 @@ impl StreamControlHandle {
             .device_preference_updates
             .send_replace(Some(state.device_preferences));
     }
-    pub(crate) fn restore_device_preferences(&self, mut preferences: DevicePreferences) {
+    pub fn restore_device_preferences(&self, mut preferences: DevicePreferences) {
         let mut state = lock(&self.shared);
         if state.device_preferences_loaded {
             return;
@@ -114,7 +112,7 @@ impl StreamControlHandle {
     }
     /// Weak-network strategy and cinema mode for this device; the host
     /// applies them with the next capture setting.
-    pub(crate) fn set_playback(
+    pub fn set_playback(
         &self,
         weak_network: crate::features::viewing_settings::WeakNetwork,
         cinema: bool,
@@ -131,7 +129,7 @@ impl StreamControlHandle {
         self.publish_device_preferences(&mut state);
         self.request_stream_locked(&mut state, None).map(drop)
     }
-    pub(crate) fn set_clipboard_enabled(&self, enabled: bool) -> Result<()> {
+    pub fn set_clipboard_enabled(&self, enabled: bool) -> Result<()> {
         self.endpoints.clipboard.set_enabled(enabled)?;
         let mut state = lock(&self.shared);
         if state.device_preferences.clipboard_sync != enabled {
@@ -141,7 +139,7 @@ impl StreamControlHandle {
         self.refresh_mouse_policy(&mut state);
         Ok(())
     }
-    pub(crate) fn set_clipboard_files(&self, enabled: bool) {
+    pub fn set_clipboard_files(&self, enabled: bool) {
         self.endpoints.clipboard.set_files(enabled);
         let mut state = lock(&self.shared);
         if state.device_preferences.clipboard_files != enabled {
@@ -151,24 +149,24 @@ impl StreamControlHandle {
         self.refresh_mouse_policy(&mut state);
     }
     /// Show this participant's pointer to the host and the others.
-    pub(crate) fn set_share_pointer(&self, enabled: bool) {
+    pub fn set_share_pointer(&self, enabled: bool) {
         let mut state = lock(&self.shared);
         if state.device_preferences.share_pointer != enabled {
             state.device_preferences.share_pointer = enabled;
             self.publish_device_preferences(&mut state);
         }
     }
-    pub(crate) fn share_pointer(&self) -> bool {
+    pub fn share_pointer(&self) -> bool {
         lock(&self.shared).device_preferences.share_pointer
     }
-    pub(crate) fn set_intercept_shortcuts(&self, enabled: bool) {
+    pub fn set_intercept_shortcuts(&self, enabled: bool) {
         let mut state = lock(&self.shared);
         if state.device_preferences.intercept_shortcuts != enabled {
             state.device_preferences.intercept_shortcuts = enabled;
             self.publish_device_preferences(&mut state);
         }
     }
-    pub(crate) fn set_mouse_throttle(
+    pub fn set_mouse_throttle(
         &self,
         enabled: bool,
         rate: crate::features::remote_input::MouseThrottleRate,
@@ -184,14 +182,14 @@ impl StreamControlHandle {
         }
         Ok(())
     }
-    pub(crate) fn set_performance_mode(&self, mode: PerformancePanelMode) {
+    pub fn set_performance_mode(&self, mode: PerformancePanelMode) {
         let mut state = lock(&self.shared);
         if state.device_preferences.performance_mode != mode {
             state.device_preferences.performance_mode = mode;
             self.publish_device_preferences(&mut state);
         }
     }
-    pub(crate) fn set_performance_always_visible(&self, always: bool) {
+    pub fn set_performance_always_visible(&self, always: bool) {
         let mut state = lock(&self.shared);
         if state.device_preferences.performance_always_visible != always {
             state.device_preferences.performance_always_visible = always;

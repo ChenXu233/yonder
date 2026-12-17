@@ -35,11 +35,11 @@ impl StreamControlHandle {
         }
     }
 
-    pub(crate) fn peer_supports(&self, feature: &str) -> bool {
+    pub fn peer_supports(&self, feature: &str) -> bool {
         lock(&self.shared).peer_supports(feature)
     }
 
-    pub(crate) fn mouse_screen(&self, track: i32) -> Option<(i32, u32, u32)> {
+    pub fn mouse_screen(&self, track: i32) -> Option<(i32, u32, u32)> {
         let s = lock(&self.shared);
         let screen = s
             .viewer.screens
@@ -48,7 +48,7 @@ impl StreamControlHandle {
         Some((screen.id, screen.width, screen.height))
     }
 
-    pub(crate) fn take_mouse_restore_point(&self, track: i32) -> Option<[f64; 2]> {
+    pub fn take_mouse_restore_point(&self, track: i32) -> Option<[f64; 2]> {
         let mut s = lock(&self.shared);
         let screen = s
             .viewer.screens
@@ -68,7 +68,7 @@ impl StreamControlHandle {
         self.cursor.snapshot()
     }
 
-    pub(crate) fn remote_cursor_hidden(&self) -> bool {
+    pub fn remote_cursor_hidden(&self) -> bool {
         self.cursor.hidden()
     }
 
@@ -78,17 +78,17 @@ impl StreamControlHandle {
 
     /// Turn control on, asking the host's user for it in this connection
     /// (after a refusal for lack of the grant).
-    pub(crate) fn ask_control(&self) -> Result<()> {
+    pub fn ask_control(&self) -> Result<()> {
         let mode = lock(&self.shared).device_preferences.mouse_mode;
         let mode = if mode == MouseMode::View { MouseMode::Smart } else { mode };
         self.change_mouse_mode(mode, true, true)
     }
 
-    pub(crate) fn suspend_mouse_control(&self) -> Result<()> {
+    pub fn suspend_mouse_control(&self) -> Result<()> {
         self.change_mouse_mode(MouseMode::View, false, false)
     }
 
-    pub(crate) fn reconcile_mouse_failure(&self) {
+    pub fn reconcile_mouse_failure(&self) {
         // RemoteInput already released the failed activation. Update cursor and
         // clipboard policy without canceling restoration armed by a concurrent
         // transport loss. Transient send recovery is owned by RemoteInput.
@@ -146,7 +146,7 @@ impl StreamControlHandle {
 
     /// Called only by a focused viewer after its first frame and outside local
     /// menus/transitions. One attempt per restored connection, not a retry loop.
-    pub(crate) fn restore_input_control(&self) -> Result<()> {
+    pub fn restore_input_control(&self) -> Result<()> {
         let mut state = lock(&self.shared);
         let recovering = state.mouse.transport_recovering();
         if !recovering

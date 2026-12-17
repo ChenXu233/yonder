@@ -3,7 +3,7 @@ use super::wire::SessionBody;
 use super::{OutgoingControlMessage, StreamControlHandle, StreamControlState};
 use crate::i18n::t;
 use anyhow::{Result, anyhow};
-pub(super) use farwing_client_core::features::stream_control::controller::requests::{
+pub(super) use crate::features::stream_control::controller::requests::{
     Refused, Requests, Waiting,
 };
 use std::time::Duration;

@@ -21,6 +21,7 @@ farwing-codec = { path = "../codec", default-features = false }
 aes-gcm = "0.10"
 anyhow = "1.0"
 bytes = "1.11.1"
+crossbeam-queue = "0.3.14"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 hkdf = "0.12.4"
 prost = "0.14"

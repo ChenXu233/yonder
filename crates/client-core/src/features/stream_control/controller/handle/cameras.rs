@@ -18,7 +18,7 @@ pub(super) struct Cameras {
     /// The parameters this viewer chose, by camera display ID, as saved for
     /// the device.
     pub(super) chosen: BTreeMap<i32, Params>,
-    pub(super) store: Option<crate::features::viewing_settings::ViewingSettingsStore>,
+    pub(super) store: Option<super::endpoints::CameraSaver>,
     /// Why the last camera request failed.
     pub(super) error: Option<String>,
     /// This viewer hears the host's microphone (as it asked).
@@ -27,21 +27,21 @@ pub(super) struct Cameras {
 
 impl StreamControlHandle {
     /// The cameras this participant may see.
-    pub(crate) fn cameras(&self) -> Vec<CameraInfo> {
+    pub fn cameras(&self) -> Vec<CameraInfo> {
         lock(&self.shared).cameras.list.clone()
     }
-    pub(crate) fn camera_error(&self) -> Option<String> {
+    pub fn camera_error(&self) -> Option<String> {
         lock(&self.shared).cameras.error.clone()
     }
     /// The parameters this viewer chose for camera `id`, if any.
-    pub(crate) fn chosen_camera_params(&self, id: i32) -> Option<Params> {
+    pub fn chosen_camera_params(&self, id: i32) -> Option<Params> {
         lock(&self.shared).cameras.chosen.get(&id).copied()
     }
     /// Remember the saved choices of this device's cameras and save later
     /// ones there.
-    pub(crate) fn attach_camera_store(
+    pub fn attach_camera_store(
         &self,
-        store: crate::features::viewing_settings::ViewingSettingsStore,
+        store: super::endpoints::CameraSaver,
         chosen: BTreeMap<i32, Params>,
     ) {
         let mut state = lock(&self.shared);
@@ -50,7 +50,7 @@ impl StreamControlHandle {
     }
     /// Show camera `id`: with this viewer's parameters for it, if it chose
     /// any, else the owner's.
-    pub(crate) async fn open_camera(&self, id: i32) -> Result<()> {
+    pub async fn open_camera(&self, id: i32) -> Result<()> {
         if let Some(params) = self.chosen_camera_params(id) {
             self.send_camera(CameraOp::Params(SetCameraParams {
                 camera: id,
@@ -61,7 +61,7 @@ impl StreamControlHandle {
     }
     /// Use `params` for camera `id` (`None`: the owner's again) and remember
     /// the choice for this device.
-    pub(crate) fn set_camera_params(&self, id: i32, params: Option<Params>) -> Result<()> {
+    pub fn set_camera_params(&self, id: i32, params: Option<Params>) -> Result<()> {
         let store = {
             let mut state = lock(&self.shared);
             match params {
@@ -70,12 +70,8 @@ impl StreamControlHandle {
             };
             state.cameras.store.clone()
         };
-        if let Some(store) = store {
-            tokio::spawn(async move {
-                if let Err(error) = store.save_camera(id, params).await {
-                    tracing::warn!(error = %format!("{error:#}"), "camera parameters not saved");
-                }
-            });
+        if let Some(save) = store {
+            save(id, params);
         }
         self.send_camera(match params {
             Some(params) => CameraOp::Params(SetCameraParams {
@@ -86,7 +82,7 @@ impl StreamControlHandle {
         })
     }
     /// Set a picture adjustment of camera `id`; `auto` hands it to the camera.
-    pub(crate) fn adjust_camera(&self, id: i32, control: Control, value: i32, auto: bool) -> Result<()> {
+    pub fn adjust_camera(&self, id: i32, control: Control, value: i32, auto: bool) -> Result<()> {
         self.send_camera(CameraOp::Adjust(CameraAdjust {
             camera: id,
             control: CameraControlKind::from(control) as i32,
@@ -94,11 +90,11 @@ impl StreamControlHandle {
             auto,
         }))
     }
-    pub(crate) fn listening(&self) -> bool {
+    pub fn listening(&self) -> bool {
         lock(&self.shared).cameras.listening
     }
     /// Hear the host's microphone, or stop.
-    pub(crate) fn set_listening(&self, start: bool) -> Result<()> {
+    pub fn set_listening(&self, start: bool) -> Result<()> {
         let mut state = lock(&self.shared);
         state.cameras.error = None;
         state.cameras.listening = start;

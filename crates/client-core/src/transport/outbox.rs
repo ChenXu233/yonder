@@ -4,12 +4,12 @@ use bytes::Bytes;
 use farwing_net::channel::{Channel, SendError};
 
 /// Send one frame once the channel has room for it.
-pub(crate) async fn send(channel: &Channel, frame: Bytes) -> Result<()> {
+pub async fn send(channel: &Channel, frame: Bytes) -> Result<()> {
     send_all(channel, [frame], || true).await
 }
 
 /// [`send`], failing (the frame dropped) once `alive` turns false.
-pub(crate) async fn send_while(
+pub async fn send_while(
     channel: &Channel,
     frame: Bytes,
     alive: impl Fn() -> bool,
@@ -19,7 +19,7 @@ pub(crate) async fn send_while(
 
 /// Send `frames` back to back (the fragments of one message), no other
 /// writer in between.
-pub(crate) async fn send_all(
+pub async fn send_all(
     channel: &Channel,
     frames: impl IntoIterator<Item = Bytes>,
     alive: impl Fn() -> bool,

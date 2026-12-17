@@ -4,7 +4,7 @@
 use super::*;
 use super::wire::{DisplayOp, DisplayRequest, SessionBody};
 use anyhow::Context;
-pub(super) use farwing_client_core::features::stream_control::display::DisplayChanges;
+pub(super) use crate::features::stream_control::display::DisplayChanges;
 
 /// A refused display request in the interface language, from its reason.
 pub(super) fn refusal_text(reason: &str) -> String {
@@ -61,7 +61,7 @@ pub(super) fn supported(state: &StreamControlState) -> bool {
 pub(super) const DISPLAY_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl StreamControlHandle {
-    pub(crate) fn display_change_pending(&self, screen_id: i32) -> bool {
+    pub fn display_change_pending(&self, screen_id: i32) -> bool {
         lock(&self.shared)
             .display_changes
             .status
@@ -69,7 +69,7 @@ impl StreamControlHandle {
             .is_some_and(|s| s.pending)
     }
 
-    pub(crate) fn pending_display_resolution(&self, screen_id: i32) -> Option<RemoteDisplayMode> {
+    pub fn pending_display_resolution(&self, screen_id: i32) -> Option<RemoteDisplayMode> {
         let state = lock(&self.shared);
         state
             .display_changes
@@ -80,7 +80,7 @@ impl StreamControlHandle {
     }
 
     /// Stop waiting locally. An already sent change is not rolled back.
-    pub(crate) fn cancel_display_change(&self, screen_id: i32) {
+    pub fn cancel_display_change(&self, screen_id: i32) {
         let mut state = lock(&self.shared);
         if let Some(status) = state
             .display_changes

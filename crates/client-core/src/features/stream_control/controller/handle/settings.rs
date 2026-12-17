@@ -10,7 +10,7 @@ use super::{
     ensure_ready, feature_supported, lock,
 };
 use crate::i18n::t;
-use farwing_client_core::features::stream_control::controller::Wanted;
+use crate::features::stream_control::controller::Wanted;
 use anyhow::{Result, bail};
 use farwing_protocol::session::{self, StreamSettings};
 
@@ -32,7 +32,7 @@ fn wanted(state: &StreamControlState) -> StreamSettings {
 impl StreamControlHandle {
     /// One `ReceiverStats` report for the host, once video is negotiated:
     /// it caps the frame rate while this decoder falls behind.
-    pub(crate) fn receiver_stats_frame(&self) -> Option<Vec<u8>> {
+    pub fn receiver_stats_frame(&self) -> Option<Vec<u8>> {
         let mut state = lock(&self.shared);
         if !state.viewer.handshake.status().connected || !state.viewing_enabled {
             tracing::debug!(
@@ -67,7 +67,7 @@ impl StreamControlHandle {
 
     /// What this controller offered at `session.start`: the decoders, and
     /// the stream the host starts with.
-    pub(crate) fn set_offer(&self, offer: &session::ConnectOptions) {
+    pub fn set_offer(&self, offer: &session::ConnectOptions) {
         let mut state = lock(&self.shared);
         state.decoders = offer.decoders.clone();
         state.held = offer.stream.map(wire::StreamSettings::from);
@@ -77,7 +77,7 @@ impl StreamControlHandle {
         }
     }
 
-    pub(crate) fn restore_preferences(&self, preferences: StreamControlPreferences) -> Result<()> {
+    pub fn restore_preferences(&self, preferences: StreamControlPreferences) -> Result<()> {
         let mut state = lock(&self.shared);
         if preferences.settings.quality == StreamQuality::Custom
             && !(1..=MAX_CUSTOM_BITRATE_MBPS).contains(&preferences.settings.custom_bitrate_mbps)
@@ -105,7 +105,7 @@ impl StreamControlHandle {
         self.apply_settings_locked(&mut lock(&self.shared), settings)
     }
 
-    pub(crate) fn propose_format(
+    pub fn propose_format(
         &self,
         true_color: Option<bool>,
         hdr: Option<bool>,
@@ -114,7 +114,7 @@ impl StreamControlHandle {
     }
 
     /// 4:4:4 and HDR apply to every display of the session.
-    pub(crate) fn apply_format(
+    pub fn apply_format(
         &self,
         _screen_id: i32,
         settings: StreamControlSettings,
@@ -363,7 +363,7 @@ pub(super) fn ensure_hdr(state: &StreamControlState) -> Result<()> {
         t().features.stream_host_hdr_off
     );
     anyhow::ensure!(
-        crate::platform::display_hdr::any_hdr(),
+        state.local.any_hdr(),
         "{}",
         t().features.stream_local_hdr_off
     );

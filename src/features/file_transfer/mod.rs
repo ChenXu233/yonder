@@ -15,14 +15,12 @@ mod tasks;
 pub(crate) mod ui;
 
 #[cfg(feature = "controller")]
-mod controller;
-#[cfg(feature = "controller")]
-pub(crate) use controller::{Inbound, Registration, Transport};
-use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
-
-pub(crate) fn lock<T>(v: &Mutex<T>) -> MutexGuard<'_, T> {
-    v.lock().unwrap_or_else(|e| e.into_inner())
-}
-/// How long a request waits for its response.
-pub(crate) const TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) use farwing_client_core::features::file_transfer::controller::{
+    Inbound, Registration, Transport,
+};
+// The modules below take these through `super::*`; which of them a build
+// has depends on its roles.
+#[allow(unused_imports)]
+pub(crate) use farwing_client_core::features::file_transfer::{TIMEOUT, lock};
+#[allow(unused_imports)]
+use std::{sync::Mutex, time::Duration};

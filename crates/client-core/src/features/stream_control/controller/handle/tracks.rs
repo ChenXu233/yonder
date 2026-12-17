@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 const CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl StreamControlHandle {
-    pub(crate) async fn set_video_enabled(&self, enabled: bool) -> Result<()> {
+    pub async fn set_video_enabled(&self, enabled: bool) -> Result<()> {
         if !enabled {
             // Control goes back to the host too: another participant may
             // take it while this one only listens.
@@ -43,14 +43,14 @@ impl StreamControlHandle {
         }
     }
 
-    pub(crate) async fn wait_media_control(&self) -> Result<()> {
+    pub async fn wait_media_control(&self) -> Result<()> {
         let ready = self.wait_for_control(|viewer| viewer.handshake.status().session_ready().then_some(()));
         tokio::time::timeout(std::time::Duration::from_secs(30), ready)
             .await
             .map_err(|_| anyhow!("{}", t().features.stream_media_control_handshake_timeout))
     }
 
-    pub(crate) async fn wait_initial_screen(&self) -> Result<i32> {
+    pub async fn wait_initial_screen(&self) -> Result<i32> {
         self.wait_media_control().await?;
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -92,7 +92,7 @@ impl StreamControlHandle {
 mod tests {
     use super::*;
     use crate::diagnostics::performance::PerformanceMonitor;
-    use crate::features::stream_control::{ControlEndpoints, wire};
+    use crate::features::stream_control::{controller::handle::ControlEndpoints, wire};
     use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
     use crate::protocol::peer::{self, channel};
     use std::time::Duration;
@@ -101,7 +101,7 @@ mod tests {
     async fn viewing_uses_the_session_channels_without_a_port_tunnel() -> Result<()> {
         let profile = ConnectionMediaOptions::default().resolve(LocalDisplayInfo::FALLBACK)?;
         let (control, mut outgoing, _replies) = StreamControlHandle::new(
-            profile, PerformanceMonitor::new(""), ControlEndpoints::native(), peer::hello(&[]),
+            profile, PerformanceMonitor::new(""), ControlEndpoints::watching(), peer::hello(&[]),
         );
         control.set_viewing_enabled(false);
         control.set_data_channel_open(channel::CONTROL, true);

@@ -38,15 +38,27 @@ pub mod clipboard {
 }
 
 pub mod file_transfer {
+    #[cfg(feature = "controller")]
+    pub mod controller;
     pub mod model;
     pub mod plan;
     #[cfg(feature = "controller")]
     pub mod state;
     pub mod wire;
+
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::Duration;
+
+    pub fn lock<T>(v: &Mutex<T>) -> MutexGuard<'_, T> {
+        v.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// How long a request waits for its response.
+    pub const TIMEOUT: Duration = Duration::from_secs(60);
 }
 
 pub mod port_mapping {
     pub mod rules;
+    pub mod transport;
     pub mod wire;
 }
 

@@ -1,9 +1,9 @@
 //! Local control-token requests and refusals.
-use super::super::control_turn::{TurnRequest, refusal};
+use crate::features::stream_control::control_turn::{TurnRequest, refusal};
 use super::*;
 
 /// Why a take is refused while `holder` (a nickname) controls.
-pub(crate) fn held_by(holder: &str) -> String {
+pub fn held_by(holder: &str) -> String {
     let holder = holder.trim();
     let holder = if holder.is_empty() {
         t().features.stream_another_participant
@@ -121,7 +121,7 @@ impl StreamControlHandle {
     /// Cinema playout follows the preference, and is always on while this
     /// participant watches the shared viewer stream.
     /// Cinema playout: chosen for this device, or a shared viewing stream.
-    pub(crate) fn cinema_playout(&self) -> bool {
+    pub fn cinema_playout(&self) -> bool {
         let state = lock(&self.shared);
         self.playout(&state)
     }

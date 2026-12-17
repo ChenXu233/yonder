@@ -386,7 +386,7 @@ mod tests {
     #[tokio::test]
     async fn output_can_stop_a_player_owned_by_the_window() -> Result<()> {
         use crate::diagnostics::performance::PerformanceMonitor;
-        use crate::features::stream_control::ControlEndpoints;
+        use crate::features::stream_control::NativeEndpoints;
         use crate::media::{LocalDisplayInfo, VideoCodec, selection::DecoderPreference};
 
         let profile = ConnectionMediaOptions::default().resolve(LocalDisplayInfo::FALLBACK)?;
@@ -394,7 +394,7 @@ mod tests {
         let (control, _, _) = StreamControlHandle::new(
             profile,
             performance.clone(),
-            ControlEndpoints::native(),
+            NativeEndpoints::native(),
             crate::protocol::peer::hello(&[]),
         );
         let player = NativeViewerSession::launch(ViewerLaunchConfig {

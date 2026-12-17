@@ -1717,6 +1717,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "chrono",
+ "crossbeam-queue",
  "farwing-codec",
  "farwing-net",
  "farwing-protocol",

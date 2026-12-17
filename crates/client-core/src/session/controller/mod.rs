@@ -1,6 +1,7 @@
 //! Session startup and recovery shared by windowed and headless controllers.
 pub mod assist;
 pub mod progress;
+pub mod senders;
 pub mod shared;
 pub mod target;
 pub mod video;

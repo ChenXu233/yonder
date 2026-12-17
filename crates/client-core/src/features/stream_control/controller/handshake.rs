@@ -108,7 +108,7 @@ impl Handshake {
         &mut self,
         grants: Vec<String>,
         controlling: bool,
-        label: fn(&str) -> &'static str,
+        label: impl Fn(&str) -> &'static str,
     ) -> Option<String> {
         let notice = self
             .grants

@@ -3,18 +3,14 @@ use super::*;
 use super::wire::PolicyRequest;
 
 impl StreamControlHandle {
-    pub(crate) fn microphone(&self) -> &crate::media::microphone::Microphone {
-        &self.endpoints.microphone
-    }
-
-    pub(crate) fn microphone_available(&self) -> bool {
+    pub fn microphone_available(&self) -> bool {
         let state = lock(&self.shared);
         state.features.as_ref().is_some_and(|p| {
             p.supports(crate::account::feature_ability::Feature::Host)
         }) && self.endpoints.microphone.configured()
     }
 
-    pub(crate) fn set_microphone_enabled(&self, enabled: bool) -> Result<()> {
+    pub fn set_microphone_enabled(&self, enabled: bool) -> Result<()> {
         let mut state = lock(&self.shared);
         if enabled {
             ensure_ready(&state)?;
@@ -62,7 +58,7 @@ impl StreamControlHandle {
     }
 
     pub(super) fn disable_microphone_locked(&self, state: &mut StreamControlState) {
-        if self.endpoints.microphone.snapshot().enabled
+        if self.endpoints.microphone.enabled()
             || (self.endpoints.microphone.needs_cleanup()
                 && state.viewer.transport_connected()
                 && state.viewer.handshake.status().session_ready())

@@ -1,6 +1,6 @@
 //! Transport ownership and module boundaries.
 
-pub(crate) mod outbox;
+pub(crate) use farwing_client_core::transport::outbox;
 pub(crate) mod direct;
 pub(crate) mod nat;
 #[cfg(feature = "controller")]

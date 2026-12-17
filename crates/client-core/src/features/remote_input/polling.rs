@@ -20,7 +20,7 @@ struct Device {
 }
 
 #[derive(Default)]
-pub(crate) struct Monitor {
+pub struct Monitor {
     devices: BTreeMap<usize, Device>,
 }
 impl Monitor {
@@ -110,7 +110,7 @@ impl Monitor {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Warning {
+pub struct Warning {
     pub hz: u32,
     pub until: Instant,
 }

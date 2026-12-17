@@ -8,10 +8,10 @@
 //! known from `ScreenSources`.
 
 mod audio_quality;
-use super::{MAX_CUSTOM_BITRATE_MBPS, camera, wire};
+use crate::features::stream_control::{MAX_CUSTOM_BITRATE_MBPS, camera, wire};
 mod cameras;
 mod control_turn;
-pub(crate) use control_turn::held_by;
+pub use control_turn::held_by;
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::i18n::t;
 pub use crate::features::network_control::NetworkControlSnapshot;
@@ -19,16 +19,16 @@ pub use crate::features::remote_cursor::{CursorImage, RemoteCursor};
 pub use crate::features::remote_input::MouseMode;
 use crate::media::{ConnectionMediaProfile, FrameRateChoice, LocalDisplayInfo};
 use anyhow::{Result, anyhow, bail};
-pub use farwing_client_core::features::stream_control::display::{
+pub use crate::features::stream_control::display::{
     DisplayChangeRequest, DisplayChangeStatus, DisplayResolution, RemoteDisplayInfo,
     RemoteDisplayMode, RemoteDisplayState, RemoteScreen,
 };
 pub use display_topology::{DisplayTopologyAction, DisplayTopologyStatus, DisplayTopologySupport};
 use settings::{color_supported, format_proposal, viewing_quality_label};
-pub use farwing_client_core::features::stream_control::controller::{
+pub use crate::features::stream_control::controller::{
     StreamControlSettings, StreamQuality, custom_bitrate_choices,
 };
-pub(crate) use farwing_client_core::features::stream_control::controller::{
+pub use crate::features::stream_control::controller::{
     StreamControlPreferences, default_settings,
 };
 
@@ -36,16 +36,16 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::sync::{Notify, mpsc};
-pub(crate) use handshake::{ProfileWatch, controller_recovery, disable_controller_recovery};
-use farwing_client_core::features::stream_control::controller::{handshake::HelloStatus, viewer::ViewerControl};
+pub use handshake::{controller_recovery, disable_controller_recovery};
+use crate::features::stream_control::controller::{handshake::HelloStatus, viewer::ViewerControl};
 
-pub(crate) mod annotation;
+pub mod annotation;
 mod display_settings;
 mod display_topology;
 mod microphone;
 mod preferences;
 
-pub(crate) fn saved_preferences(mut saved: StreamControlSettings) -> StreamControlPreferences {
+pub fn saved_preferences(mut saved: StreamControlSettings) -> StreamControlPreferences {
     if let Some(quality) = dev_quality() {
         saved.quality = quality;
     }
@@ -100,16 +100,8 @@ pub struct StreamControlSnapshot {
     pub network: NetworkControlSnapshot,
 }
 
-#[derive(Clone)]
-pub(crate) struct ControlEndpoints {
-    pub microphone: crate::media::microphone::Microphone,
-    pub clipboard: crate::features::clipboard::Clipboard,
-    pub drag_drop: crate::features::drag_drop::controller::Controller,
-    pub files: Arc<crate::features::file_transfer::Transport>,
-    pub diagnostics: crate::diagnostics::remote::Controller,
-    pub mouse: crate::features::remote_input::RemoteInput,
-    pub audio: crate::media::audio::AudioPlayback,
-}
+pub mod endpoints;
+pub use endpoints::ControlEndpoints;
 
 #[derive(Clone)]
 pub struct StreamControlHandle {
@@ -127,7 +119,7 @@ pub struct StreamControlHandle {
     forward: tokio::sync::watch::Sender<Option<wire::MediaForward>>,
 }
 
-pub(crate) struct OutgoingControlMessage {
+pub struct OutgoingControlMessage {
     pub annotation_generation: Option<u64>,
     pub sequence: i64,
     pub payload: Vec<u8>,
@@ -136,7 +128,6 @@ pub(crate) struct OutgoingControlMessage {
 
 struct StreamControlState {
     clipboard_files_allowed: bool,
-    remote_upgrade: Option<crate::features::remote_upgrade::RemoteUpgrade>,
     annotation: annotation::Annotation,
     features: Option<crate::account::feature_ability::FeaturePolicy>,
     remote_notice: Option<(Instant, u64, String, bool)>,
@@ -157,6 +148,7 @@ struct StreamControlState {
     cursor_desired_capture: bool,
     mouse_restore_point: Option<(i32, [f64; 2])>,
     mouse: crate::features::remote_input::RemoteInput,
+    local: Arc<dyn endpoints::Local>,
     /// The stream request carrying the cursor change in flight.
     cursor_pending: Option<i64>,
     cursor_error: Option<String>,
@@ -218,7 +210,7 @@ impl StreamControlState {
 }
 
 impl StreamControlHandle {
-    pub(crate) fn new(
+    pub fn new(
         profile: ConnectionMediaProfile,
         performance: PerformanceMonitor,
         endpoints: ControlEndpoints,
@@ -234,7 +226,6 @@ impl StreamControlHandle {
         let cursor = crate::features::remote_cursor::RemoteCursorState::default();
         let state = StreamControlState {
             clipboard_files_allowed: true,
-            remote_upgrade: None,
             annotation: Default::default(),
             features: None,
             device_preferences: crate::features::viewing_settings::DevicePreferences {
@@ -253,6 +244,7 @@ impl StreamControlHandle {
             cursor_desired_capture: true,
             mouse_restore_point: None,
             mouse: endpoints.mouse.clone(),
+            local: endpoints.local.clone(),
             cursor_pending: None,
             cursor_error: None,
             // Watching needs capture-side cursor motion.
@@ -314,24 +306,23 @@ impl StreamControlHandle {
         )
     }
 
-    /// Last independent shape notification for a future local-input presenter.
-    /// Its position is sampled at shape change, not continuous motion tracking.
-    /// Watching uses capture-side composition instead of a stale local overlay.
-    pub(crate) fn mouse(&self) -> &crate::features::remote_input::RemoteInput {
+    /// What only the application knows about this computer.
+    pub fn local(&self) -> &Arc<dyn endpoints::Local> {
+        &self.endpoints.local
+    }
+
+    /// Keyboard and mouse for the remote desktop.
+    pub fn mouse(&self) -> &crate::features::remote_input::RemoteInput {
         &self.endpoints.mouse
     }
 
     /// Capabilities the host reported for this participant (`PERMISSIONS`).
-    pub(crate) fn granted(&self) -> Option<Vec<String>> {
+    pub fn granted(&self) -> Option<Vec<String>> {
         lock(&self.shared).viewer.handshake.grants().map(<[String]>::to_vec)
     }
 
-    pub(crate) fn clipboard(&self) -> &crate::features::clipboard::Clipboard {
-        &self.endpoints.clipboard
-    }
-
     /// The other participants, their pointers and the control turn.
-    pub(crate) fn participants(&self) -> &crate::features::participants::ParticipantsState {
+    pub fn participants(&self) -> &crate::features::participants::ParticipantsState {
         &self.participants
     }
 
@@ -340,7 +331,7 @@ impl StreamControlHandle {
     /// moves within the rate limit are skipped, so the final position of a
     /// movement is still sent. `position` is normalized within `screen_id`;
     /// `None` once the pointer left the remote picture.
-    pub(crate) fn send_pointer(
+    pub fn send_pointer(
         &self,
         screen_id: i32,
         position: Option<[f32; 2]>,
@@ -354,7 +345,7 @@ impl StreamControlHandle {
         }
     }
     /// The host's forwarding instructions (`deployment-design.md` §5.4).
-    pub(crate) fn forward_instructions(
+    pub fn forward_instructions(
         &self,
     ) -> tokio::sync::watch::Receiver<Option<wire::MediaForward>> {
         self.forward.subscribe()
@@ -363,11 +354,11 @@ impl StreamControlHandle {
     /// end-to-end encrypted.
     /// The media path is a direct LAN one (`statistics::connection_route`,
     /// not through the forwarder): the lossless picture may be asked for.
-    pub(crate) fn set_lan(&self, lan: bool) {
+    pub fn set_lan(&self, lan: bool) {
         let mut s = lock(&self.shared);
         s.lan = lan && self.forwarded_e2ee().is_none();
     }
-    pub(crate) fn forwarded_e2ee(&self) -> Option<bool> {
+    pub fn forwarded_e2ee(&self) -> Option<bool> {
         self.forward
             .borrow()
             .as_ref()
@@ -375,14 +366,14 @@ impl StreamControlHandle {
             .map(|f| f.mode == "e2ee")
     }
     /// Tell the host whether this viewer receives through the forwarder.
-    pub(crate) fn forward_status(&self, status: wire::ForwardStatus) {
+    pub fn forward_status(&self, status: wire::ForwardStatus) {
         let _ = self
             .echo_responses
             .send(wire::push(wire::SessionBody::ForwardStatus(status)));
     }
     /// Push `VideoFeedback` on the control channel (FCT when negotiated).
     /// False when the host does not take it (`video.recovery`).
-    pub(crate) fn video_feedback(&self, feedback: wire::VideoFeedback) -> bool {
+    pub fn video_feedback(&self, feedback: wire::VideoFeedback) -> bool {
         if !self.peer_supports(crate::protocol::peer::feature::VIDEO_RECOVERY) {
             return false;
         }
@@ -390,16 +381,8 @@ impl StreamControlHandle {
             .send(wire::push(wire::SessionBody::VideoFeedback(feedback)))
             .is_ok()
     }
-    pub(crate) fn drag_drop(&self) -> &crate::features::drag_drop::controller::Controller {
-        &self.endpoints.drag_drop
-    }
-
-    pub(crate) fn file_transfer(&self) -> &Arc<crate::features::file_transfer::Transport> {
+    pub fn file_transfer(&self) -> &Arc<crate::features::file_transfer::controller::Transport> {
         &self.endpoints.files
-    }
-
-    pub(crate) fn diagnostics(&self) -> &crate::diagnostics::remote::Controller {
-        &self.endpoints.diagnostics
     }
 
     pub fn snapshot(&self) -> StreamControlSnapshot {
@@ -496,20 +479,17 @@ impl StreamControlHandle {
         }
     }
 
-    pub(crate) fn audio(&self) -> crate::media::audio::AudioPlayback {
-        self.endpoints.audio.clone()
-    }
-    pub(crate) fn request_audio_only(&self, enabled: bool) {
+    pub fn request_audio_only(&self, enabled: bool) {
         if enabled {
             self.default_audio_quality();
         }
         self.audio_mode.send_replace(enabled);
     }
-    pub(crate) fn audio_mode_requests(&self) -> tokio::sync::watch::Receiver<bool> {
+    pub fn audio_mode_requests(&self) -> tokio::sync::watch::Receiver<bool> {
         self.audio_mode.subscribe()
     }
 
-    pub(crate) fn preferences(&self) -> StreamControlPreferences {
+    pub fn preferences(&self) -> StreamControlPreferences {
         let state = lock(&self.shared);
         StreamControlPreferences {
             device: Some(state.device_preferences),
@@ -517,7 +497,7 @@ impl StreamControlHandle {
             audio: Some(self.endpoints.audio.settings()),
         }
     }
-    pub(crate) fn network_control(&self) -> crate::features::network_control::NetworkControl {
+    pub fn network_control(&self) -> crate::features::network_control::NetworkControl {
         self.network.clone()
     }
 
@@ -531,31 +511,20 @@ impl StreamControlHandle {
         self.network.request(enabled)
     }
 
-    pub(crate) fn set_feature_policy(
+    pub fn set_feature_policy(
         &self,
         policy: crate::account::feature_ability::FeaturePolicy,
     ) {
         lock(&self.shared).features = Some(policy);
     }
 
-    pub(crate) fn set_remote_upgrade(
-        &self,
-        upgrade: crate::features::remote_upgrade::RemoteUpgrade,
-    ) {
-        lock(&self.shared).remote_upgrade = Some(upgrade);
-    }
-
-    pub(crate) fn remote_upgrade(&self) -> Option<crate::features::remote_upgrade::RemoteUpgrade> {
-        lock(&self.shared).remote_upgrade.clone()
-    }
-
-    pub(crate) fn preference_updates(
+    pub fn preference_updates(
         &self,
     ) -> tokio::sync::watch::Receiver<Option<StreamControlSettings>> {
         lock(&self.shared).preference_updates.subscribe()
     }
 
-    pub(crate) fn set_persistence_error(&self, error: Option<String>) {
+    pub fn set_persistence_error(&self, error: Option<String>) {
         let changed = {
             let mut state = lock(&self.shared);
             let changed = state.persistence_error != error;
@@ -567,7 +536,7 @@ impl StreamControlHandle {
         }
     }
 
-    pub(crate) fn set_audio_persistence_error(&self, error: Option<String>) {
+    pub fn set_audio_persistence_error(&self, error: Option<String>) {
         lock(&self.shared).audio_persistence_error = error;
     }
 
@@ -621,7 +590,7 @@ static DEV_CINEMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// `connect --dev-cinema`: start this viewer in (or out of) cinema mode
 /// whatever the saved device preference (measurements; not saved).
-pub(crate) fn set_dev_cinema(cinema: bool) {
+pub fn set_dev_cinema(cinema: bool) {
     let _ = DEV_CINEMA.set(cinema);
 }
 
@@ -633,12 +602,12 @@ static DEV_VIRTUAL_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::At
 
 /// `connect --dev-virtual-screen`: add one virtual screen to the host once
 /// the session can (tests; the same request as the confirmed menu action).
-pub(crate) fn set_dev_virtual_screen() {
+pub fn set_dev_virtual_screen() {
     DEV_VIRTUAL_SCREEN.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether the requested virtual screen is due now (`ready`); once.
-pub(crate) fn take_dev_virtual_screen(ready: bool) -> bool {
+pub fn take_dev_virtual_screen(ready: bool) -> bool {
     ready && DEV_VIRTUAL_SCREEN.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
@@ -649,15 +618,15 @@ static DEV_QUALITY: std::sync::OnceLock<StreamQuality> = std::sync::OnceLock::ne
 /// connection, the picture again at B seconds (once).
 static DEV_AUDIO_SWITCH: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
 
-pub(crate) fn set_dev_audio_switch(on: u64, off: u64) {
+pub fn set_dev_audio_switch(on: u64, off: u64) {
     *DEV_AUDIO_SWITCH.lock().unwrap_or_else(|p| p.into_inner()) = Some((on, off));
 }
 
-pub(crate) fn take_dev_audio_switch() -> Option<(u64, u64)> {
+pub fn take_dev_audio_switch() -> Option<(u64, u64)> {
     DEV_AUDIO_SWITCH.lock().unwrap_or_else(|p| p.into_inner()).take()
 }
 
-pub(crate) fn set_dev_quality(quality: StreamQuality) {
+pub fn set_dev_quality(quality: StreamQuality) {
     let _ = DEV_QUALITY.set(quality);
 }
 

@@ -22,7 +22,7 @@ struct Pending {
     at: Instant,
     sent: Option<tokio::sync::oneshot::Receiver<std::result::Result<(), String>>>,
 }
-pub(crate) struct Snapshot {
+pub struct Snapshot {
     pub available: bool,
     pub quality: Quality,
     pub effective_bps: u32,
@@ -71,7 +71,7 @@ impl State {
     }
 }
 impl StreamControlHandle {
-    pub(crate) fn audio_quality_snapshot(&self) -> Snapshot {
+    pub fn audio_quality_snapshot(&self) -> Snapshot {
         let mut state = lock(&self.audio_quality);
         state.poll();
         Snapshot {
@@ -87,7 +87,7 @@ impl StreamControlHandle {
             error: state.error.clone(),
         }
     }
-    pub(crate) fn set_audio_quality(&self, quality: Quality) -> Result<()> {
+    pub fn set_audio_quality(&self, quality: Quality) -> Result<()> {
         quality.validate()?;
         let mut state = lock(&self.audio_quality);
         state.poll();

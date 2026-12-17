@@ -22,7 +22,7 @@ const BOARD_SLOT_IDS: u32 = 128;
 const BOARD_IDS: u32 = 256 * BOARD_SLOT_IDS;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Point {
+pub struct Point {
     pub x: f32,
     pub y: f32,
 }
@@ -35,7 +35,7 @@ impl Point {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Style {
+pub struct Style {
     pub argb: u32,
     pub width: f32,
 }
@@ -48,7 +48,7 @@ impl Default for Style {
     }
 }
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Stroke {
+pub struct Stroke {
     pub id: u32,
     pub screen: i32,
     pub points: Vec<Point>,
@@ -311,7 +311,7 @@ impl Annotation {
         }
     }
 }
-pub(crate) struct Snapshot {
+pub struct Snapshot {
     pub supported: bool,
     pub enabled: bool,
     pub toggling: bool,
@@ -324,13 +324,13 @@ pub(crate) struct Snapshot {
 }
 
 impl StreamControlHandle {
-    pub(crate) fn annotation_register(&self, owner: u64) {
+    pub fn annotation_register(&self, owner: u64) {
         lock(&self.shared).annotation.owners.insert(owner);
     }
-    pub(crate) fn annotation_same_session(&self, other: &Self) -> bool {
+    pub fn annotation_same_session(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.shared, &other.shared)
     }
-    pub(crate) fn annotation_leave(&self, owner: u64) {
+    pub fn annotation_leave(&self, owner: u64) {
         self.annotation_shape_end(owner, false);
         self.annotation_finish(owner);
         let mut s = lock(&self.shared);
@@ -341,7 +341,7 @@ impl StreamControlHandle {
             let _ = self.annotation_toggle_locked(&mut s, false);
         }
     }
-    pub(crate) fn annotation_snapshot(&self) -> Snapshot {
+    pub fn annotation_snapshot(&self) -> Snapshot {
         let s = lock(&self.shared);
         let a = &s.annotation;
         Snapshot {
@@ -357,10 +357,10 @@ impl StreamControlHandle {
         }
     }
     /// The last failure, once: a viewer shows it until dismissed.
-    pub(crate) fn annotation_take_error(&self) -> Option<String> {
+    pub fn annotation_take_error(&self) -> Option<String> {
         lock(&self.shared).annotation.error.take()
     }
-    pub(crate) fn annotation_line_scale(&self, screen: i32, rendered_width: f32) -> f32 {
+    pub fn annotation_line_scale(&self, screen: i32, rendered_width: f32) -> f32 {
         let s = lock(&self.shared);
         s.viewer.screens.iter().find(|v| v.id == screen).map_or(1.0, |v| {
             let physical = v.width.max(1) as f32;
@@ -372,7 +372,7 @@ impl StreamControlHandle {
             dpi as f32 / 100.0 * rendered_width / physical
         })
     }
-    pub(crate) fn annotation_strokes(&self, screen: i32) -> Vec<Stroke> {
+    pub fn annotation_strokes(&self, screen: i32) -> Vec<Stroke> {
         lock(&self.shared)
             .annotation
             .strokes
@@ -381,7 +381,7 @@ impl StreamControlHandle {
             .cloned()
             .collect()
     }
-    pub(crate) fn annotation_toggle(&self, enable: bool) -> Result<()> {
+    pub fn annotation_toggle(&self, enable: bool) -> Result<()> {
         // Explicit annotation entry revokes remote input, including already-held keys.
         if enable {
             self.suspend_mouse_control()?;
@@ -407,7 +407,7 @@ impl StreamControlHandle {
         s.annotation.enabled = enable;
         self.send_op(s, Op::Show(enable), Pending::Toggle(enable))
     }
-    pub(crate) fn annotation_begin(
+    pub fn annotation_begin(
         &self,
         owner: u64,
         screen: i32,
@@ -416,7 +416,7 @@ impl StreamControlHandle {
     ) -> Result<()> {
         self.begin_annotation(owner, screen, points, style, DrawingKind::Stroke)
     }
-    pub(crate) fn annotation_shape_begin(
+    pub fn annotation_shape_begin(
         &self,
         owner: u64,
         screen: i32,
@@ -504,7 +504,7 @@ impl StreamControlHandle {
         a.error = None;
         Ok(())
     }
-    pub(crate) fn annotation_shape_update(&self, owner: u64, points: Vec<Point>) -> Result<()> {
+    pub fn annotation_shape_update(&self, owner: u64, points: Vec<Point>) -> Result<()> {
         let mut s = lock(&self.shared);
         let stored = s
             .annotation
@@ -528,7 +528,7 @@ impl StreamControlHandle {
         }
         Ok(())
     }
-    pub(crate) fn annotation_shape_end(&self, owner: u64, commit: bool) {
+    pub fn annotation_shape_end(&self, owner: u64, commit: bool) {
         let mut s = lock(&self.shared);
         if let Some(shape) = &mut s.annotation.live_shape {
             if shape.owner != owner {
@@ -589,7 +589,7 @@ impl StreamControlHandle {
         }
         s.annotation.finish_live_shape();
     }
-    pub(crate) fn annotation_append(&self, owner: u64, point: Point) {
+    pub fn annotation_append(&self, owner: u64, point: Point) {
         if !point.valid() {
             return;
         }
@@ -605,7 +605,7 @@ impl StreamControlHandle {
             }
         }
     }
-    pub(crate) fn annotation_finish(&self, owner: u64) {
+    pub fn annotation_finish(&self, owner: u64) {
         let mut s = lock(&self.shared);
         if let Some(d) = &mut s.annotation.drawing {
             if d.owner != owner {
@@ -642,7 +642,7 @@ impl StreamControlHandle {
         }
         s.annotation.commit_drawing();
     }
-    pub(crate) fn annotation_tick(&self) {
+    pub fn annotation_tick(&self) {
         let mut s = lock(&self.shared);
         self.expire_requests(&mut s);
         let timed_out = s
@@ -661,10 +661,10 @@ impl StreamControlHandle {
         self.drive_live_shape(&mut s);
         self.refresh_board(&mut s);
     }
-    pub(crate) fn annotation_undo(&self) -> Result<()> {
+    pub fn annotation_undo(&self) -> Result<()> {
         self.annotation_history(false)
     }
-    pub(crate) fn annotation_redo(&self) -> Result<()> {
+    pub fn annotation_redo(&self) -> Result<()> {
         self.annotation_history(true)
     }
     fn annotation_history(&self, redo: bool) -> Result<()> {
@@ -691,7 +691,7 @@ impl StreamControlHandle {
         }
         Ok(())
     }
-    pub(crate) fn annotation_erase(&self, id: u32) -> Result<()> {
+    pub fn annotation_erase(&self, id: u32) -> Result<()> {
         let mut s = lock(&self.shared);
         if s.annotation.uncertain {
             bail!("{}", t().features.annotation_strokes_unconfirmed);
@@ -701,7 +701,7 @@ impl StreamControlHandle {
         }
         Ok(())
     }
-    pub(crate) fn annotation_clear(&self) -> Result<()> {
+    pub fn annotation_clear(&self) -> Result<()> {
         let mut s = lock(&self.shared);
         let old = if s.annotation.uncertain {
             Vec::new()

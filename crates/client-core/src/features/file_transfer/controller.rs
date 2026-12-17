@@ -17,7 +17,7 @@ use crate::transport::transfer::{Chunk, Credit, INITIAL_WINDOW, Window};
 use wire::{Body, Frame};
 
 /// What arrives for a running transfer.
-pub(crate) enum Inbound {
+pub enum Inbound {
     Chunk(Chunk),
     ItemDone(wire::ItemDone),
 }
@@ -43,11 +43,11 @@ impl Stream {
 }
 
 /// A registered transfer; unregisters on drop.
-pub(crate) struct Registration {
+pub struct Registration {
     pub id: u32,
     stream: Arc<Stream>,
     transport: Arc<Transport>,
-    pub(super) inbound: mpsc::UnboundedReceiver<Inbound>,
+    pub inbound: mpsc::UnboundedReceiver<Inbound>,
 }
 
 impl Drop for Registration {
@@ -58,7 +58,7 @@ impl Drop for Registration {
 
 impl Registration {
     /// The next message of a transfer, or why it stopped.
-    pub(super) async fn next(&mut self) -> Result<Inbound> {
+    pub async fn next(&mut self) -> Result<Inbound> {
         let message = tokio::select! {
             biased;
             _ = self.stream.stop.cancelled() => None,
@@ -71,21 +71,21 @@ impl Registration {
     }
 
     /// Why the transfer stopped: a connection or protocol fault, else a pause.
-    pub(crate) fn failure(&self) -> String {
+    pub fn failure(&self) -> String {
         lock(&self.stream.fault)
             .clone()
             .unwrap_or_else(|| t().features.transfer_task_paused.into())
     }
-    pub(crate) fn stopped(&self) -> bool {
+    pub fn stopped(&self) -> bool {
         self.stream.stop.is_cancelled()
     }
-    pub(crate) async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         self.stream.stop.cancelled().await
     }
 }
 
 #[derive(Default)]
-pub(crate) struct Transport {
+pub struct Transport {
     session: Mutex<WeakChannel>,
     bulk: Mutex<WeakChannel>,
     pending: Mutex<HashMap<u32, oneshot::Sender<std::result::Result<Body, wire::Failure>>>>,
@@ -109,12 +109,12 @@ impl Drop for Waiting<'_> {
 }
 
 impl Transport {
-    pub(crate) fn allowed(&self) -> bool {
+    pub fn allowed(&self) -> bool {
         self.permission.load(Ordering::Acquire) != 1
     }
     /// Whether this participant holds the `files` capability (`PERMISSIONS`).
     /// Losing it aborts every running transfer.
-    pub(crate) fn permit(&self, allowed: bool) {
+    pub fn permit(&self, allowed: bool) {
         self.permission
             .store(if allowed { 2 } else { 1 }, Ordering::Release);
         if !allowed {
@@ -124,28 +124,28 @@ impl Transport {
         }
         self.wake();
     }
-    pub(crate) fn bind(&self, channel: &Channel) {
+    pub fn bind(&self, channel: &Channel) {
         match channel.label() {
             crate::protocol::peer::channel::SESSION => *lock(&self.session) = channel.downgrade(),
             crate::protocol::peer::channel::BULK => *lock(&self.bulk) = channel.downgrade(),
             _ => {}
         }
     }
-    pub(crate) fn capabilities(&self, files: bool) {
+    pub fn capabilities(&self, files: bool) {
         self.supported.store(files, Ordering::Release);
         self.changed.notify_waiters();
     }
-    pub(crate) fn supported(&self) -> bool {
+    pub fn supported(&self) -> bool {
         self.supported.load(Ordering::Acquire)
     }
     /// Something a sender may wait for changed (queue drained, credit).
-    pub(crate) fn wake(&self) {
+    pub fn wake(&self) {
         self.changed.notify_waiters();
         for stream in lock(&self.streams).values() {
             stream.changed.notify_waiters();
         }
     }
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         self.permission.store(0, Ordering::Release);
         self.supported.store(false, Ordering::Release);
         // Dropping the senders fails every waiting request.
@@ -164,7 +164,7 @@ impl Transport {
 
     /// Send `body` and wait for its response; a refusal is an error
     /// ([`wire::Failure`]).
-    pub(crate) async fn request(&self, body: Body, stop: &CancellationToken) -> Result<Body> {
+    pub async fn request(&self, body: Body, stop: &CancellationToken) -> Result<Body> {
         self.ready()?;
         let name = body.name();
         let id = loop {
@@ -209,7 +209,7 @@ impl Transport {
     }
 
     /// Register a new transfer stream of this connection.
-    pub(crate) fn register(self: &Arc<Self>, stop: CancellationToken) -> Result<Registration> {
+    pub fn register(self: &Arc<Self>, stop: CancellationToken) -> Result<Registration> {
         self.ready()?;
         let (inbound, receiver) = mpsc::unbounded_channel();
         let stream = Arc::new(Stream {
@@ -238,7 +238,7 @@ impl Transport {
     }
 
     /// Wait until the upload may send at least one byte; returns the credit.
-    pub(crate) async fn credit(&self, transfer: &Registration) -> Result<u64> {
+    pub async fn credit(&self, transfer: &Registration) -> Result<u64> {
         let stream = &transfer.stream;
         loop {
             let changed = stream.changed.notified();
@@ -260,7 +260,7 @@ impl Transport {
     }
 
     /// Send one chunk of an upload within its credit.
-    pub(crate) async fn send_chunk(&self, transfer: &Registration, chunk: Chunk) -> Result<()> {
+    pub async fn send_chunk(&self, transfer: &Registration, chunk: Chunk) -> Result<()> {
         ensure!(!transfer.stopped(), "{}", transfer.failure());
         lock(&transfer.stream.credit).spend(chunk.data.len())?;
         tokio::select! {
@@ -271,7 +271,7 @@ impl Transport {
     }
 
     /// `len` downloaded bytes were written; grant the host more credit.
-    pub(crate) async fn delivered(&self, transfer: &Registration, len: usize) -> Result<()> {
+    pub async fn delivered(&self, transfer: &Registration, len: usize) -> Result<()> {
         let credit = lock(&transfer.stream.window).deliver(len);
         if let Some(credit) = credit {
             self.send_bulk(wire::flow(transfer.id, credit)).await?;
@@ -281,7 +281,7 @@ impl Transport {
 
     /// Handle a `FILE`, `TRANSFER` or `FLOW` frame; `false` for other frames.
     /// Never waits for the transfer that owns the frame.
-    pub(crate) async fn receive(&self, bytes: &Bytes) -> Result<bool> {
+    pub async fn receive(&self, bytes: &Bytes) -> Result<bool> {
         let Some(frame) = wire::classify(bytes)? else {
             return Ok(false);
         };

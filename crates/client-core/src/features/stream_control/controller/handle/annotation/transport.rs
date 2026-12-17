@@ -25,7 +25,7 @@ pub(super) fn refusal_text(reason: &str) -> String {
 impl StreamControlHandle {
     /// An `ANNOTATION` frame: the answer to one of our requests, or the
     /// host's `Reset`.
-    pub(crate) fn handle_annotation(&self, bytes: &[u8]) -> Result<bool> {
+    pub fn handle_annotation(&self, bytes: &[u8]) -> Result<bool> {
         let Some(received) = ann::decode(bytes)? else {
             return Ok(false);
         };
@@ -85,12 +85,12 @@ impl StreamControlHandle {
         }
         Ok(())
     }
-    pub(crate) fn annotation_message_current(&self, sequence: i64, generation: u64) -> bool {
+    pub fn annotation_message_current(&self, sequence: i64, generation: u64) -> bool {
         let s = lock(&self.shared);
         s.annotation.generation == generation
             && s.annotation.pending.contains_key(&request_id(sequence))
     }
-    pub(crate) fn annotation_send_failed(&self, sequence: i64, error: &str) {
+    pub fn annotation_send_failed(&self, sequence: i64, error: &str) {
         let mut s = lock(&self.shared);
         if let Some(p) = s.annotation.pending.remove(&request_id(sequence)) {
             if let Pending::Toggle(enable) = p.effect {

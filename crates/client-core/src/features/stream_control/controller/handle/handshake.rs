@@ -14,61 +14,28 @@ use tokio::sync::Notify;
 static RECOVERY_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// `dev video --no-recovery`: advertise and request keyframes only.
-pub(crate) fn disable_controller_recovery() {
+pub fn disable_controller_recovery() {
     RECOVERY_DISABLED.store(true, Ordering::Relaxed);
 }
 
-pub(crate) fn controller_recovery() -> bool {
+pub fn controller_recovery() -> bool {
     !RECOVERY_DISABLED.load(Ordering::Relaxed)
 }
 
-/// The cursor colour setting during a session: a changed colour is sent as
-/// another `HELLO` request with the profile (the host applies the profile
-/// of any `HELLO`; 0 returns to the colour the host gave).
-pub(crate) struct ProfileWatch {
-    modified: Option<std::time::SystemTime>,
-    color: u32,
-}
-
-impl ProfileWatch {
-    pub(crate) fn new() -> Self {
-        Self {
-            modified: crate::media::preferences::modified(),
-            color: crate::media::preferences::load()
-                .map(|options| options.pointer_color & 0x00FF_FFFF)
-                .unwrap_or(0),
-        }
-    }
-
-    pub(crate) fn changed(&mut self) -> Option<u32> {
-        let modified = crate::media::preferences::modified();
-        if modified == self.modified {
-            return None;
-        }
-        self.modified = modified;
-        let color = crate::media::preferences::load().ok()?.pointer_color & 0x00FF_FFFF;
-        if color == self.color {
-            return None;
-        }
-        self.color = color;
-        Some(color)
-    }
-}
-
 impl StreamControlHandle {
-    pub(crate) fn hello_request(&self, color: Option<u32>) -> Option<Vec<u8>> {
+    pub fn hello_request(&self, color: Option<u32>) -> Option<Vec<u8>> {
         lock(&self.shared).viewer.hello_request(color)
     }
 
-    pub(crate) fn profile_update(&self, color: u32) -> Vec<u8> {
+    pub fn profile_update(&self, color: u32) -> Vec<u8> {
         lock(&self.shared).viewer.handshake.request(Some(color))
     }
 
-    pub(crate) fn transport_connected(&self) -> bool {
+    pub fn transport_connected(&self) -> bool {
         lock(&self.shared).viewer.transport_connected()
     }
 
-    pub(crate) fn set_transport_connected(&self, connected: bool) {
+    pub fn set_transport_connected(&self, connected: bool) {
         let mut state = lock(&self.shared);
         state.viewer.set_transport_connected(connected);
         self.apply_input_transport(&mut state);
@@ -76,13 +43,13 @@ impl StreamControlHandle {
         self.protocol_changed.notify_waiters();
     }
 
-    pub(crate) fn poll_timeouts(&self) {
+    pub fn poll_timeouts(&self) {
         let mut state = lock(&self.shared);
         self.expire_requests(&mut state);
         self.refresh_mouse_policy(&mut state);
     }
 
-    pub(crate) fn set_data_channel_open(&self, label: &str, open: bool) {
+    pub fn set_data_channel_open(&self, label: &str, open: bool) {
         if label == peer::channel::SESSION && !open {
             self.disconnect_audio_quality();
         }
@@ -138,7 +105,7 @@ impl StreamControlHandle {
         self.protocol_changed.notify_waiters();
     }
 
-    pub(crate) fn set_video_stream(&self, codec: VideoCodec, video_track_index: i32) {
+    pub fn set_video_stream(&self, codec: VideoCodec, video_track_index: i32) {
         let mut state = lock(&self.shared);
         tracing::debug!(?codec, video_track_index, "video stream received");
         state.active_video_track_index = video_track_index;
@@ -146,13 +113,13 @@ impl StreamControlHandle {
         self.sync_stream_locked(&mut state);
     }
 
-    pub(crate) fn select_viewed_video_track(&self, video_track_index: i32) {
+    pub fn select_viewed_video_track(&self, video_track_index: i32) {
         let mut state = lock(&self.shared);
         state.active_video_track_index = video_track_index;
         refresh_active_screen(&mut state);
     }
 
-    pub(crate) fn mark_send_failed(&self, sequence: i64, error: &str) {
+    pub fn mark_send_failed(&self, sequence: i64, error: &str) {
         let mut state = lock(&self.shared);
         let id = super::wire::request_id(sequence);
         if let Some(waiting) = state.requests.take(id) {
@@ -163,11 +130,11 @@ impl StreamControlHandle {
         fail_cursor_request(&mut state, sequence, error.to_owned());
     }
 
-    pub(crate) fn protocol_notifications(&self) -> Arc<Notify> {
+    pub fn protocol_notifications(&self) -> Arc<Notify> {
         Arc::clone(&self.protocol_changed)
     }
 
-    pub(crate) fn set_viewing_enabled(&self, enabled: bool) {
+    pub fn set_viewing_enabled(&self, enabled: bool) {
         let mut state = lock(&self.shared);
         if enabled && !state.viewing_enabled {
             state.restore_input_pending = state.device_preferences.control_enabled;
@@ -183,11 +150,11 @@ impl StreamControlHandle {
         }
     }
 
-    pub(crate) fn handshake_status(&self) -> HelloStatus {
+    pub fn handshake_status(&self) -> HelloStatus {
         lock(&self.shared).viewer.handshake.status()
     }
 
-    pub(crate) fn mark_hello_timeout(&self) {
+    pub fn mark_hello_timeout(&self) {
         let mut state = lock(&self.shared);
         if !state.viewer.handshake.status().connected {
             // Stop retrying only. Without a HELLO response no feature level is
@@ -197,7 +164,7 @@ impl StreamControlHandle {
     }
 
     /// Handle a peer frame received on the control or session channel.
-    pub(crate) fn handle_protocol_message(&self, payload: &[u8]) -> Result<()> {
+    pub fn handle_protocol_message(&self, payload: &[u8]) -> Result<()> {
         let (header, body) = peer::decode(payload)?;
         match header.frame_type() {
             Some(FrameType::Annotation) => return self.handle_annotation(payload).map(drop),
@@ -329,9 +296,7 @@ impl StreamControlHandle {
         match event.kind {
             kind::UPDATING => {
                 // The host installs a locally confirmed update and comes back.
-                if let Some(upgrade) = &state.remote_upgrade {
-                    upgrade.host_updating();
-                }
+                state.local.host_updating();
                 state.mouse.disable();
                 state.annotation.disconnect();
             }
@@ -362,7 +327,7 @@ impl StreamControlHandle {
             .permit(grants.iter().any(|cap| cap == farwing_protocol::caps::FILES));
         let mut state = lock(&self.shared);
         let controlling = state.mouse.mode() != crate::features::remote_input::MouseMode::View;
-        if let Some(notice) = state.viewer.handshake.permissions(grants, controlling, crate::i18n::cap_label) {
+        if let Some(notice) = state.viewer.handshake.permissions(grants, controlling, |cap| self.endpoints.local.capability_label(cap)) {
             state.notify_remote(notice);
         }
         self.refresh_mouse_policy(&mut state);
@@ -425,7 +390,7 @@ mod tests {
     fn an_empty_hello_is_known_but_only_the_reply_completes_negotiation() -> Result<()> {
         let profile = ConnectionMediaOptions::default().resolve(LocalDisplayInfo::FALLBACK)?;
         let (control, _outgoing, mut replies) = StreamControlHandle::new(
-            profile, PerformanceMonitor::new(""), ControlEndpoints::native(),
+            profile, PerformanceMonitor::new(""), ControlEndpoints::watching(),
             peer::hello(&[feature::FILES]),
         );
         control.set_data_channel_open(peer::channel::CONTROL, true);

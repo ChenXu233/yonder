@@ -7,7 +7,7 @@ const HOLD: Duration = Duration::from_secs(3);
 const MAX_SAMPLE_GAP: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Metric {
+pub enum Metric {
     Loss,
     Rtt,
     Jitter,
@@ -16,7 +16,7 @@ pub(crate) enum Metric {
     PresentationStall,
 }
 impl Metric {
-    pub(crate) const ALL: [Self; 6] = [
+    pub const ALL: [Self; 6] = [
         Self::Loss,
         Self::Rtt,
         Self::Jitter,
@@ -24,7 +24,7 @@ impl Metric {
         Self::LocalDelay,
         Self::PresentationStall,
     ];
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Loss => crate::i18n::t().session.health_loss,
             Self::Rtt => crate::i18n::t().session.health_round_trip,
@@ -34,7 +34,7 @@ impl Metric {
             Self::PresentationStall => crate::i18n::t().session.health_presentation_stall,
         }
     }
-    pub(crate) fn format(self, value: f64) -> String {
+    pub fn format(self, value: f64) -> String {
         if self == Self::Loss {
             format!("{value:.2}%")
         } else {
@@ -51,7 +51,7 @@ impl Metric {
             Self::PresentationStall => (180.0, 500.0),
         }
     }
-    pub(crate) fn level(self, value: f64) -> Level {
+    pub fn level(self, value: f64) -> Level {
         let (warning, bad) = self.limits();
         if value > bad {
             Level::Bad
@@ -64,14 +64,14 @@ impl Metric {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Level {
+pub enum Level {
     Normal,
     Warning,
     Bad,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Alert {
+pub struct Alert {
     pub metric: Metric,
     pub value: f64,
     pub level: Level,
@@ -81,7 +81,7 @@ pub(crate) struct Alert {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Assessment {
+pub struct Assessment {
     pub values: [Option<f64>; 6],
     /// Delay the viewer chose to add (the cinema playout buffer), part of
     /// each value but not judged by the limits.
@@ -90,13 +90,13 @@ pub(crate) struct Assessment {
     pub recent_drop_percent: Option<f64>,
 }
 impl Assessment {
-    pub(crate) fn value(&self, metric: Metric) -> Option<f64> {
+    pub fn value(&self, metric: Metric) -> Option<f64> {
         self.values[metric as usize]
     }
-    pub(crate) fn allowance(&self, metric: Metric) -> f64 {
+    pub fn allowance(&self, metric: Metric) -> f64 {
         self.allowances[metric as usize]
     }
-    pub(crate) fn level(&self, metric: Metric) -> Option<Level> {
+    pub fn level(&self, metric: Metric) -> Option<Level> {
         self.value(metric)
             .map(|v| metric.level((v - self.allowance(metric)).max(0.0)))
     }

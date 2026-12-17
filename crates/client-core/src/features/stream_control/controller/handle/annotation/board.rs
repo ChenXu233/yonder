@@ -48,7 +48,7 @@ impl Metrics {
 }
 
 impl StreamControlHandle {
-    pub(crate) fn annotation_board_color(&self, screen: i32) -> Option<[u8; 3]> {
+    pub fn annotation_board_color(&self, screen: i32) -> Option<[u8; 3]> {
         lock(&self.shared)
             .annotation
             .boards
@@ -59,7 +59,7 @@ impl StreamControlHandle {
             })
     }
 
-    pub(crate) fn annotation_board(
+    pub fn annotation_board(
         &self,
         owner: u64,
         screen: i32,

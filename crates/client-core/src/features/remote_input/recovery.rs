@@ -7,12 +7,12 @@ pub(super) struct RecoveryState {
     dispatched: bool,
 }
 
-pub(crate) struct InputRecovery {
+pub struct InputRecovery {
     pub epoch: u64,
     pub releases: Vec<InputEvent>,
 }
 
-pub(crate) enum InputWork {
+pub enum InputWork {
     Event(QueuedInputEvent),
     Recovery(InputRecovery),
 }
@@ -20,16 +20,16 @@ pub(crate) enum InputWork {
 impl RemoteInput {
     // Input delivery is paused, but cursor/microphone/clipboard policy still
     // belongs to the user's active control intent until it is explicitly revoked.
-    pub(crate) fn policy_mode(&self) -> MouseMode {
+    pub fn policy_mode(&self) -> MouseMode {
         let s = self.lock();
         s.transport_recovery.as_ref().map_or(s.mode, |r| r.mode)
     }
 
-    pub(crate) fn transport_recovering(&self) -> bool {
+    pub fn transport_recovering(&self) -> bool {
         self.lock().transport_recovery.is_some()
     }
 
-    pub(crate) fn recovered_mode(&self) -> Option<MouseMode> {
+    pub fn recovered_mode(&self) -> Option<MouseMode> {
         self.lock()
             .transport_recovery
             .as_ref()
@@ -37,12 +37,12 @@ impl RemoteInput {
             .map(|r| r.mode)
     }
 
-    pub(crate) fn recovery_current(&self, epoch: u64) -> bool {
+    pub fn recovery_current(&self, epoch: u64) -> bool {
         let s = self.lock();
         s.ready && !s.stopping && s.epoch == epoch && s.transport_recovery.is_some()
     }
 
-    pub(crate) fn pause_transport(&self, event: &QueuedInputEvent) -> Option<InputRecovery> {
+    pub fn pause_transport(&self, event: &QueuedInputEvent) -> Option<InputRecovery> {
         let mut s = self.lock();
         if !s.ready
             || s.stopping
@@ -63,7 +63,7 @@ impl RemoteInput {
     // Producers retire uncertain input immediately. The sole transport sender
     // takes the release pass before dequeuing any new input, even with no keys
     // held and an otherwise empty queue.
-    pub(crate) fn pause_for_recovery(&self, reason: &str) {
+    pub fn pause_for_recovery(&self, reason: &str) {
         let mut s = self.lock();
         if !Self::begin_recovery_locked(&mut s) {
             return;
@@ -106,7 +106,7 @@ impl RemoteInput {
         })
     }
 
-    pub(crate) fn finish_transport_recovery(&self, epoch: u64, result: Result<()>) {
+    pub fn finish_transport_recovery(&self, epoch: u64, result: Result<()>) {
         let mut s = self.lock();
         if s.epoch != epoch || s.transport_recovery.is_none() {
             return;
