@@ -4,7 +4,7 @@
 //! [`RemoteInput`], which the application feeds.
 use crate::features::remote_input::RemoteInput;
 use crate::media::audio::AudioSettings;
-use crate::media::audio::encoder::Config as Encoding;
+use crate::media::audio::encoder::{Config as Encoding, Quality};
 use crate::media::camera::Params;
 use anyhow::Result;
 use bytes::Bytes;
@@ -12,7 +12,8 @@ use farwing_net::rtc::SessionWorkers;
 use farwing_net::rtc::receive::Playout;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
+use tokio::sync::watch;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
@@ -25,6 +26,8 @@ pub trait Playback: Send + Sync {
     fn settings(&self) -> AudioSettings;
     fn set_settings(&self, settings: AudioSettings);
     fn set_cinema(&self, cinema: bool);
+    /// Volume and mute as the user changes them, for saving.
+    fn preference_updates(&self) -> watch::Receiver<Option<AudioSettings>>;
     /// How long the session's video waits so that picture and sound stay
     /// together; `forwarded`: the video comes through the server.
     fn video_playout(&self, forwarded: bool) -> Playout;
@@ -79,6 +82,8 @@ pub trait Microphone: Send + Sync {
     /// The encoding negotiated for this session's microphone track; `None`:
     /// the session has none.
     fn configure(&self, encoding: Option<Encoding>);
+    /// The quality the user chose as it changes, for saving.
+    fn quality_updates(&self) -> watch::Receiver<Option<Quality>>;
     /// Send on the session's microphone track. What this starts runs on
     /// `workers` and ends with them.
     fn attach(
@@ -144,6 +149,13 @@ impl Playback for NoDevice {
     }
     fn set_settings(&self, _settings: AudioSettings) {}
     fn set_cinema(&self, _cinema: bool) {}
+    fn preference_updates(&self) -> watch::Receiver<Option<AudioSettings>> {
+        // Nothing changes, and the channel stays open: a closed one would
+        // end whoever waits on it together with other changes.
+        static NEVER: LazyLock<watch::Sender<Option<AudioSettings>>> =
+            LazyLock::new(|| watch::channel(None).0);
+        NEVER.subscribe()
+    }
     fn video_playout(&self, _forwarded: bool) -> Playout {
         Playout {
             delay: farwing_net::timing::PlayoutDelay {
@@ -197,6 +209,11 @@ impl Microphone for NoDevice {
         false
     }
     fn configure(&self, _encoding: Option<Encoding>) {}
+    fn quality_updates(&self) -> watch::Receiver<Option<Quality>> {
+        static NEVER: LazyLock<watch::Sender<Option<Quality>>> =
+            LazyLock::new(|| watch::channel(None).0);
+        NEVER.subscribe()
+    }
     fn attach(
         &self,
         _workers: &SessionWorkers,

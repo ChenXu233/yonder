@@ -840,6 +840,9 @@ impl farwing_client_core::features::stream_control::controller::handle::endpoint
     fn configure(&self, encoding: Option<Encoding>) {
         Microphone::configure(self, encoding)
     }
+    fn quality_updates(&self) -> tokio::sync::watch::Receiver<Option<crate::encoder::Quality>> {
+        Microphone::quality_updates(self)
+    }
     fn attach(
         &self,
         workers: &farwing_net::rtc::SessionWorkers,

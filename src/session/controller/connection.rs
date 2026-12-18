@@ -90,8 +90,8 @@ impl ResolvedConnection {
                     handle.set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(cancel));
                 }
                 store.restore_device(&handle).await;
-                connection.preference_writer = Some(store.clone().bind(handle.clone()));
-                connection.local_preference_writer = Some(store.bind_local_preferences(handle));
+                connection.preference_writer = Some(store.clone().bind((*handle).clone()));
+                connection.local_preference_writer = Some(store.bind_local_preferences((*handle).clone()));
                 if !self.profile.camera_only {
                     connection.activate_viewing().await?;
                 }
@@ -271,7 +271,7 @@ impl ResolvedConnection {
         handle.mouse().set_keyboard_platform(self.target_platform);
         handle.set_persistence_error(persistence_error);
         handle.set_audio_persistence_error(audio_persistence_error);
-        connection.preference_writer = store.clone().map(|store| store.bind(handle.clone()));
+        connection.preference_writer = store.clone().map(|store| store.bind((*handle).clone()));
         if let Some(store) = &store {
             store.restore_device(&handle).await;
             match store.load_microphone().await {
@@ -282,7 +282,7 @@ impl ResolvedConnection {
             }
         }
         connection.local_preference_writer =
-            store.map(|store| store.bind_local_preferences(handle));
+            store.map(|store| store.bind_local_preferences((*handle).clone()));
         Ok(connection)
     }
 }

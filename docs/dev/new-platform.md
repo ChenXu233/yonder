@@ -120,6 +120,7 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 | 通道绑定与路由 | `session::controller::channels::bind`：把打开的数据通道接到观看控制、文件传输和端口转发上，按帧类型分发收到的消息，并启动下面的发送循环 | 应用自己的通道功能（`ChannelFeatures`，可以不提供） |
 | 发送 | `session::controller::senders`：会话通道的请求、控制通道的握手、键鼠输入的可靠发送 | 由上一行启动，不需要另外接线 |
 | 连接统计 | `session::controller::statistics::sample_network_performance`：每秒取一次选中的路径和往返时延，供统计显示和重传计时，并驱动观看控制的超时 | 在连接建立后启动它 |
+| 保存的选择 | `features::viewing_settings::store::ViewingSettingsStore`：每个账号、每台设备的画质、音量、麦克风质量、摄像头参数和设备偏好，`bind` 和 `bind_local_preferences` 在用户改动后自动保存。`features::port_mapping::store::Store`：端口转发规则 | 本配置的数据目录 |
 | 运行与退出 | `SignalSession::run_controller`：服务器推送、中继更新、网络变化后的 ICE 恢复、关闭顺序 | 实现 `NetworkEvents`；一个结束信号 |
 
 几个容易出错的地方：
@@ -171,7 +172,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 
 - 键鼠输入的采集。按键需要映射成线上的键码，网页端的映射在 [`server/web/src/lib/input.ts`](../../server/web/src/lib/input.ts)，消息定义见 [对端消息定义](../protocol/peer-messages.md)。
 - 剪贴板、拖放。
-- 文件传输的任务与存储，端口转发的规则服务。
+- 文件传输的任务与存储，端口转发的规则服务（规则的保存已在共享库）。
 - 声音设备的选择与保存、电平显示等界面。
 - 聊天与语音的界面。
 - 桌面界面的公共部分：主题、控件、字体和品牌素材，在 [`src/ui`](../../src/ui) 下。

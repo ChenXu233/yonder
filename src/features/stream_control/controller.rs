@@ -4,14 +4,11 @@
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::remote_input::RemoteInput;
 use crate::features::remote_upgrade::RemoteUpgrade;
-use crate::features::viewing_settings::ViewingSettingsStore;
 use crate::media::ConnectionMediaProfile;
 use crate::media::audio::AudioPlayback;
-use crate::media::camera::Params;
 use crate::media::microphone::Microphone;
 use anyhow::Result;
 use farwing_client_core::features::stream_control::controller::handle as shared;
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -110,26 +107,6 @@ impl StreamControlHandle {
 
     pub(crate) fn remote_upgrade(&self) -> Option<RemoteUpgrade> {
         lock(&self.upgrade).clone()
-    }
-
-    /// Remember the saved choices of this device's cameras and save later
-    /// ones there.
-    pub(crate) fn attach_camera_store(
-        &self,
-        store: ViewingSettingsStore,
-        chosen: BTreeMap<i32, Params>,
-    ) {
-        self.shared.attach_camera_store(
-            Arc::new(move |id, params| {
-                let store = store.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = store.save_camera(id, params).await {
-                        tracing::warn!(error = %format!("{error:#}"), "camera parameters not saved");
-                    }
-                });
-            }),
-            chosen,
-        );
     }
 }
 

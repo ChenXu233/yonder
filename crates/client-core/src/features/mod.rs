@@ -58,6 +58,8 @@ pub mod file_transfer {
 
 pub mod port_mapping {
     pub mod rules;
+    #[cfg(feature = "controller")]
+    pub mod store;
     pub mod transport;
     pub mod wire;
 }

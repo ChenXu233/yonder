@@ -1079,6 +1079,9 @@ impl farwing_client_core::features::stream_control::controller::handle::endpoint
     fn set_cinema(&self, cinema: bool) {
         AudioPlayback::set_cinema(self, cinema)
     }
+    fn preference_updates(&self) -> tokio::sync::watch::Receiver<Option<AudioSettings>> {
+        AudioPlayback::preference_updates(self)
+    }
     fn video_playout(&self, forwarded: bool) -> farwing_net::rtc::receive::Playout {
         AudioPlayback::video_playout(self, forwarded)
     }

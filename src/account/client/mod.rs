@@ -138,6 +138,7 @@ impl AuthenticatedClient {
         publisher_id: &str,
     ) -> Result<crate::features::viewing_settings::ViewingSettingsStore> {
         crate::features::viewing_settings::ViewingSettingsStore::new(
+            &crate::product::local_data_dir()?,
             self.user_id(),
             publisher_id,
         )
@@ -147,7 +148,8 @@ impl AuthenticatedClient {
         &self,
         publisher_id: &str,
     ) -> Result<crate::features::port_mapping::store::Store> {
-        crate::features::port_mapping::store::Store::new(self.user_id(), publisher_id)
+        let data_dir = crate::product::local_data_dir().context(t().features.mapping_no_settings_dir)?;
+        crate::features::port_mapping::store::Store::new(&data_dir, self.user_id(), publisher_id)
     }
     #[cfg(feature = "controller")]
     pub(crate) fn file_transfer_store(

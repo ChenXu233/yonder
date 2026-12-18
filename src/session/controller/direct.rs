@@ -310,7 +310,15 @@ async fn connect_once(
             },
         ),
     );
-    let store = crate::features::viewing_settings::ViewingSettingsStore::new(SETTINGS_OWNER, &host.device_id).ok();
+    let store = crate::product::local_data_dir()
+        .and_then(|data_dir| {
+            crate::features::viewing_settings::ViewingSettingsStore::new(
+                &data_dir,
+                SETTINGS_OWNER,
+                &host.device_id,
+            )
+        })
+        .ok();
     let mut preferences = preferences;
     let mut audio = audio;
     if let Some(store) = &store {
@@ -361,8 +369,8 @@ async fn connect_once(
     handle.mouse().set_keyboard_platform(host.platform);
     if let Some(store) = store {
         store.restore_device(&handle).await;
-        connection.preference_writer = Some(store.clone().bind(handle.clone()));
-        connection.local_preference_writer = Some(store.bind_local_preferences(handle));
+        connection.preference_writer = Some(store.clone().bind((*handle).clone()));
+        connection.local_preference_writer = Some(store.bind_local_preferences((*handle).clone()));
     }
     Ok((connection, host, connected.relation))
 }

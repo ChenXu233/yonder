@@ -11,7 +11,7 @@ pub(crate) mod host;
 #[cfg(feature = "controller")]
 pub(crate) mod service;
 #[cfg(feature = "controller")]
-pub(crate) mod store;
+pub(crate) use farwing_client_core::features::port_mapping::store;
 #[cfg(feature = "desktop")]
 pub(crate) mod ui;
 
