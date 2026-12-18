@@ -3,6 +3,7 @@
 
 import os
 import subprocess
+from pathlib import Path
 
 GITHUB = "https://github.com/ChenXu233/yonder.git"
 
@@ -11,7 +12,7 @@ def git(*args: str) -> str:
     env = os.environ.copy()
     if GITHUB in args and GITHUB.startswith("https://"):
         env.update(
-            GIT_ASKPASS="sh scripts/ci/git_askpass.sh",
+            GIT_ASKPASS=str(Path(__file__).resolve().with_name("git_askpass.sh")),
             GIT_USERNAME=env["GITHUB_USERNAME"],
             GIT_PASSWORD=env["GITHUB_TOKEN"],
         )
