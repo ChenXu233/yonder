@@ -12,4 +12,3 @@ pub mod login;
 pub(crate) use farwing_client_core::account::records;
 pub(crate) mod reporting;
 pub mod server;
-pub(crate) mod server_changed;

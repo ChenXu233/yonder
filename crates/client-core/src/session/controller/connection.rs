@@ -24,12 +24,11 @@ use crate::session::signal::{
     negotiation::ControlPurpose,
     presence_available,
 };
-use crate::transport::direct::client::HostHistory;
+use crate::transport::nat::NetworkProfile;
 use anyhow::{Context, Result};
 use farwing_net::rtc::VideoFrameSink;
 use farwing_protocol::realtime::{IceServer, SessionStart};
 use farwing_protocol::session::Decoder;
-use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -44,7 +43,6 @@ pub type Connections<P> = shared::Pool<P, RtpForwarder>;
 pub struct MediaSupport {
     pub decoders: Vec<Decoder>,
     pub display_hdr: bool,
-    pub e2ee_only: bool,
 }
 
 impl MediaSupport {
@@ -55,6 +53,7 @@ impl MediaSupport {
         preferences: StreamControlPreferences,
         purpose: ControlPurpose,
         visit: &str,
+        e2ee_only: bool,
     ) -> Result<SessionStart> {
         crate::session::signal::negotiation::build_session_start(
             device_id,
@@ -63,7 +62,7 @@ impl MediaSupport {
                 profile,
                 preferences,
                 self.display_hdr,
-                self.e2ee_only,
+                e2ee_only,
             ),
             purpose,
             visit,
@@ -74,11 +73,9 @@ impl MediaSupport {
 /// A frontend owns its session pool and the native devices bound to each peer.
 pub trait ConnectionPeer: AsRef<SessionPeer> + Send + Sync + Sized + 'static {
     fn sessions() -> &'static Connections<Self>;
-    fn data_dir() -> Result<PathBuf>;
+    fn network() -> &'static NetworkProfile;
     fn local_display() -> Result<LocalDisplayInfo>;
-    fn history() -> impl HostHistory + Send + Sync;
     fn network_events() -> impl NetworkEvents<Path: Sync> + 'static;
-    fn aggressive_punching() -> bool;
     fn connect_signal(
         room: RealtimeTicket,
         cancel: &CancellationToken,
@@ -228,7 +225,8 @@ impl<P: ConnectionPeer> ControllerConnection<P> {
         let mut profile = options.resolve(display)?;
         profile.camera_only = purpose == ControlPurpose::Camera;
         profile.headless = matches!(purpose, ControlPurpose::Viewing | ControlPurpose::Camera);
-        if let Ok(store) = P::data_dir()
+        if let Ok(store) = P::network()
+            .data_dir()
             .and_then(|dir| ViewingSettingsStore::new(&dir, client.user_id(), &device.device_id))
             && let Ok(Some(settings)) = store.load().await
         {
@@ -278,7 +276,7 @@ impl<P: ConnectionPeer> ControllerConnection<P> {
         match client.request(|api| async move { Ok(api) }).await {
             Ok(api) => self
                 .session_peer()
-                .start_forwarding(api, session, P::aggressive_punching),
+                .start_forwarding(api, session, || P::network().load().aggressive_punching),
             Err(error) => tracing::warn!(%error, "no server API for forwarding"),
         }
     }
@@ -547,6 +545,7 @@ impl<P: ConnectionPeer> ControllerConnection<P> {
                 initial,
                 purpose,
                 visit,
+                P::network().current().e2ee_only,
             )?;
             signal.start_controller(local, start).await
         };
@@ -768,10 +767,9 @@ mod tests {
             let media = MediaSupport {
                 decoders: vec![decoder],
                 display_hdr: false,
-                e2ee_only: true,
             };
             let preferences = saved_preferences(default_settings(profile));
-            let start = media.session_start(id, profile, preferences, purpose, visit)?;
+            let start = media.session_start(id, profile, preferences, purpose, visit, true)?;
             assert_eq!(start.purpose, Some(wire));
             assert_eq!(start.visit, visit);
             assert_eq!(start.options.decoders, [decoder]);
@@ -782,7 +780,7 @@ mod tests {
             };
             assert!(
                 empty
-                    .session_start(id, profile, preferences, purpose, visit)
+                    .session_start(id, profile, preferences, purpose, visit, true)
                     .is_err()
             );
         }

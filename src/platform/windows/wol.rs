@@ -1,7 +1,7 @@
 //! Read-only physical IPv4 inventory and interface-bound WoL UDP.
 #[cfg(feature = "host")]
 pub(crate) mod setup;
-use crate::features::wol::{LanInfo, mask, valid_ip};
+use farwing_client_core::features::wol::{LanInfo, Sent, valid_ip};
 use anyhow::{Context, Result, ensure};
 use crate::i18n::t;
 use std::{
@@ -25,16 +25,7 @@ pub(crate) struct Interface {
 }
 impl Interface {
     pub fn registration(&self) -> LanInfo {
-        LanInfo {
-            mac: self
-                .mac
-                .iter()
-                .map(|v| format!("{v:02X}"))
-                .collect::<Vec<_>>()
-                .join(":"),
-            inner_ip: self.ip.to_string(),
-            subnet_mask: mask(self.prefix).to_string(),
-        }
+        LanInfo::new(self.mac, self.ip, self.prefix)
     }
 }
 pub(crate) fn inventory() -> Result<Vec<Interface>> {
@@ -141,11 +132,6 @@ pub(crate) fn inventory() -> Result<Vec<Interface>> {
         }
     }
     anyhow::bail!("{}", t().system.profile_adapter_list_changing)
-}
-#[derive(Default)]
-pub(crate) struct Sent {
-    pub attempted: u32,
-    pub sent: u32,
 }
 pub(crate) fn send(
     interface: &Interface,

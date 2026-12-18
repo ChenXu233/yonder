@@ -1,359 +1,66 @@
-//! Per-profile records of direct connections and trusted devices
-//! (`docs/access-model.md` §2.2), in the data directory of the process that
-//! uses them:
-//! - `trusted_devices.json`: devices that may connect to this one without
-//!   an access code, and what they may do (host side; read by the hosting
-//!   process);
-//! - `known_hosts.json`: devices this one connected to: last address, short
-//!   number, and whether they trust this device (controller side);
-//! - `device_list.json`: the logged-in account's last device list (its own
-//!   devices, and the list shown while the server is unreachable);
-//! - `friend_devices.json`: the cached friend devices that may control this
-//!   one, and their grants (host side).
-//!
-//! Every record is keyed by the device ID, which is derived from the device
-//! key; a record whose ID is not its key's is dropped.
-//!
-//! With the background service installed the host runs in its resident
-//! process, so the host-side records live in that process's own (SYSTEM)
-//! profile and the user's GUI and CLI reach them through the resident pipe
-//! (`super::managed`); the controller-side records stay with the user.
-use anyhow::{Context, Result};
-use crate::i18n::t;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+//! The current profile's direct connection records. With the background
+//! service installed, access to the host's records still goes through the
+//! resident pipe (`super::managed`).
+use crate::account::api::DeviceList;
+use crate::transport::NETWORK;
+#[cfg(feature = "host")]
+use anyhow::Result;
+#[cfg(feature = "host")]
+pub(crate) use farwing_client_core::transport::direct::store::{
+    FriendDevice, TrustedDevice, device_id_of, with_view,
+};
+#[cfg(any(feature = "controller", feature = "host"))]
+pub(crate) use farwing_client_core::transport::direct::store::{KnownHost, OwnDevice};
 
 #[cfg(feature = "host")]
 mod hosting;
 #[cfg(feature = "host")]
 pub(crate) use hosting::*;
 
-static LOCK: Mutex<()> = Mutex::new(());
-
-fn dir() -> Result<PathBuf> {
-    crate::product::local_data_dir().context("LOCALAPPDATA is required for direct connection records")
-}
-
-fn file(name: &str) -> Result<PathBuf> {
-    Ok(dir()?.join(name))
-}
-
-fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| (t().session.file_corrupt)(&path.display().to_string())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(error) => Err(error).with_context(|| (t().session.file_read_failed)(&path.display().to_string())),
-    }
-}
-
-/// The trusted devices and known hosts as last read, for a moment: pages
-/// draw them every frame. Every write here drops them.
 #[cfg(feature = "host")]
-static TRUSTED_READ: Mutex<Option<(std::time::Instant, Vec<TrustedDevice>)>> = Mutex::new(None);
-static KNOWN_READ: Mutex<Option<(std::time::Instant, Vec<KnownHost>)>> = Mutex::new(None);
-const READ_FOR: std::time::Duration = std::time::Duration::from_secs(1);
-
-fn cached<T: Clone>(slot: &Mutex<Option<(std::time::Instant, T)>>) -> Option<T> {
-    slot.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|(at, _)| at.elapsed() < READ_FOR)
-        .map(|(_, value)| value.clone())
-}
-
-fn keep<T>(slot: &Mutex<Option<(std::time::Instant, T)>>, value: T) {
-    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), value));
-}
-
-fn forget_reads() {
-    #[cfg(feature = "host")]
-    {
-        *TRUSTED_READ.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-    *KNOWN_READ.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-fn write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    forget_reads();
-    crate::storage::write(path, value)
-        .with_context(|| (t().session.file_save_failed)(&path.display().to_string()))
-}
-
-fn guard() -> std::sync::MutexGuard<'static, ()> {
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn now() -> i64 {
-    chrono::Utc::now().timestamp()
-}
-
-/// The device ID of `public_key`, if it is a valid device key.
-pub(crate) fn device_id_of(public_key: &str) -> Option<String> {
-    farwing_protocol::crypto::local_device_id(public_key)
-}
-
-/// Whether `device_id` is the ID of `public_key`.
-fn keyed(device_id: &str, public_key: &str) -> bool {
-    device_id_of(public_key).as_deref() == Some(device_id)
-}
-
-// ------------------------------------------------------------ known hosts
-
-const KNOWN_HOSTS: &str = "known_hosts.json";
-
-/// A device this one connected to (controller side).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub(crate) struct KnownHost {
-    pub device_id: String,
-    pub public_key: String,
-    pub name: String,
-    /// The direct address that reached it last.
-    #[serde(default)]
-    pub address: String,
-    /// Its short number on the server, when it was reached that way.
-    #[serde(default)]
-    pub connect_id: String,
-    /// It accepted this device without an access code last time (an own
-    /// device, a friend's, or one that trusts this device).
-    #[serde(default)]
-    pub trusted: bool,
-    #[serde(default)]
-    pub last_seen: i64,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct Known {
-    #[serde(default)]
-    hosts: Vec<KnownHost>,
-}
-
-fn load_known_in(dir: &Path) -> Result<(PathBuf, Known)> {
-    let path = dir.join(KNOWN_HOSTS);
-    let mut known: Known = read(&path)?;
-    known.hosts.retain(|host| keyed(&host.device_id, &host.public_key));
-    Ok((path, known))
-}
-
-/// The devices this one connected to, most recent first.
 pub(crate) fn known_hosts() -> Vec<KnownHost> {
-    if let Some(hosts) = cached(&KNOWN_READ) {
-        return hosts;
-    }
-    let _guard = guard();
-    let mut hosts = dir()
-        .and_then(|dir| load_known_in(&dir))
-        .map(|(_, k)| k.hosts)
-        .unwrap_or_else(|error| {
-            tracing::warn!(error = %format!("{error:#}"), "known hosts unavailable");
-            Vec::new()
-        });
-    hosts.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
-    keep(&KNOWN_READ, hosts.clone());
-    hosts
+    NETWORK.records.known_hosts()
 }
 
-/// The known host with this ID.
+#[cfg(feature = "controller")]
 pub(crate) fn known_host(device_id: &str) -> Option<KnownHost> {
-    known_hosts().into_iter().find(|h| h.device_id == device_id)
+    NETWORK.records.known_host(device_id)
 }
 
-/// Remember a successful connection to a host. Empty fields keep what was
-/// known before.
+#[cfg(feature = "host")]
 pub(crate) fn remember_host(host: KnownHost) {
-    if device_id_of(&host.public_key).as_deref() != Some(host.device_id.as_str()) {
-        return;
-    }
-    let _guard = guard();
-    let result = (|| -> Result<()> {
-        let (path, mut known) = load_known_in(&dir()?)?;
-        let mut host = host;
-        if let Some(previous) = known.hosts.iter().find(|h| h.device_id == host.device_id) {
-            if host.address.is_empty() {
-                host.address = previous.address.clone();
-            }
-            if host.connect_id.is_empty() {
-                host.connect_id = previous.connect_id.clone();
-            }
-            if host.name.is_empty() {
-                host.name = previous.name.clone();
-            }
-        }
-        host.last_seen = now();
-        known.hosts.retain(|h| h.device_id != host.device_id);
-        known.hosts.push(host);
-        // Keep the list short: the most recent 200.
-        if known.hosts.len() > 200 {
-            known.hosts.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
-            known.hosts.truncate(200);
-        }
-        write(&path, &known)
-    })();
-    if let Err(error) = result {
-        tracing::warn!(error = %format!("{error:#}"), "known host not saved");
-    }
+    NETWORK.records.save_known_host(host)
 }
 
-/// What a known host said when this device reached it: whether it admits
-/// this device by its key. Unknown hosts are not added.
-pub(crate) fn note_host_trust(device_id: &str, trusted: bool) {
-    let _guard = guard();
-    let result = (|| -> Result<()> {
-        let (path, mut known) = load_known_in(&dir()?)?;
-        let Some(host) = known.hosts.iter_mut().find(|h| h.device_id == device_id) else {
-            return Ok(());
-        };
-        if host.trusted == trusted {
-            return Ok(());
-        }
-        host.trusted = trusted;
-        write(&path, &known)
-    })();
-    if let Err(error) = result {
-        tracing::warn!(error = %format!("{error:#}"), "known host not updated");
-    }
-}
-
-/// Forget a host. Returns whether it was known.
+#[cfg(feature = "host")]
 pub(crate) fn forget_host(device_id: &str) -> Result<bool> {
-    let _guard = guard();
-    let (path, mut known) = load_known_in(&dir()?)?;
-    let before = known.hosts.len();
-    known.hosts.retain(|h| h.device_id != device_id);
-    let removed = known.hosts.len() != before;
-    if removed {
-        write(&path, &known)?;
-    }
-    Ok(removed)
+    NETWORK.records.forget_host(device_id)
 }
 
-// ------------------------------------------------------------- own devices
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct OwnDevice {
-    pub device_id: String,
-    pub alias: String,
-    pub public_key: String,
+pub(crate) fn save_device_list(user_id: &str, list: &DeviceList) {
+    NETWORK.records.save_device_list(user_id, list)
 }
 
-const DEVICE_LIST: &str = "device_list.json";
-
-/// The account's last device list: shown at startup while the server cannot
-/// be reached, and the account's own devices for direct connections.
-#[derive(Serialize, Deserialize)]
-struct CachedList {
-    user_id: String,
-    /// When the server last confirmed the list.
-    #[serde(default)]
-    confirmed_at: i64,
-    list: crate::account::api::DeviceList,
+#[cfg(feature = "desktop")]
+pub(crate) fn device_list(user_id: &str) -> Option<DeviceList> {
+    NETWORK.records.device_list(user_id)
 }
 
-/// What was last written to [`DEVICE_LIST`], and when.
-static DEVICE_LIST_WRITTEN: Mutex<Option<(Vec<u8>, i64)>> = Mutex::new(None);
-
-/// Keep the account's device list after a listing. Without what will have
-/// changed by then (who is online and connected); written when the devices
-/// change, else hourly to renew the confirmation. Each process that lists
-/// devices keeps its own copy: the hosting process for `own` authorisation,
-/// the user's GUI for recognising LAN hosts.
-pub(crate) fn save_device_list(user_id: &str, list: &crate::account::api::DeviceList) {
-    let mut list = list.clone();
-    for device in std::iter::once(&mut list.current_device)
-        .chain(&mut list.devices)
-        .chain(&mut list.shared)
-    {
-        device.status = "offline".into();
-        device.participants_info.clear();
-    }
-    let Ok(bytes) = serde_json::to_vec(&(user_id, &list)) else {
-        return;
-    };
-    let now = now();
-    let mut written = DEVICE_LIST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if written
-        .as_ref()
-        .is_some_and(|(previous, at)| previous == &bytes && now - at < 3600)
-    {
-        return;
-    }
-    let cached = CachedList {
-        user_id: user_id.to_owned(),
-        confirmed_at: now,
-        list,
-    };
-    let _guard = guard();
-    match file(DEVICE_LIST).and_then(|path| write(&path, &cached)) {
-        Ok(()) => *written = Some((bytes, now)),
-        Err(error) => tracing::warn!(error = %format!("{error:#}"), "device list cache not saved"),
-    }
-}
-
-fn cached_list() -> Option<CachedList> {
-    let _guard = guard();
-    file(DEVICE_LIST)
-        .and_then(|path| read::<Option<CachedList>>(&path))
-        .ok()
-        .flatten()
-}
-
-/// The last device list of `user_id`, if this profile kept one.
-pub(crate) fn device_list(user_id: &str) -> Option<crate::account::api::DeviceList> {
-    cached_list()
-        .filter(|cache| !user_id.is_empty() && cache.user_id == user_id)
-        .map(|cache| cache.list)
-}
-
-/// How long the account's device list stays usable without the server.
-const OWN_CACHE_TTL_S: i64 = 7 * 24 * 3600;
-
-/// The cached devices of `user_id` (this one included); empty for another
-/// or no account, or when the server has not confirmed them for a week.
+#[cfg(feature = "controller")]
 pub(crate) fn own_devices(user_id: &str) -> Vec<OwnDevice> {
-    if user_id.is_empty() {
-        return Vec::new();
-    }
-    cached_list()
-        .filter(|cache| cache.user_id == user_id && now() - cache.confirmed_at < OWN_CACHE_TTL_S)
-        .map(|cache| {
-            std::iter::once(&cache.list.current_device)
-                .chain(&cache.list.devices)
-                .filter_map(|d| {
-                    Some(OwnDevice {
-                        device_id: device_id_of(&d.public_key)?,
-                        alias: d.alias.clone(),
-                        public_key: d.public_key.clone(),
-                    })
-                })
-                .filter(|d| keyed(&d.device_id, &d.public_key))
-                .collect()
-        })
-        .unwrap_or_default()
+    NETWORK.records.own_devices(user_id)
 }
 
-/// The cached own device with this key.
+#[cfg(feature = "host")]
 pub(crate) fn own_device(user_id: &str, public_key: &str) -> Option<OwnDevice> {
-    own_devices(user_id)
-        .into_iter()
-        .find(|d| d.public_key == public_key)
+    NETWORK.records.own_device(user_id, public_key)
 }
 
-/// The account of the cache, if any (a controller without a live login
-/// still recognises its account's hosts).
+#[cfg(feature = "controller")]
 pub(crate) fn own_devices_account() -> Option<String> {
-    cached_list().map(|cache| cache.user_id).filter(|id| !id.is_empty())
+    NETWORK.records.own_devices_account()
 }
 
-/// Forget the account caches (logout).
 pub(crate) fn clear_own_devices() {
-    *DEVICE_LIST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let _guard = guard();
-    for name in [FRIEND_DEVICES, DEVICE_LIST] {
-        if let Ok(path) = file(name) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+    NETWORK.records.clear_own_devices()
 }
-
-const FRIEND_DEVICES: &str = "friend_devices.json";

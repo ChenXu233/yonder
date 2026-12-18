@@ -18,9 +18,8 @@ use farwing_client_core::session::controller::{
     resolve::{ResolvedConnection, resolve_connection_with_client},
 };
 use farwing_client_core::session::signal::driver::NetworkEvents;
-use farwing_client_core::transport::direct::client::HostHistory;
+use farwing_client_core::transport::nat::NetworkProfile;
 use farwing_protocol::realtime::IceServer;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -44,24 +43,16 @@ impl ConnectionPeer for NativePeer {
         &SESSIONS
     }
 
-    fn data_dir() -> Result<PathBuf> {
-        crate::product::local_data_dir()
+    fn network() -> &'static NetworkProfile {
+        &crate::transport::NETWORK
     }
 
     fn local_display() -> Result<LocalDisplayInfo> {
         crate::media::detect_local_display()
     }
 
-    fn history() -> impl HostHistory + Send + Sync {
-        crate::transport::direct::client::ProfileHistory
-    }
-
     fn network_events() -> impl NetworkEvents<Path: Sync> + 'static {
         ConnectionEvents::new()
-    }
-
-    fn aggressive_punching() -> bool {
-        crate::transport::nat::settings::load().aggressive_punching
     }
 
     async fn connect_signal(
@@ -85,7 +76,6 @@ impl ConnectionPeer for NativePeer {
         Ok(MediaSupport {
             decoders: crate::media::decoder::detect_native_decoder_support(profile)?,
             display_hdr: hdr_requested && crate::platform::display_hdr::any_hdr(),
-            e2ee_only: crate::transport::nat::settings::current().e2ee_only,
         })
     }
 }

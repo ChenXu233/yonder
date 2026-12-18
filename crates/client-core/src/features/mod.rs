@@ -10,6 +10,7 @@ pub mod remote_input;
 pub mod remote_upgrade;
 #[cfg(feature = "controller")]
 pub mod viewing_settings;
+pub mod wol;
 
 #[cfg(feature = "host")]
 pub mod host {

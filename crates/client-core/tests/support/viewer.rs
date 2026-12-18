@@ -12,11 +12,10 @@ use farwing_client_core::session::controller::{
     peer::SessionPeer,
 };
 use farwing_client_core::session::signal::{SignalSession, driver::NetworkEvents};
-use farwing_client_core::transport::direct::client::{HostHistory, HostRecord};
+use farwing_client_core::transport::nat::NetworkProfile;
 use farwing_net::rtc::{ConnectionCore, controller::ControllerPeer};
 use farwing_protocol::realtime::IceServer;
 use farwing_protocol::session::{Codec, Decoder};
-use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use tokio_util::sync::CancellationToken;
 
@@ -32,13 +31,6 @@ pub fn h264() -> Decoder {
     }
 }
 
-struct NoHistory;
-
-impl HostHistory for NoHistory {
-    fn note_host_trust(&self, _: &str, _: bool) {}
-    fn remember_host(&self, _: HostRecord<'_>) {}
-}
-
 pub struct LoopbackPeer(SessionPeer);
 
 impl AsRef<SessionPeer> for LoopbackPeer {
@@ -52,20 +44,16 @@ impl ConnectionPeer for LoopbackPeer {
         static POOL: LazyLock<Connections<LoopbackPeer>> = LazyLock::new(Connections::default);
         &POOL
     }
-    fn data_dir() -> Result<PathBuf> {
-        bail!("loopback has no profile")
+    fn network() -> &'static NetworkProfile {
+        static PROFILE: LazyLock<NetworkProfile> =
+            LazyLock::new(|| NetworkProfile::new(|| bail!("loopback has no profile"), || None));
+        &PROFILE
     }
     fn local_display() -> Result<LocalDisplayInfo> {
         Ok(LocalDisplayInfo::FALLBACK)
     }
-    fn history() -> impl HostHistory + Send + Sync {
-        NoHistory
-    }
     fn network_events() -> impl NetworkEvents<Path: Sync> + 'static {
         super::Network(Arc::default())
-    }
-    fn aggressive_punching() -> bool {
-        false
     }
     async fn connect_signal(_: RealtimeTicket, _: &CancellationToken) -> Result<SignalSession> {
         bail!("loopback has no server")
@@ -74,7 +62,6 @@ impl ConnectionPeer for LoopbackPeer {
         Ok(MediaSupport {
             decoders: vec![h264()],
             display_hdr: false,
-            e2ee_only: false,
         })
     }
     async fn create(

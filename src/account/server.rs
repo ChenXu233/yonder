@@ -1,11 +1,18 @@
 //! Resolve the server for the active profile before opening its settings.
 use crate::platform::credentials::server_directory;
 use anyhow::Result;
+use farwing_client_core::account::server_changed::ServerUpdates;
 
 pub use farwing_client_core::account::server::*;
 
 const URL_ENV: &str = "FARWING_SERVER_URL";
 const PIN_ENV: &str = "FARWING_SERVER_PIN";
+
+pub(crate) const UPDATES: ServerUpdates = ServerUpdates {
+    load: ServerConfig::load,
+    save: ServerConfig::save,
+    overridden: ServerConfig::overridden,
+};
 
 /// A process override takes precedence even when the profile directory
 /// is unavailable.

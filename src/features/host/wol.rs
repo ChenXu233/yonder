@@ -1,9 +1,10 @@
 //! Optional account-owned LAN registration and WoL relay, independent of media threads.
 pub(crate) mod setup;
-use crate::features::wol::{LanInfo, Target, inventory};
+use crate::features::wol::{Target, inventory, send};
 use crate::platform::network::{Changes, Watcher};
-use crate::{platform::wol as network, session::host_client::HostClient};
+use crate::session::host_client::HostClient;
 use anyhow::{Result, ensure};
+use farwing_client_core::features::wol::LanInfo;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -287,16 +288,21 @@ async fn run(client: HostClient, mut requests: mpsc::Receiver<Queued>, stop: Can
                 recent.retain(|(_,at)|at.elapsed()<Duration::from_secs(2));
                 if recent.iter().any(|(target,_)|*target==request.target){status.skipped+=1;client.host.wol_status(request.revision,status.clone());continue;}
                 if recent.len()==64{recent.pop_front();}recent.push_back((request.target,Instant::now()));
-                let watched=watcher.is_some();
-                let result=async {
-                    ensure!(watched,"{}",t().features.wol_watch_not_ready);let network_revision=request.network_revision;
-                    let interfaces=inventory().await?;
-                    let interface=interfaces.into_iter().find(|i|request.target.matches(i.ip,i.prefix)).ok_or_else(||anyhow::anyhow!(t().features.wol_subnet_mismatch))?;
-                    let packet=request.target.packet();let destinations=request.target.destinations();
-                    let sender=client.clone();let stopped=stop.clone();let network_changes=changes.clone();let room=request.room.clone();let revision=request.revision;
-                    tokio::task::spawn_blocking(move||network::send(&interface,&packet,&destinations,||{
-                        sender.host.wol_permitted() && allowed(&sender,revision,&stopped)&&!room.is_cancelled()&&network_changes.revision.load(Ordering::Acquire)==network_revision
-                    })).await.map_err(|_|anyhow::anyhow!(t().features.wol_send_interrupted))?
+                let watched = watcher.is_some();
+                let result = async {
+                    ensure!(watched, "{}", t().features.wol_watch_not_ready);
+                    let network_revision = request.network_revision;
+                    let sender = client.clone();
+                    let stopped = stop.clone();
+                    let network_changes = changes.clone();
+                    let room = request.room.clone();
+                    let revision = request.revision;
+                    send(request.target, move || {
+                        sender.host.wol_permitted()
+                            && allowed(&sender, revision, &stopped)
+                            && !room.is_cancelled()
+                            && network_changes.revision.load(Ordering::Acquire) == network_revision
+                    }).await
                 }.await;
                 match result {Ok(sent)=>{status.packets_sent+=u64::from(sent.sent);status.last_sent_at=Some(chrono::Utc::now().timestamp());status.message=(t().features.wol_packets_sent)(sent.sent,sent.attempted);status.error=None;tracing::info!(sent=sent.sent,attempted=sent.attempted,"WoL relay packets submitted");},Err(e)=>{status.skipped+=1;status.error=Some(e.to_string());tracing::warn!(%e,"WoL relay request not completed");}}
                 client.host.wol_status(request.revision,status.clone());

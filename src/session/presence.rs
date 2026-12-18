@@ -376,7 +376,7 @@ fn push_handler(
         if cancel.is_cancelled() || ended.is_cancelled() {
             return;
         }
-        if crate::account::server_changed::push(push) {
+        if crate::account::server::UPDATES.push(push) {
             return;
         }
         #[cfg(feature = "host")]

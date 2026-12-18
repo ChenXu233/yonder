@@ -16,7 +16,7 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 | 主控：剪贴板、拖放 | 线上格式在共享库，实现仍在 Windows 程序里。要用到时先把它提取出来（第 6 节） |
 | 被控：采集、编码、注入输入 | 尚未拆出，暂不接收 |
 
-共享库目前验证到这一步：Windows 上全部测试通过；已为 Linux x86_64 和 ARM64 交叉链接；还没有在 Windows 以外的系统上实际运行过。第一批接入同时也是这些库在该平台上的第一次运行，遇到库本身的问题请单独报告或单独修复。
+目前在 Windows 运行共享库测试，另为 Linux x86_64 和 ARM64 交叉链接核心库和主控回环测试。尚未在 Windows 以外的系统上实际运行这些测试。第一批接入同时也是这些库在该平台上的第一次运行，遇到库本身的问题请单独报告或单独修复。
 
 如果你已经有一份在根包里加条件编译做出来的移植：平台部分（窗口、解码、输入、打包）可以保留，接入层需要改成依赖共享库的独立应用。
 
@@ -110,11 +110,28 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 
 以下会话接口都在 [`session::controller`](../../crates/client-core/src/session/controller) 下，启用 `controller` 特性即可使用。接入完整客户端时，先接好应用的设备和窗口，再调用共享的编排入口。
 
-1. **绑定连接。** 用本机连接类型包装 `SessionPeer` 并实现 `AsRef<SessionPeer>` 和 `connection::ConnectionPeer`。在 `create` 里用 `SessionPeer::with_channels` 建立连接，在回调中打开通道、创建 `StreamControlHandle` 并调用 `channels::bind`。网络变化、NAT 设置、本机显示信息、解码器列表和是否只接受端到端加密由应用提供。共享库根据 `MediaSupport` 组装会话请求。先开文件或端口服务时也要提供可用的解码能力，之后观看能接着用这条连接。
-2. **复用账号和配置。** 为应用的账号对象实现 `connection::ServiceClient`，借出当前登录的 `AccountSession`。`ConnectionPeer::sessions()` 返回应用内同一份长驻的 `Connections<Self>`，按主控与目标设备配对复用连接。`data_dir()` 指向当前配置目录，观看偏好、文件历史和转发规则都从这里读取。
+1. **绑定连接。** 用本机连接类型包装 `SessionPeer` 并实现 `AsRef<SessionPeer>` 和 `connection::ConnectionPeer`。在 `create` 里用 `SessionPeer::with_channels` 建立连接，在回调中打开通道、创建 `StreamControlHandle` 并调用 `channels::bind`。应用报告网络变化和本机显示信息，用 `MediaSupport` 提供解码器列表和 HDR 支持。共享库从当前网络配置读取加密策略，组装会话请求。先开文件或端口服务时也要提供可用的解码能力，之后观看能接着用这条连接。
+2. **复用账号和配置。** 为应用的账号对象实现 `connection::ServiceClient`，借出当前登录的 `AccountSession`。`ConnectionPeer::sessions()` 返回应用内同一份长驻的 `Connections<Self>`，按主控与目标设备配对复用连接。`ConnectionPeer::network()` 返回该配置的 `NetworkProfile`。观看偏好、文件历史和转发规则也使用它的 `data_dir()`。
 3. **接入观看。** 由 `viewing::ViewerClient` 提供登录、访客和在线状态，由 `Presentation` 和 `VideoPlayer` 接管窗口、解码和呈现。把目标、显示资源和取消信号交给 `viewing::run_viewer_connection_owner`，由它处理账号连接、远程协助、直连、重连与切换设备。要自己管理生命周期时，可调用 `resolve::resolve_connection_with_client` 或 `resolve::resolve_assist`，再调用 `ResolvedConnection::connect`。无窗口直连用 `direct::connect_headless`。
 4. **接入数据服务。** [文件服务](../../crates/client-core/src/features/file_transfer/service.rs) 的 `start::<C, F>` 需要账号类型和 `LocalFiles` 实现，[端口服务](../../crates/client-core/src/features/port_mapping/service.rs) 的 `start::<C>` 只需要账号类型。界面通过返回的句柄发命令和读取快照。HELLO 完成后，文件等待 `SESSION` 和 `BULK`，端口转发等待 `TUNNEL`。通道可用后仍要遵守对端声明的能力与权限。
 5. **释放连接。** 观看独占媒体，数据服务各自保留连接租约。关掉观看窗口时释放本地输入和音频，仍有数据任务时只停止画面采集。手动持有的连接应调用 `close`，最后一个使用者负责关闭信令。应用退出时先对各服务调用 `shutdown_all`，再关闭连接池，见 [Windows 退出顺序](../../src/session/controller/mod.rs)。
+
+### 网络配置和直连
+
+每份应用配置建立一个 [`NetworkProfile`](../../crates/client-core/src/transport/nat.rs)。`ConnectionPeer::network()` 返回 `&'static NetworkProfile`，可以用 `static LazyLock` 让同一配置下的会话和后台监视任务复用它。Windows 的[创建入口](../../src/transport/mod.rs)分别在用户进程和后台服务中运行，后台服务的设置仍通过原有管道管理。
+
+构造时传入配置目录读取函数和 IPv4 默认路由读取函数。后者是 `fn() -> Option<farwing_net::nat::Network>`，不能捕获局部变量。还没有路由探测实现时可以传 `|| None`，共享库会跳过 NAT 行为探测。
+
+| 功能 | 共享库负责 | 应用负责 |
+| --- | --- | --- |
+| 网络设置 | `load()` 重读 `network.json`，`current()` 读取缓存，`save()` 校验并保存，`subscribe()` 观察变化 | 在设置页使用缓存。后台进程修改文件后主动重读，订阅本身不监视磁盘 |
+| NAT 发现 | `config()` 重读开关并提供 RTC 配置。`run_monitor` 按需获取服务器探测地址，合并短时间内的路由变化 | 从 `discovery.monitor()` 取得唯一的监视器，传入服务器配置读取函数和网络变化通知，保持平台监听器存活。见 [Windows 接线](../../src/transport/nat/mod.rs) |
+| 局域网发现 | [`direct::lan`](../../crates/client-core/src/transport/direct/lan.rs) 负责查询、应答、签名核验和去重，优先采用物理局域网网卡收到的地址 | 主控给 `discover` 传入等待时间和 IPv4 地址列表。被控端给 `Responder::start` 提供公告内容和可重复调用的网卡枚举函数 |
+| 直连记录 | [`NetworkProfile::records`](../../crates/client-core/src/transport/direct/store.rs) 保存已知主机和账号设备列表。`host` 特性还提供信任设备与好友授权记录 | 账号退出时清理账号缓存。应用自行保管密钥，后台服务保留自己的配置目录 |
+| 服务器地址变化 | [`ServerUpdates`](../../crates/client-core/src/account/server_changed.rs) 处理 `server.changed` 和票据中的新地址。确认可访问且原配置仍有效后才保存 | 提供当前服务器的读取、保存和临时覆盖状态。见 [Windows 服务器配置](../../src/account/server.rs) |
+| 局域网唤醒 | [`features::wol`](../../crates/client-core/src/features/wol.rs) 解析目标，选择同网段网卡并构造唤醒包和广播目的地址 | 枚举有序的物理网卡并绑定发送。中继仍由宿主在发送时检查授权、连接和网卡变化 |
+
+新平台主控可以直接连接现有 Windows 被控端。被控端直连的 [TLS 配置和 ICE 端口选择](../../crates/client-core/src/transport/direct/listener.rs) 已可共享，监听、授权确认和常驻进程仍由宿主负责。
 
 ### 远程诊断与升级后的重连
 
@@ -178,7 +195,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 | `ConnectionPeer`、`ServiceClient` | [`connection.rs`](../../crates/client-core/src/session/controller/connection.rs) | 连接池、账号、信令、设备能力和本机通道 | [主控适配](../../src/session/controller/connection.rs)、[通道绑定](../../src/session/controller/channels.rs) |
 | `ViewerClient`、`Presentation`、`VideoPlayer` | [`viewing.rs`](../../crates/client-core/src/session/controller/viewing.rs) | 登录和在线状态、窗口与播放器 | [账号和在线状态](../../src/session/controller/viewing.rs)、[观看窗口](../../src/application/viewer/window.rs) |
 | `LocalFiles` | [`file_transfer/storage.rs`](../../crates/client-core/src/features/file_transfer/storage.rs) | 本地路径规则、目录与文件操作、临时文件和写入完成后的落盘 | [`NativeFiles`](../../src/features/file_transfer/local.rs) |
-| `HostHistory` | [`transport/direct/client.rs`](../../crates/client-core/src/transport/direct/client.rs) | 记住直连过的被控及其是否受信 | [`src/transport/direct/client.rs`](../../src/transport/direct/client.rs) |
+| `HostHistory` | [`transport/direct/client.rs`](../../crates/client-core/src/transport/direct/client.rs) | 低层直连和配对使用的历史接口。`NetworkProfile::records` 已经实现 | [配对接线](../../src/transport/direct/client.rs) |
 | `ControllerEndpoint`、`NetworkEvents` | [`session/signal/driver.rs`](../../crates/client-core/src/session/signal/driver.rs) | 协商和保活访问连接的入口；本机网络变化。用 `SessionPeer` 时前者已经实现 | [`src/transport/signal/controller.rs`](../../src/transport/signal/controller.rs) |
 | `TrackOutput`、`ReceiveStats` | [`rtc/receive/`](../../crates/net/src/rtc/receive) | 多轨接收时把视频帧和音频交给播放器。用 `SessionPeer` 时前者已经实现 | [`session/controller/tracks.rs`](../../crates/client-core/src/session/controller/tracks.rs) |
 | `Playback`、`Clipboard`、`Microphone`、`DragDrop`、`Local` | [`controller/handle/endpoints.rs`](../../crates/client-core/src/features/stream_control/controller/handle/endpoints.rs) | 观看控制和连接对象驱动本机设备时调用的那一部分：声音播放、剪贴板、麦克风、拖放，以及只有应用知道的本机信息。`Playback` 和 `Microphone` 已由 `farwing-audio` 实现 | [`src/features/stream_control/controller.rs`](../../src/features/stream_control/controller.rs) |
@@ -204,9 +221,20 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 - 文件路径和目录句柄、临时文件提交、文件传输与端口转发的界面。
 - 本机解码能力和显示器探测、窗口呈现、网络变化通知、本地唤醒、升级提示与输入拦截、诊断日志脱敏与打包、保存目录选择。
 - 声音设备的选择与保存、电平显示等界面。
-- 聊天与语音的界面。
+- 聊天长连接和语音会话的部分编排、设备及界面。
 - 桌面界面的公共部分：主题、控件、字体和品牌素材，在 [`src/ui`](../../src/ui) 下。
-- 被控端的全部。
+- 被控端的本机采集、编码器接入、输入注入和宿主会话编排。
+
+### 桌面窗口有哪些可以复用
+
+新桌面端可以沿用现有界面和交互设计。下表区分已经放入共享库的代码和仍需从 Windows 根包提取的代码。
+
+| 现有实现 | 新桌面端如何复用 |
+| --- | --- |
+| [观看会话](../../crates/client-core/src/session/controller/viewing.rs)与[远程输入](../../crates/client-core/src/features/remote_input.rs) | 已可使用。实现 `Presentation` 和 `VideoPlayer`，把本地输入事件交给共享的输入状态机 |
+| [主题](../../src/ui/theme.rs)、[通用控件](../../src/ui/controls)、[窗口配置](../../src/ui/app.rs) | 大量代码使用 `egui`。先分离音频、被控提示等业务引用，再提取供各桌面端共用 |
+| [画面队列](../../src/application/viewer/present_queue.rs) | `PresentQueue<F: Picture>` 的排队和追帧逻辑可以提取，各平台保留自己的解码帧适配 |
+| [窗口循环](../../src/ui/windows.rs)与[画面呈现](../../src/application/viewer/windows_presenter/renderer.rs) | 可提取 `winit` 事件处理和布局。Win32 消息钩子、窗口句柄和 DX11 呈现需要对应平台的实现 |
 
 要用到其中一项时，不要复制代码。先提一个只做提取的 PR：把与平台无关的部分从根包移到共享库，Windows 的行为不变。它合并之后再提平台侧的 PR。提取类的改动越小越容易合并，一次只动一个功能。
 

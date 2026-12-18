@@ -231,7 +231,9 @@ async fn run<C: ServiceClient, F: LocalFiles>(
         device.device_id
     ));
     let _owner = tokio::select! {biased;_=stop.cancelled()=>return Ok(()),g=gate.lock()=>g};
-    let dir = C::Peer::data_dir().context(t().features.transfer_config_dir_unavailable)?;
+    let dir = C::Peer::network()
+        .data_dir()
+        .context(t().features.transfer_config_dir_unavailable)?;
     let store = Store::new(&dir, client.account().user_id(), &device.device_id)?;
     let mut records = store.load::<F>()?;
     for r in &mut records {

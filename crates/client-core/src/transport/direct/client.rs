@@ -507,7 +507,7 @@ fn client_tls() -> Result<Arc<rustls::ClientConfig>> {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
             .with_no_client_auth();
-    config.alpn_protocols = vec![b"farwing-direct/2".to_vec()];
+    config.alpn_protocols = vec![super::ALPN.to_vec()];
     Ok(Arc::new(config))
 }
 
@@ -559,4 +559,23 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
     }
+}
+
+#[cfg(all(test, feature = "host"))]
+#[tokio::test]
+async fn direct_tls_negotiates_v2_and_binds_both_peers_to_one_channel() -> Result<()> {
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let connector = tokio_rustls::TlsConnector::from(client_tls()?);
+    let acceptor = tokio_rustls::TlsAcceptor::from(super::listener::server_tls()?);
+    let name = rustls::pki_types::ServerName::try_from("farwing.direct")?;
+    let (client, host) = tokio::try_join!(connector.connect(name, a), acceptor.accept(b))?;
+    let client = client.get_ref().1;
+    let host = host.get_ref().1;
+    assert_eq!(client.alpn_protocol(), Some(b"farwing-direct/2".as_slice()));
+    assert_eq!(
+        client.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    assert_eq!(super::exported_key(client)?, super::exported_key(host)?);
+    Ok(())
 }

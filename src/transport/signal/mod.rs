@@ -63,7 +63,7 @@ impl SignalSession {
     ) -> Result<Self> {
         let session = Session::connect(ticket, role, cancel, push, async |ticket| {
             let server = ServerConfig::require()?;
-            Ok(crate::account::server_changed::follow_endpoint(&server, ticket)
+            Ok(crate::account::server::UPDATES.follow_endpoint(&server, ticket)
                 .await
                 .unwrap_or(server))
         }).await?;

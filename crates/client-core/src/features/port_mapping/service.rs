@@ -211,7 +211,9 @@ async fn run<C: ServiceClient>(
     stop: CancellationToken,
     state: Arc<Mutex<Snapshot>>,
 ) -> Result<()> {
-    let data_dir = C::Peer::data_dir().context(t().features.mapping_no_settings_dir)?;
+    let data_dir = C::Peer::network()
+        .data_dir()
+        .context(t().features.mapping_no_settings_dir)?;
     let store = Store::new(&data_dir, client.account().user_id(), &device.device_id)?;
     let mut rules = store.load()?;
     let mut totals = HashMap::<u64, (u64, u64)>::new();

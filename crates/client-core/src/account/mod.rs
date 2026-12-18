@@ -14,6 +14,7 @@ pub mod power;
 pub mod records;
 pub mod registration;
 pub mod server;
+pub mod server_changed;
 pub mod session_restore;
 
 /// Only facts that can be included in registration. Native diagnostics stay local.

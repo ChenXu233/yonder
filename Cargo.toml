@@ -24,7 +24,7 @@ publish = [
     "farwing-codec/encoder", "dep:farwing-amf-sys", "dep:farwing-vpl-sys",
     "dep:farwing-nvenc-sys", "dep:libloading", "dep:nnnoiseless", "dep:sonora", "dep:realfft",
 ]
-host = ["publish", "farwing-client-core/host", "dep:rcgen", "dep:regex", "dep:zip"]
+host = ["publish", "farwing-client-core/host", "dep:regex", "dep:zip"]
 desktop = ["controller", "host", "dep:qrcode", "dep:sha1"]
 plugins = ["controller", "dep:farwing-plugin-api", "dep:libloading", "dep:object"]
 
@@ -61,7 +61,6 @@ opusic-c = "1.6.1"
 qrcode = { optional = true, version = "0.14.1", default-features = false }
 rand = "0.9"
 # Self-signed certificate of the direct endpoint (`docs/protocol/v2-design.md` §12).
-rcgen = { version = "0.13", optional = true }
 prost = "0.14"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "system-proxy", "gzip"] }
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
@@ -84,7 +83,6 @@ object = { optional = true, version = "0.37.3", default-features = false, featur
 zip = { optional = true, version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
 regex = { version = "1.13.1", optional = true }
 # LAN discovery needs SO_REUSEADDR before bind.
-socket2 = "0.6"
 
 [build-dependencies]
 cc = "1.2"

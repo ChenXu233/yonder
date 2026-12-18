@@ -102,7 +102,13 @@ impl Endpoint {
         LISTENING.store(port, Ordering::Relaxed);
         tracing::info!(port, "direct endpoint listening");
         let lan = lan
-            .then(|| super::lan::Responder::start(Arc::clone(&shared) as Arc<dyn super::lan::Announcer>, cancel.child_token()))
+            .then(|| {
+                super::lan::Responder::start(
+                    Arc::clone(&shared) as Arc<dyn super::lan::Announcer>,
+                    cancel.child_token(),
+                    crate::platform::network::lan_ipv4_addresses,
+                )
+            })
             .flatten();
         Ok(Self {
             cancel,

@@ -295,7 +295,7 @@ async fn connect_once<P: ConnectionPeer>(
         request.auth.clone(),
         request.expected.as_deref(),
         cancel,
-        &P::history(),
+        &P::network().records,
     )
     .await?;
     let host = connected.host.clone();
@@ -315,7 +315,8 @@ async fn connect_once<P: ConnectionPeer>(
             },
         ),
     );
-    let store = P::data_dir()
+    let store = P::network()
+        .data_dir()
         .and_then(|data_dir| ViewingSettingsStore::new(&data_dir, SETTINGS_OWNER, &host.device_id))
         .ok();
     let mut preferences = preferences;

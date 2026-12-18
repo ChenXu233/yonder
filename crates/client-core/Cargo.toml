@@ -10,9 +10,9 @@ description = "Farwing client account, session, feature and media policy"
 
 [features]
 default = []
-controller = []
+controller = ["dep:socket2"]
 publish = ["dep:unicode-segmentation", "dep:x25519-dalek"]
-host = ["publish"]
+host = ["publish", "dep:rcgen", "dep:socket2"]
 
 [dependencies]
 farwing-net = { path = "../net" }
@@ -26,12 +26,14 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 hkdf = "0.12.4"
 prost = "0.14"
 rand = "0.9"
+rcgen = { version = "0.13", optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "system-proxy", "gzip"] }
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10.9"
+socket2 = { version = "0.6", optional = true }
 thiserror = "2.0.21"
 tokio = { version = "1.49", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.5", default-features = false, features = ["ring", "tls12"] }

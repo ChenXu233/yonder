@@ -42,7 +42,7 @@ pub struct ResolvedConnection<C: ServiceClient> {
 impl<C: ServiceClient> ResolvedConnection<C> {
     fn store(&self) -> Result<ViewingSettingsStore> {
         ViewingSettingsStore::new(
-            &C::Peer::data_dir()?,
+            &C::Peer::network().data_dir()?,
             self.client.account().user_id(),
             &self.target_device_id,
         )
@@ -148,7 +148,7 @@ impl<C: ServiceClient> ResolvedConnection<C> {
                     &self.visit,
                     reporter,
                     cancel,
-                    &C::Peer::history(),
+                    &C::Peer::network().records,
                 )
                 .await?;
             pake_key = reply.pake_key;
