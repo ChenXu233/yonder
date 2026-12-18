@@ -1070,6 +1070,15 @@ fn output_worker(shared: Arc<Shared>) {
 impl farwing_client_core::features::stream_control::controller::handle::endpoints::Playback
     for AudioPlayback
 {
+    fn start(&self) -> Result<()> {
+        AudioPlayback::start(self)
+    }
+    fn suspend(&self) {
+        AudioPlayback::suspend(self)
+    }
+    fn receiving(&self) -> bool {
+        self.snapshot().receiving
+    }
     fn settings(&self) -> AudioSettings {
         AudioPlayback::settings(self)
     }

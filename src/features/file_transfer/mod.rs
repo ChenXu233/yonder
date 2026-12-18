@@ -6,21 +6,13 @@ pub(crate) mod host;
 pub(crate) use farwing_client_core::features::file_transfer::{model, wire};
 mod storage;
 #[cfg(feature = "controller")]
-pub(crate) use storage::Store;
+mod local;
 #[cfg(feature = "controller")]
 pub(crate) mod service;
-#[cfg(feature = "controller")]
-mod tasks;
 #[cfg(feature = "desktop")]
 pub(crate) mod ui;
 
 #[cfg(feature = "controller")]
-pub(crate) use farwing_client_core::features::file_transfer::controller::{
-    Inbound, Registration, Transport,
-};
-// The modules below take these through `super::*`; which of them a build
-// has depends on its roles.
-#[allow(unused_imports)]
+pub(crate) use farwing_client_core::features::file_transfer::controller::Transport;
+#[cfg(feature = "host")]
 pub(crate) use farwing_client_core::features::file_transfer::{TIMEOUT, lock};
-#[allow(unused_imports)]
-use std::{sync::Mutex, time::Duration};

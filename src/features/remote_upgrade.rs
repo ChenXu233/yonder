@@ -17,8 +17,6 @@ use crate::ui::{controls, theme};
 // readiness checks and reconnect.
 const DISCONNECT_GRACE: Duration = Duration::from_secs(21);
 
-pub(crate) use farwing_client_core::session::controller::target::UPDATE_PROBE_INTERVAL;
-
 #[derive(Default)]
 struct State {
     started: Option<Instant>,

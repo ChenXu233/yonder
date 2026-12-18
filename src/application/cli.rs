@@ -1568,7 +1568,7 @@ pub async fn dev_input(
         };
         let result = async {
             let runner = Runner::start(
-                connection.stream_control_handle(),
+                connection.peer.stream_control_handle(),
                 exchange,
                 &runner_options,
             )

@@ -3,9 +3,9 @@
 //! summary of what it showed, sent when the window closes or switches to
 //! another device.
 
-use crate::account::client::AuthenticatedClient;
+use super::viewing::ViewerClient;
 use crate::diagnostics::performance::PerformanceMonitor;
-use crate::features::stream_control::StreamControlHandle;
+use crate::features::stream_control::controller::handle::StreamControlHandle;
 use farwing_protocol::api::{DirectRecord, RecordReport, ViewerReport};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,7 @@ const STALL: Duration = Duration::from_millis(300);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A new visit.
-pub(crate) fn new_visit() -> String {
+pub(super) fn new_visit() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
@@ -95,7 +95,11 @@ impl Tally {
         let samples = f64::from(self.samples.max(1));
         ViewerReport {
             route: route.to_owned(),
-            relay: if route == "relay" { self.relay.to_owned() } else { String::new() },
+            relay: if route == "relay" {
+                self.relay.to_owned()
+            } else {
+                String::new()
+            },
             seconds: self.samples / SAMPLES_PER_SECOND,
             width: self.width,
             height: self.height,
@@ -108,25 +112,23 @@ impl Tally {
 }
 
 /// Where the summary goes.
-struct Bound {
+struct Bound<C> {
     /// The account or visitor the connection was made as; a direct
     /// connection reports as the account this device is signed in to.
-    client: Option<Arc<AuthenticatedClient>>,
+    client: Option<Arc<C>>,
     report: RecordReport,
 }
 
 /// One visit's summary, sampled from the window's current connection.
-pub(super) struct VisitRecord {
+pub(super) struct VisitRecord<C> {
     tally: Arc<Mutex<Tally>>,
     control: Arc<Mutex<Option<StreamControlHandle>>>,
-    bound: Mutex<Option<Bound>>,
+    bound: Mutex<Option<Bound<C>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
-impl VisitRecord {
-    pub(super) fn start(
-        mut monitor: watch::Receiver<Option<PerformanceMonitor>>,
-    ) -> Self {
+impl<C: ViewerClient> VisitRecord<C> {
+    pub(super) fn start(mut monitor: watch::Receiver<Option<PerformanceMonitor>>) -> Self {
         let tally = Arc::new(Mutex::new(Tally::default()));
         let control = Arc::new(Mutex::new(None::<StreamControlHandle>));
         let task = {
@@ -150,7 +152,9 @@ impl VisitRecord {
                     logged += 1;
                     if logged % (SAMPLES_PER_SECOND * 2) == 0 {
                         let s = current.snapshot();
-                        let audio = lock(&control).as_ref().is_some_and(|c| c.audio().snapshot().receiving);
+                        let audio = lock(&control)
+                            .as_ref()
+                            .is_some_and(|c| c.playback().receiving());
                         tracing::debug!(target: "farwing::viewer_rate", mbps = s.bitrate_mbps,
                             fps = s.actual_fps, size = ?s.decoded_resolution, route = %s.connection,
                             forwarded, audio, "viewer rate");
@@ -180,7 +184,7 @@ impl VisitRecord {
     /// for a connection without the server, what the record needs.
     pub(super) fn bind(
         &self,
-        client: Option<Arc<AuthenticatedClient>>,
+        client: Option<Arc<C>>,
         visit: &str,
         host_device_id: &str,
         controller_device_id: &str,
@@ -210,8 +214,8 @@ impl VisitRecord {
         }
         let client = match client {
             Some(client) => client,
-            None => match AuthenticatedClient::from_saved_session() {
-                Ok(client) if !client.is_guest() => Arc::new(client),
+            None => match C::from_saved_session() {
+                Ok(client) if !client.account().is_guest() => Arc::new(client),
                 _ => return,
             },
         };
@@ -221,7 +225,9 @@ impl VisitRecord {
         report.viewer = Some(viewer);
         let sent = tokio::time::timeout(
             SEND_TIMEOUT,
-            client.request(|api| async move { api.record_report(&report).await }),
+            client
+                .account()
+                .request(|api| async move { api.record_report(&report).await }),
         )
         .await;
         match sent {

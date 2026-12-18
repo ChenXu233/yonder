@@ -4,6 +4,7 @@ use super::{
     ViewerLaunchConfig, ViewerWindowEvent, device_switch::DeviceSwitcher, run_connecting_viewer_window,
 };
 use crate::account::client::AuthenticatedClient;
+#[cfg(test)]
 use crate::features::stream_control::StreamControlHandle;
 use crate::i18n::t;
 use crate::media::ConnectionMediaOptions;
@@ -217,6 +218,7 @@ impl ViewerOutput {
 }
 
 impl Presentation for ViewerOutput {
+    type Client = AuthenticatedClient;
     type Display = ViewerDisplayHandle;
     type Video = NativeViewerSession;
 
@@ -275,7 +277,7 @@ impl Presentation for ViewerOutput {
 
     fn listening(
         &mut self,
-        control: StreamControlHandle,
+        peer: &Arc<NativePeer>,
         alias: &str,
         error: Option<String>,
     ) -> Result<()> {
@@ -286,11 +288,18 @@ impl Presentation for ViewerOutput {
             t().session.error_audio_window_closed
         };
         self.events
-            .send(ViewerWindowEvent::Listening(AudioView::new(control, error), alias.to_owned()))
+            .send(ViewerWindowEvent::Listening(AudioView::new(peer.stream_control_handle(), error), alias.to_owned()))
             .map_err(|_| anyhow!("{closed}"))
     }
 
     fn playing(&mut self, mut viewer: NativeViewerSession) -> Result<()> {
+        // Measurement aid (with FARWING_DEV_MIC_TONE): the microphone starts with
+        // the picture instead of from the window's menu.
+        if std::env::var_os("FARWING_DEV_MIC_ON").is_some()
+            && let Err(error) = viewer.stream_control.set_microphone_enabled(true)
+        {
+            tracing::warn!(%error, "development microphone start failed");
+        }
         if let Some(switcher) = &self.switcher {
             viewer.set_device_switch(switcher.clone());
         }

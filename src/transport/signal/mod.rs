@@ -9,12 +9,7 @@ pub(crate) use farwing_client_core::session::signal::router;
 pub(crate) use farwing_client_core::session::signal::{SignalPushHandler, SocketState};
 #[cfg(feature = "controller")]
 pub use farwing_client_core::session::signal::ControlSessionInfo;
-#[cfg(feature = "controller")]
-pub(crate) use farwing_client_core::session::signal::{
-    identity, presence_available, wait_presence,
-};
-#[cfg(feature = "controller")]
-pub(crate) use controller::NegotiationEvent;
+
 #[cfg(feature = "controller")]
 mod controller;
 #[cfg(feature = "desktop")]
@@ -43,6 +38,11 @@ impl std::ops::DerefMut for SignalSession {
 }
 
 impl SignalSession {
+    #[cfg(feature = "controller")]
+    pub(crate) fn into_shared(self) -> Session {
+        self.0
+    }
+
     pub async fn connect(ticket: RealtimeTicket, role: SignalRole) -> Result<Self> {
         Self::connect_cancellable(ticket, role, &tokio_util::sync::CancellationToken::new()).await
     }

@@ -153,6 +153,9 @@ fn install_handlers(
             if matches!(label.as_str(), label::CONTROL | label::SESSION) {
                 stream_control.set_data_channel_open(&label, true);
             }
+            if matches!(label.as_str(), label::SESSION | label::BULK) {
+                stream_control.file_transfer().wake();
+            }
             if label == label::CONTROL {
                 fct.set_control_stream(opened_channel.id(), true);
             } else {

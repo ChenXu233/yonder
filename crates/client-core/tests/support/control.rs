@@ -22,22 +22,22 @@ use tokio::sync::mpsc;
 enum Event {
     Open(Channel),
     Connected,
-    Hello(u16, Bytes),
     Session(Bytes),
 }
 
 pub struct Endpoint {
     pub receiver: ControlReceiver,
     fct: FctControl,
+    hellos: mpsc::UnboundedReceiver<(u16, Bytes)>,
     events: mpsc::UnboundedReceiver<Event>,
 }
 
 impl Endpoint {
     fn new(core: &ConnectionCore) -> (Self, mpsc::UnboundedSender<Event>) {
         let (tx, events) = mpsc::unbounded_channel();
-        let control = tx.clone();
+        let (control, hellos) = mpsc::unbounded_channel();
         let receiver: ControlReceiver = Arc::new(move |id, data| {
-            let _ = control.send(Event::Hello(id, Bytes::copy_from_slice(data)));
+            let _ = control.send((id, Bytes::copy_from_slice(data)));
             Ok(())
         });
         (
@@ -45,6 +45,7 @@ impl Endpoint {
                 receiver,
                 fct: core.control.clone(),
                 events,
+                hellos,
             },
             tx,
         )
@@ -82,9 +83,7 @@ impl Endpoint {
     }
 
     async fn hello(&mut self, ch: &Channel) -> Result<peer::ReceivedHello> {
-        let Event::Hello(id, bytes) = self.next().await? else {
-            bail!("expected FCT HELLO")
-        };
+        let (id, bytes) = self.hellos.recv().await.context("expected FCT HELLO")?;
         assert_eq!(id, ch.id());
         peer::decode_hello(&bytes)?.context("missing peer HELLO")
     }
@@ -145,21 +144,48 @@ pub async fn start_viewing(viewer: Endpoint, host: Endpoint) -> Result<()> {
         .context("timed out opening viewer channels or requesting capture")?
 }
 
-async fn exchange(mut viewer: Endpoint, mut host: Endpoint) -> Result<()> {
-    let mut control = ViewerControl::new(peer::hello(&[]));
-    let ((viewer_control, viewer_session), (host_control, host_session)) =
-        tokio::try_join!(viewer.open(Some(&mut control)), host.open(None))?;
+async fn exchange(viewer: Endpoint, host: Endpoint) -> Result<()> {
+    tokio::try_join!(request_viewing(viewer), accept_viewing(host, &[]))?;
+    Ok(())
+}
 
+async fn request_viewing(mut viewer: Endpoint) -> Result<()> {
+    let mut control = ViewerControl::new(peer::hello(&[]));
+    let (viewer_control, viewer_session) = viewer.open(Some(&mut control)).await?;
     let hello = control.hello_request(None).context("HELLO unavailable")?;
+    let request = peer::decode_hello(&hello)?.context("invalid HELLO")?;
     viewer.fct.send_control(&viewer_control, hello).await?;
-    let request = host.hello(&host_control).await?;
-    assert!(!request.response && request.hello.features.is_empty());
-    let reply = peer::hello_response(&peer::hello(&[]), request.request_id);
-    host.fct.send_control(&host_control, reply).await?;
     let answer = viewer.hello(&viewer_control).await?;
     assert!(answer.response && answer.request_id == request.request_id);
     assert!(control.receive_hello(answer).is_none());
     assert!(control.handshake.status().ready());
+
+    let Some(SessionBody::Displays(list)) = viewer.session().await?.body else {
+        bail!("expected display list")
+    };
+    control.apply_displays(list);
+    let id = control.first_screen().context("no desktop available")?;
+    let (sequence, request) = control.capture(id, true)?;
+    viewer_session.send_all([request.into()], || true).await?;
+    let response = viewer.session().await?;
+    assert!(response.response && response.sequence() == sequence);
+    let Some(SessionBody::Displays(list)) = response.body else {
+        bail!("missing capture response")
+    };
+    control.apply_displays(list);
+    assert_eq!(preferred_track(&control.screens, Some(id), None), Some(0));
+    Ok(())
+}
+
+/// The host serves both the standalone viewer control and the full controller.
+pub async fn accept_viewing(mut host: Endpoint, features: &[&str]) -> Result<()> {
+    let (host_control, host_session) = host.open(None).await?;
+    let request = host.hello(&host_control).await?;
+    let hello = peer::hello(features);
+    assert!(!request.response);
+    assert_eq!(request.hello.features, hello.features);
+    let reply = peer::hello_response(&hello, request.request_id);
+    host.fct.send_control(&host_control, reply).await?;
 
     let displays = |revision, track| {
         SessionBody::Displays(wire::Displays {
@@ -178,15 +204,16 @@ async fn exchange(mut viewer: Endpoint, mut host: Endpoint) -> Result<()> {
     host_session
         .send_all([wire::push(displays(1, -1)).into()], || true)
         .await?;
-    let Some(SessionBody::Displays(list)) = viewer.session().await?.body else {
-        bail!("expected display list")
+    let capture = loop {
+        let received = host.session().await?;
+        assert!(!received.response);
+        if !matches!(received.body, Some(SessionBody::StreamRequest(_))) {
+            break received;
+        }
+        let reply = wire::answer(received.request_id, Ok(()));
+        host_session.send_all([reply.into()], || true).await?;
     };
-    control.apply_displays(list);
-    let id = control.first_screen().context("no desktop available")?;
-    let (sequence, request) = control.capture(id, true)?;
-    viewer_session.send_all([request.into()], || true).await?;
-    let capture = host.session().await?;
-    assert!(!capture.response && capture.sequence() == sequence);
+    assert_ne!(capture.request_id, 0);
     assert!(matches!(
         capture.body,
         Some(SessionBody::Capture(wire::CaptureControl {
@@ -197,12 +224,5 @@ async fn exchange(mut viewer: Endpoint, mut host: Endpoint) -> Result<()> {
     ));
     let reply = wire::response(capture.request_id, displays(2, 0));
     host_session.send_all([reply.into()], || true).await?;
-    let response = viewer.session().await?;
-    assert!(response.response && response.sequence() == sequence);
-    let Some(SessionBody::Displays(list)) = response.body else {
-        bail!("missing capture response")
-    };
-    control.apply_displays(list);
-    assert_eq!(preferred_track(&control.screens, Some(id), None), Some(0));
     Ok(())
 }

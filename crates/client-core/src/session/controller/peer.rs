@@ -47,6 +47,14 @@ impl SessionPeer {
             TransportChoice::Relay => IcePolicy::Relay,
         };
         let rtc = ControllerPeer::new(ice_servers, policy, nat).await?;
+        Self::bind(rtc, bind).await
+    }
+
+    /// Attach the desktop tracks and channels to an unnegotiated RTC peer.
+    pub async fn bind(
+        rtc: ControllerPeer,
+        bind: impl AsyncFnOnce(&ConnectionCore, PerformanceMonitor) -> Result<SessionChannels>,
+    ) -> Result<Self> {
         let core = rtc.core();
         let connection = &core.connection;
         let performance = PerformanceMonitor::new(crate::i18n::t().session.auto);

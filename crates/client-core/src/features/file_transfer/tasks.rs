@@ -1,19 +1,24 @@
 //! Controller side of FILE v2: management requests and the upload/download
 //! state machines of one persisted task record.
 use super::{
+    controller::{Inbound, Registration, Transport},
     model::{FileEntry, FileInfo, PartialFile, entry},
+    plan, service,
     service::{Direction, Record, Repository, TaskState},
-    storage,
+    storage::LocalFiles,
     wire::{self, Body, code, conflict},
-    *,
 };
 use crate::i18n::t;
 use crate::transport::transfer::{CHUNK, Chunk, kind};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use std::{path::PathBuf, sync::Arc, time::Instant};
-use tokio_util::sync::CancellationToken;
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 /// The remote browser's name for the drive and common-location list.
 const ROOTS: &str = ":/";
@@ -39,8 +44,9 @@ pub(super) async fn directory(
         anyhow::bail!("{}", t().features.transfer_unexpected_listing_reply);
     };
     ensure!(
-        listing.entries.len() <= storage::MAX_FILES,
-        "{}", t().features.transfer_remote_too_many_entries
+        listing.entries.len() <= plan::MAX_FILES,
+        "{}",
+        t().features.transfer_remote_too_many_entries
     );
     let base = if listing.path.is_empty() {
         path
@@ -57,13 +63,22 @@ pub(super) async fn directory(
                     && e.path.len() < 65536
                     && !e.name.contains('\0')
                     && !e.path.contains('\0'),
-                "{}", t().features.transfer_remote_path_invalid
+                "{}",
+                t().features.transfer_remote_path_invalid
             );
             let full_path = if roots {
-                ensure!(!e.path.is_empty(), "{}", t().features.transfer_remote_path_invalid);
+                ensure!(
+                    !e.path.is_empty(),
+                    "{}",
+                    t().features.transfer_remote_path_invalid
+                );
                 e.path
             } else {
-                ensure!(!e.name.contains(['\\', '/']), "{}", t().features.transfer_remote_path_invalid);
+                ensure!(
+                    !e.name.contains(['\\', '/']),
+                    "{}",
+                    t().features.transfer_remote_path_invalid
+                );
                 service::join_remote(&base, &e.name)
             };
             let entry_type = match e.kind {
@@ -103,10 +118,6 @@ pub(super) async fn make_dir(
     name: String,
     stop: CancellationToken,
 ) -> Result<String> {
-    ensure!(
-        storage::safe_relative(&name)?.components().count() == 1,
-        "{}", t().features.transfer_folder_name_invalid
-    );
     match wire
         .request(Body::MakeDir(wire::MakeDir { parent, name }), &stop)
         .await?
@@ -147,7 +158,11 @@ pub(super) async fn remove(
 }
 
 /// Delete the host's partial files of a cancelled upload.
-pub(super) async fn discard(wire: Arc<Transport>, key: String, stop: CancellationToken) -> Result<()> {
+pub(super) async fn discard(
+    wire: Arc<Transport>,
+    key: String,
+    stop: CancellationToken,
+) -> Result<()> {
     let cancel = wire::Cancel {
         transfer: 0,
         key,
@@ -189,7 +204,7 @@ async fn stop_remote(wire: &Transport, transfer: u32) {
     .await;
 }
 
-pub(super) async fn run(
+pub(super) async fn run<F: LocalFiles>(
     wire: Arc<Transport>,
     mut record: Record,
     repo: Arc<Repository>,
@@ -200,8 +215,8 @@ pub(super) async fn run(
         record.error = None;
         repo.save(&record)?;
         match record.direction {
-            Direction::Upload => upload(&wire, &stop, &mut record, &repo).await,
-            Direction::Download => download(&wire, &stop, &mut record, &repo).await,
+            Direction::Upload => upload::<F>(&wire, &stop, &mut record, &repo).await,
+            Direction::Download => download::<F>(&wire, &stop, &mut record, &repo).await,
         }
     }
     .await;
@@ -226,7 +241,9 @@ pub(super) async fn run(
         .max(repo.transferred(&record.key))
         .max(record.completed_bytes());
     if let Err(e) = repo.save(&record) {
-        repo.report((t().features.transfer_resume_save_failed)(&format!("{e:#}")));
+        repo.report((t().features.transfer_resume_save_failed)(&format!(
+            "{e:#}"
+        )));
     }
     tracing::info!(
         key = %record.key,
@@ -273,14 +290,18 @@ impl Saver {
 
 /// A failed `ItemDone` as an error naming the item.
 fn item_failure(done: &wire::ItemDone, items: &[FileInfo]) -> anyhow::Error {
-    let failure = done.failure().unwrap_or_else(|| wire::Failure::new(code::PROTOCOL, ""));
+    let failure = done
+        .failure()
+        .unwrap_or_else(|| wire::Failure::new(code::PROTOCOL, ""));
     match items.get(done.entry as usize) {
-        Some(item) => anyhow::Error::new(failure).context((t().features.transfer_item_failed)(&item.rel_path)),
+        Some(item) => {
+            anyhow::Error::new(failure).context((t().features.transfer_item_failed)(&item.rel_path))
+        }
         None => failure.into(),
     }
 }
 
-async fn upload(
+async fn upload<F: LocalFiles>(
     wire: &Arc<Transport>,
     stop: &CancellationToken,
     r: &mut Record,
@@ -289,16 +310,23 @@ async fn upload(
     if !r.initialized {
         let source = PathBuf::from(&r.source);
         let scan_stop = stop.clone();
-        let (root, folder, files) =
-            tokio::task::spawn_blocking(move || storage::scan(&source, &scan_stop)).await??;
+        let (root, folder, files, total) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let (root, folder, files) = F::scan(&source, &scan_stop)?;
+            let total = F::validate_manifest(&files)?;
+            Ok((root, folder, files, total))
+        })
+        .await??;
         r.local_root = Some(root);
         r.folder = folder;
         r.files = files;
         r.initialized = true;
-        r.total = storage::validate_manifest(&r.files)?;
+        r.total = total;
         repo.save(r)?;
     }
-    let root = r.local_root.clone().context(t().features.transfer_local_source_invalid)?;
+    let root = r
+        .local_root
+        .clone()
+        .context(t().features.transfer_local_source_invalid)?;
     if !r.started {
         let name = if r.folder.is_empty() {
             r.files
@@ -339,7 +367,7 @@ async fn upload(
     };
     r.started = true;
     repo.save(r)?;
-    let result = send_items(wire, stop, &mut transfer, r, repo, &root, &pending, plan).await;
+    let result = send_items::<F>(wire, stop, &mut transfer, r, repo, &root, &pending, plan).await;
     if result.is_err() {
         stop_remote(wire, transfer.id).await;
     }
@@ -347,7 +375,7 @@ async fn upload(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_items(
+async fn send_items<F: LocalFiles>(
     wire: &Arc<Transport>,
     stop: &CancellationToken,
     transfer: &mut Registration,
@@ -359,7 +387,8 @@ async fn send_items(
 ) -> Result<()> {
     ensure!(
         plan.transfer == transfer.id && plan.items.len() == pending.len(),
-        "{}", t().features.transfer_upload_plan_mismatch
+        "{}",
+        t().features.transfer_upload_plan_mismatch
     );
     // The host's partial files count only when their tails match ours.
     let offsets = {
@@ -368,7 +397,7 @@ async fn send_items(
             items
                 .iter()
                 .zip(&plans)
-                .map(|(item, plan)| storage::confirm(&root, item, plan))
+                .map(|(item, plan)| plan::confirm(item, plan, || F::open_source(&root, item)))
                 .collect::<Result<Vec<_>>>()
         })
         .await??
@@ -424,7 +453,9 @@ async fn send_items(
                 skipped: false,
             },
         );
-        *unconfirmed = unconfirmed.checked_sub(1).context(t().features.transfer_host_confirmed_twice)?;
+        *unconfirmed = unconfirmed
+            .checked_sub(1)
+            .context(t().features.transfer_host_confirmed_twice)?;
         Ok(())
     };
     for (index, item) in pending.iter().enumerate() {
@@ -437,8 +468,7 @@ async fn send_items(
             None
         } else {
             let (root, item) = (root.to_owned(), item.clone());
-            let file =
-                tokio::task::spawn_blocking(move || storage::open_source(&root, &item)).await??;
+            let file = tokio::task::spawn_blocking(move || F::open_source(&root, &item)).await??;
             let mut file = tokio::fs::File::from_std(file);
             file.seek(std::io::SeekFrom::Start(offset)).await?;
             Some(file)
@@ -488,14 +518,17 @@ async fn send_items(
     }
     // Every byte is out; the host confirms each saved item.
     while unconfirmed > 0 {
-        let message = transfer.next().await.context(t().features.transfer_waiting_host_save)?;
+        let message = transfer
+            .next()
+            .await
+            .context(t().features.transfer_waiting_host_save)?;
         confirm(message, r, &mut unconfirmed)?;
         saver.save(repo, r)?;
     }
     Ok(())
 }
 
-async fn download(
+async fn download<F: LocalFiles>(
     wire: &Arc<Transport>,
     stop: &CancellationToken,
     r: &mut Record,
@@ -508,7 +541,7 @@ async fn download(
             .rsplit(['\\', '/'])
             .next()
             .context(t().features.transfer_remote_source_invalid)?;
-        let relative = storage::safe_relative(name)?;
+        let relative = F::safe_relative(name)?;
         if r.policy == conflict::SKIP && PathBuf::from(&r.destination).join(relative).exists() {
             r.state = TaskState::Skipped;
             return Ok(());
@@ -523,14 +556,14 @@ async fn download(
     let Body::Manifest(manifest) = wire.request(Body::Download(request), stop).await? else {
         anyhow::bail!("{}", t().features.transfer_unexpected_manifest_reply);
     };
-    let result = receive_items(wire, stop, &mut transfer, r, repo, manifest).await;
+    let result = receive_items::<F>(wire, stop, &mut transfer, r, repo, manifest).await;
     if result.is_err() {
         stop_remote(wire, transfer.id).await;
     }
     result
 }
 
-async fn receive_items(
+async fn receive_items<F: LocalFiles>(
     wire: &Arc<Transport>,
     stop: &CancellationToken,
     transfer: &mut Registration,
@@ -538,9 +571,17 @@ async fn receive_items(
     repo: &Repository,
     manifest: wire::Manifest,
 ) -> Result<()> {
-    ensure!(manifest.transfer == transfer.id, "{}", t().features.transfer_manifest_task_mismatch);
-    let files = manifest.items.iter().map(FileInfo::from).collect::<Vec<_>>();
-    let total = storage::validate_manifest(&files)?;
+    ensure!(
+        manifest.transfer == transfer.id,
+        "{}",
+        t().features.transfer_manifest_task_mismatch
+    );
+    let files = manifest
+        .items
+        .iter()
+        .map(FileInfo::from)
+        .collect::<Vec<_>>();
+    let total = F::validate_manifest(&files)?;
     if r.initialized {
         ensure!(
             r.folder == manifest.folder
@@ -559,32 +600,13 @@ async fn receive_items(
         let folder = r.folder.clone();
         let policy = r.policy;
         r.local_root = Some(
-            tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-                let root = storage::canonical_dir(&dest)?;
-                if folder.is_empty() {
-                    return Ok(root);
-                }
-                let relative = storage::safe_relative(&folder)?;
-                ensure!(relative.components().count() == 1, "{}", t().features.transfer_remote_folder_has_path);
-                let mut target = root.join(&relative);
-                if target.exists() && policy == conflict::RENAME {
-                    for i in 1..10000 {
-                        target = root.join(format!("{folder} ({i})"));
-                        if !target.exists() {
-                            break;
-                        }
-                    }
-                    ensure!(!target.exists(), "{}", t().features.transfer_target_folder_unavailable);
-                }
-                if !target.exists() {
-                    std::fs::create_dir(&target)?;
-                }
-                storage::canonical_dir(&target)
-            })
-            .await??,
+            tokio::task::spawn_blocking(move || F::download_root(&dest, &folder, policy)).await??,
         );
     }
-    let root = r.local_root.clone().context(t().features.transfer_download_folder_invalid)?;
+    let root = r
+        .local_root
+        .clone()
+        .context(t().features.transfer_download_folder_invalid)?;
     r.started = true;
     repo.save(r)?;
     // Offer what is already here: partial files with their tail digests.
@@ -596,7 +618,7 @@ async fn receive_items(
                 .iter()
                 .map(|item| {
                     let old = partial.iter().find(|p| p.info.rel_path == item.rel_path);
-                    storage::plan(&root, &key, item, policy, old)
+                    F::plan(&root, &key, item, policy, old)
                 })
                 .collect::<Result<Vec<_>>>()
         })
@@ -619,7 +641,8 @@ async fn receive_items(
                 .iter()
                 .zip(&accepted.offsets)
                 .all(|(h, &offset)| h.plan.skip || offset == 0 || offset == h.plan.offset),
-        "{}", t().features.transfer_host_resume_offset_invalid
+        "{}",
+        t().features.transfer_host_resume_offset_invalid
     );
     let expected = (0..holdings.len())
         .filter(|&i| !holdings[i].plan.skip)
@@ -632,37 +655,39 @@ async fn receive_items(
         resumed = expected.iter().map(|&i| accepted.offsets[i]).sum::<u64>(),
         "file download starting"
     );
-    let mut received = r.completed_bytes()
-        + expected
-            .iter()
-            .map(|&i| accepted.offsets[i])
-            .sum::<u64>();
+    let mut received =
+        r.completed_bytes() + expected.iter().map(|&i| accepted.offsets[i]).sum::<u64>();
     repo.progress(&r.key, received, false);
     let mut saver = Saver::new();
-    let mut open: Option<storage::Receiving> = None;
+    let mut open: Option<F::Receiving> = None;
     let mut next_item = 0;
     while next_item < expected.len() {
         let chunk = match transfer.next().await? {
             Inbound::Chunk(chunk) => chunk,
             Inbound::ItemDone(done) => {
-                ensure!(!done.error.is_empty(), "{}", t().features.transfer_download_unexpected_confirmation);
+                ensure!(
+                    !done.error.is_empty(),
+                    "{}",
+                    t().features.transfer_download_unexpected_confirmation
+                );
                 return Err(item_failure(&done, &r.files));
             }
         };
         let index = expected[next_item];
         ensure!(
             chunk.entry as usize == index,
-            "{}", t().features.transfer_host_entry_order
+            "{}",
+            t().features.transfer_host_entry_order
         );
         let item = r.files[index].clone();
         if item.directory {
             ensure!(
                 chunk.data.is_empty() && chunk.last,
-                "{}", t().features.transfer_host_sent_directory_data
+                "{}",
+                t().features.transfer_host_sent_directory_data
             );
             let (root, directory) = (root.clone(), item.clone());
-            tokio::task::spawn_blocking(move || storage::make_directory(&root, &directory))
-                .await??;
+            tokio::task::spawn_blocking(move || F::make_directory(&root, &directory)).await??;
             upsert(
                 r,
                 PartialFile {
@@ -680,48 +705,46 @@ async fn receive_items(
             let partial = holdings[index].partial.clone();
             let (root, key, offset) = (root.clone(), r.key.clone(), accepted.offsets[index]);
             open = Some(
-                tokio::task::spawn_blocking(move || storage::open(&root, &key, &partial, offset))
+                tokio::task::spawn_blocking(move || F::open(&root, &key, &partial, offset))
                     .await??,
             );
         }
-        let receiving = open.as_mut().expect("opened above");
+        let (file, position) = F::output(open.as_mut().expect("opened above"));
         ensure!(
-            chunk.offset == receiving.position,
-            "{}", t().features.transfer_host_data_not_contiguous
+            chunk.offset == *position,
+            "{}",
+            t().features.transfer_host_data_not_contiguous
         );
         let len = chunk.data.len();
-        let end = receiving
-            .position
+        let end = position
             .checked_add(len as u64)
             .filter(|end| *end <= item.size)
             .context(t().features.transfer_chunk_exceeds_size)?;
-        receiving
-            .file
-            .write_all(&chunk.data)
+        file.write_all(&chunk.data)
             .await
             .context(t().features.transfer_local_write_failed)?;
-        receiving.position = end;
+        *position = end;
         wire.delivered(transfer, len).await?;
         received += len as u64;
         repo.progress(&r.key, received, false);
         if chunk.last {
             let receiving = open.take().expect("opened above");
-            receiving_done(r, repo, &root, receiving, &mut saver).await?;
+            receiving_done::<F>(r, repo, &root, receiving, &mut saver).await?;
             next_item += 1;
         }
     }
     Ok(())
 }
 
-async fn receiving_done(
+async fn receiving_done<F: LocalFiles>(
     r: &mut Record,
     repo: &Repository,
     root: &std::path::Path,
-    mut receiving: storage::Receiving,
+    mut receiving: F::Receiving,
     saver: &mut Saver,
 ) -> Result<()> {
-    receiving.file.flush().await?;
-    let partial = storage::finish(receiving, root, &r.key, r.policy).await?;
+    F::output(&mut receiving).0.flush().await?;
+    let partial = F::finish(receiving, root, &r.key, r.policy).await?;
     upsert(r, partial);
     saver.save(repo, r)
 }

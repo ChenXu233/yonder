@@ -2,16 +2,12 @@ use super::{
     model::{FileEntry, FileInfo, PartialFile, entry},
     wire,
 };
-#[cfg(feature = "controller")]
-use super::service::Record;
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 pub(super) use farwing_client_core::features::file_transfer::plan::{Holding, MAX_FILES};
 use farwing_client_core::features::file_transfer::plan::{self as resume, Conflict, Existing};
-#[cfg(any(feature = "controller", test))]
+#[cfg(test)]
 use sha2::{Digest, Sha256};
-#[cfg(feature = "controller")]
-use std::io::Read;
 use std::{
     fs::{File, OpenOptions},
     io::{Seek, SeekFrom},
@@ -215,6 +211,15 @@ pub(super) fn scan(
     source: &Path,
     cancel: &CancellationToken,
 ) -> Result<(PathBuf, String, Vec<FileInfo>)> {
+    let entries = scan_entries(source, cancel)?;
+    validate_manifest(&entries.2)?;
+    Ok(entries)
+}
+/// The controller validates and totals the manifest when it creates the transfer.
+pub(super) fn scan_entries(
+    source: &Path,
+    cancel: &CancellationToken,
+) -> Result<(PathBuf, String, Vec<FileInfo>)> {
     let m = not_link(source)?;
     let source = dunce::canonicalize(source)?;
     let folder = if m.is_dir() {
@@ -262,7 +267,6 @@ pub(super) fn scan(
         ensure!(files.len() <= MAX_FILES, "{}", t().features.transfer_too_many_files);
     }
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    validate_manifest(&files)?;
     Ok((root, folder, files))
 }
 pub(super) fn open_source(root: &Path, item: &FileInfo) -> Result<File> {
@@ -612,49 +616,6 @@ pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
     });
     Ok(entries)
 }
-#[cfg(feature = "controller")]
-#[derive(Clone)]
-pub(crate) struct Store(PathBuf);
-#[cfg(feature = "controller")]
-impl Store {
-    pub(crate) fn new(account: &str, device: &str) -> Result<Self> {
-        crate::account::api::validate_device_id(device)?;
-        ensure!(!account.is_empty(), "{}", t().features.transfer_account_unknown);
-        Ok(Self(
-            crate::product::local_data_dir()
-                .context(t().features.transfer_config_dir_unavailable)?
-                .join("file-transfer")
-                .join(format!("{:x}", Sha256::digest(account)))
-                .join(format!("{device}.json")),
-        ))
-    }
-    pub(super) fn load(&self) -> Result<Vec<Record>> {
-        let f = match File::open(&self.0) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(e) => return Err(e.into()),
-        };
-        let mut b = Vec::new();
-        f.take(64 * 1024 * 1024 + 1).read_to_end(&mut b)?;
-        ensure!(b.len() <= 64 * 1024 * 1024, "{}", t().features.transfer_history_too_large);
-        let records: Vec<Record> = serde_json::from_slice(&b)?;
-        ensure!(records.len() <= 256, "{}", t().features.transfer_history_too_long);
-        for r in &records {
-            ensure!(uuid::Uuid::parse_str(&r.key).is_ok(), "{}", t().features.transfer_record_id_invalid);
-            validate_manifest(&r.files)?;
-            for f in &r.partial {
-                safe_relative(&f.target)?;
-            }
-        }
-        Ok(records)
-    }
-    pub(super) fn save(&self, r: &[Record]) -> Result<()> {
-        ensure!(r.len() <= 256, "{}", t().features.transfer_records_full);
-        let b = serde_json::to_vec(r)?;
-        ensure!(b.len() <= 64 * 1024 * 1024, "{}", t().features.transfer_records_too_large);
-        crate::storage::write_bytes(&self.0, &b)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -665,6 +626,46 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("farwing-ft-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dunce::canonicalize(dir).unwrap()
+    }
+
+    #[cfg(feature = "controller")]
+    #[test]
+    fn shared_history_reads_and_preserves_windows_resume_records() -> Result<()> {
+        use super::super::local::NativeFiles;
+        use farwing_client_core::features::file_transfer::storage::Store;
+
+        let root = scratch("history");
+        let folder = root
+            .join("file-transfer")
+            .join("2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90");
+        std::fs::create_dir_all(&folder)?;
+        let path = folder.join("a2b3c4d5e6f7g2h3.json");
+        let saved = serde_json::json!([{
+            "key": "73024ca3-8011-427a-a60d-46821b67c939",
+            "direction": "Download", "source": "D:\\data.bin", "destination": "C:\\Downloads",
+            "policy": 2, "state": "Paused", "error": null, "total": 100, "confirmed": 40,
+            "folder": "", "initialized": true, "started": true, "local_root": "C:\\Downloads",
+            "files": [{"rel_path": "data.bin", "size": 100, "modified_ns": 12300, "directory": false}],
+            "partial": [{
+                "info": {"rel_path": "data.bin", "size": 100, "modified_ns": 12300, "directory": false},
+                "target": "data (1).bin", "done": false, "skipped": false
+            }]
+        }]);
+        std::fs::write(&path, serde_json::to_vec(&saved)?)?;
+        let store = Store::new(&root, "alice", "a2b3c4d5e6f7g2h3")?;
+        let mut records = store.load::<NativeFiles>()?;
+        assert_eq!(serde_json::to_value(&records)?, saved);
+        records[0].confirmed = 80;
+        store.save(&records)?;
+        let mut expected = saved;
+        expected[0]["confirmed"] = 80.into();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?, expected);
+        assert!(Store::new(&root, "bob", "a2b3c4d5e6f7g2h3")?.load::<NativeFiles>()?.is_empty());
+        expected[0]["partial"][0]["target"] = "../outside.bin".into();
+        std::fs::write(&path, serde_json::to_vec(&expected)?)?;
+        assert!(store.load::<NativeFiles>().is_err());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

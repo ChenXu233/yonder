@@ -132,33 +132,6 @@ impl AuthenticatedClient {
         Ok(client)
     }
 
-    #[cfg(feature = "controller")]
-    pub(crate) fn viewing_settings_store(
-        &self,
-        publisher_id: &str,
-    ) -> Result<crate::features::viewing_settings::ViewingSettingsStore> {
-        crate::features::viewing_settings::ViewingSettingsStore::new(
-            &crate::product::local_data_dir()?,
-            self.user_id(),
-            publisher_id,
-        )
-    }
-    #[cfg(feature = "controller")]
-    pub(crate) fn port_mapping_store(
-        &self,
-        publisher_id: &str,
-    ) -> Result<crate::features::port_mapping::store::Store> {
-        let data_dir = crate::product::local_data_dir().context(t().features.mapping_no_settings_dir)?;
-        crate::features::port_mapping::store::Store::new(&data_dir, self.user_id(), publisher_id)
-    }
-    #[cfg(feature = "controller")]
-    pub(crate) fn file_transfer_store(
-        &self,
-        publisher_id: &str,
-    ) -> Result<crate::features::file_transfer::Store> {
-        crate::features::file_transfer::Store::new(self.user_id(), publisher_id)
-    }
-
     pub(crate) async fn close_device_owner(&self) {
         if let Some(runtime) = self.owned_device.lock().await.take() {
             runtime.close().await;

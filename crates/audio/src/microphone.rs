@@ -813,6 +813,9 @@ where
 impl farwing_client_core::features::stream_control::controller::handle::endpoints::Microphone
     for Microphone
 {
+    fn set_quality(&self, quality: crate::encoder::Quality) -> Result<()> {
+        Microphone::set_quality(self, quality)
+    }
     fn configured(&self) -> bool {
         Microphone::configured(self)
     }

@@ -117,7 +117,7 @@ async fn run(
             .await
             .context(crate::i18n::t().session.rdiag_connect_failed)?;
     lock(&job.view).progress.stage = crate::i18n::t().session.rdiag_waiting_response.into();
-    let wire = connection.stream_control_handle().diagnostics().clone();
+    let wire = connection.peer.stream_control_handle().diagnostics().clone();
     let mut started = false;
     let result = collect(&wire, job, &mut started).await;
     if result.is_err() && started {

@@ -138,6 +138,25 @@ impl Transport {
     pub fn supported(&self) -> bool {
         self.supported.load(Ordering::Acquire)
     }
+    /// File requests use SESSION and their data uses BULK. Neither waits for a port tunnel.
+    pub async fn wait_ready(&self) -> Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if [&self.session, &self.bulk]
+                    .into_iter()
+                    .all(|channel| lock(channel).upgrade().is_some_and(|ch| ch.is_open()))
+                {
+                    return;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .context(t().features.transfer_channel_not_connected)
+    }
     /// Something a sender may wait for changed (queue drained, credit).
     pub fn wake(&self) {
         self.changed.notify_waiters();

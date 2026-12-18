@@ -39,6 +39,12 @@ pub mod clipboard {
 
 pub mod file_transfer {
     #[cfg(feature = "controller")]
+    pub mod service;
+    #[cfg(feature = "controller")]
+    pub mod storage;
+    #[cfg(feature = "controller")]
+    mod tasks;
+    #[cfg(feature = "controller")]
     pub mod controller;
     pub mod model;
     pub mod plan;
@@ -57,6 +63,8 @@ pub mod file_transfer {
 }
 
 pub mod port_mapping {
+    #[cfg(feature = "controller")]
+    pub mod service;
     pub mod rules;
     #[cfg(feature = "controller")]
     pub mod store;

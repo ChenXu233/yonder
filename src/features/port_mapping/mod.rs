@@ -4,14 +4,12 @@
 //! controller; the host resolves and connects to whatever target an
 //! authorized controller asks for.
 //!
-//! The transport is shared (`farwing_client_core`); the rule service, the
-//! host end and the interface are this application's.
+//! The transport and controller rule service are shared. The host end
+//! and Windows interface belong to this application.
 #[cfg(feature = "host")]
 pub(crate) mod host;
 #[cfg(feature = "controller")]
-pub(crate) mod service;
-#[cfg(feature = "controller")]
-pub(crate) use farwing_client_core::features::port_mapping::store;
+pub(crate) use farwing_client_core::features::port_mapping::service;
 #[cfg(feature = "desktop")]
 pub(crate) mod ui;
 

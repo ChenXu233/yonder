@@ -1,6 +1,6 @@
 //! Resolve the active profile here. Record formats and atomic I/O are shared.
 pub(crate) use farwing_client_core::storage::{read, write};
-#[cfg(feature = "controller")]
+#[cfg(any(feature = "desktop", feature = "plugins"))]
 pub(crate) use farwing_client_core::storage::write_bytes;
 #[cfg(feature = "desktop")]
 pub(crate) use farwing_client_core::storage::{read_bytes, remove};

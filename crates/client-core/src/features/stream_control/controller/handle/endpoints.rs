@@ -23,6 +23,9 @@ pub type Closing<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 /// Playback of the remote desktop's sound.
 pub trait Playback: Send + Sync {
+    fn start(&self) -> Result<()>;
+    fn suspend(&self);
+    fn receiving(&self) -> bool;
     fn settings(&self) -> AudioSettings;
     fn set_settings(&self, settings: AudioSettings);
     fn set_cinema(&self, cinema: bool);
@@ -68,6 +71,7 @@ pub trait Clipboard: Send + Sync {
 
 /// This computer's microphone, sent to the host on request.
 pub trait Microphone: Send + Sync {
+    fn set_quality(&self, quality: Quality) -> Result<()>;
     /// The session negotiated a microphone track.
     fn configured(&self) -> bool;
     fn enabled(&self) -> bool;
@@ -141,6 +145,13 @@ pub struct ControlEndpoints {
 pub struct NoDevice;
 
 impl Playback for NoDevice {
+    fn start(&self) -> Result<()> {
+        Err(anyhow::anyhow!("no audio output"))
+    }
+    fn suspend(&self) {}
+    fn receiving(&self) -> bool {
+        false
+    }
     fn settings(&self) -> AudioSettings {
         AudioSettings {
             volume: 100,
@@ -192,6 +203,9 @@ impl Clipboard for NoDevice {
 }
 
 impl Microphone for NoDevice {
+    fn set_quality(&self, _quality: Quality) -> Result<()> {
+        Ok(())
+    }
     fn configured(&self) -> bool {
         false
     }

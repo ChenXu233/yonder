@@ -1,17 +1,35 @@
-use super::*;
-use crate::account::client::AuthenticatedClient;
+//! Controller-side rule storage, local listeners and the shared session lease.
+use super::rules::{Rule, RuleStatus};
+use super::store::Store;
+use super::transport::{lock, run_rule};
+use crate::account::api::DeviceInfo;
+use crate::account::feature_ability::Feature;
 use crate::i18n::t;
-use crate::session::controller::ControllerConnection;
+use crate::media::ConnectionMediaOptions;
+use crate::session::controller::connection::{ConnectionPeer, ControllerConnection, ServiceClient};
+use crate::session::controller::shared::key;
+use crate::session::signal::negotiation::ControlPurpose;
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default)]
-pub(crate) struct Snapshot {
+pub struct Snapshot {
     pub rules: Vec<(Rule, RuleStatus)>,
     pub enabled: bool,
     pub connected: bool,
     pub busy: bool,
     pub error: Option<String>,
 }
-pub(crate) enum Command {
+pub enum Command {
     Save(Rule),
     Delete(u64),
     Enable(u64, bool),
@@ -19,23 +37,23 @@ pub(crate) enum Command {
     Retry,
 }
 #[derive(Clone)]
-pub(crate) struct Handle {
+pub struct Handle {
     state: Arc<Mutex<Snapshot>>,
     commands: mpsc::Sender<Command>,
     enabled: tokio::sync::watch::Sender<bool>,
     stop: CancellationToken,
 }
 impl Handle {
-    pub(crate) fn send(&self, command: Command) -> Result<()> {
+    pub fn send(&self, command: Command) -> Result<()> {
         self.commands
             .try_send(command)
             .context(t().features.mapping_busy)
     }
-    pub(crate) fn set_enabled(&self, enabled: bool) {
+    pub fn set_enabled(&self, enabled: bool) {
         self.enabled.send_replace(enabled);
         lock(&self.state).enabled = enabled;
     }
-    pub(crate) fn snapshot(&self) -> Snapshot {
+    pub fn snapshot(&self) -> Snapshot {
         lock(&self.state).clone()
     }
 }
@@ -68,10 +86,7 @@ fn services() -> &'static Mutex<HashMap<String, Handle>> {
         std::sync::OnceLock::new();
     SERVICES.get_or_init(Mutex::default)
 }
-fn key(controller: &str, target: &str) -> String {
-    format!("{controller}:{target}")
-}
-pub(crate) fn status(controller: &str, target: &str) -> Option<Snapshot> {
+pub fn status(controller: &str, target: &str) -> Option<Snapshot> {
     lock(services())
         .get(&key(controller, target))
         .filter(|h| !h.stop.is_cancelled())
@@ -83,7 +98,7 @@ fn jobs() -> &'static Mutex<Vec<(CancellationToken, CancellationToken)>> {
         std::sync::OnceLock::new();
     JOBS.get_or_init(Mutex::default)
 }
-pub(crate) async fn shutdown_all() {
+pub async fn shutdown_all() {
     let jobs = std::mem::take(&mut *lock(jobs()));
     for (stop, _) in &jobs {
         stop.cancel();
@@ -93,19 +108,19 @@ pub(crate) async fn shutdown_all() {
         done.cancelled().await;
     }
 }
-pub(crate) fn start(
-    client: Arc<AuthenticatedClient>,
-    device: crate::account::api::DeviceInfo,
-    transport: crate::media::ConnectionMediaOptions,
+pub fn start<C: ServiceClient>(
+    client: Arc<C>,
+    device: DeviceInfo,
+    transport: ConnectionMediaOptions,
 ) -> Handle {
     let mut services = lock(services());
     services.retain(|_, h| !h.stop.is_cancelled() && !h.commands.is_closed());
-    let key = key(&client.device_id(), &device.device_id);
+    let key = key(&client.account().device_id(), &device.device_id);
     if let Some(handle) = services.get(&key) {
         return handle.clone();
     }
     let state = Arc::new(Mutex::new(Snapshot::default()));
-    let stop = client.ended().child_token();
+    let stop = client.account().ended().child_token();
     let (commands, receiver) = mpsc::channel(16);
     let (enabled, enabled_rx) = tokio::sync::watch::channel(false);
     let shared = Arc::clone(&state);
@@ -145,13 +160,17 @@ pub(crate) fn start(
     handle
 }
 
-async fn connect(
-    client: &AuthenticatedClient,
-    device: &crate::account::api::DeviceInfo,
-    transport: crate::media::ConnectionMediaOptions,
+async fn connect<C: ServiceClient>(
+    client: &C,
+    device: &DeviceInfo,
+    transport: ConnectionMediaOptions,
     stop: &CancellationToken,
-) -> Result<ControllerConnection> {
-    let list = tokio::select! {biased;_=stop.cancelled()=>anyhow::bail!("{}", t().features.mapping_connect_cancelled),result=client.list_devices()=>result?};
+) -> Result<ControllerConnection<C::Peer>> {
+    let list = tokio::select! {
+        biased;
+        _ = stop.cancelled() => anyhow::bail!("{}", t().features.mapping_connect_cancelled),
+        result = client.account().list_devices() => result?,
+    };
     let current = list.with_capability(&device.device_id, farwing_protocol::caps::PORTS)?;
     ensure!(
         current.platform.is_desktop()
@@ -162,36 +181,45 @@ async fn connect(
         t().features.mapping_device_unavailable
     );
     ensure!(
-        current.device_id != client.device_id(),
+        current.device_id != client.account().device_id(),
         "{}",
         t().features.mapping_self_device
     );
-    let policy = client.feature_catalog().policy_for(current);
+    let policy = client.account().feature_catalog().policy_for(current);
     ensure!(
-        policy.supports(crate::account::feature_ability::Feature::Ports),
+        policy.supports(Feature::Ports),
         "{}",
         t().features.mapping_host_unsupported
     );
-    ControllerConnection::connect_mapping(client, current, policy, transport, stop).await
+    ControllerConnection::<C::Peer>::connect_business(
+        client.account(),
+        current,
+        policy,
+        transport,
+        stop,
+        ControlPurpose::PortMapping,
+    )
+    .await
 }
 
-async fn run(
-    client: Arc<AuthenticatedClient>,
-    device: crate::account::api::DeviceInfo,
-    network: crate::media::ConnectionMediaOptions,
+async fn run<C: ServiceClient>(
+    client: Arc<C>,
+    device: DeviceInfo,
+    network: ConnectionMediaOptions,
     mut commands: mpsc::Receiver<Command>,
     mut enabled: tokio::sync::watch::Receiver<bool>,
     stop: CancellationToken,
     state: Arc<Mutex<Snapshot>>,
 ) -> Result<()> {
-    let store = client.port_mapping_store(&device.device_id)?;
+    let data_dir = C::Peer::data_dir().context(t().features.mapping_no_settings_dir)?;
+    let store = Store::new(&data_dir, client.account().user_id(), &device.device_id)?;
     let mut rules = store.load()?;
     let mut totals = HashMap::<u64, (u64, u64)>::new();
     let mut running: HashMap<u64, Running> = HashMap::new();
     let mut connection = None;
     let mut alive = None;
     let mut request_stop: Option<tokio::sync::oneshot::Sender<()>> = None;
-    let mut pending: Option<tokio::task::JoinHandle<Result<ControllerConnection>>> = None;
+    let mut pending: Option<tokio::task::JoinHandle<Result<ControllerConnection<C::Peer>>>> = None;
     let mut attempt = stop.child_token();
     let mut active = false;
     let mut retry = false;
@@ -233,7 +261,7 @@ async fn run(
             lock(&state).busy = true;
             lock(&state).error = None;
             pending = Some(tokio::spawn(async move {
-                let controller = connect(&client, &device, network, &cancel).await?;
+                let controller = connect(client.as_ref(), &device, network, &cancel).await?;
                 let ready = tokio::select! {
                     biased;
                     _=cancel.cancelled()=>Err(anyhow::anyhow!("{}", t().features.mapping_connect_cancelled)),
@@ -277,15 +305,9 @@ async fn run(
             .iter()
             .filter(|(id, r)| {
                 connection.is_none()
-                    || !rules.iter().any(|d| {
-                        d.id == **id
-                            && d.enabled
-                            && d.protocol == r.rule.protocol
-                            && d.local_addr == r.rule.local_addr
-                            && d.local_port == r.rule.local_port
-                            && d.target == r.rule.target
-                            && d.remote_port == r.rule.remote_port
-                    })
+                    || !rules
+                        .iter()
+                        .any(|d| d.id == **id && d.enabled && same_route(d, &r.rule))
             })
             .map(|(id, _)| *id)
             .collect();
@@ -306,7 +328,7 @@ async fn run(
                 let cancel = stop.child_token();
                 let probe = Arc::new(Notify::new());
                 let status = Arc::new(Mutex::new(RuleStatus::default()));
-                let task = tokio::spawn(super::run_rule(
+                let task = tokio::spawn(run_rule(
                     rule.clone(),
                     Arc::clone(wire),
                     cancel.clone(),
@@ -364,36 +386,35 @@ async fn run(
 
         tokio::select! {
             biased;
-            _=stop.cancelled()=>{},
-            changed=enabled.changed()=>{
-                if changed.is_err(){stop.cancel();continue;}
-                active=*enabled.borrow_and_update();
-                retry=active && connection.is_none();
-                if !active {lock(&state).error=None;}
-            },
-            _=tick.tick()=>{},
-            command=commands.recv()=>{
-                let Some(command)=command else {stop.cancel();continue;};
-                if matches!(command,Command::Retry) {if active && connection.is_none(){retry=true;}continue;}
-                if let Command::Probe(id)=command {if let Some(r)=running.get(&id){r.probe.notify_one();}continue;}
-                let mut next=rules.clone();
-                let result=(||->Result<()> {
-                    match command {
-                        Command::Save(mut rule)=>{
-                            rule.validate()?;
-                            if let Some(index)=next.iter().position(|r|r.id==rule.id) {
-                                let old=&next[index];
-                                if old.enabled && (old.protocol!=rule.protocol || old.target!=rule.target || old.remote_port!=rule.remote_port || old.local_addr!=rule.local_addr || old.local_port!=rule.local_port) {rule.id=new_id();}
-                                next[index]=rule;
-                            } else {ensure!(next.len()<256,"{}",t().features.mapping_too_many_rules);next.push(rule);}
-                        },
-                        Command::Delete(id)=>next.retain(|r|r.id!=id),
-                        Command::Enable(id,value)=>{next.iter_mut().find(|r|r.id==id).context(t().features.mapping_rule_not_found)?.enabled=value;},
-                        Command::Retry|Command::Probe(_)=>{},
+            _ = stop.cancelled() => {}
+            changed = enabled.changed() => {
+                if changed.is_err() {
+                    stop.cancel();
+                    continue;
+                }
+                active = *enabled.borrow_and_update();
+                retry = active && connection.is_none();
+                if !active {
+                    lock(&state).error = None;
+                }
+            }
+            _ = tick.tick() => {}
+            command = commands.recv() => match command {
+                None => stop.cancel(),
+                Some(Command::Retry) => {
+                    if active && connection.is_none() {
+                        retry = true;
                     }
-                    store.save(&next)?;rules=next;Ok(())
-                })();
-                lock(&state).error=result.err().map(|e|e.to_string());
+                }
+                Some(Command::Probe(id)) => {
+                    if let Some(r) = running.get(&id) {
+                        r.probe.notify_one();
+                    }
+                }
+                Some(change) => {
+                    let result = edit_rules(&store, &mut rules, change);
+                    lock(&state).error = result.err().map(|e| e.to_string());
+                }
             }
         }
     }
@@ -403,7 +424,44 @@ async fn run(
     s.busy = false;
     Ok(())
 }
-pub(crate) fn new_id() -> u64 {
+
+fn same_route(a: &Rule, b: &Rule) -> bool {
+    a.protocol == b.protocol
+        && a.local_addr == b.local_addr
+        && a.local_port == b.local_port
+        && a.target == b.target
+        && a.remote_port == b.remote_port
+}
+
+fn edit_rules(store: &Store, rules: &mut Vec<Rule>, change: Command) -> Result<()> {
+    let mut next = rules.clone();
+    match change {
+        Command::Save(mut rule) => {
+            if let Some(old) = next.iter_mut().find(|r| r.id == rule.id) {
+                // A new route must not inherit the previous listener's counters.
+                if old.enabled && !same_route(old, &rule) {
+                    rule.id = new_id();
+                }
+                *old = rule;
+            } else {
+                next.push(rule);
+            }
+        }
+        Command::Delete(id) => next.retain(|r| r.id != id),
+        Command::Enable(id, value) => {
+            next.iter_mut()
+                .find(|r| r.id == id)
+                .context(t().features.mapping_rule_not_found)?
+                .enabled = value;
+        }
+        Command::Retry | Command::Probe(_) => unreachable!(),
+    }
+    store.save(&next)?;
+    *rules = next;
+    Ok(())
+}
+
+pub fn new_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -415,4 +473,61 @@ pub(crate) fn new_id() -> u64 {
     .unwrap()
     .saturating_add(1)
     .max(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::rules::Protocol;
+    use super::*;
+
+    #[test]
+    fn edits_reopen_old_rules_and_keep_listener_identity_until_a_route_changes() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("farwing-rules-{}", uuid::Uuid::new_v4()));
+        let device = "a2b3c4d5e6f7g2h3";
+        let directory = root
+            .join("port-mapping")
+            .join("04f8996da763b7a969b1028ee3007569eaf3a635486ddab211d512c85b9df8fb");
+        std::fs::create_dir_all(&directory)?;
+        // A pre-UDP settings file for the account "user".
+        std::fs::write(
+            directory.join(format!("{device}.json")),
+            br#"[{
+            "id":1, "name":"web", "local_addr":"127.0.0.1", "local_port":8080,
+            "target":"localhost", "remote_port":80, "enabled":true
+        }]"#,
+        )?;
+        let open = || Store::new(&root, "user", device);
+        let store = open()?;
+        let mut rules = store.load()?;
+        assert_eq!(rules[0].protocol, Protocol::Tcp);
+
+        let mut updated = rules[0].clone();
+        updated.name = "renamed".into();
+        edit_rules(&store, &mut rules, Command::Save(updated.clone()))?;
+        assert_eq!(open()?.load()?, [updated.clone()]);
+
+        updated.remote_port = 443;
+        edit_rules(&store, &mut rules, Command::Save(updated))?;
+        let id = rules[0].id;
+        assert_ne!(id, 1);
+        assert_eq!(open()?.load()?[0].remote_port, 443);
+        edit_rules(&store, &mut rules, Command::Enable(id, false))?;
+        assert!(!open()?.load()?[0].enabled);
+
+        let mut second = rules[0].clone();
+        second.id = new_id();
+        second.protocol = Protocol::Udp;
+        edit_rules(&store, &mut rules, Command::Save(second.clone()))?;
+        assert_eq!(open()?.load()?, rules);
+        edit_rules(&store, &mut rules, Command::Delete(id))?;
+        assert_eq!(open()?.load()?, [second.clone()]);
+
+        let mut invalid = second.clone();
+        invalid.local_port = 0;
+        assert!(edit_rules(&store, &mut rules, Command::Save(invalid)).is_err());
+        assert_eq!(rules, [second]);
+        assert_eq!(open()?.load()?, rules);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

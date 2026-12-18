@@ -1,14 +1,10 @@
 //! Adapt the shared handshake to this profile and the application's signal owner.
 use super::store::{self, KnownHost};
 use super::{LocalDevice, Target};
-use crate::transport::signal::SignalSession;
 use anyhow::Result;
 use farwing_client_core::transport::direct::client as handshake;
-use farwing_protocol::api::Relation;
 use farwing_protocol::direct::DirectHello;
 use tokio_util::sync::CancellationToken;
-
-pub(crate) use handshake::Auth;
 
 pub(crate) struct ProfileHistory;
 
@@ -28,31 +24,6 @@ impl handshake::HostHistory for ProfileHistory {
             last_seen: 0,
         });
     }
-}
-
-/// An authorised direct connection, ready for `session.start`.
-pub(crate) struct Connected {
-    pub signal: SignalSession,
-    pub host: DirectHello,
-    pub relation: Relation,
-    /// The PAKE key of an access code, bound into the session's SDP.
-    pub pake_key: Option<[u8; 32]>,
-}
-
-pub(crate) async fn connect(
-    target: &Target,
-    local: &LocalDevice,
-    auth: Auth,
-    expected: Option<&str>,
-    cancel: &CancellationToken,
-) -> Result<Connected> {
-    let connected = handshake::connect(target, local, auth, expected, cancel, &ProfileHistory).await?;
-    Ok(Connected {
-        signal: connected.signal.into(),
-        host: connected.host,
-        relation: connected.relation,
-        pake_key: connected.pake_key,
-    })
 }
 
 pub(crate) async fn pair(

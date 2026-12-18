@@ -1,6 +1,11 @@
 //! Session startup and recovery shared by windowed and headless controllers.
 pub mod assist;
 pub mod channels;
+pub mod connection;
+pub mod direct;
+mod record;
+pub mod resolve;
+pub mod viewing;
 pub mod forward;
 pub mod forwarding;
 pub mod peer;

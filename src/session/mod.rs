@@ -12,9 +12,6 @@ pub(crate) use farwing_client_core::session::reconnect;
 #[cfg(feature = "host")]
 pub(crate) mod startup;
 
-#[cfg(feature = "controller")]
-pub(crate) mod negotiation;
-
 impl crate::account::client::AuthenticatedClient {
     /// Notify the owner of this login before taking the API used for sign-out.
     pub async fn logout(&self) -> crate::account::client::LogoutOutcome {
