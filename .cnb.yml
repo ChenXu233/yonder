@@ -333,7 +333,10 @@ $:
       services:
         - docker
       imports:
-        - https://cnb.cool/ChenXu233/secrets/-/blob/main/remote-software-gh-wrokflow-token.yml
+        # This repository-scoped GitHub credential is shared with the sync and
+        # tag-mirror jobs. The old workflow-token secret still whitelists the
+        # pre-rename farwing slug and cannot be imported by yonder.
+        - https://cnb.cool/ChenXu233/secrets/-/blob/main/github-sync.yml
       env:
         GITHUB_REPO: ChenXu233/yonder
         GITHUB_WORKFLOW: windows-build.yml
