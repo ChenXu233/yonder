@@ -276,19 +276,3 @@ pub(super) fn remember_fec_source(
         }
     }
 }
-
-pub(super) fn recover_rtx_packet(
-    mut packet: RtpPacket,
-    primary_payload_type: u8,
-    primary_ssrc: u32,
-) -> Option<RtpPacket> {
-    if packet.payload.len() < 2 {
-        return None;
-    }
-    packet.header.sequence_number = u16::from_be_bytes([packet.payload[0], packet.payload[1]]);
-    packet.header.payload_type = primary_payload_type;
-    packet.header.ssrc = primary_ssrc;
-    packet.header.padding = false;
-    packet.payload = packet.payload.slice(2..);
-    Some(packet)
-}

@@ -36,7 +36,7 @@ pub async fn open_downlink(ice_servers: Vec<RTCIceServer>) -> Result<Arc<RTCPeer
 
 /// Voice video drops empty RTX payloads rather than treating them as picture data.
 pub fn recover_rtx(packet: Packet, payload_type: u8, ssrc: u32) -> Option<Packet> {
-    super::ingress::recover_rtx_packet(packet, payload_type, ssrc)
+    farwing_rtc_wire::recover_rtx_packet(packet, payload_type, ssrc)
         .filter(|packet| !packet.payload.is_empty())
 }
 

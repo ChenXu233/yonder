@@ -183,77 +183,64 @@ pub(super) fn depacketize_h264(
     packet: &RtpPacket,
     received_at: Instant,
 ) -> Option<ParsedVideoPacket> {
-    let payload = packet.payload.as_ref();
-    let kind = *payload.first()? & 31;
-    let mut first = true;
+    use farwing_rtc_wire::h264::{Payload, parse};
+
+    let payload = parse(packet.payload.as_ref())?;
     let mut nalus = Vec::new();
     let mut output = Vec::new();
-    let mut packet_keyframe = false;
-    if kind == 28 {
-        if payload.len() < 2 {
-            return None;
-        }
-        first = payload[1] & 0x80 != 0;
-        let original = payload[1] & 31;
-        packet_keyframe = original == 5;
-        if first {
-            let mut unit = vec![(payload[0] & 0xe0) | original];
-            unit.extend_from_slice(&payload[2..]);
-            nalus.push(h264_nalu_info(&unit, true));
-            output.extend_from_slice(&START_CODE);
-            output.extend(unit);
-        } else {
-            output.extend_from_slice(&payload[2..]);
-        }
-    } else {
-        let mut units = Vec::new();
-        if kind == 24 {
-            if payload.len() < 4 {
-                return None;
-            }
-            let mut offset = 1;
-            while offset < payload.len() {
-                let length =
-                    u16::from_be_bytes(payload.get(offset..offset + 2)?.try_into().ok()?) as usize;
-                offset += 2;
-                if length == 0 {
-                    return None;
-                }
-                units.push(payload.get(offset..offset + length)?);
-                offset += length;
-            }
-        } else {
-            units.push(payload);
-        }
-        let mut last_rewrite = None;
-        for (index, unit) in units.iter().enumerate() {
-            let info = h264_nalu_info(unit, false);
-            if matches!(info.kind, 24 | 28) {
-                return None;
-            }
-            packet_keyframe |= matches!(info.kind, 5 | 7);
-            if info.kind == 7
-                && let Some(rewritten) = rewrite_h264_sps(unit)
-            {
-                last_rewrite = Some((index, rewritten));
-            }
-            if nalus.len() < 10 {
-                nalus.push(info);
-            }
-        }
-        // The STAP-A rewrite preserves the original packet prefix and
-        // replaces the last SPS needing rewriting; do not chain replacements.
-        for (index, unit) in units.iter().enumerate() {
-            output.extend_from_slice(&START_CODE);
-            if let Some((changed, bytes)) = last_rewrite.as_ref()
-                && *changed == index
-            {
-                output.extend_from_slice(bytes);
+    let (first, packet_keyframe) = match &payload {
+        Payload::FuA {
+            header,
+            start,
+            data,
+            ..
+        } => {
+            if *start {
+                let mut unit = Vec::with_capacity(data.len() + 1);
+                unit.push(*header);
+                unit.extend_from_slice(data);
+                nalus.push(h264_nalu_info(&unit, true));
+                output.extend_from_slice(&START_CODE);
+                output.extend(unit);
             } else {
-                output.extend_from_slice(unit);
+                output.extend_from_slice(data);
             }
+            (*start, header & 31 == 5)
         }
-    }
+        _ => {
+            let units = match &payload {
+                Payload::Single(unit) => std::slice::from_ref(unit),
+                Payload::StapA(units) => units.as_slice(),
+                Payload::FuA { .. } => unreachable!("handled above"),
+            };
+            let mut last_rewrite = None;
+            let mut packet_keyframe = false;
+            for (index, unit) in units.iter().enumerate() {
+                let info = h264_nalu_info(unit, false);
+                packet_keyframe |= matches!(info.kind, 5 | 7);
+                if info.kind == 7
+                    && let Some(rewritten) = rewrite_h264_sps(unit)
+                {
+                    last_rewrite = Some((index, rewritten));
+                }
+                if nalus.len() < 10 {
+                    nalus.push(info);
+                }
+            }
+            // Preserve the prefix and replace only the last SPS needing rewriting.
+            for (index, unit) in units.iter().enumerate() {
+                output.extend_from_slice(&START_CODE);
+                if let Some((changed, bytes)) = last_rewrite.as_ref()
+                    && *changed == index
+                {
+                    output.extend_from_slice(bytes);
+                } else {
+                    output.extend_from_slice(unit);
+                }
+            }
+            (true, packet_keyframe)
+        }
+    };
     parsed_packet(
         packet,
         VideoCodecKind::H264,

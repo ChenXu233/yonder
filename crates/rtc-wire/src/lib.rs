@@ -12,6 +12,8 @@ use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
 };
 
+pub mod h264;
+
 pub const TRANSPORT_CC_URI: &str =
     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 pub const MID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
@@ -129,6 +131,23 @@ pub fn rtx_payload_type(payload_type: u8) -> Option<u8> {
         .iter()
         .find(|c| c.mime_type == "video/rtx" && c.fmtp == apt)
         .map(|c| c.payload_type)
+}
+
+/// Restore the original RTP packet from a negotiated RTX payload (RFC 4588).
+pub fn recover_rtx_packet(
+    mut packet: webrtc::rtp::packet::Packet,
+    primary_payload_type: u8,
+    primary_ssrc: u32,
+) -> Option<webrtc::rtp::packet::Packet> {
+    if packet.payload.len() < 2 {
+        return None;
+    }
+    packet.header.sequence_number = u16::from_be_bytes([packet.payload[0], packet.payload[1]]);
+    packet.header.payload_type = primary_payload_type;
+    packet.header.ssrc = primary_ssrc;
+    packet.header.padding = false;
+    packet.payload = packet.payload.slice(2..);
+    Some(packet)
 }
 
 /// Opus and every video codec of [`VIDEO_CODECS`].
