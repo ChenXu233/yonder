@@ -13,7 +13,8 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 | 主控：登录、连接、观看 | 共享库已覆盖，有可运行的参考（第 4 节） |
 | 主控：键鼠输入、声音与麦克风、文件、端口转发 | 状态机、处理和传输在共享库，应用接上采集、设备选择和界面（第 4、5 节） |
 | 主控：远程诊断、被控端升级后的重连 | 诊断下载、完整性校验和重连在共享库，应用负责选择保存目录和展示进度（第 4 节） |
-| 主控：剪贴板、拖放 | 线上格式在共享库，实现仍在 Windows 程序里。要用到时先把它提取出来（第 6 节） |
+| 主控：剪贴板 | 请求、传输、流量控制和内存后端已共享。应用负责本机格式与系统剪贴板（第 4 节） |
+| 主控：拖放 | 私有文件交换复用共享传输。手势、拖放会话与 OLE 仍在 Windows 程序里（第 6 节） |
 | 被控：采集、编码、注入输入 | 尚未拆出，暂不接收 |
 
 目前在 Windows 运行共享库测试，另为 Linux x86_64 和 ARM64 交叉链接核心库和主控回环测试。尚未在 Windows 以外的系统上实际运行这些测试。第一批接入同时也是这些库在该平台上的第一次运行，遇到库本身的问题请单独报告或单独修复。
@@ -133,6 +134,16 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 
 新平台主控可以直接连接现有 Windows 被控端。被控端直连的 [TLS 配置和 ICE 端口选择](../../crates/client-core/src/transport/direct/listener.rs) 已可共享，监听、授权确认和常驻进程仍由宿主负责。
 
+### 接入剪贴板
+
+[`features::clipboard`](../../crates/client-core/src/features/clipboard/transport.rs) 管理每条连接的剪贴板请求、分片、流量额度和取消。应用实现 `Backend`，用 `Clipboard::new(backend, transfer::kind::CLIPBOARD, None)` 创建交换对象并放入 `ControlEndpoints::clipboard`。共享的 `Clipboard` 已实现观看控制的设备接口。若应用需要自己的包装类型，须在 `endpoints::Clipboard::exchange()` 返回同一交换对象的克隆，默认的 `None` 会跳过收发。主控的 `channels::bind` 会启动发送任务并自动分发消息。普通请求和格式列表走 `SESSION`，大内容和额度走 `BULK`，同一连接只启动一次发送任务。
+
+1. **先验证传输。** 用 [`MemoryClipboard`](../../crates/client-core/src/features/clipboard/memory.rs) 代替系统剪贴板，参考[通道路由测试](../../crates/client-core/src/session/controller/channels.rs)。它能在同一进程中的两个对象间传送格式、内容和文件，适合在没有桌面的环境中测试。真实设备只声明已经接入的格式与能力。
+2. **接入系统剪贴板。** 在 `activate` 和 `remove` 中管理本机监听。用户复制时通过 `Session::offer` 发布可用格式。对端的 `offer` 回调安装延迟读取对象，实际粘贴时再调用 `Session::data`、`descriptors` 或 `read_file`。收到 `request` 时，用 `respond`、`respond_data` 或 `refuse` 回应。不自动同步时，用户仍可在获准后主动调用 `pull`。这些读取方法和 `pull` 都会阻塞，连续 30 秒没有进展才超时。请从专用线程或 `spawn_blocking` 中调用，让负责接收远端响应的异步任务能继续运行。
+3. **处理线程和权限。** 需要切换到系统线程的命令使用弱引用，执行时用 `Session::valid(epoch)` 核对原会话。同步粘贴等待期间，平台可实现 `pump` 处理系统消息。暂停时共享库取消等待并使旧数据失效，仍允许发送终止和释放消息。Windows 的 [OLE 适配](../../src/features/clipboard/mod.rs) 与[系统线程](../../src/features/clipboard/native.rs)可以作为参考。
+
+拖放使用独立的 `DRAG` 文件交换，不能把拖放文件放进普通系统剪贴板。Windows 被控端仍由[用户会话代理](../../src/features/host/clipboard/agent.rs)决定何时开放剪贴板，并在转发前核对授权。
+
 ### 远程诊断与升级后的重连
 
 - **下载诊断包。** 用户主动发起时调用 [`diagnostics::remote::service::start`](../../crates/client-core/src/diagnostics/remote/service.rs)，传入账号、设备、连接选项和返回本地目录的函数。共享库会刷新设备列表，目前只接受具备诊断能力、在线且可控的 Windows 被控端。检查通过后取得数据租约。收到被控端的许可后才调用目录函数。界面按主控和目标设备 ID 调用 `snapshot` 和 `cancel`，退出时调用 `shutdown_all`。见 [Windows 目录适配](../../src/diagnostics/remote/service.rs)。
@@ -160,7 +171,7 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 | 声音与麦克风 | `farwing_audio::playback::AudioPlayback`：收包、抖动缓冲、解码、混音、输出到设备。`farwing_audio::microphone::Microphone`：采集、编码、发送。两者实现了下面两行要用的 `Playback` 和 `Microphone` 接口 | 把它们放进 `ControlEndpoints`；设备选择、音量和电平的界面 |
 | 连接对象 | `session::controller::peer::SessionPeer`：RTC 连接、桌面会话的轨道、麦克风发送、统计和关闭顺序都在里面，并且实现了 `ControllerEndpoint`。`install_rtp_forwarder` 给出收到的轨道，声音直接交给播放 | 在 `bind` 回调里打开并绑定通道；NAT 设置（`farwing_net::nat::Config`） |
 | 经服务器转发 | `SessionPeer::start_forwarding`：跟随被控的转发指示，加入和离开转发房间、选层、更换帧密钥，画面和声音在关键帧处无缝切换 | 服务器接口（`ServerApi`）、会话号，以及读取“积极打洞”设置的函数 |
-| 通道绑定与路由 | `session::controller::channels::bind`：把打开的数据通道接到观看控制、文件传输、端口转发和远程诊断上，按帧类型分发收到的消息，并启动下面的发送循环 | 应用自己的通道功能（`ChannelFeatures`，可以不提供） |
+| 通道绑定与路由 | `session::controller::channels::bind`：把打开的数据通道接到观看控制、剪贴板、文件传输、端口转发和远程诊断上，按帧类型分发收到的消息，并启动下面的发送循环 | 应用自己的通道功能（`ChannelFeatures`，可以不提供） |
 | 发送 | `session::controller::senders`：会话通道的请求、控制通道的握手、键鼠输入的可靠发送 | 由上一行启动，不需要另外接线 |
 | 连接统计 | `session::controller::statistics::sample_network_performance`：每秒取一次选中的路径和往返时延，供统计显示和重传计时，并驱动观看控制的超时 | 使用 `SessionPeer` 时自动启动，手动组装时在连接建立后启动一次 |
 | 保存的选择 | `features::viewing_settings::store::ViewingSettingsStore`：每个账号、每台设备的画质、音量、麦克风质量、摄像头参数和设备偏好，`bind` 和 `bind_local_preferences` 在用户改动后自动保存。`features::port_mapping::store::Store`：端口转发规则 | 本配置的数据目录 |
@@ -201,7 +212,8 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 | `Playback`、`Clipboard`、`Microphone`、`DragDrop`、`Local` | [`controller/handle/endpoints.rs`](../../crates/client-core/src/features/stream_control/controller/handle/endpoints.rs) | 观看控制和连接对象驱动本机设备时调用的那一部分：声音播放、剪贴板、麦克风、拖放，以及只有应用知道的本机信息。`Playback` 和 `Microphone` 已由 `farwing-audio` 实现 | [`src/features/stream_control/controller.rs`](../../src/features/stream_control/controller.rs) |
 | `OutputHooks` | [`crates/audio/src/playback.rs`](../../crates/audio/src/playback.rs) | 可选。平台给声音输出加的东西：系统音量合成器里的会话，以及把通话的声音交给本机的采集去消除。进程启动时用 `set_output_hooks` 登记一次 | [`src/media/audio/mod.rs`](../../src/media/audio/mod.rs) |
 | `DeadlineTimer` | [`features/remote_input.rs`](../../crates/client-core/src/features/remote_input.rs) | 可选。鼠标节流用的定时器，不提供时用运行时自带的 | [`src/features/remote_input.rs`](../../src/features/remote_input.rs) |
-| `ChannelFeatures` | [`session/controller/channels.rs`](../../crates/client-core/src/session/controller/channels.rs) | 可选。用于剪贴板、拖放等应用功能，也接收会话结束通知。未接入时会丢弃这些应用帧 | [`src/session/controller/channels.rs`](../../src/session/controller/channels.rs) |
+| `clipboard::Backend` | [`clipboard/transport.rs`](../../crates/client-core/src/features/clipboard/transport.rs) | 本机格式、复制通知、按需读取及系统线程调度 | [`src/features/clipboard/mod.rs`](../../src/features/clipboard/mod.rs) |
+| `ChannelFeatures` | [`session/controller/channels.rs`](../../crates/client-core/src/session/controller/channels.rs) | 可选。用于绑定拖放、分发拖放帧以及接收通道关闭通知。未接入时丢弃拖放帧 | [`src/session/controller/channels.rs`](../../src/session/controller/channels.rs) |
 
 存储类接口有两点要照做：
 
@@ -217,7 +229,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 共享库负责主控会话、重连、通道、观看控制、音频处理、文件传输任务与历史、端口转发规则与运行状态。Windows 应用仍负责下列功能。
 
 - 键鼠输入的采集。按键需要映射成线上的键码，网页端的映射在 [`server/web/src/lib/input.ts`](../../server/web/src/lib/input.ts)，消息定义见 [对端消息定义](../protocol/peer-messages.md)。
-- 剪贴板、拖放。
+- 剪贴板格式注册、系统通知、OLE 延迟读取与消息泵。拖放手势和拖放窗口也留在 Windows 端。
 - 文件路径和目录句柄、临时文件提交、文件传输与端口转发的界面。
 - 本机解码能力和显示器探测、窗口呈现、网络变化通知、本地唤醒、升级提示与输入拦截、诊断日志脱敏与打包、保存目录选择。
 - 声音设备的选择与保存、电平显示等界面。

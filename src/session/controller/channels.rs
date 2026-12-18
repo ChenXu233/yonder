@@ -2,8 +2,8 @@
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::{NativeEndpoints, StreamControlHandle};
 use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, TransportChoice};
-use crate::protocol::peer::{self, channel as label, feature};
-use crate::transport::rtc::{IceServer, NativePeer, SessionWorkers};
+use crate::protocol::peer::{self, feature};
+use crate::transport::rtc::{IceServer, NativePeer};
 use anyhow::Result;
 use bytes::Bytes;
 use farwing_client_core::session::controller::channels::{
@@ -97,48 +97,16 @@ fn bind(
         (*stream_control).clone(),
         control_messages,
         echo_responses,
-        Arc::new(NativeFeatures(stream_control.clone())),
+        Arc::new(NativeFeatures(stream_control.drag_drop().clone())),
     );
     (bound, stream_control)
 }
 
-/// What this application runs on a session's channels beside the shared
-/// features: clipboard and drag and drop.
-struct NativeFeatures(StreamControlHandle);
+struct NativeFeatures(crate::features::drag_drop::controller::Controller);
 
 impl ChannelFeatures for NativeFeatures {
     fn bind(&self, channel: &Channel) {
-        self.0.drag_drop().bind(channel);
-    }
-
-    fn start(&self, workers: &Arc<SessionWorkers>, channels: &[Channel]) {
-        let channel = |label: &str| {
-            channels
-                .iter()
-                .find(|channel| channel.label() == label)
-                .expect("the controller opens all Farwing data channels")
-                .clone()
-        };
-        let session_channel = channel(label::SESSION);
-        let bulk_channel = channel(label::BULK);
-        let clipboard = clipboard_of(&self.0);
-        workers.spawn(clipboard.clone().sender(move |epoch, data| {
-            let bulk = crate::features::clipboard::is_bulk(&data);
-            let channel = if bulk {
-                bulk_channel.clone()
-            } else {
-                session_channel.clone()
-            };
-            let owner = clipboard.clone();
-            let frame = Bytes::from(data);
-            async move {
-                if bulk {
-                    crate::transport::outbox::send_while(&channel, frame, || owner.delivery_allowed(epoch)).await
-                } else {
-                    crate::transport::outbox::send(&channel, frame).await
-                }
-            }
-        }));
+        self.0.bind(channel);
     }
 
     fn receive(
@@ -147,46 +115,19 @@ impl ChannelFeatures for NativeFeatures {
         data: &Bytes,
         channel: Option<&Channel>,
     ) -> Result<(), (&'static str, anyhow::Error)> {
-        match frame {
-            AppFrame::Drag { bulk } => match channel {
-                Some(channel) => self
-                    .0
-                    .drag_drop()
-                    .receive(channel, data, bulk)
-                    .map_err(|error| ("native drag", error)),
-                None => Ok(()),
-            },
-            AppFrame::Clipboard => receive_clipboard(&self.0, data),
+        let AppFrame::Drag { bulk } = frame;
+        match channel {
+            Some(channel) => self
+                .0
+                .receive(channel, data, bulk)
+                .map_err(|error| ("native drag", error)),
+            None => Ok(()),
         }
     }
 
     fn closed(&self, channel: Option<&Channel>) {
         if let Some(channel) = channel {
-            self.0.drag_drop().close(channel);
-        }
-    }
-
-    fn stopped(&self) {
-        self.0.clipboard().suspend();
-    }
-}
-
-/// The clipboard exchange of this connection: the viewer's, or the one
-/// `dev clipboard` installed.
-fn clipboard_of(stream_control: &StreamControlHandle) -> crate::features::clipboard::Clipboard {
-    crate::features::clipboard::dev_exchange().unwrap_or_else(|| stream_control.clipboard().clone())
-}
-
-fn receive_clipboard(
-    stream_control: &StreamControlHandle,
-    data: &Bytes,
-) -> Result<(), (&'static str, anyhow::Error)> {
-    let clipboard = clipboard_of(stream_control);
-    match clipboard.receive(data) {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            clipboard.protocol_error(error.to_string());
-            Err(("clipboard", error))
+            self.0.close(channel);
         }
     }
 }
@@ -196,6 +137,7 @@ mod tests {
     use super::*;
     use crate::features::{file_transfer, port_mapping};
     use crate::protocol::host_event::encode_permissions;
+    use crate::protocol::peer::channel as label;
     use farwing_net::nat;
     use farwing_protocol::caps;
     use tokio_util::sync::CancellationToken;

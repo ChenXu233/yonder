@@ -2,6 +2,7 @@
 //! devices and gives the controls these views of them; it keeps the devices
 //! themselves for its own interface. Keyboard and mouse input is the shared
 //! [`RemoteInput`], which the application feeds.
+use crate::features::clipboard::Clipboard as ClipboardExchange;
 use crate::features::remote_input::RemoteInput;
 use crate::media::audio::AudioSettings;
 use crate::media::audio::encoder::{Config as Encoding, Quality};
@@ -61,12 +62,37 @@ pub trait Voice: Send + Sync {
 
 /// Clipboard exchange with the remote desktop.
 pub trait Clipboard: Send + Sync {
+    /// The exchange that owns the session and bulk frames for this connection.
+    fn exchange(&self) -> Option<ClipboardExchange> {
+        None
+    }
     fn set_enabled(&self, enabled: bool) -> Result<()>;
     fn set_files(&self, enabled: bool);
     fn policy(&self, ready: bool, auto: bool, files: bool);
     fn suspend(&self);
     /// Show `error` as the clipboard's failure and drop what was pending.
     fn protocol_error(&self, error: String);
+}
+
+impl Clipboard for ClipboardExchange {
+    fn exchange(&self) -> Option<ClipboardExchange> {
+        Some(self.clone())
+    }
+    fn set_enabled(&self, enabled: bool) -> Result<()> {
+        ClipboardExchange::set_enabled(self, enabled)
+    }
+    fn set_files(&self, enabled: bool) {
+        ClipboardExchange::set_files(self, enabled)
+    }
+    fn policy(&self, ready: bool, auto: bool, files: bool) {
+        ClipboardExchange::policy(self, ready, auto, files)
+    }
+    fn suspend(&self) {
+        ClipboardExchange::suspend(self)
+    }
+    fn protocol_error(&self, error: String) {
+        ClipboardExchange::protocol_error(self, error)
+    }
 }
 
 /// This computer's microphone, sent to the host on request.

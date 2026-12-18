@@ -1,14 +1,16 @@
 //! A controller's data channels: which feature receives what, and the
-//! senders. The stream controls, file transfer and port forwarding are bound
-//! here along with remote diagnostics. Application features (clipboard and
-//! drag and drop) join through [`ChannelFeatures`].
+//! senders. The stream controls, file transfer, port forwarding, clipboard
+//! and remote diagnostics are bound here. Application features such as
+//! drag and drop join through [`ChannelFeatures`].
 use super::senders;
+use crate::features::clipboard;
 use crate::features::port_mapping::transport::Transport as PortMapping;
 use crate::features::stream_control::controller::handle::{
     OutgoingControlMessage, StreamControlHandle,
 };
 use crate::protocol::dispatch::{self, Controller};
 use crate::protocol::peer::channel as label;
+use crate::transport::outbox;
 use bytes::Bytes;
 use farwing_net::channel::Channel;
 use farwing_net::fct::{ControlReceiver, FctControl};
@@ -20,7 +22,6 @@ use tokio::sync::mpsc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppFrame {
     Drag { bulk: bool },
-    Clipboard,
 }
 
 /// A refused frame: the feature it was for, and why.
@@ -30,8 +31,6 @@ pub type Refusal = (&'static str, anyhow::Error);
 pub trait ChannelFeatures: Send + Sync + 'static {
     /// A channel of the session, before it opens.
     fn bind(&self, _channel: &Channel) {}
-    /// Start what these features send by themselves.
-    fn start(&self, _workers: &Arc<SessionWorkers>, _channels: &[Channel]) {}
     /// A received frame; `channel` is the one it came on, while it lives.
     fn receive(
         &self,
@@ -43,8 +42,6 @@ pub trait ChannelFeatures: Send + Sync + 'static {
     }
     /// The session or the bulk channel closed.
     fn closed(&self, _channel: Option<&Channel>) {}
-    /// The session ends: stop what these features run.
-    fn stopped(&self) {}
 }
 
 /// No features of its own: frames for them are dropped.
@@ -57,7 +54,6 @@ pub struct SessionChannels {
     pub stream_control: StreamControlHandle,
     pub control_receiver: ControlReceiver,
     pub workers: Arc<SessionWorkers>,
-    pub features: Arc<dyn ChannelFeatures>,
 }
 
 /// Bind the channels this controller opened to the features and start the
@@ -99,7 +95,27 @@ pub fn bind(
     };
     let control_channel = channel(label::CONTROL);
     let text_channel = channel(label::SESSION);
-    features.start(&workers, &channels);
+    if let Some(exchange) = stream_control.clipboard().exchange() {
+        let session = text_channel.clone();
+        let bulk = channel(label::BULK);
+        workers.spawn(exchange.clone().sender(move |epoch, data| {
+            let is_bulk = clipboard::is_bulk(&data);
+            let channel = if is_bulk {
+                bulk.clone()
+            } else {
+                session.clone()
+            };
+            let owner = exchange.clone();
+            let frame = Bytes::from(data);
+            async move {
+                if is_bulk {
+                    outbox::send_while(&channel, frame, || owner.delivery_allowed(epoch)).await
+                } else {
+                    outbox::send(&channel, frame).await
+                }
+            }
+        }));
+    }
     workers.spawn(senders::send_remote_input(
         control_channel.clone(),
         core.control.clone(),
@@ -123,7 +139,6 @@ pub fn bind(
         stream_control,
         control_receiver: Arc::new(move |_, bytes| control.handle_protocol_message(bytes)),
         workers,
-        features,
     }
 }
 
@@ -266,7 +281,13 @@ pub async fn route_message(
             .receive(data)
             .map(drop)
             .map_err(|error| ("diagnostics", error)),
-        Controller::Clipboard => features.receive(AppFrame::Clipboard, data, channel.as_ref()),
+        Controller::Clipboard => match stream_control.clipboard().exchange() {
+            Some(exchange) => exchange.receive(data).map(drop).map_err(|error| {
+                exchange.protocol_error(error.to_string());
+                ("clipboard", error)
+            }),
+            None => Ok(()),
+        },
         Controller::Session => stream_control
             .handle_protocol_message(data)
             .map_err(|error| ("session", error)),
@@ -287,4 +308,53 @@ pub async fn route_message(
         tracing::warn!(%label, owner, %error, bytes = data.len(), "invalid peer frame");
     }
     tracing::trace!(%label, bytes = data.len(), "peer frame received");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn clipboard_offers_and_errors_route_without_app_features() -> anyhow::Result<()> {
+    use crate::diagnostics::performance::PerformanceMonitor;
+    use crate::features::clipboard::{memory::MemoryClipboard, wire};
+    use crate::features::stream_control::controller::handle::ControlEndpoints;
+    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+    use crate::protocol::peer;
+    use crate::transport::transfer::kind;
+    use std::time::Duration;
+
+    let memory = MemoryClipboard::new(kind::CLIPBOARD);
+    let mut endpoints = ControlEndpoints::watching();
+    endpoints.clipboard = Arc::new((*memory).clone());
+    let (control, _, _) = StreamControlHandle::new(
+        ConnectionMediaOptions::default().resolve(LocalDisplayInfo::FALLBACK)?,
+        PerformanceMonitor::new(""),
+        endpoints,
+        peer::hello(&[peer::feature::CLIPBOARD]),
+    );
+    let mapping = Arc::new(PortMapping::default());
+    let offer = async |format: wire::Format| {
+        let frame = wire::push(wire::Body::Offer(wire::Offer {
+            offer: 42,
+            formats: vec![format],
+        }));
+        route_message(label::SESSION, &frame.into(), &control, &mapping, &(), None).await;
+    };
+    let text = wire::Format {
+        id: 13,
+        name: String::new(),
+    };
+    offer(text.clone()).await;
+    assert_eq!(
+        memory.memory_wait_offer(0, Duration::ZERO)?,
+        (42, vec![text])
+    );
+    offer(wire::Format {
+        id: 0,
+        name: "x".repeat(1025),
+    })
+    .await;
+    assert_eq!(
+        memory.snapshot().error.as_deref(),
+        Some(crate::i18n::t().features.clipboard_invalid_formats)
+    );
+    Ok(())
 }

@@ -321,6 +321,10 @@ impl StreamControlHandle {
         &self.endpoints.mouse
     }
 
+    pub(crate) fn clipboard(&self) -> &dyn endpoints::Clipboard {
+        self.endpoints.clipboard.as_ref()
+    }
+
     /// This computer's microphone, as the session uses it.
     pub fn microphone(&self) -> &Arc<dyn endpoints::Microphone> {
         &self.endpoints.microphone

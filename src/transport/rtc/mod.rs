@@ -8,7 +8,7 @@ pub use farwing_client_core::session::controller::tracks::{
     ForwardedTrack, MediaKind, RtpForwardConfig, RtpForwarder,
 };
 pub(crate) use farwing_net::rtc::{EncodedVideoFrame, FrameSenderTiming, VideoFrameSink};
-pub(crate) use farwing_net::rtc::{SessionWorkers, impair, recovery};
+pub(crate) use farwing_net::rtc::{impair, recovery};
 pub use farwing_protocol::peer::channel::ALL as DATA_CHANNEL_LABELS;
 pub use farwing_protocol::realtime::IceServer;
 pub use peer::NativePeer;

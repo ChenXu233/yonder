@@ -386,7 +386,7 @@ pub(crate) struct Options {
 /// Runs a parsed script on an established session.
 pub(crate) struct Runner {
     input: RemoteInput,
-    exchange: crate::features::clipboard::Clipboard,
+    exchange: crate::features::clipboard::MemoryClipboard,
     screen: i32,
     hold: Duration,
 }
@@ -396,7 +396,7 @@ impl Runner {
     /// check that the host granted it.
     pub(crate) async fn start(
         handle: crate::features::stream_control::StreamControlHandle,
-        exchange: crate::features::clipboard::Clipboard,
+        exchange: crate::features::clipboard::MemoryClipboard,
         options: &Options,
     ) -> Result<Self> {
         let input = handle.mouse().clone();
@@ -606,7 +606,7 @@ impl Runner {
 }
 
 /// The host clipboard as text, through `Pull` (§8.2).
-fn pull_text(exchange: &crate::features::clipboard::Clipboard) -> Result<String> {
+fn pull_text(exchange: &crate::features::clipboard::MemoryClipboard) -> Result<String> {
     let (before, _) = exchange
         .memory_wait_offer(0, Duration::from_millis(1))
         .unwrap_or((0, Vec::new()));

@@ -35,7 +35,10 @@ pub mod stream_control {
 
 pub mod clipboard {
     pub mod exchange;
+    pub mod memory;
+    mod transport;
     pub mod wire;
+    pub use transport::{Backend, Clipboard, Session, Snapshot, is_bulk, reject_request};
 
     pub const MAX_FILES: usize = 100_000;
 }

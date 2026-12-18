@@ -7,6 +7,7 @@ use crate::media::ConnectionMediaProfile;
 use crate::media::audio::AudioPlayback;
 use crate::media::microphone::Microphone;
 use anyhow::Result;
+use farwing_client_core::features::clipboard::Clipboard as ClipboardExchange;
 use farwing_client_core::features::stream_control::controller::handle as shared;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -114,20 +115,24 @@ impl shared::endpoints::Local for Local {
 // Each method names the device's own one, so that a missing one fails to
 // compile here instead of calling itself.
 impl shared::endpoints::Clipboard for crate::features::clipboard::Clipboard {
+    fn exchange(&self) -> Option<ClipboardExchange> {
+        // The headless CLI owns its in-memory exchange even when viewing is off.
+        Some(crate::features::clipboard::dev_exchange().unwrap_or_else(|| (**self).clone()))
+    }
     fn set_enabled(&self, enabled: bool) -> Result<()> {
-        crate::features::clipboard::Clipboard::set_enabled(self, enabled)
+        ClipboardExchange::set_enabled(self, enabled)
     }
     fn set_files(&self, enabled: bool) {
-        crate::features::clipboard::Clipboard::set_files(self, enabled)
+        ClipboardExchange::set_files(self, enabled)
     }
     fn policy(&self, ready: bool, auto: bool, files: bool) {
-        crate::features::clipboard::Clipboard::policy(self, ready, auto, files)
+        ClipboardExchange::policy(self, ready, auto, files)
     }
     fn suspend(&self) {
-        crate::features::clipboard::Clipboard::suspend(self)
+        ClipboardExchange::suspend(self)
     }
     fn protocol_error(&self, error: String) {
-        crate::features::clipboard::Clipboard::protocol_error(self, error)
+        ClipboardExchange::protocol_error(self, error)
     }
 }
 

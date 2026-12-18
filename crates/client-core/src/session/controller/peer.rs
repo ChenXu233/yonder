@@ -229,7 +229,7 @@ impl SessionPeer {
         control.microphone().close().await;
         control.file_transfer().close();
         control.diagnostics().close();
-        self.channels.features.stopped();
+        control.clipboard().suspend();
         self.channels.port_mapping.close();
         control.mouse().close().await;
         self.channels.workers.close().await;
@@ -242,7 +242,7 @@ impl Drop for SessionPeer {
     fn drop(&mut self) {
         self.channels.stream_control.microphone().stop();
         self.channels.stream_control.diagnostics().close();
-        self.channels.features.stopped();
+        self.channels.stream_control.clipboard().suspend();
         self.channels.stream_control.mouse().set_ready(false);
         // Normal paths await close(). This also retires application tasks on
         // an exceptional owner drop instead of leaving them to hold the peer.

@@ -1081,9 +1081,9 @@ pub async fn dev_clipboard(
     pull_only: bool,
     options: crate::media::ConnectionMediaOptions,
 ) -> Result<()> {
-    use crate::features::clipboard::{self, Clipboard};
-    let exchange = Clipboard::memory(crate::transport::transfer::kind::CLIPBOARD);
-    clipboard::install_dev_exchange(exchange.clone());
+    use crate::features::clipboard::{self, MemoryClipboard};
+    let exchange = MemoryClipboard::new(crate::transport::transfer::kind::CLIPBOARD);
+    clipboard::install_dev_exchange(&exchange);
     with_client(|client| async move {
         let device = account_device(&client, device_id).await?;
         let policy = client.feature_catalog().policy_for(&device);
@@ -1113,7 +1113,7 @@ pub async fn dev_clipboard(
 }
 
 #[cfg(feature = "controller")]
-fn clipboard_pull_checks(exchange: &crate::features::clipboard::Clipboard) -> Result<()> {
+fn clipboard_pull_checks(exchange: &crate::features::clipboard::MemoryClipboard) -> Result<()> {
     use crate::features::clipboard::{system, wire::Format};
     let utf16 = |text: &str| -> Vec<u8> {
         text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
@@ -1151,7 +1151,7 @@ fn clipboard_pull_checks(exchange: &crate::features::clipboard::Clipboard) -> Re
 
 #[cfg(feature = "controller")]
 fn clipboard_checks(
-    exchange: &crate::features::clipboard::Clipboard,
+    exchange: &crate::features::clipboard::MemoryClipboard,
     scratch: &std::path::Path,
 ) -> Result<()> {
     use crate::features::clipboard::{system, wire::{FileItem, Format}};
@@ -1553,13 +1553,13 @@ pub async fn dev_input(
     options: crate::media::ConnectionMediaOptions,
 ) -> Result<()> {
     use crate::application::dev_input::{self, Runner};
-    use crate::features::clipboard::{self, Clipboard};
+    use crate::features::clipboard::{self, MemoryClipboard};
     let text = std::fs::read_to_string(script)
         .with_context(|| format!("无法读取脚本 {}", script.display()))?;
     let steps = dev_input::parse_script(&text, allow_disruptive)?;
     anyhow::ensure!(!steps.is_empty(), "脚本没有任何步骤");
-    let exchange = Clipboard::memory(crate::transport::transfer::kind::CLIPBOARD);
-    clipboard::install_dev_exchange(exchange.clone());
+    let exchange = MemoryClipboard::new(crate::transport::transfer::kind::CLIPBOARD);
+    clipboard::install_dev_exchange(&exchange);
     let run = |connection: crate::session::controller::ControllerConnection| async move {
         println!("会话已建立，等待键鼠通道就绪");
         let runner_options = dev_input::Options {
