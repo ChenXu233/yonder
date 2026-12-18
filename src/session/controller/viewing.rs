@@ -1,18 +1,15 @@
 //! Windows account and device ownership for shared viewing sessions.
 use crate::account::client::AuthenticatedClient;
-use crate::features::remote_upgrade::RemoteUpgrade;
 use crate::session::presence::{ActivePresence, PresenceEvent, PresenceMode};
 use anyhow::Result;
+use farwing_client_core::session::controller::viewing::ViewerClient;
 pub(crate) use farwing_client_core::session::controller::viewing::{
     Presentation, SwitchRequest, VideoPlayer, ViewerTarget, ViewingRequest,
     run_viewer_connection_owner,
 };
-use farwing_client_core::session::controller::viewing::{Upgrade, ViewerClient};
 use farwing_client_core::transport::direct::LocalDevice;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 impl ViewerClient for AuthenticatedClient {
@@ -55,24 +52,5 @@ impl ViewerClient for AuthenticatedClient {
             }
         }
         presence.close().await;
-    }
-
-    fn remote_upgrade(peer: &Self::Peer) -> Option<Box<dyn Upgrade>> {
-        let upgrade = peer.stream_control_handle().remote_upgrade()?;
-        Some(Box::new(upgrade))
-    }
-}
-
-impl Upgrade for RemoteUpgrade {
-    fn wait_for_disconnect_grace(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(RemoteUpgrade::wait_for_disconnect_grace(self))
-    }
-
-    fn started_at(&self) -> Option<Instant> {
-        RemoteUpgrade::started_at(self)
-    }
-
-    fn retire(&self) {
-        RemoteUpgrade::retire(self)
     }
 }

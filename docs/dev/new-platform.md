@@ -12,6 +12,7 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 | --- | --- |
 | 主控：登录、连接、观看 | 共享库已覆盖，有可运行的参考（第 4 节） |
 | 主控：键鼠输入、声音与麦克风、文件、端口转发 | 状态机、处理和传输在共享库，应用接上采集、设备选择和界面（第 4、5 节） |
+| 主控：远程诊断、被控端升级后的重连 | 诊断下载、完整性校验和重连在共享库，应用负责选择保存目录和展示进度（第 4 节） |
 | 主控：剪贴板、拖放 | 线上格式在共享库，实现仍在 Windows 程序里。要用到时先把它提取出来（第 6 节） |
 | 被控：采集、编码、注入输入 | 尚未拆出，暂不接收 |
 
@@ -100,7 +101,7 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 
 先运行 [主控回环测试](../../crates/client-core/tests/portable_controller.rs)。两条用例都用真实 RTC 连接、FCT 握手和 H.264 软解，不需要窗口或音频设备。
 
-- [共享连接示例](../../crates/client-core/tests/support/viewer.rs) 用 `ControllerConnection::establish_on` 接管已认证的信令，刻意不绑定端口隧道，等待文件通道就绪后请求采集、解码首帧并关闭连接。
+- [共享连接示例](../../crates/client-core/tests/support/viewer.rs) 用 `ControllerConnection::establish_on` 接管已认证的信令，刻意不绑定端口隧道，等待文件通道就绪后请求采集、解码首帧。随后用同一条连接传输测试数据，验证诊断权限、数据先于就绪消息到达、校验失败和取消时的清理。
 - [通道示例](../../crates/client-core/tests/support/control.rs) 和 [模拟被控端](../../crates/client-core/tests/support/host.rs) 展示底层消息交换。另一条用例还会触发 ICE 重启。
 
 登录与取票、直连 TLS、真实网络的候选和最终窗口呈现仍要在目标平台验证。
@@ -115,7 +116,13 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 4. **接入数据服务。** [文件服务](../../crates/client-core/src/features/file_transfer/service.rs) 的 `start::<C, F>` 需要账号类型和 `LocalFiles` 实现，[端口服务](../../crates/client-core/src/features/port_mapping/service.rs) 的 `start::<C>` 只需要账号类型。界面通过返回的句柄发命令和读取快照。HELLO 完成后，文件等待 `SESSION` 和 `BULK`，端口转发等待 `TUNNEL`。通道可用后仍要遵守对端声明的能力与权限。
 5. **释放连接。** 观看独占媒体，数据服务各自保留连接租约。关掉观看窗口时释放本地输入和音频，仍有数据任务时只停止画面采集。手动持有的连接应调用 `close`，最后一个使用者负责关闭信令。应用退出时先对各服务调用 `shutdown_all`，再关闭连接池，见 [Windows 退出顺序](../../src/session/controller/mod.rs)。
 
-远程升级按目标平台选择是否实现 `attach_upgrade` 和 `ViewerClient::remote_upgrade`。远程诊断由 `ChannelFeatures` 收发应用消息。本地唤醒通过 `connection::deliver_local_wake` 接入，服务端回执确认同网段后才调用本机广播。
+### 远程诊断与升级后的重连
+
+- **下载诊断包。** 用户主动发起时调用 [`diagnostics::remote::service::start`](../../crates/client-core/src/diagnostics/remote/service.rs)，传入账号、设备、连接选项和返回本地目录的函数。共享库会刷新设备列表，目前只接受具备诊断能力、在线且可控的 Windows 被控端。检查通过后取得数据租约。收到被控端的许可后才调用目录函数。界面按主控和目标设备 ID 调用 `snapshot` 和 `cancel`，退出时调用 `shutdown_all`。见 [Windows 目录适配](../../src/diagnostics/remote/service.rs)。
+- **收取数据。** `channels::bind` 会自动路由诊断帧。`SESSION` 传请求和就绪信息，`BULK` 传数据和流量控制消息，两条通道之间没有先后保证。共享库限制归档最大为 32 MiB，核对长度和 SHA-256 后再把临时文件改成正式文件。下载失败或取消只释放本任务的租约。
+- **显示升级状态。** 当前仅在经账号连接到 Windows 被控端时观察本地发起的升级。直连和远程协助不启用此流程。应用通过 `StreamControlHandle::remote_upgrade()` 取得[观察对象](../../crates/client-core/src/features/remote_upgrade.rs)，根据 `started_at()` 显示进度并暂停输入。收到 `HOST_EVENT{UPDATING}` 后，原连接一旦断开就开始检查目标是否恢复。若迟迟未断开，首次通知 21 秒后进入检查，重复通知不会延长等待。主控无法通过这条消息发起安装。
+
+本地唤醒通过 `connection::deliver_local_wake` 接入，服务端回执确认同网段后才调用本机广播。
 
 ### 底层接口对照
 
@@ -136,7 +143,7 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 | 声音与麦克风 | `farwing_audio::playback::AudioPlayback`：收包、抖动缓冲、解码、混音、输出到设备。`farwing_audio::microphone::Microphone`：采集、编码、发送。两者实现了下面两行要用的 `Playback` 和 `Microphone` 接口 | 把它们放进 `ControlEndpoints`；设备选择、音量和电平的界面 |
 | 连接对象 | `session::controller::peer::SessionPeer`：RTC 连接、桌面会话的轨道、麦克风发送、统计和关闭顺序都在里面，并且实现了 `ControllerEndpoint`。`install_rtp_forwarder` 给出收到的轨道，声音直接交给播放 | 在 `bind` 回调里打开并绑定通道；NAT 设置（`farwing_net::nat::Config`） |
 | 经服务器转发 | `SessionPeer::start_forwarding`：跟随被控的转发指示，加入和离开转发房间、选层、更换帧密钥，画面和声音在关键帧处无缝切换 | 服务器接口（`ServerApi`）、会话号，以及读取“积极打洞”设置的函数 |
-| 通道绑定与路由 | `session::controller::channels::bind`：把打开的数据通道接到观看控制、文件传输和端口转发上，按帧类型分发收到的消息，并启动下面的发送循环 | 应用自己的通道功能（`ChannelFeatures`，可以不提供） |
+| 通道绑定与路由 | `session::controller::channels::bind`：把打开的数据通道接到观看控制、文件传输、端口转发和远程诊断上，按帧类型分发收到的消息，并启动下面的发送循环 | 应用自己的通道功能（`ChannelFeatures`，可以不提供） |
 | 发送 | `session::controller::senders`：会话通道的请求、控制通道的握手、键鼠输入的可靠发送 | 由上一行启动，不需要另外接线 |
 | 连接统计 | `session::controller::statistics::sample_network_performance`：每秒取一次选中的路径和往返时延，供统计显示和重传计时，并驱动观看控制的超时 | 使用 `SessionPeer` 时自动启动，手动组装时在连接建立后启动一次 |
 | 保存的选择 | `features::viewing_settings::store::ViewingSettingsStore`：每个账号、每台设备的画质、音量、麦克风质量、摄像头参数和设备偏好，`bind` 和 `bind_local_preferences` 在用户改动后自动保存。`features::port_mapping::store::Store`：端口转发规则 | 本配置的数据目录 |
@@ -169,7 +176,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 | `AccountDevice` | [`account/client/mod.rs`](../../crates/client-core/src/account/client/mod.rs) | 把登记流程和两种存储交给账号会话 | [`src/account/client/mod.rs`](../../src/account/client/mod.rs) |
 | `AssistCodes` | [`account/assist.rs`](../../crates/client-core/src/account/assist.rs) | 保存远程协助用过的访问码 | [`src/account/auth/assist.rs`](../../src/account/auth/assist.rs) |
 | `ConnectionPeer`、`ServiceClient` | [`connection.rs`](../../crates/client-core/src/session/controller/connection.rs) | 连接池、账号、信令、设备能力和本机通道 | [主控适配](../../src/session/controller/connection.rs)、[通道绑定](../../src/session/controller/channels.rs) |
-| `ViewerClient`、`Upgrade`、`Presentation`、`VideoPlayer` | [`viewing.rs`](../../crates/client-core/src/session/controller/viewing.rs) | 登录和在线状态、可选的远程升级、窗口与播放器 | [账号和升级](../../src/session/controller/viewing.rs)、[观看窗口](../../src/application/viewer/window.rs) |
+| `ViewerClient`、`Presentation`、`VideoPlayer` | [`viewing.rs`](../../crates/client-core/src/session/controller/viewing.rs) | 登录和在线状态、窗口与播放器 | [账号和在线状态](../../src/session/controller/viewing.rs)、[观看窗口](../../src/application/viewer/window.rs) |
 | `LocalFiles` | [`file_transfer/storage.rs`](../../crates/client-core/src/features/file_transfer/storage.rs) | 本地路径规则、目录与文件操作、临时文件和写入完成后的落盘 | [`NativeFiles`](../../src/features/file_transfer/local.rs) |
 | `HostHistory` | [`transport/direct/client.rs`](../../crates/client-core/src/transport/direct/client.rs) | 记住直连过的被控及其是否受信 | [`src/transport/direct/client.rs`](../../src/transport/direct/client.rs) |
 | `ControllerEndpoint`、`NetworkEvents` | [`session/signal/driver.rs`](../../crates/client-core/src/session/signal/driver.rs) | 协商和保活访问连接的入口；本机网络变化。用 `SessionPeer` 时前者已经实现 | [`src/transport/signal/controller.rs`](../../src/transport/signal/controller.rs) |
@@ -177,7 +184,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 | `Playback`、`Clipboard`、`Microphone`、`DragDrop`、`Local` | [`controller/handle/endpoints.rs`](../../crates/client-core/src/features/stream_control/controller/handle/endpoints.rs) | 观看控制和连接对象驱动本机设备时调用的那一部分：声音播放、剪贴板、麦克风、拖放，以及只有应用知道的本机信息。`Playback` 和 `Microphone` 已由 `farwing-audio` 实现 | [`src/features/stream_control/controller.rs`](../../src/features/stream_control/controller.rs) |
 | `OutputHooks` | [`crates/audio/src/playback.rs`](../../crates/audio/src/playback.rs) | 可选。平台给声音输出加的东西：系统音量合成器里的会话，以及把通话的声音交给本机的采集去消除。进程启动时用 `set_output_hooks` 登记一次 | [`src/media/audio/mod.rs`](../../src/media/audio/mod.rs) |
 | `DeadlineTimer` | [`features/remote_input.rs`](../../crates/client-core/src/features/remote_input.rs) | 可选。鼠标节流用的定时器，不提供时用运行时自带的 | [`src/features/remote_input.rs`](../../src/features/remote_input.rs) |
-| `ChannelFeatures` | [`session/controller/channels.rs`](../../crates/client-core/src/session/controller/channels.rs) | 可选。应用自己在会话通道上跑的功能：剪贴板、拖放、远程诊断；会话结束时也经它通知。不提供时这些帧被丢弃 | [`src/session/controller/channels.rs`](../../src/session/controller/channels.rs) |
+| `ChannelFeatures` | [`session/controller/channels.rs`](../../crates/client-core/src/session/controller/channels.rs) | 可选。用于剪贴板、拖放等应用功能，也接收会话结束通知。未接入时会丢弃这些应用帧 | [`src/session/controller/channels.rs`](../../src/session/controller/channels.rs) |
 
 存储类接口有两点要照做：
 
@@ -195,7 +202,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 - 键鼠输入的采集。按键需要映射成线上的键码，网页端的映射在 [`server/web/src/lib/input.ts`](../../server/web/src/lib/input.ts)，消息定义见 [对端消息定义](../protocol/peer-messages.md)。
 - 剪贴板、拖放。
 - 文件路径和目录句柄、临时文件提交、文件传输与端口转发的界面。
-- 本机解码能力和显示器探测、窗口呈现、网络变化通知、本地唤醒、远程升级和远程诊断的系统操作。
+- 本机解码能力和显示器探测、窗口呈现、网络变化通知、本地唤醒、升级提示与输入拦截、诊断日志脱敏与打包、保存目录选择。
 - 声音设备的选择与保存、电平显示等界面。
 - 聊天与语音的界面。
 - 桌面界面的公共部分：主题、控件、字体和品牌素材，在 [`src/ui`](../../src/ui) 下。

@@ -104,7 +104,7 @@ impl<C: ServiceClient> ResolvedConnection<C> {
                         .feature_catalog()
                         .policy(&self.target_device_id),
                 );
-                connection.peer.attach_upgrade(self.target_platform, cancel);
+                handle.watch_host_updates(self.target_platform, cancel);
                 store.restore_device(&handle).await;
                 connection.preference_writer = Some(store.clone().bind(handle.clone()));
                 connection.local_preference_writer =
@@ -294,9 +294,7 @@ impl<C: ServiceClient> ResolvedConnection<C> {
                 &connection.forwarder.session,
                 self.client.account().ended(),
             );
-        }
-        if self.assist.is_none() {
-            connection.peer.attach_upgrade(self.target_platform, cancel);
+            handle.watch_host_updates(self.target_platform, cancel);
         }
         handle.mouse().set_keyboard_platform(self.target_platform);
         handle.set_persistence_error(persistence_error);

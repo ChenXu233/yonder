@@ -58,7 +58,6 @@ impl NativeEndpoints {
             clipboard: crate::features::clipboard::Clipboard::new(),
             drag_drop: Default::default(),
             files: Arc::new(crate::features::file_transfer::Transport::default()),
-            diagnostics: Default::default(),
             mouse: Default::default(),
             audio: crate::media::audio::AudioPlayback::new(),
         }
@@ -104,13 +103,12 @@ fn bind(
 }
 
 /// What this application runs on a session's channels beside the shared
-/// features: clipboard, drag and drop, remote diagnostics.
+/// features: clipboard and drag and drop.
 struct NativeFeatures(StreamControlHandle);
 
 impl ChannelFeatures for NativeFeatures {
     fn bind(&self, channel: &Channel) {
         self.0.drag_drop().bind(channel);
-        self.0.diagnostics().bind(channel);
     }
 
     fn start(&self, workers: &Arc<SessionWorkers>, channels: &[Channel]) {
@@ -158,12 +156,6 @@ impl ChannelFeatures for NativeFeatures {
                     .map_err(|error| ("native drag", error)),
                 None => Ok(()),
             },
-            AppFrame::Diagnostics => self
-                .0
-                .diagnostics()
-                .receive(data)
-                .map(drop)
-                .map_err(|error| ("diagnostics", error)),
             AppFrame::Clipboard => receive_clipboard(&self.0, data),
         }
     }
@@ -175,7 +167,6 @@ impl ChannelFeatures for NativeFeatures {
     }
 
     fn stopped(&self) {
-        self.0.diagnostics().close();
         self.0.clipboard().suspend();
     }
 }

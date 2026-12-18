@@ -116,8 +116,6 @@ pub trait Local: Send + Sync {
     fn codec_preference(&self) -> crate::media::CodecPreference;
     /// The name of a session capability in the interface.
     fn capability_label(&self, capability: &str) -> &'static str;
-    /// The host announced that it installs an update and comes back.
-    fn host_updating(&self);
     /// The colour of this user's pointer for the other participants
     /// (0xRRGGBB; 0 leaves the choice to the host). Asked about once a second:
     /// a change during a session is sent to the host.
@@ -256,7 +254,6 @@ impl Local for NoDevice {
     fn capability_label(&self, _capability: &str) -> &'static str {
         ""
     }
-    fn host_updating(&self) {}
     fn pointer_color(&self) -> u32 {
         0
     }

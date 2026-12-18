@@ -1,28 +1,36 @@
 //! Controller side of DIAGNOSTICS v2: one bundle download at a time, written
 //! to a partial file, checked against the announced size and SHA-256 and
 //! published by rename.
-use super::*;
+use super::{
+    TIMEOUT, lock,
+    wire::{Body, Cancel, Ready, Received, Request, decode, frame},
+};
+use crate::diagnostics::bundle;
+use crate::i18n::t;
+use crate::protocol::peer::{self, FrameType};
 use crate::transport::transfer::{self, Chunk, Flow, Window};
 use anyhow::{Result, ensure};
 use bytes::Bytes;
 use farwing_net::channel::{Channel, WeakChannel};
+use prost::Message as _;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Default)]
-pub(crate) enum Phase {
+pub enum Phase {
     #[default]
     Connecting,
     Preparing,
     Downloading,
     Saving,
 }
+
 #[derive(Clone, Default)]
-pub(crate) struct Snapshot {
+pub struct Snapshot {
     pub phase: Phase,
     pub supported: bool,
     pub allowed: bool,
@@ -33,6 +41,7 @@ pub(crate) struct Snapshot {
     pub error: Option<String>,
     pub warnings: usize,
 }
+
 #[derive(Default)]
 struct State {
     generation: u64,
@@ -45,12 +54,14 @@ struct State {
     stop: CancellationToken,
     job: CancellationToken,
 }
+
 enum Incoming {
     Message(Received),
     Chunk(Chunk),
 }
+
 #[derive(Clone, Default)]
-pub(crate) struct Controller(Arc<Mutex<State>>);
+pub struct Controller(Arc<Mutex<State>>);
 impl Controller {
     pub fn snapshot(&self) -> Snapshot {
         lock(&self.0).view.clone()
@@ -58,16 +69,23 @@ impl Controller {
     pub fn is_closed(&self) -> bool {
         lock(&self.0).stop.is_cancelled()
     }
-    pub fn start(&self) -> Result<()> {
+    /// Request one archive and publish the verified file in the local directory.
+    pub fn start(&self, directory: PathBuf) -> Result<()> {
         let mut s = lock(&self.0);
         ensure!(
             s.view.supported && s.view.allowed,
             "{}",
-            crate::i18n::t().session.rdiag_unavailable
+            t().session.rdiag_unavailable
         );
-        ensure!(!s.view.busy, "{}", crate::i18n::t().session.rdiag_busy);
-        let session = s.session.upgrade().ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::t().session.rdiag_channel_closed))?;
-        let bulk = s.bulk.upgrade().ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::t().session.rdiag_channel_closed))?;
+        ensure!(!s.view.busy, "{}", t().session.rdiag_busy);
+        let session = s
+            .session
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("{}", t().session.rdiag_channel_closed))?;
+        let bulk = s
+            .bulk
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("{}", t().session.rdiag_channel_closed))?;
         s.requests = s.requests.wrapping_add(1).max(1);
         let id = s.requests;
         // Unique per connection; the host sends the bundle on this stream.
@@ -82,7 +100,7 @@ impl Controller {
         s.view.error = None;
         s.view.warnings = 0;
         s.view.progress = bundle::Progress {
-            stage: crate::i18n::t().session.rdiag_waiting_remote.into(),
+            stage: t().session.rdiag_waiting_remote.into(),
             step: bundle::Step::Other,
             completed: 0,
             total: 0,
@@ -93,9 +111,9 @@ impl Controller {
         let owner = self.clone();
         tokio::spawn(async move {
             let result = tokio::select! {
-                _ = stop.cancelled() => Err(anyhow::anyhow!("{}", crate::i18n::t().session.rdiag_connection_closed)),
-                _ = job.cancelled() => Err(anyhow::anyhow!("{}", crate::i18n::t().session.rdiag_cancelled)),
-                result = download(&owner, generation, &session, &bulk, id, stream, rx, &job) => result,
+                _ = stop.cancelled() => Err(anyhow::anyhow!("{}", t().session.rdiag_connection_closed)),
+                _ = job.cancelled() => Err(anyhow::anyhow!("{}", t().session.rdiag_cancelled)),
+                result = download(&owner, generation, &session, &bulk, id, rx, &job, directory) => result,
             };
             if result.is_err() && !stop.is_cancelled() && session.is_open() {
                 let _ = crate::transport::outbox::send(
@@ -111,7 +129,7 @@ impl Controller {
                         v.path = Some(path);
                         v.warnings = warnings;
                         v.progress = bundle::Progress {
-                            stage: crate::i18n::t().session.rdiag_saved.into(),
+                            stage: t().session.rdiag_saved.into(),
                             step: bundle::Step::Other,
                             completed: 1,
                             total: 1,
@@ -133,14 +151,14 @@ impl Controller {
     pub fn cancel(&self) {
         lock(&self.0).job.cancel();
     }
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         let mut s = lock(&self.0);
         s.stop.cancel();
         s.inbox = None;
         s.view.supported = false;
         s.view.allowed = false;
         if s.view.busy {
-            s.view.error = Some(crate::i18n::t().session.rdiag_closed_incomplete.into());
+            s.view.error = Some(t().session.rdiag_closed_incomplete.into());
             s.view.busy = false;
         }
     }
@@ -151,7 +169,7 @@ impl Controller {
         }
     }
     /// Bind the session or bulk channel of a (new) connection.
-    pub fn bind(&self, channel: &Channel) {
+    pub(crate) fn bind(&self, channel: &Channel) {
         let mut s = lock(&self.0);
         match channel.label() {
             crate::protocol::peer::channel::SESSION => {
@@ -168,7 +186,7 @@ impl Controller {
     }
     /// A `DIAGNOSTICS` frame or a `TRANSFER` of the diagnostics stream;
     /// `false` for other frames.
-    pub fn receive(&self, bytes: &[u8]) -> Result<bool> {
+    pub(crate) fn receive(&self, bytes: &[u8]) -> Result<bool> {
         if let Some(body) = peer::body_of(FrameType::Transfer, bytes) {
             let chunk = Chunk::decode(body)?;
             if chunk.kind != transfer::kind::DIAGNOSTICS {
@@ -197,12 +215,14 @@ impl Controller {
         Ok(true)
     }
 }
+
 struct Partial(PathBuf);
 impl Drop for Partial {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
+
 #[allow(clippy::too_many_arguments)]
 async fn download(
     owner: &Controller,
@@ -210,11 +230,10 @@ async fn download(
     session: &Channel,
     bulk: &Channel,
     id: u32,
-    stream: u32,
     mut inbox: mpsc::UnboundedReceiver<Incoming>,
     job: &CancellationToken,
+    directory: PathBuf,
 ) -> Result<(PathBuf, usize)> {
-    let directory = bundle::output_directory()?;
     let path = directory.join(format!(
         "Farwing-remote-diagnostics-{}-{}.zip",
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
@@ -232,9 +251,14 @@ async fn download(
     })
     .await??;
     let mut file = tokio::fs::File::from_std(file);
+    let stream = id;
     // Chunks may overtake `Ready` (different channels): accept them within
     // the credit before the size is known.
-    crate::transport::outbox::send(session, Bytes::from(frame(0, id, Body::Request(Request { stream })))).await?;
+    crate::transport::outbox::send(
+        session,
+        Bytes::from(frame(0, id, Body::Request(Request { stream }))),
+    )
+    .await?;
     let mut window = Window::new();
     let mut hash = Sha256::new();
     let mut ready: Option<Ready> = None;
@@ -242,15 +266,21 @@ async fn download(
     while !(last && ready.is_some()) {
         let incoming = tokio::time::timeout(TIMEOUT, inbox.recv())
             .await
-            .map_err(|_| anyhow::anyhow!("{}", crate::i18n::t().session.rdiag_no_response))?
-            .ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::t().session.rdiag_connection_closed))?;
+            .map_err(|_| anyhow::anyhow!("{}", t().session.rdiag_no_response))?
+            .ok_or_else(|| anyhow::anyhow!("{}", t().session.rdiag_connection_closed))?;
         match incoming {
-            Incoming::Message(Received::Push(Body::Progress(progress))) if progress.stream == stream => {
+            Incoming::Message(Received::Push(Body::Progress(progress)))
+                if progress.stream == stream =>
+            {
                 if ready.is_none() {
                     owner.update(generation, |v| {
                         v.phase = Phase::Preparing;
                         v.progress = bundle::Progress {
-                            stage: bundle::Step::text_of(&progress.stage, progress.index, progress.count),
+                            stage: bundle::Step::text_of(
+                                &progress.stage,
+                                progress.index,
+                                progress.count,
+                            ),
                             step: bundle::Step::Other,
                             completed: progress.completed,
                             total: progress.total,
@@ -260,11 +290,11 @@ async fn download(
             }
             // The host's words stay in its log; these are ours.
             Incoming::Message(Received::Push(Body::Failed(failed))) if failed.stream == stream => {
-                anyhow::bail!("{}", crate::i18n::t().session.diag_transfer_stopped)
+                anyhow::bail!("{}", t().session.diag_transfer_stopped)
             }
             Incoming::Message(Received::Failure(other, code)) if other == id => {
                 use farwing_protocol::peer::error_code;
-                let text = &crate::i18n::t().session;
+                let text = &t().session;
                 anyhow::bail!(
                     "{}",
                     match code.as_str() {
@@ -283,13 +313,13 @@ async fn download(
                         && value.sha256.bytes().all(|b| b.is_ascii_hexdigit())
                         && window.received() <= value.size,
                     "{}",
-                    crate::i18n::t().session.rdiag_ready_invalid
+                    t().session.rdiag_ready_invalid
                 );
                 owner.update(generation, |v| {
                     v.phase = Phase::Downloading;
                     v.warnings = value.warnings as usize;
                     v.progress = bundle::Progress {
-                        stage: crate::i18n::t().session.rdiag_downloading.into(),
+                        stage: t().session.rdiag_downloading.into(),
                         step: bundle::Step::Other,
                         completed: window.received(),
                         total: value.size,
@@ -299,12 +329,16 @@ async fn download(
             }
             Incoming::Message(_) => {}
             Incoming::Chunk(chunk) => {
-                ensure!(!last && chunk.entry == 0, "{}", crate::i18n::t().session.rdiag_stream_ended);
+                ensure!(
+                    !last && chunk.entry == 0,
+                    "{}",
+                    t().session.rdiag_stream_ended
+                );
                 window.receive(chunk.offset, chunk.data.len())?;
                 ensure!(
                     window.received() <= ready.as_ref().map_or(bundle::ARCHIVE_LIMIT, |r| r.size),
                     "{}",
-                    crate::i18n::t().session.rdiag_too_long
+                    t().session.rdiag_too_long
                 );
                 file.write_all(&chunk.data).await?;
                 hash.update(&chunk.data);
@@ -331,12 +365,20 @@ async fn download(
         }
     }
     let ready = ready.expect("loop ends with Ready");
-    ensure!(window.received() == ready.size, "{}", crate::i18n::t().session.rdiag_size_mismatch);
-    ensure!(format!("{:x}", hash.finalize()) == ready.sha256, "{}", crate::i18n::t().session.rdiag_checksum_failed);
+    ensure!(
+        window.received() == ready.size,
+        "{}",
+        t().session.rdiag_size_mismatch
+    );
+    ensure!(
+        format!("{:x}", hash.finalize()) == ready.sha256,
+        "{}",
+        t().session.rdiag_checksum_failed
+    );
     owner.update(generation, |v| {
         v.phase = Phase::Saving;
         v.progress = bundle::Progress {
-            stage: crate::i18n::t().session.rdiag_saving.into(),
+            stage: t().session.rdiag_saving.into(),
             step: bundle::Step::Other,
             completed: 0,
             total: 0,
@@ -345,7 +387,7 @@ async fn download(
     file.flush().await?;
     file.sync_all().await?;
     drop(file);
-    ensure!(!job.is_cancelled(), "{}", crate::i18n::t().session.rdiag_fetch_cancelled);
+    ensure!(!job.is_cancelled(), "{}", t().session.rdiag_fetch_cancelled);
     // No suspension at publication: cancellation cannot leave a renamed
     // result whose completion was discarded by the caller.
     std::fs::rename(&partial.0, &path)?;

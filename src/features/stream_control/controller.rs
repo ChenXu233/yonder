@@ -3,7 +3,6 @@
 //! interfaces; the interface code reaches the devices themselves here.
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::remote_input::RemoteInput;
-use crate::features::remote_upgrade::RemoteUpgrade;
 use crate::media::ConnectionMediaProfile;
 use crate::media::audio::AudioPlayback;
 use crate::media::microphone::Microphone;
@@ -21,7 +20,6 @@ pub(crate) struct NativeEndpoints {
     pub clipboard: crate::features::clipboard::Clipboard,
     pub drag_drop: crate::features::drag_drop::controller::Controller,
     pub files: Arc<crate::features::file_transfer::Transport>,
-    pub diagnostics: crate::diagnostics::remote::Controller,
     pub mouse: RemoteInput,
     pub audio: AudioPlayback,
 }
@@ -31,7 +29,6 @@ pub(crate) struct NativeEndpoints {
 pub struct StreamControlHandle {
     shared: shared::StreamControlHandle,
     endpoints: NativeEndpoints,
-    upgrade: Arc<Mutex<Option<RemoteUpgrade>>>,
 }
 
 impl std::ops::Deref for StreamControlHandle {
@@ -52,7 +49,6 @@ impl StreamControlHandle {
         mpsc::UnboundedReceiver<OutgoingControlMessage>,
         mpsc::UnboundedReceiver<Vec<u8>>,
     ) {
-        let upgrade = Arc::new(Mutex::new(None));
         let (shared, outgoing, echo) = shared::StreamControlHandle::new(
             profile,
             performance,
@@ -64,21 +60,12 @@ impl StreamControlHandle {
                 mouse: endpoints.mouse.clone(),
                 audio: Arc::new(endpoints.audio.clone()),
                 local: Arc::new(Local {
-                    upgrade: upgrade.clone(),
                     profile: Mutex::new(ProfileWatch::new()),
                 }),
             },
             local_hello,
         );
-        (
-            Self {
-                shared,
-                endpoints,
-                upgrade,
-            },
-            outgoing,
-            echo,
-        )
+        (Self { shared, endpoints }, outgoing, echo)
     }
 
     pub(crate) fn clipboard(&self) -> &crate::features::clipboard::Clipboard {
@@ -89,24 +76,12 @@ impl StreamControlHandle {
         &self.endpoints.drag_drop
     }
 
-    pub(crate) fn diagnostics(&self) -> &crate::diagnostics::remote::Controller {
-        &self.endpoints.diagnostics
-    }
-
     pub(crate) fn audio(&self) -> AudioPlayback {
         self.endpoints.audio.clone()
     }
 
     pub(crate) fn microphone(&self) -> &Microphone {
         &self.endpoints.microphone
-    }
-
-    pub(crate) fn set_remote_upgrade(&self, upgrade: RemoteUpgrade) {
-        *lock(&self.upgrade) = Some(upgrade);
-    }
-
-    pub(crate) fn remote_upgrade(&self) -> Option<RemoteUpgrade> {
-        lock(&self.upgrade).clone()
     }
 }
 
@@ -116,7 +91,6 @@ fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// What the shared controls ask of this computer.
 struct Local {
-    upgrade: Arc<Mutex<Option<RemoteUpgrade>>>,
     profile: Mutex<ProfileWatch>,
 }
 
@@ -131,11 +105,6 @@ impl shared::endpoints::Local for Local {
     }
     fn capability_label(&self, capability: &str) -> &'static str {
         crate::i18n::cap_label(capability)
-    }
-    fn host_updating(&self) {
-        if let Some(upgrade) = &*lock(&self.upgrade) {
-            upgrade.host_updating();
-        }
     }
     fn pointer_color(&self) -> u32 {
         lock(&self.profile).color()

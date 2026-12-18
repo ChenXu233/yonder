@@ -14,7 +14,6 @@ use crate::transport::direct::LocalDevice;
 use anyhow::{Context as _, Result};
 use farwing_net::rtc::VideoFrameSink;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -31,17 +30,6 @@ pub trait ViewerClient: ServiceClient + Sized {
         stop: CancellationToken,
         cancel: CancellationToken,
     ) -> impl Future<Output = ()> + Send;
-
-    /// Remains observable while the old room is being closed.
-    fn remote_upgrade(_peer: &Self::Peer) -> Option<Box<dyn Upgrade>> {
-        None
-    }
-}
-
-pub trait Upgrade: Send + Sync {
-    fn wait_for_disconnect_grace(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
-    fn started_at(&self) -> Option<Instant>;
-    fn retire(&self);
 }
 
 pub type ViewerPeer<P> = <<P as Presentation>::Client as ServiceClient>::Peer;
@@ -298,7 +286,8 @@ pub async fn run_viewer_connection_owner<P: Presentation>(
                 tracing::warn!(%error, "connected assistance code was not saved");
                 reporter(ConnectionProgress::ready((t().session.connected_code_not_saved)(&error.to_string())));
             }
-            let upgrade = P::Client::remote_upgrade(&controller.peer);
+            // Retain this viewer's observation while the old room closes.
+            let upgrade = session_control.remote_upgrade();
             let upgrade_deadline = async {
                 if let Some(upgrade) = &upgrade {
                     upgrade.wait_for_disconnect_grace().await;
@@ -367,8 +356,8 @@ pub async fn run_viewer_connection_owner<P: Presentation>(
                     _ => Ok(()),
                 };
             }
+            if let Some(upgrade) = &upgrade { upgrade.retire(); }
             if let Some((next, new_display)) = next_connection {
-                if let Some(upgrade) = &upgrade { upgrade.retire(); }
                 display = new_display;
                 // Another device: another record.
                 std::mem::replace(&mut record, super::record::VisitRecord::start(monitor.subscribe()))
@@ -384,7 +373,6 @@ pub async fn run_viewer_connection_owner<P: Presentation>(
                 // expected. Once it ends, immediately check readiness instead of
                 // waiting out a UI countdown. Ordinary room leave remains final.
                 tracing::info!("old update session ended; checking target readiness immediately");
-                upgrade.as_ref().unwrap().retire();
                 resolved.preferences = Some(session_control.preferences());
                 resolved.audio_preferences = Some(session_control.playback().settings());
                 resolved.refresh_after_upgrade = true;
@@ -392,7 +380,6 @@ pub async fn run_viewer_connection_owner<P: Presentation>(
                 display = output.replace_room(&resolved.summary.alias, false, ConnectionProgress::updating(started), resolved.target_image(), reporter, cancel).await?;
                 continue;
             }
-            if let Some(upgrade) = &upgrade { upgrade.retire(); }
             match result {
                 Err(error) if recovery_for(&error, resolved.assist.is_some()) != Recovery::Fatal => {
                     resolved.preferences = Some(session_control.preferences());

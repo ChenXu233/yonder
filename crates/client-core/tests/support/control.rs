@@ -2,12 +2,17 @@
 //! SESSION over the negotiated reliable data channel.
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
+use farwing_client_core::diagnostics::remote::{
+    Controller,
+    wire::{Body, Ready, Received, Request, Status, decode, frame},
+};
 use farwing_client_core::features::stream_control::{
     controller::viewer::ViewerControl,
     wire::{self, SessionBody},
 };
-use farwing_client_core::protocol::peer::{self, channel};
+use farwing_client_core::protocol::peer::{self, FrameType, channel, flags};
 use farwing_client_core::session::controller::video::preferred_track;
+use farwing_client_core::transport::transfer::{self, Chunk};
 use farwing_net::{
     channel::Channel,
     fct::{ControlReceiver, FctControl},
@@ -16,7 +21,8 @@ use farwing_net::{
         controller::{ControllerPeer, PeerState},
     },
 };
-use std::{sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{fs, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
 enum Event {
@@ -55,11 +61,16 @@ impl Endpoint {
         self.events.recv().await.context("channel closed")
     }
 
-    async fn open(&mut self, mut viewer: Option<&mut ViewerControl>) -> Result<(Channel, Channel)> {
+    async fn open(
+        &mut self,
+        mut viewer: Option<&mut ViewerControl>,
+    ) -> Result<(Channel, Channel, Channel)> {
         let mut control = None;
         let mut session = None;
+        let mut bulk = None;
         while control.is_none()
             || session.is_none()
+            || bulk.is_none()
             || viewer.as_ref().is_some_and(|v| !v.transport_connected())
         {
             match self.next().await? {
@@ -71,15 +82,17 @@ impl Endpoint {
                     if ch.label() == channel::CONTROL {
                         self.fct.set_control_stream(ch.id(), true);
                         control = Some(ch);
-                    } else {
+                    } else if ch.label() == channel::SESSION {
                         session = Some(ch);
+                    } else {
+                        bulk = Some(ch);
                     }
                 }
-                _ => bail!("unexpected application frame before both channels opened"),
+                _ => bail!("unexpected application frame before channels opened"),
             }
         }
         ensure!(self.fct.is_negotiated(), "expected negotiated FCT");
-        Ok((control.unwrap(), session.unwrap()))
+        Ok((control.unwrap(), session.unwrap(), bulk.unwrap()))
     }
 
     async fn hello(&mut self, ch: &Channel) -> Result<peer::ReceivedHello> {
@@ -103,7 +116,7 @@ fn observe(ch: &Channel, events: &mpsc::UnboundedSender<Event>) {
             let _ = tx.send(Event::Session(data));
             Box::pin(async {})
         }));
-    } else if ch.label() != channel::CONTROL {
+    } else if !matches!(ch.label(), channel::CONTROL | channel::BULK) {
         return;
     }
     let tx = events.clone();
@@ -151,7 +164,7 @@ async fn exchange(viewer: Endpoint, host: Endpoint) -> Result<()> {
 
 async fn request_viewing(mut viewer: Endpoint) -> Result<()> {
     let mut control = ViewerControl::new(peer::hello(&[]));
-    let (viewer_control, viewer_session) = viewer.open(Some(&mut control)).await?;
+    let (viewer_control, viewer_session, _) = viewer.open(Some(&mut control)).await?;
     let hello = control.hello_request(None).context("HELLO unavailable")?;
     let request = peer::decode_hello(&hello)?.context("invalid HELLO")?;
     viewer.fct.send_control(&viewer_control, hello).await?;
@@ -178,8 +191,8 @@ async fn request_viewing(mut viewer: Endpoint) -> Result<()> {
 }
 
 /// The host serves both the standalone viewer control and the full controller.
-pub async fn accept_viewing(mut host: Endpoint, features: &[&str]) -> Result<()> {
-    let (host_control, host_session) = host.open(None).await?;
+pub async fn accept_viewing(mut host: Endpoint, features: &[&str]) -> Result<HostSession> {
+    let (host_control, host_session, bulk) = host.open(None).await?;
     let request = host.hello(&host_control).await?;
     let hello = peer::hello(features);
     assert!(!request.response);
@@ -224,5 +237,112 @@ pub async fn accept_viewing(mut host: Endpoint, features: &[&str]) -> Result<()>
     ));
     let reply = wire::response(capture.request_id, displays(2, 0));
     host_session.send_all([reply.into()], || true).await?;
-    Ok(())
+    Ok(HostSession {
+        host,
+        session: host_session,
+        bulk,
+    })
+}
+
+pub struct HostSession {
+    host: Endpoint,
+    session: Channel,
+    bulk: Channel,
+}
+
+impl HostSession {
+    pub async fn check_diagnostics(mut self, controller: &Controller) -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("farwing-diag-{}", uuid::Uuid::new_v4()));
+        let mut poll = tokio::time::interval(Duration::from_millis(5));
+        let denied = frame(0, 0, Body::Status(Status { allowed: false }));
+        self.session.send_all([denied.into()], || true).await?;
+        while !controller.snapshot().supported {
+            poll.tick().await;
+        }
+        assert!(controller.start(dir.clone()).is_err());
+        assert!(!dir.exists());
+
+        let status = frame(0, 0, Body::Status(Status { allowed: true }));
+        self.session.send_all([status.into()], || true).await?;
+        while !controller.snapshot().allowed {
+            poll.tick().await;
+        }
+        let data = Bytes::from_static(b"test diagnostic bundle");
+        for valid in [true, false] {
+            controller.start(dir.clone())?;
+            let (id, stream) = self.diagnostic_request().await?;
+            let chunk = Chunk {
+                stream,
+                kind: transfer::kind::DIAGNOSTICS,
+                data: data.clone(),
+                last: true,
+                ..Default::default()
+            };
+            let packet = peer::message(FrameType::Transfer, &chunk);
+            self.bulk.send_all([packet.into()], || true).await?;
+            // Make BULK overtake Ready deterministically, without relying on network timing.
+            while controller.snapshot().progress.completed != data.len() as u64 {
+                poll.tick().await;
+            }
+            let ready = Ready {
+                size: data.len() as u64,
+                sha256: if valid {
+                    format!("{:x}", Sha256::digest(&data))
+                } else {
+                    "00".repeat(32)
+                },
+                logs: 1,
+                warnings: 2,
+            };
+            let reply = frame(flags::RESPONSE, id, Body::Ready(ready));
+            self.session.send_all([reply.into()], || true).await?;
+            while controller.snapshot().busy {
+                poll.tick().await;
+            }
+            let result = controller.snapshot();
+            if valid {
+                let path = result.path.context("missing verified bundle")?;
+                assert_eq!(path.parent(), Some(dir.as_path()));
+                assert_eq!(path.extension().unwrap(), "zip");
+                assert_eq!(fs::read(&path)?, data.as_ref());
+                assert_eq!(result.warnings, 2);
+                fs::remove_file(path)?;
+            } else {
+                assert!(result.path.is_none());
+                assert_eq!(
+                    result.error.as_deref(),
+                    Some(farwing_client_core::i18n::t().session.rdiag_checksum_failed)
+                );
+            }
+            assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        }
+        controller.start(dir.clone())?;
+        let (_, stream) = self.diagnostic_request().await?;
+        controller.cancel();
+        loop {
+            if let Event::Session(bytes) = self.host.next().await?
+                && let Some(Received::Push(Body::Cancel(cancel))) = decode(&bytes)?
+                && cancel.stream == stream
+            {
+                break;
+            }
+        }
+        while controller.snapshot().busy {
+            poll.tick().await;
+        }
+        assert!(controller.snapshot().path.is_none());
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    async fn diagnostic_request(&mut self) -> Result<(u32, u32)> {
+        loop {
+            if let Event::Session(bytes) = self.host.next().await?
+                && let Some(Received::Request(id, Body::Request(Request { stream }))) =
+                    decode(&bytes)?
+            {
+                return Ok((id, stream));
+            }
+        }
+    }
 }

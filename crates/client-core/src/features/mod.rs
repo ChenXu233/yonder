@@ -7,6 +7,8 @@ pub mod remote_cursor;
 #[cfg(feature = "controller")]
 pub mod remote_input;
 #[cfg(feature = "controller")]
+pub mod remote_upgrade;
+#[cfg(feature = "controller")]
 pub mod viewing_settings;
 
 #[cfg(feature = "host")]

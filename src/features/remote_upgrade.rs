@@ -1,95 +1,15 @@
-//! A viewer's handling of a host that updates Farwing locally: the host
-//! announces it with `HOST_EVENT{UPDATING}`; the viewer shows the progress,
-//! waits for the host to come back and reconnects. Updates are never
-//! triggered remotely.
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
-use winit::window::WindowId;
-
+//! Windows presentation of the host's upgrade announcement.
 use crate::i18n::t;
 use crate::ui::{controls, theme};
+use farwing_client_core::features::remote_upgrade::RemoteUpgrade;
+use std::time::{Duration, Instant};
 
-// Fallback for a connection that never ends after the announcement (for
-// example a cancelled installation). A real disconnect moves directly to
-// readiness checks and reconnect.
-const DISCONNECT_GRACE: Duration = Duration::from_secs(21);
-
-#[derive(Default)]
-struct State {
-    started: Option<Instant>,
-}
-
-struct Inner {
-    state: Mutex<State>,
-    changed: Notify,
-    cancel: CancellationToken,
-}
-
-#[derive(Clone)]
-pub(crate) struct RemoteUpgrade(Arc<Inner>);
-
-impl RemoteUpgrade {
-    pub(crate) fn new(cancel: &CancellationToken) -> Self {
-        Self(Arc::new(Inner {
-            state: Mutex::new(State::default()),
-            changed: Notify::new(),
-            cancel: cancel.child_token(),
-        }))
-    }
-
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.0.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(crate) fn retire(&self) {
-        self.0.cancel.cancel();
-    }
-
-    pub(crate) fn started_at(&self) -> Option<Instant> {
-        self.state().started
-    }
-
-    pub(crate) fn owns_input(&self, _window: WindowId) -> bool {
-        self.state().started.is_some()
-    }
-
-    /// `HOST_EVENT{UPDATING}`: the host installs an update and restarts.
-    pub(crate) fn host_updating(&self) {
-        if self.0.cancel.is_cancelled() {
-            return;
+pub(crate) fn show(ctx: &egui::Context, upgrade: &RemoteUpgrade) {
+    if let Some(started) = upgrade.started_at() {
+        if progress_prompt(ctx, started) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        let mut state = self.state();
-        if state.started.is_none() {
-            tracing::info!("host update announced; waiting for the host to come back");
-        }
-        state.started.get_or_insert_with(Instant::now);
-        self.0.changed.notify_waiters();
-    }
-
-    pub(crate) async fn wait_for_disconnect_grace(&self) {
-        loop {
-            let notified = self.0.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let started = self.state().started;
-            if let Some(started) = started {
-                tokio::time::sleep(DISCONNECT_GRACE.saturating_sub(started.elapsed())).await;
-                return;
-            }
-            notified.await;
-        }
-    }
-
-    pub(crate) fn show(&self, ctx: &egui::Context) {
-        if let Some(started) = self.state().started {
-            if progress_prompt(ctx, started) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
+        ctx.request_repaint_after(Duration::from_millis(200));
     }
 }
 
@@ -110,7 +30,9 @@ pub(crate) fn progress_prompt(ctx: &egui::Context, started: Instant) -> bool {
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label((t().features.upgrade_waited_seconds)(started.elapsed().as_secs()));
+                ui.label((t().features.upgrade_waited_seconds)(
+                    started.elapsed().as_secs(),
+                ));
             });
             close =
                 controls::update_actions(ui, None, Some((t().features.upgrade_close_viewer, ""))).1;

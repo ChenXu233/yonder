@@ -1,16 +1,21 @@
 //! Host side of DIAGNOSTICS v2 for one peer connection: answers `Request`
 //! with this host's redacted bundle, streamed as `TRANSFER{kind: DIAGNOSTICS}`
 //! within the controller's credit.
-use super::*;
-use crate::features::host::Lease;
-use crate::protocol::peer::flags;
+use crate::diagnostics::bundle;
+use crate::features::host::{Lease, lock};
+use crate::protocol::peer::{self, FrameType, flags};
 use crate::transport::transfer::{self, Chunk, Credit, Flow};
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use bytes::Bytes;
+use farwing_client_core::diagnostics::remote::{
+    TIMEOUT,
+    wire::{Body, Failed, Progress, Ready, Received, Status, decode, frame},
+};
 use farwing_net::channel::{Channel, WeakChannel};
+use prost::Message as _;
 use sha2::{Digest, Sha256};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};

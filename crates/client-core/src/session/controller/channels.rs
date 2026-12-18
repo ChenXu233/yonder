@@ -1,7 +1,7 @@
 //! A controller's data channels: which feature receives what, and the
 //! senders. The stream controls, file transfer and port forwarding are bound
-//! here; what else an application runs on the channels (clipboard, drag and
-//! drop, diagnostics) joins through [`ChannelFeatures`].
+//! here along with remote diagnostics. Application features (clipboard and
+//! drag and drop) join through [`ChannelFeatures`].
 use super::senders;
 use crate::features::port_mapping::transport::Transport as PortMapping;
 use crate::features::stream_control::controller::handle::{
@@ -20,7 +20,6 @@ use tokio::sync::mpsc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppFrame {
     Drag { bulk: bool },
-    Diagnostics,
     Clipboard,
 }
 
@@ -82,6 +81,7 @@ pub fn bind(
         }
         stream_control.file_transfer().bind(channel);
         features.bind(channel);
+        stream_control.diagnostics().bind(channel);
         install_handlers(
             channel,
             stream_control.clone(),
@@ -261,7 +261,11 @@ pub async fn route_message(
             .await
             .map(drop)
             .map_err(|error| ("file transfer", error)),
-        Controller::Diagnostics => features.receive(AppFrame::Diagnostics, data, channel.as_ref()),
+        Controller::Diagnostics => stream_control
+            .diagnostics()
+            .receive(data)
+            .map(drop)
+            .map_err(|error| ("diagnostics", error)),
         Controller::Clipboard => features.receive(AppFrame::Clipboard, data, channel.as_ref()),
         Controller::Session => stream_control
             .handle_protocol_message(data)

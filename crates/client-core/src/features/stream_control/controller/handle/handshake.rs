@@ -319,7 +319,9 @@ impl StreamControlHandle {
         match event.kind {
             kind::UPDATING => {
                 // The host installs a locally confirmed update and comes back.
-                state.local.host_updating();
+                if let Some(upgrade) = &state.upgrade {
+                    upgrade.host_updating(std::time::Instant::now());
+                }
                 state.mouse.disable();
                 state.annotation.disconnect();
             }

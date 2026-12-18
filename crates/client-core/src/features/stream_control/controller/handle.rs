@@ -13,6 +13,7 @@ mod cameras;
 mod control_turn;
 pub use control_turn::held_by;
 use crate::diagnostics::performance::PerformanceMonitor;
+use crate::features::remote_upgrade::RemoteUpgrade;
 use crate::i18n::t;
 pub use crate::features::network_control::NetworkControlSnapshot;
 pub use crate::features::remote_cursor::{CursorImage, RemoteCursor};
@@ -107,6 +108,7 @@ pub use endpoints::ControlEndpoints;
 pub struct StreamControlHandle {
     audio_mode: tokio::sync::watch::Sender<bool>,
     audio_quality: Arc<Mutex<audio_quality::State>>,
+    diagnostics: crate::diagnostics::remote::Controller,
     endpoints: ControlEndpoints,
     cursor: crate::features::remote_cursor::RemoteCursorState,
     participants: crate::features::participants::ParticipantsState,
@@ -129,6 +131,7 @@ pub struct OutgoingControlMessage {
 struct StreamControlState {
     clipboard_files_allowed: bool,
     annotation: annotation::Annotation,
+    upgrade: Option<RemoteUpgrade>,
     features: Option<crate::account::feature_ability::FeaturePolicy>,
     remote_notice: Option<(Instant, u64, String, bool)>,
     remote_notices: u64,
@@ -227,6 +230,7 @@ impl StreamControlHandle {
         let state = StreamControlState {
             clipboard_files_allowed: true,
             annotation: Default::default(),
+            upgrade: None,
             features: None,
             device_preferences: crate::features::viewing_settings::DevicePreferences {
                 cinema: dev_cinema().unwrap_or(false),
@@ -291,6 +295,7 @@ impl StreamControlHandle {
             Self {
                 audio_mode: tokio::sync::watch::channel(profile.audio_only).0,
                 audio_quality: Arc::new(Mutex::new(audio_quality::State::new(profile.audio_only))),
+                diagnostics: Default::default(),
                 endpoints,
                 cursor,
                 participants: Default::default(),
@@ -393,6 +398,24 @@ impl StreamControlHandle {
     }
     pub fn file_transfer(&self) -> &Arc<crate::features::file_transfer::controller::Transport> {
         &self.endpoints.files
+    }
+
+    pub fn diagnostics(&self) -> &crate::diagnostics::remote::Controller {
+        &self.diagnostics
+    }
+
+    /// A data connection may live across multiple viewers. Each viewer
+    /// observes its own host announcement and has its own cancellation.
+    pub(crate) fn watch_host_updates(
+        &self,
+        target: farwing_protocol::Platform,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) {
+        lock(&self.shared).upgrade = RemoteUpgrade::for_target(target, cancel);
+    }
+
+    pub fn remote_upgrade(&self) -> Option<RemoteUpgrade> {
+        lock(&self.shared).upgrade.clone()
     }
 
     pub fn snapshot(&self) -> StreamControlSnapshot {

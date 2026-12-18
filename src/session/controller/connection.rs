@@ -88,13 +88,6 @@ impl ConnectionPeer for NativePeer {
             e2ee_only: crate::transport::nat::settings::current().e2ee_only,
         })
     }
-
-    fn attach_upgrade(&self, target: farwing_protocol::Platform, cancel: &CancellationToken) {
-        if target == farwing_protocol::Platform::Windows {
-            self.stream_control_handle()
-                .set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(cancel));
-        }
-    }
 }
 
 pub async fn connect_saved_alias(

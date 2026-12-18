@@ -443,7 +443,7 @@ impl ThreadedWindowsApp {
             || self
                 .stream_control
                 .remote_upgrade()
-                .is_some_and(|upgrade| upgrade.owns_input(window.id()))
+                .is_some_and(|upgrade| upgrade.started_at().is_some())
             || self.startup_backdrop.is_some()
             || self.display_transition_visible
             || crate::application::viewer::stream_menu::topology_menu::owns_input(
@@ -698,7 +698,7 @@ impl ThreadedWindowsApp {
                 );
             }
             if let Some(upgrade) = self.stream_control.remote_upgrade() {
-                upgrade.show(&ctx);
+                crate::features::remote_upgrade::show(&ctx, &upgrade);
             }
             if let Some(drag) = &self.drag {
                 drag.show(&ctx);

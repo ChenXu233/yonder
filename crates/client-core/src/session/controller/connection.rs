@@ -89,7 +89,6 @@ pub trait ConnectionPeer: AsRef<SessionPeer> + Send + Sync + Sized + 'static {
         profile: ConnectionMediaProfile,
     ) -> impl Future<Output = Result<Self>> + Send;
     fn media_support(profile: ConnectionMediaProfile, hdr_requested: bool) -> Result<MediaSupport>;
-    fn attach_upgrade(&self, _target: farwing_protocol::Platform, _cancel: &CancellationToken) {}
 }
 
 /// A service retains the application owner along with the signed-in account.

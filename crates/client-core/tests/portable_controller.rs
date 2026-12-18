@@ -354,17 +354,24 @@ async fn watch_shared() -> Result<()> {
                 .await?;
             decode_first_frame(&mut frames).await
         };
+        let mut host_session = None;
         let publish = async {
-            control::accept_viewing(host_io, &[feature::FILES]).await?;
+            host_session = Some(control::accept_viewing(host_io, &[feature::FILES]).await?);
             host::send_video(track).await
         };
         tokio::select! {
             result = playback => result,
             result = publish => result,
         }?;
+        let diagnostics = connection.stream_control_handle().diagnostics().clone();
+        host_session
+            .context("missing publisher")?
+            .check_diagnostics(&diagnostics)
+            .await?;
         connection.close().await?;
         assert_eq!(session.rtc.connection_state(), PeerState::Closed);
         assert!(!session.stream_control().file_transfer().supported());
+        assert!(diagnostics.is_closed());
         Ok(())
     };
     let result = tokio::try_join!(controller, host_signaling);
