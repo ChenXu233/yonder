@@ -34,6 +34,11 @@ pub const RSFEC_FMTP: &str = "max-k=109;repair-window=10000000;rtx-as-source=1";
 pub const OPUS_FMTP: &str = "minptime=10;stereo=1;useinbandfec=1";
 pub const OPUS_PAYLOAD_TYPE: u8 = 111;
 
+/// The largest data channel message both ends accept (`a=max-message-size`,
+/// RFC 8841). Farwing frames are bounded by it; a peer that never raises
+/// `max-message-size` keeps the 64 KiB default and drops the larger ones.
+pub const MAX_DATA_CHANNEL_MESSAGE_SIZE: u32 = 524_288;
+
 pub const AUDIO_EXTENSIONS: [&str; 3] = [TRANSPORT_CC_URI, MID_URI, AUDIO_LEVEL_URI];
 /// Only what a Farwing host sends and a viewer reads. Eight IDs keep every
 /// packet on the one-byte extension header (IDs 1..=14).

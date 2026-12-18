@@ -7,7 +7,8 @@ use webrtc::api::media_engine::MediaEngine;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
-pub(super) const MAX_DATA_CHANNEL_MESSAGE_SIZE: u32 = 524_288;
+pub(super) const MAX_DATA_CHANNEL_MESSAGE_SIZE: u32 =
+    farwing_rtc_wire::MAX_DATA_CHANNEL_MESSAGE_SIZE;
 
 pub use farwing_rtc_wire::{
     CAPTURE_INDEX_URI as VIDEO_CAPTURE_INDEX_URI, NEW_FRAME_URI as VIDEO_IS_NEW_FRAME_URI,
