@@ -11,6 +11,7 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 | 范围 | 状态 |
 | --- | --- |
 | 主控：登录、连接、观看 | 共享库已覆盖，有可运行的参考（第 4 节） |
+| 观看窗口 | 解码切换、画面队列、追帧和尺寸计算已共享。使用 egui 时还可直接复用观看控件与紧凑性能面板 |
 | 设备在线状态与列表 | 共享库负责实时连接、断线恢复、推送合并、设备分组和详情缓存。应用负责账号存储、进程协调和界面 |
 | 主控：键鼠输入、声音与麦克风、文件、端口转发 | 状态机、处理和传输在共享库，应用接上采集、设备选择和界面（第 4、5 节） |
 | 主控：远程诊断、被控端升级后的重连 | 诊断下载、完整性校验和重连在共享库，应用负责选择保存目录和展示进度（第 4 节） |
@@ -29,6 +30,7 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 ```text
 你的应用（apps/<平台>/）
   ├── 界面、窗口、解码与呈现、输入、凭据存储、系统集成
+  ├── farwing-ui            可选的 egui 主题、观看控件和性能面板
   ├── farwing-audio         声音处理、播放与麦克风（依赖 farwing-client-core）
   └── farwing-client-core   账号、会话、功能状态、媒体策略
         ├── farwing-protocol   线上类型、身份算法、版本与能力名
@@ -43,6 +45,7 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 | [`crates/net`](../../crates/net) | 建连、分帧、消息路由、传输恢复、拥塞控制、重传与纠错 | 登录、授权、配置文件、文案 |
 | [`crates/client-core`](../../crates/client-core) | 设备与账号、控制面接口、会话编排、权限、功能状态 | 窗口、系统接口、硬件 |
 | [`crates/audio`](../../crates/audio) | Opus 编解码、抖动缓冲、混音、重采样、回声消除，以及用它们的播放和麦克风；经 `cpal` 打开声音设备 | 设备选择的界面与保存；某个系统特有的音频接口，由应用通过挂钩加入（第 5 节） |
+| [`crates/ui`](../../crates/ui) | 主题、基本控件、连接进度、设备菜单、画面标签、标题按钮、紧凑性能面板 | 窗口事件、解码、网络、系统字体和设备操作 |
 | 应用 | 生命周期、界面、本机资源、系统权限、安装与更新 | 另一套握手、重连、文件协议或码率算法 |
 
 规则：
@@ -84,6 +87,7 @@ webrtc-srtp = { path = "../../vendor/webrtc-srtp" }
 webrtc-util = { path = "../../vendor/webrtc-util" }
 ```
 
+- **观看控件**可选。采用 egui 的桌面应用添加 `farwing-ui = { path = "../../crates/ui" }`，与它使用同一版本的 egui。核心库和网络库均不依赖界面库。
 - **声音**：要播放声音或发送麦克风时，再加 `farwing-audio = { path = "../../crates/audio", features = ["controller"] }`。它会构建 [`vendor/webrtc_neteq`](../../vendor/webrtc_neteq)，需要 C++ 编译器；声音设备经 `cpal` 访问，Linux 上是 ALSA，构建时要有它的开发文件。这个库目前只在 Windows 上构建和运行过。
 - **角色特性**：`controller` 是主控；`publish` 是在通话中发布摄像头和屏幕；`host` 是被控，包含 `publish`。新平台先只开 `controller`，这也足够使用共享的文字聊天服务。接入语音频道或通话时，核心库和音频库都开启 `controller,publish`。
 - **确认 WebRTC 来源**：用 `cargo tree` 检查 `webrtc` 和上面八个包都解析到仓库的 `vendor/`。漏掉补丁时版本号仍然相同，但代码不同，连接行为会和 Windows 端不一致。
@@ -130,6 +134,13 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 3. **接入观看。** 由 `viewing::ViewerClient` 提供登录、访客和在线状态，由 `Presentation` 和 `VideoPlayer` 接管窗口、解码和呈现。把目标、显示资源和取消信号交给 `viewing::run_viewer_connection_owner`，由它处理账号连接、远程协助、直连、重连与切换设备。要自己管理生命周期时，可调用 `resolve::resolve_connection_with_client` 或 `resolve::resolve_assist`，再调用 `ResolvedConnection::connect`。无窗口直连用 `direct::connect_headless`。
 4. **接入数据服务。** [文件服务](../../crates/client-core/src/features/file_transfer/service.rs) 的 `start::<C, F>` 需要账号类型和 `LocalFiles` 实现，[端口服务](../../crates/client-core/src/features/port_mapping/service.rs) 的 `start::<C>` 只需要账号类型。界面通过返回的句柄发命令和读取快照。HELLO 完成后，文件等待 `SESSION` 和 `BULK`，端口转发等待 `TUNNEL`。通道可用后仍要遵守对端声明的能力与权限。
 5. **释放连接。** 观看独占媒体，数据服务各自保留连接租约。关掉观看窗口时释放本地输入和音频，仍有数据任务时只停止画面采集。手动持有的连接应调用 `close`，最后一个使用者负责关闭信令。应用退出时先对各服务调用 `shutdown_all`，再关闭连接池，见 [Windows 退出顺序](../../src/session/controller/mod.rs)。
+
+### 接入观看窗口
+
+1. **解码切换。** 每路视频维护一份 [`DecoderCutoverState`](../../crates/client-core/src/media/decoder/stream.rs)。首次打开解码器时，`initial_geometry` 依次尝试可见尺寸、编码尺寸和启动提示尺寸。后续帧交给 `evaluate`，按返回值丢帧、请求关键帧或重置解码器。用 `token` 关联异步输出，更换解码实例时调用 `replace_instance`。参考 [Windows 解码流程](../../src/application/viewer/decode_pipeline.rs)。
+2. **排队和呈现。** 为本地解码帧实现 [`Picture`](../../crates/client-core/src/media/present_queue.rs)，返回 90 kHz 的 RTP 时间戳。创建 `PresentQueue::new(catch_up)`，通过 `set_refresh` 传入所在显示器的刷新率。低延迟模式启用追帧，影院模式调用 `set_catch_up(false)`。解码线程 `push` 后处理被替换的帧，呈现线程用 `take` 取帧。暂时不能显示时用 `restore` 还帧，实际显示成功后调用 `shown`。应用负责线程同步和纹理所有权。
+3. **画面与输入对齐。** 将宽高比和旋转应用到画面尺寸，再把画面尺寸、客户区尺寸和标题栏高度交给 [`video_rect`](../../crates/client-core/src/media/geometry/viewer.rs)。渲染、鼠标映射与覆盖层使用同一矩形。窗口尺寸调整使用 `WindowAspect`，工作区和标题栏均按物理像素传入。平台决定何时响应窗口事件和提交尺寸请求。
+4. **绘制界面。** 在创建 egui 上下文后设置字体并调用 [`theme::configure`](../../crates/ui/src/theme.rs)。[`viewer`](../../crates/ui/src/viewer.rs) 接收标签与当前状态，调用方处理返回的交互结果。`screen_tab` 的关闭提示传 `None` 时，图标区域也用于选择标签。[`hud::compact`](../../crates/ui/src/hud.rs) 接收双声道线性电平、静音状态和文本绘制回调。性能快照、告警与本地化仍由应用提供，参考 [Windows 适配](../../src/application/viewer/hud.rs)。
 
 ### 网络配置和直连
 
@@ -287,7 +298,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 - 本机解码能力和显示器探测、窗口呈现、网络变化通知、本地唤醒、升级提示与输入拦截、诊断日志脱敏与打包、保存目录选择。
 - 系统音频设备接线、按键状态、回声参考、本机摄像头与窗口采集、解码呈现。
 - 聊天、通话和设备选择界面，图片纹理、DPAPI 缓存保护、下载路径选择和麦克风试录。
-- 桌面界面的公共部分：主题、控件、字体和品牌素材，在 [`src/ui`](../../src/ui) 下。
+- 设备中心专用样式、系统字体、品牌素材、托盘和窗口循环，见 [`src/ui`](../../src/ui)。
 - 被控端的本机采集、编码器接入、输入注入和宿主会话编排。
 
 ### 桌面窗口有哪些可以复用
@@ -297,8 +308,8 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 | 现有实现 | 新桌面端如何复用 |
 | --- | --- |
 | [观看会话](../../crates/client-core/src/session/controller/viewing.rs)与[远程输入](../../crates/client-core/src/features/remote_input.rs) | 已可使用。实现 `Presentation` 和 `VideoPlayer`，把本地输入事件交给共享的输入状态机 |
-| [主题](../../src/ui/theme.rs)、[通用控件](../../src/ui/controls)、[窗口配置](../../src/ui/app.rs) | 大量代码使用 `egui`。先分离音频、被控提示等业务引用，再提取供各桌面端共用 |
-| [画面队列](../../src/application/viewer/present_queue.rs) | `PresentQueue<F: Picture>` 的排队和追帧逻辑可以提取，各平台保留自己的解码帧适配 |
+| [桌面界面库](../../crates/ui/src) | 可复用主题、菜单行、输入控件、连接进度、画面标签、标题栏按钮和紧凑性能面板。应用提供本地化标签，参考 [Windows 文案接线](../../src/ui/controls/viewer_caption.rs) |
+| [解码切换](../../crates/client-core/src/media/decoder/stream.rs)、[画面队列](../../crates/client-core/src/media/present_queue.rs)与[画面几何](../../crates/client-core/src/media/geometry/viewer.rs) | 可直接使用，平台只需适配解码帧、显示参数和渲染资源。可独立于 egui 使用 |
 | [窗口循环](../../src/ui/windows.rs)与[画面呈现](../../src/application/viewer/windows_presenter/renderer.rs) | 可提取 `winit` 事件处理和布局。Win32 消息钩子、窗口句柄和 DX11 呈现需要对应平台的实现 |
 
 要用到其中一项时，不要复制代码。先提一个只做提取的 PR：把与平台无关的部分从根包移到共享库，Windows 的行为不变。它合并之后再提平台侧的 PR。提取类的改动越小越容易合并，一次只动一个功能。
@@ -312,13 +323,14 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 
 ## 8. 验证
 
-在仓库根目录运行。前四条在你的目标平台上运行（用不到声音时可以跳过 `crates/audio` 那条），最后一条检查独立工程能否拿到同一套 WebRTC 来源。
+在仓库根目录运行。在目标平台运行各库的测试，可跳过未接入的声音和界面库。最后一条检查独立工程能否拿到同一套 WebRTC 来源。
 
 ```sh
 cargo test --locked --manifest-path crates/net/Cargo.toml --lib
 cargo test --locked --manifest-path crates/client-core/Cargo.toml --all-features --lib
 cargo test --locked --manifest-path crates/client-core/Cargo.toml --features controller --test portable_controller
 cargo test --locked --manifest-path crates/audio/Cargo.toml --features controller,publish --lib
+cargo test --locked --manifest-path crates/ui/Cargo.toml --lib --test viewer
 cargo test --locked --manifest-path xtask/Cargo.toml --test rtc_sources
 ```
 

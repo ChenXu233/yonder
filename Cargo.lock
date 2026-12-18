@@ -1628,6 +1628,7 @@ dependencies = [
  "farwing-plugin-api",
  "farwing-protocol",
  "farwing-rtc-wire",
+ "farwing-ui",
  "farwing-vpl-sys",
  "flate2",
  "futures-util",
@@ -1849,6 +1850,13 @@ name = "farwing-rtc-wire"
 version = "0.1.0"
 dependencies = [
  "webrtc",
+]
+
+[[package]]
+name = "farwing-ui"
+version = "0.1.0"
+dependencies = [
+ "egui",
 ]
 
 [[package]]

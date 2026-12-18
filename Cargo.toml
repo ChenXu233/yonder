@@ -16,7 +16,7 @@ path = "src/main.rs"
 default = ["desktop", "plugins"]
 controller = [
     "farwing-client-core/controller", "farwing-audio/controller",
-    "dep:egui", "dep:egui-directx11", "dep:egui-winit", "dep:winit",
+    "dep:farwing-ui", "dep:egui", "dep:egui-directx11", "dep:egui-winit", "dep:winit",
     "dep:epaint_default_fonts", "dep:flate2", "dep:memmap2",
 ]
 publish = [
@@ -32,6 +32,7 @@ plugins = ["controller", "dep:farwing-plugin-api", "dep:libloading", "dep:object
 farwing-client-core = { path = "crates/client-core", default-features = false }
 farwing-audio = { path = "crates/audio" }
 farwing-net = { path = "crates/net" }
+farwing-ui = { path = "crates/ui", optional = true }
 farwing-protocol = { path = "crates/protocol", features = ["peer", "crypto"] }
 farwing-rtc-wire = { path = "crates/rtc-wire" }
 anyhow = "1.0"

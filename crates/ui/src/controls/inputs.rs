@@ -11,7 +11,7 @@ fn margin(height: f32) -> egui::Margin {
 
 /// Standard form fields and compact toolbar fields use the same colors and
 /// typography; the reserved atom also keeps an empty TextEdit at its full height.
-pub(crate) fn singleline(value: &mut String, height: f32) -> egui::TextEdit<'_> {
+pub fn singleline(value: &mut String, height: f32) -> egui::TextEdit<'_> {
     let margin = margin(height);
     egui::TextEdit::singleline(value)
         .font(FontId::proportional(if height >= theme::CONTROL_HEIGHT {
@@ -34,7 +34,7 @@ pub(crate) fn singleline(value: &mut String, height: f32) -> egui::TextEdit<'_> 
 
 /// Preserve DragValue's parsing, limits and dragging while keeping its button
 /// and text-edit phases the same size and appearance as other input fields.
-pub(crate) fn number_input(ui: &mut Ui, size: Vec2, value: egui::DragValue<'_>) -> Response {
+pub fn number_input(ui: &mut Ui, size: Vec2, value: egui::DragValue<'_>) -> Response {
     ui.allocate_ui_with_layout(
         size,
         egui::Layout::centered_and_justified(egui::Direction::LeftToRight),

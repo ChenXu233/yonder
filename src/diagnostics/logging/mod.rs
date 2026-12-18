@@ -119,7 +119,7 @@ modules! {
     ("rtc", false, ["farwing::transport::rtc", "farwing::session::controller::forwarding", "farwing_net::rtc", "farwing_net::fct", "farwing_net::nat"]),
     ("recovery", false, ["farwing_net::video_receiver", "farwing::nack_audit", "farwing_net::rsfec"]),
     ("decoder", false, ["farwing::media::decoder", "farwing_client_core::media::decoder", "farwing::media::decoder_pool", "farwing::media::decoder_result", "farwing_net::codec_parameters", "farwing_codec::decoder", "farwing_h264", "farwing_av1::bitstream", "farwing_av1::decoder", "farwing::platform::windows::decoder", "farwing::platform::windows::surface"]),
-    ("viewer", false, ["farwing::application::viewer", "farwing_net::video_color", "farwing_net::video_format", "farwing::platform::windows::video_shader", "farwing::platform::windows::swapchain"]),
+    ("viewer", false, ["farwing::application::viewer", "farwing_client_core::media::present_queue", "farwing_net::video_color", "farwing_net::video_format", "farwing::platform::windows::video_shader", "farwing::platform::windows::swapchain"]),
     ("audio", false, ["farwing::media::audio", "farwing_client_core::media::audio", "farwing_client_core::features::voice", "farwing_audio::voice", "farwing_net::rtc::voice", "farwing::platform::windows::voice_video", "farwing::media::microphone"]),
     ("control", false, ["farwing::features::stream_control", "farwing_client_core::features::stream_control", "farwing::features::viewing_settings"]),
     ("keyboard", false, ["farwing::application::viewer::windows_keyboard"]),

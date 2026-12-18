@@ -1,8 +1,6 @@
 //! Decoder generation, format changes, completion feedback and frame delivery.
 use crate::i18n::t;
-use super::{
-    DecodedVideoFrame, FrameQueue, FrameWake, DECODER_INFLIGHT_LIMIT, mutex_lock,
-};
+use super::{DecodedVideoFrame, FrameQueue, FrameWake, mutex_lock};
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::media::VideoCodec;
 use crate::media::decoder::{
@@ -15,6 +13,9 @@ use crate::media::video_format::{VideoFormatSignature, parse_stream_format};
 use crate::transport::rtc::{EncodedVideoFrame, FrameSenderTiming};
 use anyhow::Result;
 use bytes::Bytes;
+use farwing_client_core::media::decoder::stream::{
+    DecoderCutoverState, extract_parameter_sets, initial_geometry,
+};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,142 +54,6 @@ pub(super) struct DecodedForwardContext<'a> {
     pub(super) performance: &'a PerformanceMonitor,
     pub(super) inflight: &'a mut HashMap<i64, u32>,
     pub(super) observer: Option<&'a std::sync::mpsc::Sender<DecodedObservation>>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct DecoderCutoverDecision {
-    pub(super) drop_frame: bool,
-    pub(super) request_keyframe: bool,
-    pub(super) reset_decoder: bool,
-    pub(super) hard_reset: bool,
-    pub(super) source_changed: bool,
-    pub(super) resolution_changed: bool,
-    pub(super) pressure_recovery: bool,
-}
-
-pub(super) struct DecoderCutoverState {
-    pub(super) waiting_for_keyframe: bool,
-    pub(super) pressure_recovery: bool,
-    pub(super) current_source_id: Option<u16>,
-    pub(super) current_width: u32,
-    pub(super) current_height: u32,
-    pub(super) generation: u32,
-}
-
-impl DecoderCutoverState {
-    pub(super) const fn new() -> Self {
-        Self {
-            waiting_for_keyframe: false,
-            pressure_recovery: false,
-            current_source_id: None,
-            current_width: 0,
-            current_height: 0,
-            generation: 0,
-        }
-    }
-
-    pub(super) fn evaluate(
-        &mut self,
-        frame: &EncodedVideoFrame,
-        format: Option<VideoFormatSignature>,
-    ) -> DecoderCutoverDecision {
-        if self.pressure_recovery && !frame.keyframe {
-            return DecoderCutoverDecision {
-                drop_frame: true,
-                request_keyframe: false,
-                reset_decoder: false,
-                hard_reset: false,
-                source_changed: false,
-                resolution_changed: false,
-                pressure_recovery: true,
-            };
-        }
-
-        let source_changed = frame
-            .video_capture_index
-            .zip(self.current_source_id)
-            .is_some_and(|(source, previous)| source != previous);
-        let (next_width, next_height) =
-            format.map_or((0, 0), |format| (format.coded_width, format.coded_height));
-        let resolution_changed = frame.keyframe
-            && next_width != 0
-            && next_height != 0
-            && self.current_width != 0
-            && self.current_height != 0
-            && (next_width != self.current_width || next_height != self.current_height);
-        let cutover = frame.keyframe || source_changed;
-
-        if self.waiting_for_keyframe {
-            if !frame.keyframe {
-                return DecoderCutoverDecision {
-                    drop_frame: true,
-                    request_keyframe: false,
-                    reset_decoder: false,
-                    hard_reset: false,
-                    source_changed,
-                    resolution_changed,
-                    pressure_recovery: self.pressure_recovery,
-                };
-            }
-            self.waiting_for_keyframe = false;
-        } else if !frame.keyframe && cutover {
-            self.waiting_for_keyframe = true;
-            return DecoderCutoverDecision {
-                drop_frame: true,
-                request_keyframe: true,
-                reset_decoder: false,
-                hard_reset: false,
-                source_changed,
-                resolution_changed,
-                pressure_recovery: self.pressure_recovery,
-            };
-        }
-
-        let pressure_recovery = self.pressure_recovery;
-        let hard_reset = pressure_recovery
-            || source_changed
-            || resolution_changed;
-        let reset_decoder = frame.keyframe && (self.pressure_recovery || cutover);
-        if reset_decoder {
-            self.generation = self.generation.wrapping_add(1);
-            self.pressure_recovery = false;
-        }
-        if let Some(source) = frame.video_capture_index {
-            self.current_source_id = Some(source);
-        }
-        if frame.keyframe && next_width != 0 && next_height != 0 {
-            self.current_width = next_width;
-            self.current_height = next_height;
-        }
-
-        DecoderCutoverDecision {
-            drop_frame: false,
-            request_keyframe: false,
-            reset_decoder,
-            hard_reset,
-            source_changed,
-            resolution_changed,
-            pressure_recovery,
-        }
-    }
-
-    pub(super) fn replace_instance(&mut self) {
-        let generation = self.generation.wrapping_add(1);
-        *self = Self::new();
-        self.generation = generation;
-    }
-
-    pub(super) fn note_inflight_pressure(&mut self, inflight: usize, keyframe: bool) -> bool {
-        if keyframe || self.pressure_recovery || inflight <= DECODER_INFLIGHT_LIMIT {
-            return false;
-        }
-        self.pressure_recovery = true;
-        true
-    }
-
-    pub(super) const fn token(&self, frame_index: u32) -> i64 {
-        ((self.generation as u64) << 32 | frame_index as u64) as i64
-    }
 }
 
 pub(super) struct DecodeActivity {
@@ -239,7 +104,7 @@ pub(super) fn decoder_manager(
     let notification = crate::media::decode_api::DecoderNotification::new(Arc::clone(&shutdown));
     let mut timings = VecDeque::<FrameTiming>::new();
     let mut inflight = HashMap::<i64, u32>::new();
-    let mut cutover_state = DecoderCutoverState::new();
+    let mut cutover_state = DecoderCutoverState::default();
     let mut next_decoder_frame_index = 0_u32;
 
     'decode: while !shutdown.load(Ordering::Acquire) {
@@ -318,12 +183,7 @@ pub(super) fn decoder_manager(
                     "first frame has no parameter sets yet; deferring decoder open");
                 continue 'decode;
             }
-            // The visible size, as the pool opens decoders: then the first
-            // keyframe does not replace this decoder with an identical one.
-            let (width, height) = format
-                .map(|format| (format.visible_width, format.visible_height))
-                .filter(|&(width, height)| width > 0 && height > 0)
-                .unwrap_or_else(|| stream_geometry(&config, format));
+            let (width, height) = initial_geometry(format, (config.width, config.height));
             let extra = extra.unwrap_or_default();
             let opened = NativeVideoDecoder::open(
                 frame.codec,
@@ -456,7 +316,7 @@ pub(super) fn decoder_manager(
             performance.set_video_format(video_format_label(active_codec, format));
         }
 
-        let cutover = cutover_state.evaluate(&frame, format);
+        let cutover = cutover_state.evaluate(keyframe, frame.video_capture_index, format);
         let mut result = if cutover.drop_frame {
             if cutover.request_keyframe {
                 VideoDecodeResult::RequestKeyframe
@@ -554,63 +414,6 @@ pub(super) fn decoder_manager(
         completion.complete(result);
     }
     performance.set_decoder_queue_frames(0);
-}
-
-/// Extract Annex-B parameter sets (H.264 SPS/PPS, H.265 VPS/SPS/PPS) from an
-/// assembled frame, preserving start codes. The first complete keyframe
-/// supplies these independently of the selected decoder backend.
-pub(super) fn extract_parameter_sets(codec: VideoCodec, data: &[u8]) -> Option<Bytes> {
-    if codec == VideoCodec::Av1 {
-        return crate::media::av1::parameters(data);
-    }
-    fn nal_start(data: &[u8], at: usize) -> bool {
-        at + 3 <= data.len() && data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 1
-            || at + 4 <= data.len()
-                && data[at] == 0
-                && data[at + 1] == 0
-                && data[at + 2] == 0
-                && data[at + 3] == 1
-    }
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    while cursor + 3 <= data.len() {
-        if !nal_start(data, cursor) {
-            cursor += 1;
-            continue;
-        }
-        let payload = cursor + if data[cursor + 2] == 1 { 3 } else { 4 };
-        let mut end = payload;
-        while end < data.len() && !nal_start(data, end) {
-            end += 1;
-        }
-        let nal = &data[payload..end];
-        if let Some(&header) = nal.first() {
-            let keep = match codec {
-                VideoCodec::H264 => matches!(header & 0x1f, 7 | 8),
-                VideoCodec::H265 => matches!((header >> 1) & 0x3f, 32..=34),
-                VideoCodec::Av1 => false,
-            };
-            if keep {
-                out.extend_from_slice(&data[cursor..end]);
-            }
-        }
-        cursor = end;
-    }
-    (!out.is_empty()).then(|| Bytes::from(out))
-}
-
-/// Real coded geometry from the parsed stream format; local display size is only
-/// a fallback for a not-yet-described stream.
-pub(super) fn stream_geometry(
-    config: &DecoderConfig,
-    format: Option<VideoFormatSignature>,
-) -> (u32, u32) {
-    format
-        .and_then(|format| {
-            (format.coded_width > 0 && format.coded_height > 0)
-                .then_some((format.coded_width, format.coded_height))
-        })
-        .unwrap_or((config.width, config.height))
 }
 
 pub(super) fn video_format_label(codec: VideoCodec, format: VideoFormatSignature) -> String {

@@ -16,6 +16,8 @@ pub mod encoding;
 pub mod frame_crypto;
 pub mod geometry;
 pub mod preferences;
+#[cfg(feature = "controller")]
+pub mod present_queue;
 mod profile;
 #[cfg(feature = "publish")]
 pub mod publish;
