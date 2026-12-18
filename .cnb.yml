@@ -366,7 +366,7 @@ $:
           timeout: 20m
           script: |
             set -eu
-            IMAGE="docker.cnb.cool/chenxu233/yonder/farwing-server"
+            IMAGE="docker.cnb.cool/chenxu233/yonder/yonder-server"
             TAG="${CNB_BRANCH:?}"
             CONTEXT="$(mktemp -d)"
             trap 'rm -rf "$CONTEXT"' EXIT

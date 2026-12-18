@@ -1,6 +1,6 @@
 #!/bin/sh
 # =============================================================================
-# 从 CNB 流水线 SSH 到腾讯云部署 Farwing Server。
+# 从 CNB 流水线 SSH 到腾讯云部署 Yonder Server。
 #
 # 密钥仓库 imports（ChenXu233/secrets 的 farwing-deploy.yml）提供：
 #   DEPLOY_HOST / DEPLOY_SSH_KEY / [DEPLOY_SSH_PORT] / [DEPLOY_SSH_USER]
@@ -29,7 +29,7 @@ case "$TAG" in
   *[!0-9A-Za-z._-]*) die "非法的发布 tag: $TAG" ;;
 esac
 
-IMAGE_REPO="${FARWING_IMAGE_REPO:-docker.cnb.cool/chenxu233/yonder/farwing-server}"
+IMAGE_REPO="${FARWING_IMAGE_REPO:-docker.cnb.cool/chenxu233/yonder/yonder-server}"
 SSH_PORT="${DEPLOY_SSH_PORT:-22}"
 SSH_USER="${DEPLOY_SSH_USER:-ubuntu}"
 REMOTE_DIR="${FARWING_REMOTE_DIR:-/opt/farwing}"

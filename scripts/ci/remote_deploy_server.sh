@@ -1,6 +1,6 @@
 #!/bin/sh
 # =============================================================================
-# 在腾讯云主机上执行一次 Farwing Server 部署（由 CNB 流水线通过 ssh 触发）。
+# 在腾讯云主机上执行一次 Yonder Server 部署（由 CNB 流水线通过 ssh 触发）。
 #
 # 流水线先 scp compose.yaml 和本脚本到 /opt/farwing，再以 root 身份执行：
 #   DOCKER_CONFIG=<ubuntu 的 docker config>
@@ -50,7 +50,7 @@ set_env() {
   mv .env.tmp .env
 }
 
-PREV_IMAGE="$(docker inspect --format '{{.Config.Image}}' farwing-server 2>/dev/null || true)"
+PREV_IMAGE="$(docker inspect --format '{{.Config.Image}}' yonder-server 2>/dev/null || true)"
 log "当前运行镜像: ${PREV_IMAGE:-（无，首次部署）}"
 
 log "拉取 $FULL_IMAGE"
@@ -98,7 +98,7 @@ health_ok() {
 
 log "启动 $FULL_IMAGE"
 if ! docker compose up -d --remove-orphans --force-recreate; then
-  docker compose logs --tail=80 farwing-server >&2 || true
+  docker compose logs --tail=80 yonder-server >&2 || true
   rollback
   die "容器启动失败"
 fi
@@ -107,7 +107,7 @@ log "等待 /healthz（最多 ${HEALTH_TIMEOUT}s）"
 deadline=$(( $(date +%s) + HEALTH_TIMEOUT ))
 while ! health_ok; do
   if [ "$(date +%s)" -ge "$deadline" ]; then
-    docker compose logs --tail=120 farwing-server >&2 || true
+    docker compose logs --tail=120 yonder-server >&2 || true
     rollback
     die "部署失败：新版本未在 ${HEALTH_TIMEOUT}s 内通过健康检查"
   fi

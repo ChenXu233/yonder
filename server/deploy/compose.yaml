@@ -1,18 +1,19 @@
-# Farwing Server 生产部署（腾讯云，宿主 Caddy 在 443 终止 TLS）。
+# Yonder Server 生产部署（腾讯云，宿主 Caddy 在 443 终止 TLS）。
 #
 # 由 CNB tag 流水线把本文件与 remote-deploy.sh 同步到 /opt/farwing，
 # 并用 FARWING_IMAGE 决定运行哪个发布镜像。手工执行：
 #   cd /opt/farwing && docker compose pull && docker compose up -d
 #
 # - host 网络：内置 TURN 的中继端口范围直接可达，服务端也能看到客户端真实地址。
-# - 只监听本机回环 8443（反向代理模式），公网入口是 Caddy 的 farwing.chenxu233.cn。
-# - 数据目录 /opt/farwing/data 由容器内 uid 10001 读写。
-name: farwing
+# - 只监听本机回环 8443（反向代理模式），公网入口是 Caddy 的 yonder.chenxu233.cn。
+# - 数据目录 /opt/farwing/data 由容器内 uid 10001 读写；服务用户、数据目录和
+#   FARWING_* 环境变量沿用兼容标识，不是界面上的产品名。
+name: yonder
 
 services:
-  farwing-server:
+  yonder-server:
     image: ${FARWING_IMAGE:?set FARWING_IMAGE in .env}
-    container_name: farwing-server
+    container_name: yonder-server
     restart: unless-stopped
     network_mode: host
     environment:

@@ -4,7 +4,7 @@
 # building from source (local or other CI) still uses server/Dockerfile.
 #
 # Build context: a directory containing the `yonder-server` executable.
-#   docker build -f server/Dockerfile.prebuilt -t farwing-server <context>
+#   docker build -f server/Dockerfile.prebuilt -t yonder-server <context>
 FROM debian:bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
