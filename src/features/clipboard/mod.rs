@@ -8,14 +8,15 @@ use crate::transport::transfer;
 use anyhow::{Result, anyhow, bail, ensure};
 #[cfg(feature = "controller")]
 pub(crate) use farwing_client_core::features::clipboard::memory::MemoryClipboard;
-#[cfg(feature = "host")]
-pub(crate) use farwing_client_core::features::clipboard::reject_request;
+pub(crate) use farwing_client_core::features::clipboard::wire;
 use farwing_client_core::features::clipboard::{
     Backend, Clipboard as Exchange, MAX_FILES, Session,
     exchange::{FILE_BLOCK, MAX_DATA},
 };
-pub(crate) use farwing_client_core::features::clipboard::{is_bulk, wire};
-pub(crate) use native::{FileOffer, FileSummary};
+#[cfg(feature = "host")]
+pub(crate) use farwing_client_core::features::clipboard::{is_bulk, reject_request};
+pub(crate) use farwing_client_core::features::drag_drop::FileSummary;
+pub(crate) use native::FileOffer;
 use std::{
     collections::HashMap,
     sync::{

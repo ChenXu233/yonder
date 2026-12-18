@@ -136,12 +136,6 @@ impl shared::endpoints::Clipboard for crate::features::clipboard::Clipboard {
     }
 }
 
-impl shared::endpoints::DragDrop for crate::features::drag_drop::controller::Controller {
-    fn enable(&self, enabled: bool) {
-        crate::features::drag_drop::controller::Controller::enable(self, enabled)
-    }
-}
-
 /// The cursor colour setting during a session: a changed colour is sent as
 /// another `HELLO` request with the profile (the host applies the profile
 /// of any `HELLO`; 0 returns to the colour the host gave). The settings file

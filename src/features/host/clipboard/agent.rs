@@ -1,7 +1,7 @@
 //! Ordinary-user clipboard execution for the SYSTEM resident. Only bounded protocol frames cross IPC.
 use crate::platform::windows::host_service::wake::Wake;
 use super::{Clipboard, Settings, Status};
-use crate::features::drag_drop::{Endpoint, HostPolicy, Role};
+use crate::features::drag_drop::{Endpoint, HostPolicy, Role, Windows};
 use crate::i18n::t;
 use crate::platform::windows::host_service::{pipe::Pipe, process, vault};
 use anyhow::{Result, ensure};
@@ -280,7 +280,7 @@ impl Local {
         let desktop = desktop_available();
         if policy.drag.token != 0 && self.drag.borrow().is_none() {
             let _runtime = self._runtime.enter();
-            let (endpoint, output) = Endpoint::new(Role::Host);
+            let (endpoint, output) = Endpoint::new(Role::Host, Windows);
             let wake = self.wake.clone();
             endpoint.on_output(Arc::new(move || wake.notify()));
             *self.drag.borrow_mut() = Some(Drag { endpoint, output });

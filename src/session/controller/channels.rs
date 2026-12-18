@@ -5,10 +5,7 @@ use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayI
 use crate::protocol::peer::{self, feature};
 use crate::transport::rtc::{IceServer, NativePeer};
 use anyhow::Result;
-use bytes::Bytes;
-use farwing_client_core::session::controller::channels::{
-    self, AppFrame, ChannelFeatures, SessionChannels,
-};
+use farwing_client_core::session::controller::channels::{self, SessionChannels};
 use farwing_client_core::session::controller::peer::SessionPeer;
 use farwing_net::channel::Channel;
 use farwing_net::rtc::ConnectionCore;
@@ -56,7 +53,9 @@ impl NativeEndpoints {
         Self {
             microphone: crate::media::microphone::Microphone::new(),
             clipboard: crate::features::clipboard::Clipboard::new(),
-            drag_drop: Default::default(),
+            drag_drop: crate::features::drag_drop::controller::Controller::new(
+                crate::features::drag_drop::Windows,
+            ),
             files: Arc::new(crate::features::file_transfer::Transport::default()),
             mouse: Default::default(),
             audio: crate::media::audio::AudioPlayback::new(),
@@ -97,39 +96,9 @@ fn bind(
         (*stream_control).clone(),
         control_messages,
         echo_responses,
-        Arc::new(NativeFeatures(stream_control.drag_drop().clone())),
+        Arc::new(stream_control.drag_drop().clone()),
     );
     (bound, stream_control)
-}
-
-struct NativeFeatures(crate::features::drag_drop::controller::Controller);
-
-impl ChannelFeatures for NativeFeatures {
-    fn bind(&self, channel: &Channel) {
-        self.0.bind(channel);
-    }
-
-    fn receive(
-        &self,
-        frame: AppFrame,
-        data: &Bytes,
-        channel: Option<&Channel>,
-    ) -> Result<(), (&'static str, anyhow::Error)> {
-        let AppFrame::Drag { bulk } = frame;
-        match channel {
-            Some(channel) => self
-                .0
-                .receive(channel, data, bulk)
-                .map_err(|error| ("native drag", error)),
-            None => Ok(()),
-        }
-    }
-
-    fn closed(&self, channel: Option<&Channel>) {
-        if let Some(channel) = channel {
-            self.0.close(channel);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -138,6 +107,7 @@ mod tests {
     use crate::features::{file_transfer, port_mapping};
     use crate::protocol::host_event::encode_permissions;
     use crate::protocol::peer::channel as label;
+    use bytes::Bytes;
     use farwing_net::nat;
     use farwing_protocol::caps;
     use tokio_util::sync::CancellationToken;

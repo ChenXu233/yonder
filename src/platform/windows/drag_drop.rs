@@ -5,8 +5,10 @@ pub(crate) mod appearance;
 pub(crate) mod original;
 pub(crate) mod portal;
 pub(crate) mod target;
-use anyhow::{Result, ensure};
 use crate::i18n::t;
+use anyhow::{Result, ensure};
+use farwing_client_core::features::drag_drop::DragSession;
+pub(crate) use farwing_client_core::features::drag_drop::{Event, Position};
 use std::{
     cell::RefCell,
     sync::{
@@ -34,11 +36,6 @@ use windows::{
     core::{BOOL, HRESULT, implement},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Position {
-    pub x: i32,
-    pub y: i32,
-}
 pub(crate) fn left_held() -> bool {
     unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
 }
@@ -69,15 +66,6 @@ struct Desired {
     point: Position,
     phase: Phase,
     serial: u64,
-}
-pub(crate) enum Event {
-    Feedback(u32),
-    Released,
-    Finished {
-        accepted: bool,
-        effect: u32,
-        error: Option<String>,
-    },
 }
 struct Shared {
     desired: Mutex<Desired>,
@@ -184,14 +172,17 @@ impl Session {
             })?;
         Ok(Self { shared })
     }
-    pub fn position(&self, point: Position) {
+}
+
+impl DragSession for Session {
+    fn position(&self, point: Position) {
         let mut desired = super::lock(&self.shared.desired);
         if desired.phase == Phase::Dragging {
             desired.point = point;
             desired.serial = desired.serial.wrapping_add(1);
         }
     }
-    pub fn commit(&self, point: Position) -> Result<()> {
+    fn commit(&self, point: Position) -> Result<()> {
         let mut desired = super::lock(&self.shared.desired);
         ensure!(
             desired.phase == Phase::Dragging && !self.shared.finished.load(Ordering::Acquire),
@@ -203,7 +194,7 @@ impl Session {
         desired.serial = desired.serial.wrapping_add(1);
         Ok(())
     }
-    pub fn cancel(&self) {
+    fn cancel(&self) {
         let mut desired = super::lock(&self.shared.desired);
         desired.phase = Phase::Cancel;
         desired.serial = desired.serial.wrapping_add(1);

@@ -43,6 +43,8 @@ pub mod clipboard {
     pub const MAX_FILES: usize = 100_000;
 }
 
+pub mod drag_drop;
+
 pub mod file_transfer {
     #[cfg(feature = "controller")]
     pub mod service;

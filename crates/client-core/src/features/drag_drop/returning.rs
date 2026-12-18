@@ -1,6 +1,6 @@
-//! Restore the original press and OLE gesture; never construct a replacement copy.
+//! Restore the original press and source gesture; never construct a replacement copy.
 use super::*;
-impl Ticket {
+impl<B: Backend> Ticket<B> {
     pub fn return_enter(
         &self,
         point: Point,
@@ -26,12 +26,16 @@ impl Ticket {
         0
     }
     pub fn return_commit(&self, point: Point) -> Result<()> {
-        ensure!(point.valid(), "{}", t().features.drag_return_position_invalid);
+        ensure!(
+            point.valid(),
+            "{}",
+            t().features.drag_return_position_invalid
+        );
         *lock(&self.point) = point;
         Ok(())
     }
 }
-impl Actor {
+impl<B: Backend> Actor<B> {
     pub(super) fn try_start_native(&mut self, id: u64) -> Result<()> {
         let Some(entry) = self.entries.get_mut(&id) else {
             return Ok(());
@@ -122,7 +126,7 @@ impl Actor {
                     .release_source
                     .as_ref()
                     .and_then(|s| s.resume.as_ref())
-                    .is_some_and(|f| f(point, native::left_held()))
+                    .is_some_and(|f| f(point, self.backend.left_held()))
             });
         if restored {
             // The input lease is now disarmed and still contains the original

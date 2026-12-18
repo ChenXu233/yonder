@@ -7,6 +7,7 @@ pub(crate) static NETWORK: LazyLock<NetworkProfile> = LazyLock::new(|| {
     NetworkProfile::new(crate::product::local_data_dir, crate::platform::network::current)
 });
 
+#[cfg(feature = "host")]
 pub(crate) use farwing_client_core::transport::outbox;
 pub(crate) mod direct;
 pub(crate) mod nat;

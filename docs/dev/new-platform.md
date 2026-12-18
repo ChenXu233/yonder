@@ -14,7 +14,7 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 | 主控：键鼠输入、声音与麦克风、文件、端口转发 | 状态机、处理和传输在共享库，应用接上采集、设备选择和界面（第 4、5 节） |
 | 主控：远程诊断、被控端升级后的重连 | 诊断下载、完整性校验和重连在共享库，应用负责选择保存目录和展示进度（第 4 节） |
 | 主控：剪贴板 | 请求、传输、流量控制和内存后端已共享。应用负责本机格式与系统剪贴板（第 4 节） |
-| 主控：拖放 | 私有文件交换复用共享传输。手势、拖放会话与 OLE 仍在 Windows 程序里（第 6 节） |
+| 主控：拖放 | 握手、双向拖放、文件交换、原手势交还和取消已共享。应用接入本机拖放、文件对象和指针操作（第 4 节） |
 | 被控：采集、编码、注入输入 | 尚未拆出，暂不接收 |
 
 目前在 Windows 运行共享库测试，另为 Linux x86_64 和 ARM64 交叉链接核心库和主控回环测试。尚未在 Windows 以外的系统上实际运行这些测试。第一批接入同时也是这些库在该平台上的第一次运行，遇到库本身的问题请单独报告或单独修复。
@@ -142,7 +142,23 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 2. **接入系统剪贴板。** 在 `activate` 和 `remove` 中管理本机监听。用户复制时通过 `Session::offer` 发布可用格式。对端的 `offer` 回调安装延迟读取对象，实际粘贴时再调用 `Session::data`、`descriptors` 或 `read_file`。收到 `request` 时，用 `respond`、`respond_data` 或 `refuse` 回应。不自动同步时，用户仍可在获准后主动调用 `pull`。这些读取方法和 `pull` 都会阻塞，连续 30 秒没有进展才超时。请从专用线程或 `spawn_blocking` 中调用，让负责接收远端响应的异步任务能继续运行。
 3. **处理线程和权限。** 需要切换到系统线程的命令使用弱引用，执行时用 `Session::valid(epoch)` 核对原会话。同步粘贴等待期间，平台可实现 `pump` 处理系统消息。暂停时共享库取消等待并使旧数据失效，仍允许发送终止和释放消息。Windows 的 [OLE 适配](../../src/features/clipboard/mod.rs) 与[系统线程](../../src/features/clipboard/native.rs)可以作为参考。
 
-拖放使用独立的 `DRAG` 文件交换，不能把拖放文件放进普通系统剪贴板。Windows 被控端仍由[用户会话代理](../../src/features/host/clipboard/agent.rs)决定何时开放剪贴板，并在转发前核对授权。
+Windows 被控端由[用户会话代理](../../src/features/host/clipboard/agent.rs)控制剪贴板授权。拖放有自己的授权和文件交换，关闭普通剪贴板自动同步不会代替拖放权限检查。
+
+### 接入文件拖放
+
+[`features::drag_drop`](../../crates/client-core/src/features/drag_drop/mod.rs) 管理握手、连接标识、指针归属、拖放阶段、超时和取消。新平台实现 [`Backend`](../../crates/client-core/src/features/drag_drop/backend.rs)，每条连接可传入不同实例。后端的克隆应指向同一个本机桌面或窗口调度器。还未提供原生拖放时，保留 `ControlEndpoints::watching()` 的空设备，通道使用 `()` 即可。
+
+**只接入主控时**，本机向远端拖入文件要提供选区图像和私有文件交换。从被控端拖出文件时，用 `start(None, …)` 交给本机物理指针。`portal`、`OriginalDrag` 和带远端坐标的 `start(Some(position), …)` 只由被控端使用。主控实现仍要满足接口签名，未支持的被控入口可直接返回错误。
+
+1. **主控接线。** 用 `drag_drop::controller::Controller::new(backend)` 创建一次主控对象，把同一个对象的克隆分别交给 `ControlEndpoints::drag_drop` 和 `channels::bind` 的最后一个参数。前者接收输入和权限状态，后者收发拖放消息。见 [Windows 通道绑定](../../src/session/controller/channels.rs)。
+2. **拖入文件。** 本机窗口把路径和归一化坐标传给 `begin`，用返回的 `Ticket` 更新位置。等对端反馈 `Stage::Dragging` 且效果为 `COPY` 后才能提交。松开鼠标后，对端可能仍在读取文件，应等文件提供方报告完成。取消或失去授权时，停止原生操作并释放指针。
+3. **拖出并交还。** `probe` 接管当前按住的鼠标。被控端的后端用 `Portal` 获取原拖动的选区，释放 `Portal` 时结束捕获。只有相同连接、拖放标识和窗口的手势可以交还。鼠标移回原窗口时用 `return_enter` 提供最新位置，等接收端拖动结束和原手势恢复两件事都完成后再恢复输入。不要合成第二次按下。
+4. **传递文件。** 每次拖放用 `isolated_files` 建一个独立的文件交换，使用 `transfer::kind::DRAG`，只接受文件操作，并保留传入的许可检查。拖放命令和文件请求经 `SESSION`，文件块和流量额度经 `BULK`。不向系统剪贴板发布文件。平台在拥有手势的线程上创建本机文件对象并发送事件，不能在网络收包任务里等待本机粘贴。
+5. **被控接线。** `Endpoint::new(Role::Host, backend)` 返回端点和发送队列。用户会话代理通过 `host_policy` 传入当前连接标识、授权和屏幕布局。共享库负责屏幕坐标换算和过期消息处理，平台在发布文件和落点前仍需核对桌面可用性与许可。Windows 的 OLE 对象在[平台适配层](../../src/features/drag_drop/mod.rs)创建。
+
+**线程约定。** 共享库从异步拖放任务调用后端，在阻塞线程上执行 `selection` 和 `FileOffer::prepare`。本机文件对象必须在拥有手势的线程上创建。清理时会同步调用 `OriginalDrag::cancel`、`FileOffer::cancel` 和 `DragSession::cancel`，这些方法应发出取消通知并尽快返回，不能等待窗口线程退出。
+
+[无窗口回环测试](../../crates/client-core/src/features/drag_drop/tests.rs) 使用两端真实状态机和内存文件交换，覆盖文件内容、权限撤回、连接替换、目标屏幕变化和原手势交还。[主控通道测试](../../crates/client-core/src/features/drag_drop/controller.rs) 还检查重绑后忽略旧通道、关闭时立即释放指针。原生窗口间的拖入、拖出、拖回和取消还需在两台设备上用鼠标验证。
 
 ### 远程诊断与升级后的重连
 
@@ -171,7 +187,7 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 | 声音与麦克风 | `farwing_audio::playback::AudioPlayback`：收包、抖动缓冲、解码、混音、输出到设备。`farwing_audio::microphone::Microphone`：采集、编码、发送。两者实现了下面两行要用的 `Playback` 和 `Microphone` 接口 | 把它们放进 `ControlEndpoints`；设备选择、音量和电平的界面 |
 | 连接对象 | `session::controller::peer::SessionPeer`：RTC 连接、桌面会话的轨道、麦克风发送、统计和关闭顺序都在里面，并且实现了 `ControllerEndpoint`。`install_rtp_forwarder` 给出收到的轨道，声音直接交给播放 | 在 `bind` 回调里打开并绑定通道；NAT 设置（`farwing_net::nat::Config`） |
 | 经服务器转发 | `SessionPeer::start_forwarding`：跟随被控的转发指示，加入和离开转发房间、选层、更换帧密钥，画面和声音在关键帧处无缝切换 | 服务器接口（`ServerApi`）、会话号，以及读取“积极打洞”设置的函数 |
-| 通道绑定与路由 | `session::controller::channels::bind`：把打开的数据通道接到观看控制、剪贴板、文件传输、端口转发和远程诊断上，按帧类型分发收到的消息，并启动下面的发送循环 | 应用自己的通道功能（`ChannelFeatures`，可以不提供） |
+| 通道绑定与路由 | `session::controller::channels::bind`：把打开的数据通道接到观看控制、剪贴板、拖放、文件传输、端口转发和远程诊断上，按帧类型分发收到的消息，并启动下面的发送循环 | 应用自己的通道功能（`ChannelFeatures`，可以不提供） |
 | 发送 | `session::controller::senders`：会话通道的请求、控制通道的握手、键鼠输入的可靠发送 | 由上一行启动，不需要另外接线 |
 | 连接统计 | `session::controller::statistics::sample_network_performance`：每秒取一次选中的路径和往返时延，供统计显示和重传计时，并驱动观看控制的超时 | 使用 `SessionPeer` 时自动启动，手动组装时在连接建立后启动一次 |
 | 保存的选择 | `features::viewing_settings::store::ViewingSettingsStore`：每个账号、每台设备的画质、音量、麦克风质量、摄像头参数和设备偏好，`bind` 和 `bind_local_preferences` 在用户改动后自动保存。`features::port_mapping::store::Store`：端口转发规则 | 本配置的数据目录 |
@@ -213,7 +229,8 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 | `OutputHooks` | [`crates/audio/src/playback.rs`](../../crates/audio/src/playback.rs) | 可选。平台给声音输出加的东西：系统音量合成器里的会话，以及把通话的声音交给本机的采集去消除。进程启动时用 `set_output_hooks` 登记一次 | [`src/media/audio/mod.rs`](../../src/media/audio/mod.rs) |
 | `DeadlineTimer` | [`features/remote_input.rs`](../../crates/client-core/src/features/remote_input.rs) | 可选。鼠标节流用的定时器，不提供时用运行时自带的 | [`src/features/remote_input.rs`](../../src/features/remote_input.rs) |
 | `clipboard::Backend` | [`clipboard/transport.rs`](../../crates/client-core/src/features/clipboard/transport.rs) | 本机格式、复制通知、按需读取及系统线程调度 | [`src/features/clipboard/mod.rs`](../../src/features/clipboard/mod.rs) |
-| `ChannelFeatures` | [`session/controller/channels.rs`](../../crates/client-core/src/session/controller/channels.rs) | 可选。用于绑定拖放、分发拖放帧以及接收通道关闭通知。未接入时丢弃拖放帧 | [`src/session/controller/channels.rs`](../../src/session/controller/channels.rs) |
+| `drag_drop::Backend`、`FileOffer`、`DragSession`、`Portal`、`OriginalDrag` | [`drag_drop/backend.rs`](../../crates/client-core/src/features/drag_drop/backend.rs) | 本机文件对象、指针与原手势的接管和恢复 | [Windows 适配](../../src/features/drag_drop/mod.rs) |
+| `ChannelFeatures` | [`session/controller/channels.rs`](../../crates/client-core/src/session/controller/channels.rs) | 可选。共享的 `drag_drop::controller::Controller` 已实现通道绑定、拖放帧分发和关闭处理。未接入时丢弃拖放帧 | [`src/session/controller/channels.rs`](../../src/session/controller/channels.rs) |
 
 存储类接口有两点要照做：
 
@@ -226,10 +243,10 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 
 ## 6. 仍在 Windows 程序里的部分
 
-共享库负责主控会话、重连、通道、观看控制、音频处理、文件传输任务与历史、端口转发规则与运行状态。Windows 应用仍负责下列功能。
+共享库负责主控会话、重连、通道、观看控制、音频处理、剪贴板交换、拖放会话、文件传输任务与历史、端口转发规则与运行状态。Windows 应用仍负责下列功能。
 
 - 键鼠输入的采集。按键需要映射成线上的键码，网页端的映射在 [`server/web/src/lib/input.ts`](../../server/web/src/lib/input.ts)，消息定义见 [对端消息定义](../protocol/peer-messages.md)。
-- 剪贴板格式注册、系统通知、OLE 延迟读取与消息泵。拖放手势和拖放窗口也留在 Windows 端。
+- 剪贴板格式注册、系统通知、OLE 延迟读取与消息泵，以及拖放窗口、文件对象、选区图像、鼠标状态和原手势的系统操作。
 - 文件路径和目录句柄、临时文件提交、文件传输与端口转发的界面。
 - 本机解码能力和显示器探测、窗口呈现、网络变化通知、本地唤醒、升级提示与输入拦截、诊断日志脱敏与打包、保存目录选择。
 - 声音设备的选择与保存、电平显示等界面。

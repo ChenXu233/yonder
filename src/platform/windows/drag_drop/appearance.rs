@@ -1,7 +1,8 @@
 //! Shell drag-image metadata and local identity. No file contents or clipboard writes.
+use crate::i18n::t;
 pub(crate) use crate::protocol::drag_drop::DragImage;
 use anyhow::{Context, Result, ensure};
-use crate::i18n::t;
+pub(crate) use farwing_client_core::features::drag_drop::Identity;
 use std::{
     mem::ManuallyDrop,
     os::windows::ffi::OsStrExt,
@@ -17,11 +18,6 @@ use windows::{
     core::PCWSTR,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Identity {
-    pub token: u64,
-    pub drag: u64,
-}
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str()
         .encode_wide()

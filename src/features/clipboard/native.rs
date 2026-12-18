@@ -2,8 +2,9 @@
 //! COM callbacks may pump the calling thread's messages;
 //! no RefCell borrow or application mutex is held across a call into OLE/network.
 use super::formats::{self, Format};
-use farwing_client_core::features::clipboard::exchange::safe_name;
 use super::*;
+use farwing_client_core::features::clipboard::exchange::safe_name;
+use farwing_client_core::features::drag_drop::{FileOfferStatus, file_summary};
 use std::{
     cell::{Cell, RefCell},
     io::{Read, Seek, SeekFrom},
@@ -906,12 +907,6 @@ pub(super) struct PreparedFiles {
     items: Vec<LocalFile>,
     summary: FileSummary,
 }
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct FileSummary {
-    pub count: u32,
-    pub bytes: u64,
-    pub first_name: String,
-}
 impl PreparedFiles {
     pub fn summary(&self) -> FileSummary {
         self.summary.clone()
@@ -943,30 +938,6 @@ pub(super) fn prepare_files(
     }
     let summary = file_summary(items.iter().map(|v| &v.desc))?;
     Ok(PreparedFiles { items, summary })
-}
-fn file_summary<'a>(items: impl Iterator<Item = &'a FileItem>) -> Result<FileSummary> {
-    let mut summary = FileSummary {
-        count: 0,
-        bytes: 0,
-        first_name: String::new(),
-    };
-    for item in items {
-        if summary.first_name.is_empty() {
-            summary.first_name = item.path.clone();
-        }
-        ensure!(safe_name(&item.path), "{}", t().features.clipboard_unsafe_name);
-        summary.count += 1;
-        summary.bytes = summary
-            .bytes
-            .checked_add(item.size)
-            .ok_or_else(|| anyhow!("{}", t().features.clipboard_total_size_overflow))?;
-    }
-    ensure!(
-        summary.count > 0 && summary.count as usize <= MAX_FILES,
-        "{}",
-        t().features.clipboard_file_list_size
-    );
-    Ok(summary)
 }
 struct LocalFiles {
     items: Vec<LocalFile>,
@@ -1289,26 +1260,25 @@ pub(super) struct RemoteOffer {
 }
 #[derive(Clone)]
 pub(crate) struct FileOffer(pub(super) Arc<RemoteOffer>);
-pub(crate) struct FileOfferStatus {
-    pub bytes_read: u64,
-    pub completed: Option<Result<(), String>>,
-}
 impl FileOffer {
-    pub fn prepare(&self) -> Result<FileSummary> {
-        file_summary(self.0.list()?.iter())
-    }
     pub fn object(&self) -> Result<IDataObject> {
         self.0.valid()?;
         Ok(data_object(self.0.clone()))
     }
-    pub fn dragging(&self, value: bool) {
+}
+
+impl farwing_client_core::features::drag_drop::FileOffer for FileOffer {
+    fn prepare(&self) -> Result<FileSummary> {
+        file_summary(self.0.list()?.iter())
+    }
+    fn dragging(&self, value: bool) {
         self.0.dragging.store(value, Ordering::Release);
     }
-    pub fn cancel(&self) {
+    fn cancel(&self) {
         self.0.cancel();
         self.0.session.cancel_pending();
     }
-    pub fn status(&self) -> FileOfferStatus {
+    fn status(&self) -> FileOfferStatus {
         let error = if self.0.file_operation {
             lock(&self.0.failure).clone()
         } else {

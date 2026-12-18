@@ -13,14 +13,14 @@ pub mod selection;
 
 pub use crate::platform::display::detect_local_display;
 #[cfg(feature = "publish")]
-pub(crate) use farwing_client_core::media::encoding;
+pub(crate) use farwing_client_core::media::{capture, encoding};
 pub use farwing_client_core::media::{
     CodecPreference, ConnectionMediaOptions, FrameRateChoice, LocalDisplayInfo, TransportChoice,
     VideoCodec,
 };
 #[cfg(feature = "controller")]
 pub(crate) use farwing_client_core::media::{ConnectionMediaProfile, decode_api, decoder_result};
-pub(crate) use farwing_client_core::media::{camera, capture, desktop_tracks, geometry, video_color};
+pub(crate) use farwing_client_core::media::{camera, desktop_tracks, geometry, video_color};
 // Frame encryption is used by publishing and by the host; a build that only
 // views has it inside the shared session.
 #[allow(unused_imports)]
