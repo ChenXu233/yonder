@@ -4,9 +4,7 @@ pub mod requests;
 pub mod viewer;
 
 use super::MAX_CUSTOM_BITRATE_MBPS;
-use super::display::RemoteScreen;
 use crate::features::remote_input::MouseMode;
-use crate::i18n::t;
 use crate::media::{ConnectionMediaProfile, FrameRateChoice, LocalDisplayInfo};
 use farwing_protocol::session::{self, ConnectOptions, Decoder, LocalDisplay, StreamSettings};
 
@@ -15,7 +13,7 @@ pub fn default_settings(profile: ConnectionMediaProfile) -> StreamControlSetting
     StreamControlSettings {
         true_color: false,
         hdr: false,
-        quality: StreamQuality::Auto,
+        quality: profile.quality,
         frame_rate: frame_rate_choice(profile.stream_fps),
         custom_bitrate_mbps: DEFAULT_CUSTOM_BITRATE_MBPS,
     }
@@ -31,60 +29,7 @@ fn frame_rate_choice(fps: u32) -> FrameRateChoice {
 
 const DEFAULT_CUSTOM_BITRATE_MBPS: u32 = 30;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamQuality {
-    Auto,
-    Original,
-    High,
-    Clear,
-    Custom,
-    Fast,
-    /// Every picture exactly the desktop's pixels, over a direct LAN path
-    /// only (elsewhere the host sends 原画).
-    Lossless,
-}
-
-impl StreamQuality {
-    /// The tier's bitrate ceiling (bps) for `screen` at `fps` (the host
-    /// caps it at the screen's refresh rate); `None` for 自动 and 自定义.
-    pub fn ceiling(self, screen: &RemoteScreen, fps: u32, true_color: bool) -> Option<u32> {
-        use crate::media::geometry::Tier;
-        let tier = match self {
-            Self::Fast => Tier::P720,
-            Self::Clear => Tier::P1080,
-            Self::High => Tier::P1440,
-            Self::Original => Tier::P2160,
-            Self::Auto | Self::Custom | Self::Lossless => return None,
-        };
-        if screen.width == 0 || screen.height == 0 {
-            return None;
-        }
-        let fps = if screen.refresh_hz > 0 {
-            fps.min(screen.refresh_hz)
-        } else {
-            fps
-        };
-        Some(crate::media::bitrate::tier_rate(
-            tier,
-            (screen.width, screen.height),
-            fps.max(1),
-            true_color,
-        ))
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => t().features.stream_quality_auto,
-            Self::Original => t().features.stream_quality_original,
-            Self::High => t().features.stream_quality_ultra,
-            Self::Clear => t().features.stream_quality_high,
-            Self::Custom => t().features.stream_quality_custom,
-            Self::Fast => t().features.stream_quality_low_bitrate,
-            Self::Lossless => t().features.stream_quality_lossless,
-        }
-    }
-}
+pub use super::quality::StreamQuality;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 // Values are validated on load.
@@ -268,6 +213,20 @@ mod tests {
                 .unwrap()
                 .hdr
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_device_starts_at_the_profile_quality() -> anyhow::Result<()> {
+        let profile = ConnectionMediaOptions {
+            quality: StreamQuality::Clear,
+            ..Default::default()
+        }
+        .resolve(LocalDisplayInfo::FALLBACK)?;
+        assert_eq!(default_settings(profile).quality, StreamQuality::Clear);
+        let preferences = StreamControlPreferences::from_saved(default_settings(profile));
+        let offer = connect_options(&[], profile, preferences, false, false);
+        assert_eq!(offer.stream.unwrap().quality, session::Quality::Standard);
         Ok(())
     }
 }
