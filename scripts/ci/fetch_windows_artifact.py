@@ -186,6 +186,21 @@ def download(run: dict) -> Path:
     return destination
 
 
+def download_direct(url: str) -> Path:
+    """Download a public artifact when a scoped token cannot dispatch Actions.
+
+    A separately authenticated runner can build the same tagged commit and
+    publish the zip as a public release asset. The release job still checks the
+    archive layout and copies only the expected tag's executables below.
+    """
+    destination = Path(tempfile.mkdtemp(prefix="yonder-gh-")) / "artifact.zip"
+    request = urllib.request.Request(url, headers={"User-Agent": "yonder-release"})
+    with urllib.request.urlopen(request, timeout=600) as response, destination.open("wb") as output:
+        shutil.copyfileobj(response, output)
+    print(f"downloaded public artifact -> {destination}", flush=True)
+    return destination
+
+
 def install(archive: Path) -> None:
     extract = archive.parent / "extract"
     with zipfile.ZipFile(archive) as package:
@@ -205,10 +220,14 @@ def install(archive: Path) -> None:
 
 
 def main() -> int:
-    dispatched_at = datetime.now(timezone.utc)
-    dispatch()
-    run = wait_run(dispatched_at)
-    archive = download(run)
+    direct = os.environ.get("WINDOWS_ARTIFACT_URL", "").strip()
+    if direct:
+        archive = download_direct(direct)
+    else:
+        dispatched_at = datetime.now(timezone.utc)
+        dispatch()
+        run = wait_run(dispatched_at)
+        archive = download(run)
     install(archive)
     return 0
 
