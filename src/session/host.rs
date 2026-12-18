@@ -6,7 +6,7 @@ use crate::features::host::desktop;
 use crate::features::host::peer::Peer;
 use crate::i18n::t;
 use farwing_net::rtc::negotiation::{from_candidate_init, to_candidate_init};
-use crate::transport::signal::SignalSession;
+use farwing_client_core::session::signal::SignalSession;
 use anyhow::{Context, Result};
 use farwing_client_core::session::host::{Admissions, Attempt, RemoteRtc};
 use farwing_protocol::api::Relation;

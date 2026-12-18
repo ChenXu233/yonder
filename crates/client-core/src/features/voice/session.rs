@@ -7,6 +7,7 @@
 use super::keys::{DeviceKeys, FRAME_KEY};
 use super::settings::VoiceSettings;
 use super::uplink::{ChatUplink, Quality};
+use crate::account::client::AccountClient;
 use crate::media::frame_crypto::{Decryptor, FrameKey};
 use crate::media::publish::{
     sending::{Cipher, config},

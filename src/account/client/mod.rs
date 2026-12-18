@@ -4,7 +4,7 @@
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
-use farwing_client_core::account::client::{AccountDevice, AccountSession};
+use farwing_client_core::account::client::{AccountClient, AccountDevice, AccountSession};
 use tokio_util::sync::CancellationToken;
 
 use crate::account::api::{DeviceList, DevicePolicy, ServerApi};
@@ -81,6 +81,14 @@ impl AccountDevice for ProfileDevice {
 pub struct AuthenticatedClient {
     account: AccountSession<ProfileDevice>,
     owned_device: tokio::sync::Mutex<Option<DeviceRuntime>>,
+}
+
+impl AccountClient for AuthenticatedClient {
+    type Device = ProfileDevice;
+
+    fn account(&self) -> &AccountSession<ProfileDevice> {
+        &self.account
+    }
 }
 
 impl std::ops::Deref for AuthenticatedClient {

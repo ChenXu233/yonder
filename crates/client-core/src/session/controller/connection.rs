@@ -5,7 +5,7 @@ use super::tracks::{ForwardedTrack, MediaKind, RtpForwardConfig, RtpForwarder};
 use super::video::{preferred_track, video_format};
 use super::{cancellable, room_released, shared};
 use crate::account::api::{DeviceInfo, RealtimeTicket};
-use crate::account::client::{AccountDevice, AccountSession};
+use crate::account::client::{AccountClient, AccountDevice, AccountSession};
 use crate::account::feature_ability::FeaturePolicy;
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::controller::{
@@ -89,11 +89,8 @@ pub trait ConnectionPeer: AsRef<SessionPeer> + Send + Sync + Sized + 'static {
 }
 
 /// A service retains the application owner along with the signed-in account.
-pub trait ServiceClient: Send + Sync + 'static {
-    type Device: AccountDevice + 'static;
+pub trait ServiceClient: AccountClient {
     type Peer: ConnectionPeer;
-
-    fn account(&self) -> &AccountSession<Self::Device>;
 }
 
 pub struct ControllerConnection<P: ConnectionPeer> {

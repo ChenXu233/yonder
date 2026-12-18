@@ -825,7 +825,7 @@ async fn run_authorized_account(
                 && let Some(c) = &client
                 && probe.as_ref().is_none_or(crate::session::startup::Probe::online)
             {
-                presence = Some(ActivePresence::start_host(c.clone(), PresenceMode::InProcess));
+                presence = Some(crate::session::presence::start_host(c.clone(), PresenceMode::InProcess));
             }
             if let Some(p) = &presence {
                 while let Ok(event) = p.events.try_recv() {

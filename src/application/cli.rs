@@ -232,7 +232,7 @@ pub async fn host(
                 println!("警告：采集与编码能力预检失败：{error:#}");
             }
             if presence.is_none() && probe.online() {
-                presence = Some(ActivePresence::start_host(client.clone(), PresenceMode::current()));
+                presence = Some(crate::session::presence::start_host(client.clone(), PresenceMode::current()));
             }
             let assistance = client.host.assistance.snapshot();
             if assistance.connect_id != assist_id {

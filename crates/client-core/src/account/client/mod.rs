@@ -64,6 +64,20 @@ pub enum RestorationStage {
     Ready,
 }
 
+/// An account owner can synchronize its devices without implementing a media peer.
+pub trait AccountClient: Send + Sync + 'static {
+    type Device: AccountDevice + 'static;
+    fn account(&self) -> &AccountSession<Self::Device>;
+}
+
+impl<D: AccountDevice + 'static> AccountClient for AccountSession<D> {
+    type Device = D;
+
+    fn account(&self) -> &Self {
+        self
+    }
+}
+
 pub struct AccountSession<D: AccountDevice> {
     /// A device without an account (guest token): it may only ask hosts to
     /// admit it (`docs/access-model.md` §2.5); nothing account-related.

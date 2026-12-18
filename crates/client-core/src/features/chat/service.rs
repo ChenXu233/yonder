@@ -2,6 +2,7 @@
 //! display and local storage hooks used by the signed-in account.
 use super::cache::Cache;
 use super::state::{Answer, ChatState, Connection, Entry, Notice};
+use crate::account::client::AccountClient;
 use crate::session::controller::connection::{ConnectionPeer, ServiceClient};
 use anyhow::{Context, Result};
 use farwing_net::chat::Ended;

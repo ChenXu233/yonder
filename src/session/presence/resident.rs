@@ -51,6 +51,7 @@ pub(super) async fn observe(
     // Keep the pending watch across account checks and user actions.
     let mut revision = None::<u64>;
     let generation = match owner {
+        #[cfg(feature = "controller")]
         Owner::Account(account) => account.account_generation(),
         Owner::Host(client) => client.generation(),
     };
@@ -85,6 +86,7 @@ pub(super) async fn observe(
         }
         let saved = sessions.load()?.map(|s| s.generation()).unwrap_or_default();
         match owner {
+            #[cfg(feature = "controller")]
             Owner::Account(account) if saved != generation => {
                 account.retire();
                 break;

@@ -7,6 +7,7 @@ use super::{
     RECOVERY_LIMIT, Recovery, await_media_startup, cancellable, recovery_for,
     retry_session_failure, room_released, wait_before_rebuild,
 };
+use crate::account::client::AccountClient;
 use crate::features::stream_control::controller::handle::take_dev_audio_switch;
 use crate::i18n::t;
 use crate::media::{ConnectionMediaOptions, VideoCodec};

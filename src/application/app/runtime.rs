@@ -835,7 +835,10 @@ pub(super) async fn gui_worker_loop(
                             .as_ref()
                             .map(|owner| owner.account.account_name())
                             .unwrap_or_default();
-                        device_sync.change(change, &events, catalog_generation, &name);
+                        device_sync.change(
+                            change,
+                            device_sync::to_gui(&events, catalog_generation, name),
+                        );
                     }
                     PresenceEvent::DevicesResync => device_sync.resynchronize(),
                     PresenceEvent::AccountEnded => {}
@@ -887,7 +890,10 @@ pub(super) async fn gui_worker_loop(
                     .as_ref()
                     .map(|owner| owner.account.account_name())
                     .unwrap_or_default();
-                device_sync.change(change.clone(), &events, catalog_generation, &name);
+                device_sync.change(
+                    change.clone(),
+                    device_sync::to_gui(&events, catalog_generation, name),
+                );
             } else if result.is_err() && mutation_is_power {
                 // Observe once after an uncertain power result; never replay the command.
                 device_sync.refresh_status();
@@ -1041,7 +1047,10 @@ pub(super) async fn gui_worker_loop(
                 next_assist_refresh = None;
             }
             if let Some(error) = device_sync
-                .poll(active_client, &events, catalog_generation)
+                .poll(
+                    active_client,
+                    device_sync::to_gui(&events, catalog_generation, active_client.account_name()),
+                )
                 .await
             {
                 if active_client.restoration_failed().await {
@@ -1079,7 +1088,7 @@ pub(super) async fn gui_worker_loop(
                 && !presence_stopped
                 && probe.as_ref().is_some_and(|(_, probe)| probe.online())
             {
-                host_signal = Some(ActivePresence::start_host(owner.hosting.clone(), mode));
+                host_signal = Some(crate::session::presence::start_host(owner.hosting.clone(), mode));
             }
         }
     }

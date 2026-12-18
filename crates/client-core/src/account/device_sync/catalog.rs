@@ -1,27 +1,30 @@
 //! Account metadata; stable hardware is invalidated by device version/platform.
 use crate::account::api::{DeviceDetail, DeviceGroups};
+use crate::account::feature_ability::FeatureCatalog;
 use std::collections::HashMap;
 
 #[derive(Clone)]
-pub(super) struct CachedDetail {
-    pub value: std::result::Result<DeviceDetail, String>,
+pub struct CachedDetail {
+    pub value: Result<DeviceDetail, String>,
     pub refresh_error: Option<String>,
     version: String,
     platform: farwing_protocol::Platform,
 }
+
 #[derive(Clone)]
-pub(super) struct Catalog {
+pub struct Catalog {
     pub groups: DeviceGroups,
     pub details: HashMap<String, CachedDetail>,
     pub suggested_name: String,
-    pub features: crate::account::feature_ability::FeatureCatalog,
+    pub features: FeatureCatalog,
 }
+
 impl Catalog {
-    pub fn from_groups(
+    pub(super) fn from_groups(
         groups: DeviceGroups,
         previous: Option<Self>,
         mut suggested_name: String,
-        features: crate::account::feature_ability::FeatureCatalog,
+        features: FeatureCatalog,
     ) -> Self {
         let details = previous.map(|c| c.details).unwrap_or_default();
         if groups
@@ -40,7 +43,8 @@ impl Catalog {
         catalog.prune_details();
         catalog
     }
-    pub fn prune_details(&mut self) {
+
+    pub(super) fn prune_details(&mut self) {
         self.details.retain(|id, cached| {
             self.groups.entries().any(|(_, d)| {
                 &d.device_id == id
@@ -49,7 +53,8 @@ impl Catalog {
             })
         });
     }
-    pub fn store_detail(&mut self, id: &str, value: std::result::Result<DeviceDetail, String>) {
+
+    pub(super) fn store_detail(&mut self, id: &str, value: Result<DeviceDetail, String>) {
         if let Err(error) = &value
             && let Some(cached) = self.details.get_mut(id)
             && cached.value.is_ok()

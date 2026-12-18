@@ -11,6 +11,7 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 | 范围 | 状态 |
 | --- | --- |
 | 主控：登录、连接、观看 | 共享库已覆盖，有可运行的参考（第 4 节） |
+| 设备在线状态与列表 | 共享库负责实时连接、断线恢复、推送合并、设备分组和详情缓存。应用负责账号存储、进程协调和界面 |
 | 主控：键鼠输入、声音与麦克风、文件、端口转发 | 状态机、处理和传输在共享库，应用接上采集、设备选择和界面（第 4、5 节） |
 | 主控：远程诊断、被控端升级后的重连 | 诊断下载、完整性校验和重连在共享库，应用负责选择保存目录和展示进度（第 4 节） |
 | 主控：剪贴板 | 请求、传输、流量控制和内存后端已共享。应用负责本机格式与系统剪贴板（第 4 节） |
@@ -109,12 +110,23 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 
 登录与取票、直连 TLS、真实网络的候选和最终窗口呈现仍要在目标平台验证。
 
+### 先接入在线状态和设备列表
+
+这一层不依赖播放器或被控实现。仅验证账号和设备同步时，`farwing-client-core` 可以关闭全部角色特性。
+
+1. 通过 [`AccountDevice`](../../crates/client-core/src/account/client/mod.rs) 提供设备身份和凭据存储。直接使用 `Arc<AccountSession<D>>` 即可。应用另有账号对象时，让它实现 `AccountClient`，通过 `account()` 借出同一份会话。
+2. 建立 [`session::presence::Profile`](../../crates/client-core/src/session/presence/online.rs)。`server` 用 [`ServerUpdates`](../../crates/client-core/src/account/server_changed.rs) 提供当前服务器设置的读写方法和临时覆盖标记。`start_network` 在收到首个 HELLO 后启动本机网络监视，没有监视任务时可以传入 `|| {}`。主控的 `connect_signal` 也可以复用 `Profile::connect`。
+3. **先检查网络模式和连接归属。** `ActivePresence::start_account` 会主动连接服务器，不读取应用的网络偏好。启用仅直连模式时，应用显示离线并跳过该调用。存在多个进程时，先协调同一设备的连接归属，已有后台服务持有连接时可用 `ActivePresence::spawn` 观察它。见 [Windows 实现](../../src/session/presence.rs)。
+4. 若由当前进程维护在线状态，在 Tokio 运行时内调用 [`ActivePresence::start_account(client, profile)`](../../crates/client-core/src/session/presence/active.rs)。持续读取 `events`。开启 `controller` 后，观看连接可复用同一设备和账号的在线连接。
+5. 每次登录创建一份 [`DeviceSync`](../../crates/client-core/src/account/device_sync.rs)。定期调用 `poll(&client, emit)`，窗口隐藏时也要继续。收到 `DeviceChanged` 时调用 `change`，切回在线或收到 `DevicesResync` 时调用 `resynchronize`。通过 `detail` 请求设备详情。应用给结果附上本次登录的标识，见 [设备中心事件转换](../../src/application/app/device_sync.rs)。
+6. 退出时等待 `DeviceSync::reset` 和 `ActivePresence::close`。单独关闭在线连接会保留登录。账号失效时，在线任务只清除匹配的登录凭据并发出 `AccountEnded`。独立观看窗口可用 `run_viewer` 跟随账号退出。
+
 ### 接入完整主控
 
 以下会话接口都在 [`session::controller`](../../crates/client-core/src/session/controller) 下，启用 `controller` 特性即可使用。接入完整客户端时，先接好应用的设备和窗口，再调用共享的编排入口。
 
 1. **绑定连接。** 用本机连接类型包装 `SessionPeer` 并实现 `AsRef<SessionPeer>` 和 `connection::ConnectionPeer`。在 `create` 里用 `SessionPeer::with_channels` 建立连接，在回调中打开通道、创建 `StreamControlHandle` 并调用 `channels::bind`。应用报告网络变化和本机显示信息，用 `MediaSupport` 提供解码器列表和 HDR 支持。共享库从当前网络配置读取加密策略，组装会话请求。先开文件或端口服务时也要提供可用的解码能力，之后观看能接着用这条连接。
-2. **复用账号和配置。** 为应用的账号对象实现 `connection::ServiceClient`，借出当前登录的 `AccountSession`。`ConnectionPeer::sessions()` 返回应用内同一份长驻的 `Connections<Self>`，按主控与目标设备配对复用连接。`ConnectionPeer::network()` 返回该配置的 `NetworkProfile`。观看偏好、文件历史和转发规则也使用它的 `data_dir()`。
+2. **复用账号和配置。** 在 `AccountClient` 基础上实现 `connection::ServiceClient`，指定主控的 `Peer` 类型。`ConnectionPeer::sessions()` 返回应用内同一份长驻的 `Connections<Self>`，按主控与目标设备配对复用连接。`ConnectionPeer::network()` 返回该配置的 `NetworkProfile`。观看偏好、文件历史和转发规则也使用它的 `data_dir()`。
 3. **接入观看。** 由 `viewing::ViewerClient` 提供登录、访客和在线状态，由 `Presentation` 和 `VideoPlayer` 接管窗口、解码和呈现。把目标、显示资源和取消信号交给 `viewing::run_viewer_connection_owner`，由它处理账号连接、远程协助、直连、重连与切换设备。要自己管理生命周期时，可调用 `resolve::resolve_connection_with_client` 或 `resolve::resolve_assist`，再调用 `ResolvedConnection::connect`。无窗口直连用 `direct::connect_headless`。
 4. **接入数据服务。** [文件服务](../../crates/client-core/src/features/file_transfer/service.rs) 的 `start::<C, F>` 需要账号类型和 `LocalFiles` 实现，[端口服务](../../crates/client-core/src/features/port_mapping/service.rs) 的 `start::<C>` 只需要账号类型。界面通过返回的句柄发命令和读取快照。HELLO 完成后，文件等待 `SESSION` 和 `BULK`，端口转发等待 `TUNNEL`。通道可用后仍要遵守对端声明的能力与权限。
 5. **释放连接。** 观看独占媒体，数据服务各自保留连接租约。关掉观看窗口时释放本地输入和音频，仍有数据任务时只停止画面采集。手动持有的连接应调用 `close`，最后一个使用者负责关闭信令。应用退出时先对各服务调用 `shutdown_all`，再关闭连接池，见 [Windows 退出顺序](../../src/session/controller/mod.rs)。
@@ -239,7 +251,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 | --- | --- | --- | --- |
 | `IdentityStore` | [`account/registration.rs`](../../crates/client-core/src/account/registration.rs) | 保存本机的安装身份，包括设备密钥 | [`src/account/auth/mod.rs`](../../src/account/auth/mod.rs) |
 | `SessionStore` | [`account/auth/mod.rs`](../../crates/client-core/src/account/auth/mod.rs) | 保存登录 | 同上 |
-| `AccountDevice` | [`account/client/mod.rs`](../../crates/client-core/src/account/client/mod.rs) | 把登记流程和两种存储交给账号会话 | [`src/account/client/mod.rs`](../../src/account/client/mod.rs) |
+| `AccountDevice`、`AccountClient` | [`account/client/mod.rs`](../../crates/client-core/src/account/client/mod.rs) | 把登记流程和两种存储交给账号会话 | [`src/account/client/mod.rs`](../../src/account/client/mod.rs) |
 | `AssistCodes` | [`account/assist.rs`](../../crates/client-core/src/account/assist.rs) | 保存远程协助用过的访问码 | [`src/account/auth/assist.rs`](../../src/account/auth/assist.rs) |
 | `ConnectionPeer`、`ServiceClient` | [`connection.rs`](../../crates/client-core/src/session/controller/connection.rs) | 连接池、账号、信令、设备能力和本机通道 | [主控适配](../../src/session/controller/connection.rs)、[通道绑定](../../src/session/controller/channels.rs) |
 | `ViewerClient`、`Presentation`、`VideoPlayer` | [`viewing.rs`](../../crates/client-core/src/session/controller/viewing.rs) | 登录和在线状态、窗口与播放器 | [账号和在线状态](../../src/session/controller/viewing.rs)、[观看窗口](../../src/application/viewer/window.rs) |
@@ -265,7 +277,9 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 
 ## 6. 仍在 Windows 程序里的部分
 
-共享库负责主控会话、重连、通道、观看控制、音频处理、剪贴板交换、拖放会话、文件传输任务与历史、端口转发规则与运行状态。Windows 应用仍负责下列功能。
+共享库负责在线连接、设备同步、主控会话、重连、通道、观看控制、音频处理、剪贴板交换、拖放会话、文件传输任务与历史、端口转发规则与运行状态。Windows 应用仍负责下列功能。
+
+- 协调同一设备的多个进程，选择前台连接或常驻服务，读取服务快照并转发本机操作。
 
 - 键鼠输入的采集。按键需要映射成线上的键码，网页端的映射在 [`server/web/src/lib/input.ts`](../../server/web/src/lib/input.ts)，消息定义见 [对端消息定义](../protocol/peer-messages.md)。
 - 剪贴板格式注册、系统通知、OLE 延迟读取与消息泵，以及拖放窗口、文件对象、选区图像、鼠标状态和原手势的系统操作。

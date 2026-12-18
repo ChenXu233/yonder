@@ -3,7 +3,7 @@ use super::{
     ConnectionProgressReporter, ConnectionSummary, ControllerConnection, SESSIONS, channels,
 };
 use crate::account::api::RealtimeTicket;
-use crate::account::client::{AuthenticatedClient, ProfileDevice};
+use crate::account::client::AuthenticatedClient;
 use crate::media::{
     ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, TransportChoice,
 };
@@ -11,7 +11,6 @@ use crate::platform::network::ConnectionEvents;
 use crate::transport::rtc::NativePeer;
 use crate::transport::signal::{SignalRole, SignalSession};
 use anyhow::Result;
-use farwing_client_core::account::client::AccountSession;
 use farwing_client_core::session::controller::{
     connection::{ConnectionPeer, Connections, MediaSupport, ServiceClient},
     peer::SessionPeer,
@@ -24,12 +23,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 impl ServiceClient for AuthenticatedClient {
-    type Device = ProfileDevice;
     type Peer = NativePeer;
-
-    fn account(&self) -> &AccountSession<ProfileDevice> {
-        self
-    }
 }
 
 impl AsRef<SessionPeer> for NativePeer {

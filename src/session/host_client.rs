@@ -232,12 +232,6 @@ impl HostClient {
             Identity::Local(c) => c.ended.cancel(),
         }
     }
-    pub fn clear_saved_generation(&self) -> Result<()> {
-        match &self.identity {
-            Identity::Account(c) => c.clear_saved_generation(),
-            Identity::Guest(_) | Identity::Local(_) => Ok(()),
-        }
-    }
     pub async fn close(&self) {
         self.host.retire();
         match &self.identity {

@@ -2,6 +2,7 @@
 //! between session pushes and changes to the shared message snapshot.
 use super::service::{ChatService, Frontend, Inner, lock, update};
 use super::state::MyVoice;
+use crate::account::client::AccountClient;
 use crate::features::voice::{
     keys::DeviceKeys,
     session::{AudioEngine, Backend, CallVoice, ChannelVoice, Event},
@@ -9,7 +10,6 @@ use crate::features::voice::{
     uplink::Quality,
     video::{PictureStats, Pictures},
 };
-use crate::session::controller::connection::ServiceClient;
 use farwing_protocol::chat::{
     Call, CallEnded, CallSignal, Id, VoiceKeyPush, VoiceLeft, VoiceMode, VoiceMoved, VoiceOffer,
     types,
