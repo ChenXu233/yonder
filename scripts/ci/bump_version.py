@@ -58,9 +58,11 @@ def main() -> int:
         ("Cargo.toml", None),
         ("packaging/Cargo.toml", None),
         ("server/Cargo.toml", None),
+        ("android/native/Cargo.toml", None),
         ("Cargo.lock", "farwing"),
         ("packaging/Cargo.lock", "farwing-launcher"),
         ("server/Cargo.lock", "farwing-server"),
+        ("android/native/Cargo.lock", "farwing-android"),
     ):
         path = ROOT / relative
         did = replace_cargo(path, args.version) if package is None else replace_lock(path, package, args.version)

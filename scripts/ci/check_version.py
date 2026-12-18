@@ -38,6 +38,7 @@ def main() -> int:
         "Cargo.toml": cargo_version(ROOT / "Cargo.toml"),
         "packaging/Cargo.toml": cargo_version(ROOT / "packaging/Cargo.toml"),
         "server/Cargo.toml": cargo_version(ROOT / "server/Cargo.toml"),
+        "android/native/Cargo.toml": cargo_version(ROOT / "android/native/Cargo.toml"),
         "server/web/package.json": json.loads(
             (ROOT / "server/web/package.json").read_text(encoding="utf-8")
         )["version"],

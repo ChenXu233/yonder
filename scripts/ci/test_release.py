@@ -106,7 +106,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(b"ExecStart=/usr/local/bin/yonder-server", files["yonder-server.service"])
 
     def test_version_bump_includes_launcher(self):
-        for directory in ("", "server/", "packaging/"):
+        for directory in ("", "server/", "packaging/", "android/native/"):
             for name in ("Cargo.toml", "Cargo.lock"):
                 self.copy_source(directory + name)
         for name in ("package.json", "package-lock.json"):
@@ -120,6 +120,10 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(bump_version.main(), 0)
             lock = (self.root / "packaging/Cargo.lock").read_text(encoding="utf-8")
             self.assertIn('name = "farwing-launcher"\nversion = "9.8.7"', lock)
+            android = (self.root / "android/native/Cargo.toml").read_text(encoding="utf-8")
+            self.assertIn('version = "9.8.7"', android)
+            android_lock = (self.root / "android/native/Cargo.lock").read_text(encoding="utf-8")
+            self.assertIn('name = "farwing-android"\nversion = "9.8.7"', android_lock)
             with patch.object(sys, "argv", ["check_version.py", "--tag", "v9.8.7"]):
                 self.assertEqual(check_version.main(), 0)
                 bump_version.replace_cargo(self.root / "packaging/Cargo.toml", "9.8.6")
