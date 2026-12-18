@@ -10,8 +10,8 @@ description = "Farwing client account, session, feature and media policy"
 
 [features]
 default = []
-controller = ["dep:socket2"]
-publish = ["dep:unicode-segmentation", "dep:x25519-dalek"]
+controller = ["dep:socket2", "dep:unicode-segmentation"]
+publish = ["dep:x25519-dalek"]
 host = ["publish", "dep:rcgen", "dep:socket2"]
 
 [dependencies]

@@ -1852,11 +1852,15 @@ pub async fn dev_voice(
         }
         let start = std::time::Instant::now();
         let mut answered = false;
-        let mut pictures = false;
+        let mut video_started = false;
         let mut speaking = 0u32;
         let mut samples = 0u32;
         let mut connected_at = None;
         let mut input_peak = 0f32;
+        // The other process can hang up just before this report is built.
+        let mut heard = Vec::new();
+        let mut pictures = Vec::new();
+        let mut own = Vec::new();
         // `<id>:<quality>><quality>`: the share changes quality halfway.
         let mut requality: Option<(crate::features::chat::ShareTarget, crate::features::voice::uplink::Quality, bool)> =
             None;
@@ -1883,8 +1887,8 @@ pub async fn dev_voice(
                 connected_at = Some(start.elapsed().as_millis() as u64);
             }
             // Pictures once connected (a channel or a call): the camera, a screen share.
-            if !pictures && connected_at.is_some() && view.my_voice.is_some() {
-                pictures = true;
+            if !video_started && connected_at.is_some() && view.my_voice.is_some() {
+                video_started = true;
                 if camera {
                     chat.set_camera(true);
                 }
@@ -1943,20 +1947,32 @@ pub async fn dev_voice(
                 chat.watch(refs);
             }
             let (_, me_speaking, level) = chat.voice_activity();
+            let received = chat.voice_stats();
+            if !received.is_empty() {
+                heard = received;
+            }
+            let watched = chat.picture_stats();
+            if !watched.is_empty() {
+                pictures = watched;
+            }
+            if camera || screen.is_some() {
+                let sent: Vec<_> = [track::CAM_HI, track::SCREEN]
+                    .iter()
+                    .filter_map(|kind| {
+                        let p = chat.my_picture(kind)?;
+                        Some(serde_json::json!({"kind": kind, "width": p.width, "height": p.height, "fresh": p.fresh()}))
+                    })
+                    .collect();
+                if !sent.is_empty() {
+                    own = sent;
+                }
+            }
             input_peak = input_peak.max(level);
             speaking += u32::from(me_speaking);
             samples += 1;
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let view = chat.view();
-        // This device's own camera and share as it sends them.
-        let own: Vec<serde_json::Value> = [track::CAM_HI, track::SCREEN]
-            .iter()
-            .filter_map(|kind| {
-                let p = chat.my_picture(kind)?;
-                Some(serde_json::json!({"kind": kind, "width": p.width, "height": p.height, "fresh": p.fresh()}))
-            })
-            .collect();
         let report = serde_json::json!({
             "connected_after_ms": connected_at,
             "my_voice": view.my_voice.as_ref().map(|v| serde_json::json!({
@@ -1965,8 +1981,8 @@ pub async fn dev_voice(
             })),
             "speaking_share": f64::from(speaking) / f64::from(samples.max(1)),
             "input_peak": input_peak,
-            "heard": chat.voice_stats(),
-            "pictures": chat.picture_stats(),
+            "heard": heard,
+            "pictures": pictures,
             "own": own,
             "errors": view.errors,
         });

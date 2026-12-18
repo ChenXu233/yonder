@@ -15,6 +15,8 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 | 主控：远程诊断、被控端升级后的重连 | 诊断下载、完整性校验和重连在共享库，应用负责选择保存目录和展示进度（第 4 节） |
 | 主控：剪贴板 | 请求、传输、流量控制和内存后端已共享。应用负责本机格式与系统剪贴板（第 4 节） |
 | 主控：拖放 | 握手、双向拖放、文件交换、原手势交还和取消已共享。应用接入本机拖放、文件对象和指针操作（第 4 节） |
+| 文字聊天 | 连接、消息、历史、附件和通知状态在共享库里，应用负责显示、下载位置和本机缓存保护 |
+| 语音频道与私信通话 | 语音会话、轨道、音频处理和视频收发已共享。应用接入本机采集、呈现和设备回调 |
 | 被控：采集、编码、注入输入 | 尚未拆出，暂不接收 |
 
 目前在 Windows 运行共享库测试，另为 Linux x86_64 和 ARM64 交叉链接核心库和主控回环测试。尚未在 Windows 以外的系统上实际运行这些测试。第一批接入同时也是这些库在该平台上的第一次运行，遇到库本身的问题请单独报告或单独修复。
@@ -82,7 +84,7 @@ webrtc-util = { path = "../../vendor/webrtc-util" }
 ```
 
 - **声音**：要播放声音或发送麦克风时，再加 `farwing-audio = { path = "../../crates/audio", features = ["controller"] }`。它会构建 [`vendor/webrtc_neteq`](../../vendor/webrtc_neteq)，需要 C++ 编译器；声音设备经 `cpal` 访问，Linux 上是 ALSA，构建时要有它的开发文件。这个库目前只在 Windows 上构建和运行过。
-- **角色特性**：`controller` 是主控；`publish` 是在通话中发布摄像头和屏幕；`host` 是被控，包含 `publish`。新平台先只开 `controller`。
+- **角色特性**：`controller` 是主控；`publish` 是在通话中发布摄像头和屏幕；`host` 是被控，包含 `publish`。新平台先只开 `controller`，这也足够使用共享的文字聊天服务。接入语音频道或通话时，核心库和音频库都开启 `controller,publish`。
 - **确认 WebRTC 来源**：用 `cargo tree` 检查 `webrtc` 和上面八个包都解析到仓库的 `vendor/`。漏掉补丁时版本号仍然相同，但代码不同，连接行为会和 Windows 端不一致。
 - **仓库外的原型**：不想先建目录时，可以在任意位置建工程，每次调用 Cargo 都带上 `--config <farwing>/.cargo/farwing-rtc.toml`，从第一次解析依赖起就要带。[`xtask/tests/rtc_sources.rs`](../../xtask/tests/rtc_sources.rs) 检查的就是这条路径。
 - **工具链**：Rust stable，开发使用 1.95。x86 和 x86_64 上要构建 AV1 软解的汇编内核，需要 NASM；其他架构不构建这部分。
@@ -133,6 +135,26 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 | 局域网唤醒 | [`features::wol`](../../crates/client-core/src/features/wol.rs) 解析目标，选择同网段网卡并构造唤醒包和广播目的地址 | 枚举有序的物理网卡并绑定发送。中继仍由宿主在发送时检查授权、连接和网卡变化 |
 
 新平台主控可以直接连接现有 Windows 被控端。被控端直连的 [TLS 配置和 ICE 端口选择](../../crates/client-core/src/transport/direct/listener.rs) 已可共享，监听、授权确认和常驻进程仍由宿主负责。
+
+### 文字聊天
+
+[聊天服务](../../crates/client-core/src/features/chat/service.rs) 与 [WebSocket 传输](../../crates/net/src/chat.rs) 分开。应用只通过聊天服务发起请求，不必自己处理连接票据、心跳、重连和服务端推送。
+
+1. 为桌面或移动端实现 `chat::service::Frontend`。提供已登录的 `ServiceClient` 类型、重绘通知、图片解码与下载文件的本地目标路径。图片类型由应用决定，核心库不持有窗口句柄。
+2. 调用 `ChatService::start(client, runtime, frontend)`。窗口通过 `view()` 读取共享快照，通过 `set_focus`、`set_hidden` 和 `activity` 更新焦点、可见性与活跃状态。收到连接由另一端接管的通知后，等用户主动选择 `take_over()` 再恢复。退出账号时调用 `stop()`。
+3. [历史缓存](../../crates/client-core/src/features/chat/cache.rs) 可选。按服务器和账号隔离，每个频道保留最近 200 条。接入时提供保护和解保护字节的函数，无法安全保存时让 `cache()` 返回 `None`。应用在退出时清理缓存。参见 [Windows 的 DPAPI 适配](../../src/features/chat/cache.rs)。
+4. [消息列表](../../crates/client-core/src/features/chat/list.rs) 的 `Heights` 可以计算可见行范围。控件绘制、字体和纹理生命周期仍由应用管理。
+
+### 语音频道和私信通话
+
+[语音连接](../../crates/client-core/src/features/chat/voice_link.rs) 在聊天服务上管理加入、退出、通话、静音、共享和控制申请。文字聊天不需要实现语音接口。
+
+- **连接聊天与媒体。** 实现 `VoiceFrontend`，每份账号上下文持有一个 `VoiceLink::new(media, settings)`。在 `Frontend::voice_push` 中调用 `handle_voice_push`，在 `stopped` 中调用 `stop_voice`。语音推送在聊天快照刷新前处理，加入中的消息会等本机拿到参与者编号再处理。
+- **接入语音。** [`voice::session::Backend`](../../crates/client-core/src/features/voice/session.rs) 提供本机媒体资源。标准实现可以使用 [`farwing_audio::voice::engine::Engine`](../../crates/audio/src/voice/engine.rs) 和 `share::sender`。共享音频库负责分块、降噪、回声处理、混音以及 Opus 收发。
+- **接入系统音频和按键。** 启动时通过 [`set_device_hooks`](../../crates/audio/src/voice/mod.rs) 注册本机实现。未提供 `key_down` 时请使用语音激活模式，按键说话和全局静音快捷键都无法生效。未提供 `echo_reference` 时，采集端拿不到设备播放的回声参考。
+- **发送共享声音。** 在 Tokio 运行时中创建 [`share::sender`](../../crates/audio/src/voice/share.rs)，把返回的回调交给独立的音频采集线程。回调内部使用 `block_on` 写入音频包，在异步任务中直接调用会触发 panic。
+- **接入画面。** 摄像头和屏幕采集通过 [`media::publish::video`](../../crates/client-core/src/media/publish/video.rs) 的 `Capture`、`Frame`、`Encoder` 接口提供。应用决定怎样打开设备、选择共享窗口、采集共享声音以及解码和显示画面。轨道布局和 ICE 收集由 [网络库](../../crates/net/src/rtc/voice/publish.rs) 处理。参见 [Windows 语音后端](../../src/features/voice/session.rs)。
+- **保留用户设置。** 使用 [`VoiceSettings`](../../crates/client-core/src/features/voice/settings.rs) 读写当前配置下的 `voice-settings.json`。设置页的麦克风试录、图片纹理和设备选择见 [Windows 聊天入口](../../src/features/chat/service.rs)。
 
 ### 接入剪贴板
 
@@ -249,8 +271,8 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 - 剪贴板格式注册、系统通知、OLE 延迟读取与消息泵，以及拖放窗口、文件对象、选区图像、鼠标状态和原手势的系统操作。
 - 文件路径和目录句柄、临时文件提交、文件传输与端口转发的界面。
 - 本机解码能力和显示器探测、窗口呈现、网络变化通知、本地唤醒、升级提示与输入拦截、诊断日志脱敏与打包、保存目录选择。
-- 声音设备的选择与保存、电平显示等界面。
-- 聊天长连接和语音会话的部分编排、设备及界面。
+- 系统音频设备接线、按键状态、回声参考、本机摄像头与窗口采集、解码呈现。
+- 聊天、通话和设备选择界面，图片纹理、DPAPI 缓存保护、下载路径选择和麦克风试录。
 - 桌面界面的公共部分：主题、控件、字体和品牌素材，在 [`src/ui`](../../src/ui) 下。
 - 被控端的本机采集、编码器接入、输入注入和宿主会话编排。
 

@@ -1,4 +1,6 @@
 //! Voice-channel downlink and the H.264 packet path used for channel and call video.
+pub mod publish;
+
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -4,6 +4,7 @@ use crate::media::capture::{Screen, Source};
 use crate::media::encoding::{Color, Encoded, Format, FrameControl, Rate};
 use crate::media::geometry::Tier;
 use anyhow::Result;
+use farwing_client_core::media::publish::video;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -39,8 +40,11 @@ pub(crate) struct Frame {
     pub captured: Instant,
 }
 
-impl Frame {
-    pub(crate) fn size(&self) -> (u32, u32) {
+impl video::Frame for Frame {
+    fn captured(&self) -> Instant {
+        self.captured
+    }
+    fn size(&self) -> (u32, u32) {
         let mut desc = Default::default();
         unsafe { self.texture.GetDesc(&mut desc) };
         (desc.Width, desc.Height)
@@ -102,8 +106,12 @@ impl Capture {
             _runtime: runtime,
         })
     }
+}
 
-    pub(crate) fn backend(&self) -> &'static str {
+impl video::Capture for Capture {
+    type Frame = Frame;
+    type Encoder = Encoder;
+    fn backend(&self) -> &'static str {
         match &self.input {
             Input::Camera(source) | Input::Desktop(source) => source.backend_name(),
             Input::Window(..) => "WGC",
@@ -111,7 +119,7 @@ impl Capture {
     }
 
     /// A closed window ends a share. A minimized one keeps its last frame.
-    pub(crate) fn minimized(&self) -> Option<bool> {
+    fn minimized(&self) -> Option<bool> {
         match &self.input {
             Input::Window(id, ..) => {
                 window_capture::exists(id.hwnd).then(|| window_capture::minimized(id.hwnd))
@@ -120,12 +128,7 @@ impl Capture {
         }
     }
 
-    pub(crate) fn next(
-        &mut self,
-        timeout: u32,
-        tier: Tier,
-        maximum: (u32, u32),
-    ) -> Result<Option<Frame>> {
+    fn next(&mut self, timeout: u32, tier: Tier, maximum: (u32, u32)) -> Result<Option<Frame>> {
         let frame = match &mut self.input {
             Input::Camera(source) => {
                 let Some(frame) = source
@@ -162,12 +165,7 @@ impl Capture {
         Ok(Some(frame))
     }
 
-    pub(crate) fn scaled(
-        &mut self,
-        frame: &Frame,
-        tier: Tier,
-        maximum: (u32, u32),
-    ) -> Result<Frame> {
+    fn scaled(&mut self, frame: &Frame, tier: Tier, maximum: (u32, u32)) -> Result<Frame> {
         let texture = scaled(&mut self.small, &self.device, &frame.texture, tier, maximum)?;
         Ok(Frame {
             texture,
@@ -227,8 +225,8 @@ pub(crate) struct Encoder {
     active: Option<(encoder::Encoder, (u32, u32))>,
 }
 
-impl Encoder {
-    pub(crate) fn encode(
+impl video::Encoder<Capture> for Encoder {
+    fn encode(
         &mut self,
         source: &Capture,
         frame: &Frame,
@@ -238,7 +236,7 @@ impl Encoder {
         mut keyframe: bool,
     ) -> Result<Vec<Encoded>> {
         let device = &source.device;
-        let size = frame.size();
+        let size = video::Frame::size(frame);
         if let Some((enc, shape)) = self.active.as_mut()
             && *shape != size
         {

@@ -80,14 +80,23 @@ pub mod port_mapping {
     pub mod wire;
 }
 
-#[cfg(all(feature = "controller", feature = "publish"))]
+#[cfg(feature = "controller")]
 pub mod chat {
+    pub mod cache;
+    pub mod list;
+    pub mod service;
     pub mod emoji;
     pub mod markdown;
     pub mod state;
+    #[cfg(feature = "publish")]
+    pub mod voice_link;
 }
 
 #[cfg(all(feature = "controller", feature = "publish"))]
 pub mod voice {
     pub mod keys;
+    pub mod session;
+    pub mod settings;
+    pub mod uplink;
+    pub mod video;
 }

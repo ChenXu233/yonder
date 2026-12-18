@@ -20,6 +20,8 @@ pub(crate) use crate::platform::mixer::set_mixer;
 #[cfg(feature = "controller")]
 pub(crate) fn use_platform_output() {
     set_output_hooks(WindowsOutput);
+    #[cfg(feature = "publish")]
+    farwing_audio::voice::set_device_hooks(crate::features::voice::capture::WindowsDevices);
 }
 
 #[cfg(feature = "controller")]

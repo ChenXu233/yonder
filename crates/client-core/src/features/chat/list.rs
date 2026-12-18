@@ -3,7 +3,7 @@
 //! was last drawn, an estimate for the others.
 use std::collections::HashMap;
 
-pub(crate) struct Heights {
+pub struct Heights {
     known: HashMap<i64, f32>,
     estimate: f32,
 }
@@ -11,7 +11,7 @@ pub(crate) struct Heights {
 /// What to draw: rows `first..end`, the first at `top`; the whole list is
 /// `total` high.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Window {
+pub struct Window {
     pub first: usize,
     pub end: usize,
     pub top: f32,
@@ -19,21 +19,25 @@ pub(crate) struct Window {
 }
 
 impl Heights {
-    pub(crate) fn new(estimate: f32) -> Self {
+    pub fn new(estimate: f32) -> Self {
         Self {
             known: HashMap::new(),
             estimate,
         }
     }
 
-    pub(crate) fn height(&self, id: i64) -> f32 {
+    pub fn height(&self, id: i64) -> f32 {
         self.known.get(&id).copied().unwrap_or(self.estimate)
     }
 
     /// A row was drawn this high; whether that changed what was known.
-    pub(crate) fn set(&mut self, id: i64, height: f32) -> bool {
+    pub fn set(&mut self, id: i64, height: f32) -> bool {
         // Sub-pixel changes are kept out: they would only move rows about.
-        if self.known.get(&id).is_some_and(|b| (b - height).abs() <= 0.5) {
+        if self
+            .known
+            .get(&id)
+            .is_some_and(|b| (b - height).abs() <= 0.5)
+        {
             return false;
         }
         self.known.insert(id, height);
@@ -41,21 +45,24 @@ impl Heights {
     }
 
     /// Forget every height (the width changed: rows wrap differently).
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.known.clear();
     }
 
-    pub(crate) fn total(&self, ids: &[i64]) -> f32 {
+    pub fn total(&self, ids: &[i64]) -> f32 {
         ids.iter().map(|id| self.height(*id)).sum()
     }
 
     /// The top of row `index`.
-    pub(crate) fn offset_of(&self, ids: &[i64], index: usize) -> f32 {
-        ids[..index.min(ids.len())].iter().map(|id| self.height(*id)).sum()
+    pub fn offset_of(&self, ids: &[i64], index: usize) -> f32 {
+        ids[..index.min(ids.len())]
+            .iter()
+            .map(|id| self.height(*id))
+            .sum()
     }
 
     /// The rows that meet `top..bottom` (and `overscan` around it).
-    pub(crate) fn window(&self, ids: &[i64], top: f32, bottom: f32, overscan: f32) -> Window {
+    pub fn window(&self, ids: &[i64], top: f32, bottom: f32, overscan: f32) -> Window {
         let (top, bottom) = ((top - overscan).max(0.0), bottom + overscan);
         let mut y = 0.0;
         let mut first = ids.len();
@@ -73,7 +80,11 @@ impl Heights {
             }
             y += h;
         }
-        let total = if end == ids.len() { y } else { y + self.total(&ids[end..]) };
+        let total = if end == ids.len() {
+            y
+        } else {
+            y + self.total(&ids[end..])
+        };
         if first == ids.len() {
             // Scrolled past the end: the last rows.
             first = ids.len().saturating_sub(1);

@@ -15,6 +15,8 @@ pub mod neteq;
 #[cfg(feature = "controller")]
 pub mod playback;
 pub mod sender;
+#[cfg(all(feature = "controller", feature = "publish"))]
+pub mod voice;
 #[cfg(feature = "controller")]
 pub mod waveform;
 

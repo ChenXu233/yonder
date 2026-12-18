@@ -1,53 +1,73 @@
-//! The chat service's voice (`docs/protocol/chat-design.md` §7): joining
-//! and leaving channels, calls, and the `voice.*` / `call.*` pushes for the
-//! session this device is in.
-
-use super::{ChatService, Inner, lock, update};
-use crate::features::chat::state::MyVoice;
-use crate::features::voice::keys::DeviceKeys;
-use crate::features::voice::session::{CallVoice, ChannelVoice, Event};
-use crate::features::voice::settings::{self, VoiceSettings};
-use crate::features::voice::capture::Capture;
-use crate::features::voice::engine::Engine;
-use crate::features::voice::sounds::{self, Sound};
+//! Voice and direct calls on top of chat. The chat socket owns the order
+//! between session pushes and changes to the shared message snapshot.
+use super::service::{ChatService, Frontend, Inner, lock, update};
+use super::state::MyVoice;
+use crate::features::voice::{
+    keys::DeviceKeys,
+    session::{AudioEngine, Backend, CallVoice, ChannelVoice, Event},
+    settings::{Sound, VoiceSettings},
+    uplink::Quality,
+    video::{PictureStats, Pictures},
+};
+use crate::session::controller::connection::ServiceClient;
 use farwing_protocol::chat::{
-    Call, CallEnded, CallSignal, Id, VoiceKeyPush, VoiceLeft, VoiceMode, VoiceMoved, VoiceOffer, types,
+    Call, CallEnded, CallSignal, Id, VoiceKeyPush, VoiceLeft, VoiceMode, VoiceMoved, VoiceOffer,
+    types,
 };
 use reqwest::Method;
 use serde_json::Value;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::mpsc;
 
-/// The microphone test records this long, then plays it back.
-const TEST: Duration = Duration::from_secs(5);
-/// The settings' meter keeps the microphone open this long after it was
-/// last shown.
-const PREVIEW_KEEP: Duration = Duration::from_millis(1500);
-
-/// The microphone outside a voice session: the settings' meter and the
-/// microphone test.
-pub(super) struct Preview {
-    capture: Capture,
-    polled: Instant,
-    /// Started at, and what it recorded.
-    recording: Option<(Instant, Vec<f32>)>,
-    /// Playing back until.
-    playing: Option<Instant>,
+pub trait VoiceFrontend: Frontend {
+    type Media: Backend<Client = Self::Client>;
+    type ShareTarget: Send + 'static;
+    fn voice(&self) -> &VoiceLink<Self::Media>;
+    fn save_voice_settings(&self, settings: &VoiceSettings) -> anyhow::Result<()>;
+    fn play(&self, sound: Sound, output: Option<String>, level: f32);
+    fn camera(&self, device: Option<&str>) -> anyhow::Result<crate::media::camera::Spec>;
+    fn share_source(&self, target: Self::ShareTarget) -> Option<<Self::Media as Backend>::Shown>;
 }
 
-/// Where the microphone test is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MicTest {
-    Idle,
-    /// Seconds left.
-    Recording(u64),
-    Playing,
+type Engine<B> = <<B as VoiceFrontend>::Media as Backend>::Engine;
+type Picture<B> = <<B as VoiceFrontend>::Media as Backend>::Picture;
+
+/// One device can participate in one channel or call at a time.
+pub struct VoiceLink<M: Backend> {
+    media: M,
+    active: Mutex<Option<Active<M>>>,
+    settings: Mutex<VoiceSettings>,
+    keys: Mutex<Option<Arc<DeviceKeys>>>,
+    // Keep pushes for a join until the server has assigned a participant.
+    joining: Mutex<Option<(Id, Vec<(String, Value)>)>>,
+    toggles: Mutex<(bool, bool)>,
+    sounds: Mutex<SoundState>,
+}
+
+impl<M: Backend> VoiceLink<M> {
+    pub fn new(media: M, settings: VoiceSettings) -> Self {
+        Self {
+            media,
+            settings: Mutex::new(settings),
+            active: Mutex::default(),
+            keys: Mutex::default(),
+            joining: Mutex::default(),
+            toggles: Mutex::default(),
+            sounds: Mutex::default(),
+        }
+    }
+}
+
+impl<B: VoiceFrontend> Inner<B> {
+    fn voice_link(&self) -> &VoiceLink<B::Media> {
+        self.frontend.voice()
+    }
 }
 
 /// What the voice sounds last saw.
 #[derive(Default)]
-pub(super) struct SoundState {
+struct SoundState {
     connected: bool,
     channel: Option<Id>,
     people: Vec<u32>,
@@ -55,19 +75,19 @@ pub(super) struct SoundState {
     live: Vec<u32>,
     muted: bool,
     deafened: bool,
-    rang: Option<std::time::Instant>,
+    rang: Option<Instant>,
     /// The channel where another device of this account was pointed out.
     hinted: Option<Id>,
 }
 
 #[derive(Clone)]
-pub(super) enum Active {
-    Channel(Arc<ChannelVoice>),
-    Call(Arc<CallVoice>),
+enum Active<M: Backend> {
+    Channel(Arc<ChannelVoice<M>>),
+    Call(Arc<CallVoice<M>>),
 }
 
 /// Pictures alike in a channel and a call.
-impl Active {
+impl<M: Backend> Active<M> {
     async fn set_camera(&self, spec: Option<crate::media::camera::Spec>) -> anyhow::Result<()> {
         match self {
             Self::Channel(v) => v.set_camera(spec).await,
@@ -82,10 +102,7 @@ impl Active {
         }
     }
 
-    async fn set_screen(
-        &self,
-        share: Option<(crate::features::voice::uplink::Shown, crate::features::voice::uplink::Quality, bool)>,
-    ) -> anyhow::Result<()> {
+    async fn set_screen(&self, share: Option<(M::Shown, Quality, bool)>) -> anyhow::Result<()> {
         match self {
             Self::Channel(v) => v.set_screen(share).await,
             Self::Call(c) => c.set_screen(share).await,
@@ -113,32 +130,22 @@ impl Active {
         }
     }
 
-    fn pictures(&self) -> &crate::features::voice::video::Pictures {
+    fn pictures(&self) -> &Pictures<M> {
         match self {
             Self::Channel(v) => &v.pictures,
             Self::Call(c) => &c.pictures,
         }
     }
 
-    fn own_picture(&self, kind: &str) -> Option<crate::features::voice::video::Picture> {
+    fn own_picture(&self, kind: &str) -> Option<M::Picture> {
         match self {
             Self::Channel(v) => v.own_picture(kind),
             Self::Call(c) => c.own_picture(kind),
         }
     }
 }
-
-/// What to share in a voice channel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ShareTarget {
-    /// A screen by ID (the primary if unset).
-    Screen(Option<i32>),
-    /// A window selected from this platform's shareable sources.
-    Window(crate::platform::window_capture::WindowId),
-}
-
-impl Active {
-    pub(super) async fn close(&self, tell: bool) {
+impl<M: Backend> Active<M> {
+    async fn close(&self, tell: bool) {
         match self {
             Self::Channel(v) => v.close(tell).await,
             Self::Call(c) => {
@@ -169,7 +176,12 @@ fn reason_text(reason: &str) -> &'static str {
 
 fn error_reason(error: &anyhow::Error) -> String {
     let text = format!("{error:#}");
-    for r in ["voice_full", "voice_no_forwarding", "voice_quota", "chat_forbidden"] {
+    for r in [
+        "voice_full",
+        "voice_no_forwarding",
+        "voice_quota",
+        "chat_forbidden",
+    ] {
         if text.contains(r) {
             return r.to_owned();
         }
@@ -178,41 +190,50 @@ fn error_reason(error: &anyhow::Error) -> String {
 }
 
 /// The device's keys, registered with the server once.
-async fn keys(inner: &Arc<Inner>) -> anyhow::Result<Arc<DeviceKeys>> {
-    if let Some(k) = lock(&inner.voice_keys).clone() {
+async fn keys<B: VoiceFrontend>(inner: &Arc<Inner<B>>) -> anyhow::Result<Arc<DeviceKeys>> {
+    if let Some(k) = lock(&inner.voice_link().keys).clone() {
         return Ok(k);
     }
-    let identity = inner.client.device_identity().ok_or_else(|| anyhow::anyhow!("no device identity"))?;
+    let identity = inner
+        .client
+        .account()
+        .device_identity()
+        .ok_or_else(|| anyhow::anyhow!("no device identity"))?;
     let keys = Arc::new(DeviceKeys::new(identity));
     inner
         .client
+        .account()
         .chat(
             Method::PUT,
             "/api/v2/devices/self/x25519",
             Some(serde_json::to_value(keys.registration())?),
         )
         .await?;
-    *lock(&inner.voice_keys) = Some(Arc::clone(&keys));
+    *lock(&inner.voice_link().keys) = Some(Arc::clone(&keys));
     Ok(keys)
 }
 
 /// The mute and deafen keys, while a session runs (also with the window
 /// closed).
-fn toggles(inner: &Arc<Inner>, engine: crate::features::voice::engine::Engine) {
+fn toggles<B: VoiceFrontend>(inner: &Arc<Inner<B>>, engine: Engine<B>) {
     let inner = Arc::clone(inner);
     inner.runtime.clone().spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
         let mut told = None;
         loop {
             tick.tick().await;
-            if inner.stop.is_cancelled() || lock(&inner.voice).is_none() {
+            if inner.stop.is_cancelled() || lock(&inner.voice_link().active).is_none() {
                 return;
             }
             // The microphone failed (or went away): said once.
             let failed = engine.capture_error();
             if failed.is_some() && failed != told {
                 let v = &crate::i18n::t().voice;
-                let text = if failed.as_deref() == Some(v.no_microphone) { v.no_microphone } else { v.microphone_lost };
+                let text = if failed.as_deref() == Some(v.no_microphone) {
+                    v.no_microphone
+                } else {
+                    v.microphone_lost
+                };
                 update(&inner, |s| s.errors.push(text.to_owned()));
             }
             told = failed;
@@ -222,17 +243,27 @@ fn toggles(inner: &Arc<Inner>, engine: crate::features::voice::engine::Engine) {
             }
             let (muted, deafened) = {
                 let state = lock(&inner.state);
-                state.my_voice.as_ref().map_or((false, false), |v| (v.muted, v.deafened))
+                state
+                    .my_voice
+                    .as_ref()
+                    .map_or((false, false), |v| (v.muted, v.deafened))
             };
             let muted = if pressed & 1 != 0 { !muted } else { muted };
-            let deafened = if pressed & 2 != 0 { !deafened } else { deafened };
-            ChatService { inner: Arc::clone(&inner) }.set_voice_self(muted, deafened);
+            let deafened = if pressed & 2 != 0 {
+                !deafened
+            } else {
+                deafened
+            };
+            ChatService {
+                inner: Arc::clone(&inner),
+            }
+            .set_voice_self(muted, deafened);
         }
     });
 }
 
 /// Follows a session's events into the state.
-fn watch(inner: &Arc<Inner>, mut events: mpsc::UnboundedReceiver<Event>) {
+fn watch<B: VoiceFrontend>(inner: &Arc<Inner<B>>, mut events: mpsc::UnboundedReceiver<Event>) {
     let inner = Arc::clone(inner);
     inner.runtime.clone().spawn(async move {
         while let Some(event) = events.recv().await {
@@ -244,26 +275,49 @@ fn watch(inner: &Arc<Inner>, mut events: mpsc::UnboundedReceiver<Event>) {
                 }),
                 Event::Failed(e) => {
                     tracing::warn!(error = %e, "voice failed");
-                    update(&inner, |s| s.errors.push(crate::i18n::t().voice.failed.to_owned()));
+                    update(&inner, |s| {
+                        s.errors.push(crate::i18n::t().voice.failed.to_owned())
+                    });
                 }
             }
         }
     });
 }
 
-impl ChatService {
-    pub(crate) fn voice_settings(&self) -> VoiceSettings {
-        lock(&self.inner.voice_settings).clone()
+impl<B: VoiceFrontend> ChatService<B> {
+    pub fn handle_voice_push(&self, kind: &str, data: &Value) {
+        push(&self.inner, kind, data);
+    }
+    pub fn stop_voice(&self) {
+        if let Some(active) = lock(&self.inner.voice_link().active).take() {
+            self.inner
+                .runtime
+                .spawn(async move { active.close(true).await });
+        }
+    }
+    pub fn voice_engine(&self) -> Option<Engine<B>> {
+        lock(&self.inner.voice_link().active)
+            .as_ref()
+            .map(|active| match active {
+                Active::Channel(v) => v.engine.clone(),
+                Active::Call(c) => c.engine.clone(),
+            })
     }
 
-    pub(crate) fn set_voice_settings(&self, s: VoiceSettings) {
-        if let Err(e) = settings::save(&s) {
+    pub fn input_gain(&self) -> f32 {
+        f32::from(lock(&self.inner.voice_link().settings).input_volume) / 100.0
+    }
+
+    pub fn voice_settings(&self) -> VoiceSettings {
+        lock(&self.inner.voice_link().settings).clone()
+    }
+
+    pub fn set_voice_settings(&self, s: VoiceSettings) {
+        if let Err(e) = self.inner.frontend.save_voice_settings(&s) {
             tracing::warn!(error = %format!("{e:#}"), "voice settings not saved");
         }
-        *lock(&self.inner.voice_settings) = s.clone();
-        // The settings' microphone opens again with the new devices.
-        lock(&self.inner.preview).take();
-        if let Some(active) = lock(&self.inner.voice).clone() {
+        *lock(&self.inner.voice_link().settings) = s.clone();
+        if let Some(active) = lock(&self.inner.voice_link().active).clone() {
             match active {
                 Active::Channel(v) => v.engine.set_settings(&s),
                 Active::Call(c) => c.engine.set_settings(&s),
@@ -273,8 +327,8 @@ impl ChatService {
 
     /// Who speaks in this device's session, and whether it does; the
     /// microphone's level.
-    pub(crate) fn voice_activity(&self) -> (Vec<u32>, bool, f32) {
-        match lock(&self.inner.voice).clone() {
+    pub fn voice_activity(&self) -> (Vec<u32>, bool, f32) {
+        match lock(&self.inner.voice_link().active).clone() {
             Some(Active::Channel(v)) => {
                 let (who, me) = v.engine.speaking();
                 (who, me, v.engine.input_level())
@@ -286,85 +340,40 @@ impl ChatService {
             None => (Vec::new(), false, 0.0),
         }
     }
-
-    /// The microphone's level (0–1) for the settings: the session's, or
-    /// the microphone opened for the settings meanwhile.
-    pub(crate) fn input_meter(&self) -> f32 {
-        let gain = f32::from(lock(&self.inner.voice_settings).input_volume) / 100.0;
-        if let Some(active) = lock(&self.inner.voice).clone() {
-            let level = match active {
-                Active::Channel(v) => v.engine.input_level(),
-                Active::Call(c) => c.engine.input_level(),
-            };
-            return (level * gain).min(1.0);
-        }
-        let mut preview = self.preview();
-        let Some(p) = preview.as_mut() else { return 0.0 };
-        p.polled = Instant::now();
-        (p.capture.peak() * gain).min(1.0)
-    }
-
-    /// The microphone for the settings, opened when needed.
-    fn preview(&self) -> std::sync::MutexGuard<'_, Option<Preview>> {
-        let mut preview = lock(&self.inner.preview);
-        if preview.is_none() {
-            let settings = lock(&self.inner.voice_settings).clone();
-            *preview = Some(Preview {
-                capture: Capture::start(Engine::capture_config(&settings)),
-                polled: Instant::now(),
-                recording: None,
-                playing: None,
-            });
-            let inner = Arc::clone(&self.inner);
-            self.inner.runtime.spawn(preview_loop(inner));
-        }
-        preview
-    }
-
-    /// Records five seconds of the microphone and plays them back (not
-    /// while in voice: the session has the microphone).
-    pub(crate) fn mic_test(&self) {
-        if lock(&self.inner.voice).is_some() {
-            return;
-        }
-        if let Some(p) = self.preview().as_mut()
-            && p.recording.is_none()
-        {
-            p.recording = Some((Instant::now(), Vec::new()));
-            p.polled = Instant::now();
-        }
-    }
-
-    pub(crate) fn mic_test_state(&self) -> MicTest {
-        let preview = lock(&self.inner.preview);
-        match preview.as_ref() {
-            Some(Preview { recording: Some((at, _)), .. }) => {
-                MicTest::Recording(TEST.saturating_sub(at.elapsed()).as_secs() + 1)
-            }
-            Some(Preview { playing: Some(until), .. }) if Instant::now() < *until => MicTest::Playing,
-            _ => MicTest::Idle,
-        }
-    }
-
     /// Plays `sound` as the settings say (its kind on, its volume).
-    pub(crate) fn play_sound(&self, sound: Sound) {
+    pub fn play_sound(&self, sound: Sound) {
         play_sound(&self.inner, sound);
     }
 
     /// Plays the sounds the state's changes call for (each frame).
-    pub(crate) fn tick_sounds(&self, view: &crate::features::chat::state::ChatState) {
-        let mut last = lock(&self.inner.sounds);
+    pub fn tick_sounds(&self, view: &crate::features::chat::state::ChatState) {
+        let mut last = lock(&self.inner.voice_link().sounds);
         let mut sounds = Vec::new();
         let me = view.me().map(|u| u.user_id.clone()).unwrap_or_default();
         let dnd = view.do_not_disturb();
-        let calls = view.snap.as_ref().map(|s| s.calls.as_slice()).unwrap_or(&[]);
-        let ring = calls.iter().find(|c| c.state == "ringing").map(|c| c.caller.user_id != me);
+        let calls = view
+            .snap
+            .as_ref()
+            .map(|s| s.calls.as_slice())
+            .unwrap_or(&[]);
+        let ring = calls
+            .iter()
+            .find(|c| c.state == "ringing")
+            .map(|c| c.caller.user_id != me);
         match ring {
-            Some(incoming) if last.rang.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3)) => {
+            Some(incoming)
+                if last
+                    .rang
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3)) =>
+            {
                 if !(incoming && dnd) {
-                    sounds.push(if incoming { Sound::Ring } else { Sound::Ringback });
+                    sounds.push(if incoming {
+                        Sound::Ring
+                    } else {
+                        Sound::Ringback
+                    });
                 }
-                last.rang = Some(std::time::Instant::now());
+                last.rang = Some(Instant::now());
             }
             None => last.rang = None,
             _ => {}
@@ -377,33 +386,56 @@ impl ChatService {
             sounds.push(Sound::Left);
         }
         let channel = voice.filter(|v| v.call.is_none()).map(|v| v.channel);
-        let here = channel.and_then(|c| view.snap.as_ref()?.voice.iter().find(|v| v.channel_id == c));
-        let people: Vec<u32> = here.map(|v| v.participants.iter().map(|p| p.participant).collect()).unwrap_or_default();
+        let here =
+            channel.and_then(|c| view.snap.as_ref()?.voice.iter().find(|v| v.channel_id == c));
+        let people: Vec<u32> = here
+            .map(|v| v.participants.iter().map(|p| p.participant).collect())
+            .unwrap_or_default();
         let live: Vec<u32> = here
             .map(|v| {
                 v.participants
                     .iter()
-                    .filter(|p| p.tracks.iter().any(|k| k == farwing_protocol::chat::track::SCREEN))
+                    .filter(|p| {
+                        p.tracks
+                            .iter()
+                            .any(|k| k == farwing_protocol::chat::track::SCREEN)
+                    })
                     .map(|p| p.participant)
                     .collect()
             })
             .unwrap_or_default();
         if connected && channel == last.channel {
             let mine = voice.map(|v| v.participant).unwrap_or(0);
-            if people.iter().any(|p| *p != mine && !last.people.contains(p)) {
+            if people
+                .iter()
+                .any(|p| *p != mine && !last.people.contains(p))
+            {
                 sounds.push(Sound::Came);
-            } else if last.people.iter().any(|p| *p != mine && !people.contains(p)) {
+            } else if last
+                .people
+                .iter()
+                .any(|p| *p != mine && !people.contains(p))
+            {
                 sounds.push(Sound::Went);
             }
             if live.iter().any(|p| !last.live.contains(p)) {
                 sounds.push(Sound::LiveStarted);
-            } else if last.live.iter().any(|p| !live.contains(p) && people.contains(p)) {
+            } else if last
+                .live
+                .iter()
+                .any(|p| !live.contains(p) && people.contains(p))
+            {
                 sounds.push(Sound::LiveEnded);
             }
         }
-        let (muted, deafened) = voice.map_or((last.muted, last.deafened), |v| (v.muted, v.deafened));
+        let (muted, deafened) =
+            voice.map_or((last.muted, last.deafened), |v| (v.muted, v.deafened));
         if voice.is_some() && (muted != last.muted || deafened != last.deafened) {
-            sounds.push(if muted || deafened { Sound::Muted } else { Sound::Unmuted });
+            sounds.push(if muted || deafened {
+                Sound::Muted
+            } else {
+                Sound::Unmuted
+            });
         }
         // Another device of this account in the same channel: said once.
         let mut hinted = last.hinted;
@@ -413,10 +445,17 @@ impl ChatService {
                 .snap
                 .as_ref()
                 .and_then(|s| s.voice.iter().find(|x| x.channel_id == c))
-                .is_some_and(|x| x.participants.iter().any(|p| p.user_id == me && p.participant != v.participant))
+                .is_some_and(|x| {
+                    x.participants
+                        .iter()
+                        .any(|p| p.user_id == me && p.participant != v.participant)
+                })
         {
             hinted = Some(c);
-            update(&self.inner, |s| s.errors.push(crate::i18n::t().voice.other_device.to_owned()));
+            update(&self.inner, |s| {
+                s.errors
+                    .push(crate::i18n::t().voice.other_device.to_owned())
+            });
         }
         *last = SoundState {
             connected,
@@ -433,22 +472,12 @@ impl ChatService {
             play_sound(&self.inner, s);
         }
     }
-
-    /// What each sender's track brought (`dev voice`).
-    pub(crate) fn voice_stats(&self) -> Vec<crate::features::voice::engine::ReceiverStats> {
-        match lock(&self.inner.voice).clone() {
-            Some(Active::Channel(v)) => v.engine.stats(),
-            Some(Active::Call(c)) => c.engine.stats(),
-            None => Vec::new(),
-        }
-    }
-
     /// Joins voice channel `channel` (leaving any other voice first).
-    pub(crate) fn join_voice(&self, channel: Id) {
+    pub fn join_voice(&self, channel: Id) {
         let inner = Arc::clone(&self.inner);
-        let (muted, deafened) = *lock(&self.inner.voice_self);
+        let (muted, deafened) = *lock(&self.inner.voice_link().toggles);
         self.inner.runtime.spawn(async move {
-            let old = lock(&inner.voice).take();
+            let old = lock(&inner.voice_link().active).take();
             if let Some(old) = old {
                 old.close(true).await;
             }
@@ -460,12 +489,13 @@ impl ChatService {
                     ..Default::default()
                 });
             });
-            *lock(&inner.voice_joining) = Some((channel, Vec::new()));
+            *lock(&inner.voice_link().joining) = Some((channel, Vec::new()));
             let result = async {
                 let keys = keys(&inner).await?;
-                let settings = lock(&inner.voice_settings).clone();
+                let settings = lock(&inner.voice_link().settings).clone();
                 let (tx, rx) = mpsc::unbounded_channel();
                 let voice = ChannelVoice::join(
+                    inner.voice_link().media.clone(),
                     Arc::clone(&inner.client),
                     keys,
                     inner.outgoing.clone(),
@@ -489,15 +519,18 @@ impl ChatService {
                         }
                     });
                     toggles(&inner, voice.engine.clone());
-                    *lock(&inner.voice) = Some(Active::Channel(voice));
+                    *lock(&inner.voice_link().active) = Some(Active::Channel(voice));
                     // What came while joining.
-                    let waiting = lock(&inner.voice_joining).take().map(|(_, w)| w).unwrap_or_default();
+                    let waiting = lock(&inner.voice_link().joining)
+                        .take()
+                        .map(|(_, w)| w)
+                        .unwrap_or_default();
                     for (kind, data) in waiting {
                         push(&inner, &kind, &data);
                     }
                 }
                 Err(e) => {
-                    lock(&inner.voice_joining).take();
+                    lock(&inner.voice_link().joining).take();
                     tracing::warn!(error = %format!("{e:#}"), "voice join failed");
                     let why = reason_text(&error_reason(&e));
                     update(&inner, |s| {
@@ -510,10 +543,10 @@ impl ChatService {
     }
 
     /// Leaves the voice channel or ends the call.
-    pub(crate) fn leave_voice(&self) {
+    pub fn leave_voice(&self) {
         let inner = Arc::clone(&self.inner);
         self.inner.runtime.spawn(async move {
-            let active = lock(&inner.voice).take();
+            let active = lock(&inner.voice_link().active).take();
             update(&inner, |s| s.end_voice());
             if let Some(a) = active {
                 a.close(true).await;
@@ -521,15 +554,15 @@ impl ChatService {
         });
     }
 
-    pub(crate) fn set_voice_self(&self, muted: bool, deafened: bool) {
-        *lock(&self.inner.voice_self) = (muted, deafened);
+    pub fn set_voice_self(&self, muted: bool, deafened: bool) {
+        *lock(&self.inner.voice_link().toggles) = (muted, deafened);
         update(&self.inner, |s| {
             if let Some(v) = &mut s.my_voice {
                 v.muted = muted;
                 v.deafened = deafened;
             }
         });
-        let active = lock(&self.inner.voice).clone();
+        let active = lock(&self.inner.voice_link().active).clone();
         self.inner.runtime.spawn(async move {
             match active {
                 Some(Active::Channel(v)) => v.set_self(muted, deafened).await,
@@ -540,20 +573,23 @@ impl ChatService {
     }
 
     /// Turns the camera on or off in this device's voice channel.
-    pub(crate) fn set_camera(&self, on: bool) {
-        let Some(v) = lock(&self.inner.voice).clone() else { return };
+    pub fn set_camera(&self, on: bool) {
+        let Some(v) = lock(&self.inner.voice_link().active).clone() else {
+            return;
+        };
         let inner = Arc::clone(&self.inner);
-        let camera = lock(&self.inner.voice_settings).camera.clone();
+        let camera = lock(&self.inner.voice_link().settings).camera.clone();
         self.inner.runtime.spawn(async move {
             let spec = if on {
-                match tokio::task::spawn_blocking(move || {
-                    crate::features::voice::uplink::camera_spec(camera.as_deref())
-                })
-                .await
+                let app = inner.clone();
+                match tokio::task::spawn_blocking(move || app.frontend.camera(camera.as_deref()))
+                    .await
                 {
                     Ok(Ok(spec)) => Some(spec),
                     _ => {
-                        update(&inner, |s| s.errors.push(crate::i18n::t().voice.no_camera.to_owned()));
+                        update(&inner, |s| {
+                            s.errors.push(crate::i18n::t().voice.no_camera.to_owned())
+                        });
                         return;
                     }
                 }
@@ -574,28 +610,21 @@ impl ChatService {
 
     /// Shares `what` at `quality`, with its sound or not; `None`: stops
     /// sharing.
-    pub(crate) fn share_screen(&self, share: Option<(ShareTarget, crate::features::voice::uplink::Quality, bool)>) {
-        use crate::features::voice::uplink::Shown;
-        let Some(v) = lock(&self.inner.voice).clone() else { return };
+    pub fn share_screen(&self, share: Option<(B::ShareTarget, Quality, bool)>) {
+        let Some(v) = lock(&self.inner.voice_link().active).clone() else {
+            return;
+        };
         let inner = Arc::clone(&self.inner);
         self.inner.runtime.spawn(async move {
             let share = match share {
-                Some((ShareTarget::Screen(id), quality, audio)) => {
-                    let screens = crate::platform::capture::screens().unwrap_or_default();
-                    let screen = screens
-                        .iter()
-                        .find(|s| Some(s.id) == id)
-                        .or_else(|| screens.iter().find(|s| s.primary))
-                        .or(screens.first())
-                        .cloned();
-                    let Some(screen) = screen else {
-                        update(&inner, |s| s.errors.push(crate::i18n::t().voice.failed.to_owned()));
+                Some((target, quality, audio)) => {
+                    let Some(source) = inner.frontend.share_source(target) else {
+                        update(&inner, |s| {
+                            s.errors.push(crate::i18n::t().voice.failed.to_owned())
+                        });
                         return;
                     };
-                    Some((Shown::Screen(screen), quality, audio))
-                }
-                Some((ShareTarget::Window(id), quality, audio)) => {
-                    Some((Shown::Window(id), quality, audio))
+                    Some((source, quality, audio))
                 }
                 None => None,
             };
@@ -609,7 +638,11 @@ impl ChatService {
                     s.errors.push(crate::i18n::t().voice.failed.to_owned());
                 }
             });
-            if result.is_err() || !sharing || v.following().swap(true, std::sync::atomic::Ordering::AcqRel) {
+            if result.is_err()
+                || !sharing
+                || v.following()
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
                 return;
             }
             // The share's own changes: a minimized window, a closed one.
@@ -625,39 +658,55 @@ impl ChatService {
                     break;
                 }
             }
-            v.following().store(false, std::sync::atomic::Ordering::Release);
+            v.following()
+                .store(false, std::sync::atomic::Ordering::Release);
         });
     }
 
     /// The cameras and screens to receive now: (participant, kind).
-    pub(crate) fn watch(&self, tracks: Vec<(u32, String)>) {
-        let Some(Active::Channel(v)) = lock(&self.inner.voice).clone() else { return };
-        self.inner.runtime.spawn(async move { v.watch(tracks).await });
+    pub fn watch(&self, tracks: Vec<(u32, String)>) {
+        let Some(Active::Channel(v)) = lock(&self.inner.voice_link().active).clone() else {
+            return;
+        };
+        self.inner
+            .runtime
+            .spawn(async move { v.watch(tracks).await });
     }
 
     /// The newest picture of `participant`'s `kind`, if watched.
-    pub(crate) fn picture(&self, participant: u32, kind: &str) -> Option<crate::features::voice::video::Picture> {
-        lock(&self.inner.voice).as_ref()?.pictures().picture(participant, kind)
+    pub fn picture(&self, participant: u32, kind: &str) -> Option<Picture<B>> {
+        lock(&self.inner.voice_link().active)
+            .as_ref()?
+            .pictures()
+            .picture(participant, kind)
     }
 
     /// This device's own camera (`cam_hi`) or share (`screen`) as it
     /// sends it.
-    pub(crate) fn my_picture(&self, kind: &str) -> Option<crate::features::voice::video::Picture> {
-        lock(&self.inner.voice).clone()?.own_picture(kind)
+    pub fn my_picture(&self, kind: &str) -> Option<Picture<B>> {
+        lock(&self.inner.voice_link().active)
+            .clone()?
+            .own_picture(kind)
     }
 
     /// What each watched picture brought (`dev voice`).
-    pub(crate) fn picture_stats(&self) -> Vec<crate::features::voice::video::PictureStats> {
-        lock(&self.inner.voice).as_ref().map(|v| v.pictures().stats()).unwrap_or_default()
+    pub fn picture_stats(&self) -> Vec<PictureStats> {
+        lock(&self.inner.voice_link().active)
+            .as_ref()
+            .map(|v| v.pictures().stats())
+            .unwrap_or_default()
     }
 
     /// Asks `sharer_device` (sharing its whole screen) for control.
-    pub(crate) fn request_control(&self, sharer_device: &str) {
-        let Some(Active::Channel(v)) = lock(&self.inner.voice).clone() else { return };
+    pub fn request_control(&self, sharer_device: &str) {
+        let Some(Active::Channel(v)) = lock(&self.inner.voice_link().active).clone() else {
+            return;
+        };
         let (inner, sharer) = (Arc::clone(&self.inner), sharer_device.to_owned());
         self.inner.runtime.spawn(async move {
             let asked = inner
                 .client
+                .account()
                 .chat(
                     Method::POST,
                     &format!("/api/v2/chat/channels/{}/voice/control-request", v.channel),
@@ -678,8 +727,10 @@ impl ChatService {
     }
 
     /// Gives back (or stops asking for) the control of a share.
-    pub(crate) fn end_control(&self) {
-        let Some(Active::Channel(v)) = lock(&self.inner.voice).clone() else { return };
+    pub fn end_control(&self) {
+        let Some(Active::Channel(v)) = lock(&self.inner.voice_link().active).clone() else {
+            return;
+        };
         let mut id = None;
         update(&self.inner, |s| id = s.control.take().map(|c| c.id));
         let Some(id) = id else { return };
@@ -687,8 +738,10 @@ impl ChatService {
     }
 
     /// Takes back the control this device gave.
-    pub(crate) fn take_back_control(&self) {
-        let Some(Active::Channel(v)) = lock(&self.inner.voice).clone() else { return };
+    pub fn take_back_control(&self) {
+        let Some(Active::Channel(v)) = lock(&self.inner.voice_link().active).clone() else {
+            return;
+        };
         let mut id = None;
         update(&self.inner, |s| id = s.control_given.take().map(|c| c.id));
         let Some(id) = id else { return };
@@ -700,28 +753,43 @@ impl ChatService {
         self.inner.runtime.spawn(async move {
             let _ = inner
                 .client
-                .chat(Method::DELETE, &format!("/api/v2/chat/channels/{channel}/voice/control-request/{id}"), None)
+                .account()
+                .chat(
+                    Method::DELETE,
+                    &format!("/api/v2/chat/channels/{channel}/voice/control-request/{id}"),
+                    None,
+                )
                 .await;
             update(&inner, |_| {});
         });
     }
 
     /// Answers a request to control this device's share.
-    pub(crate) fn answer_control(&self, id: &str, allowed: bool, clipboard: bool) {
-        let Some(Active::Channel(v)) = lock(&self.inner.voice).clone() else { return };
+    pub fn answer_control(&self, id: &str, allowed: bool, clipboard: bool) {
+        let Some(Active::Channel(v)) = lock(&self.inner.voice_link().active).clone() else {
+            return;
+        };
         let inner = Arc::clone(&self.inner);
         let id = id.to_owned();
         self.inner.runtime.spawn(async move {
             let answered = inner
                 .client
+                .account()
                 .chat(
                     Method::POST,
-                    &format!("/api/v2/chat/channels/{}/voice/control-request/{id}/answer", v.channel),
+                    &format!(
+                        "/api/v2/chat/channels/{}/voice/control-request/{id}/answer",
+                        v.channel
+                    ),
                     Some(serde_json::json!({"allowed": allowed, "clipboard": clipboard})),
                 )
                 .await;
             update(&inner, |s| {
-                let request = s.control_asks.iter().position(|r| r.id == id).map(|i| s.control_asks.remove(i));
+                let request = s
+                    .control_asks
+                    .iter()
+                    .position(|r| r.id == id)
+                    .map(|i| s.control_asks.remove(i));
                 match answered {
                     Ok(_) if allowed => s.control_given = request,
                     Ok(_) => {}
@@ -732,7 +800,7 @@ impl ChatService {
     }
 
     /// The device to open a session to (a share's control), once.
-    pub(crate) fn take_open_device(&self) -> Option<String> {
+    pub fn take_open_device(&self) -> Option<String> {
         if lock(&self.inner.state).open_device.is_none() {
             return None;
         }
@@ -743,7 +811,7 @@ impl ChatService {
 
     /// A moderator's change to `participant` in `channel`: `server_muted`,
     /// `server_deafened` or `move_to`.
-    pub(crate) fn moderate_voice(&self, channel: Id, participant: u32, change: Value) {
+    pub fn moderate_voice(&self, channel: Id, participant: u32, change: Value) {
         self.fire(
             Method::PATCH,
             format!("/api/v2/chat/channels/{channel}/voice/participants/{participant}"),
@@ -751,7 +819,7 @@ impl ChatService {
         );
     }
 
-    pub(crate) fn disconnect_voice(&self, channel: Id, participant: u32) {
+    pub fn disconnect_voice(&self, channel: Id, participant: u32) {
         self.fire(
             Method::DELETE,
             format!("/api/v2/chat/channels/{channel}/voice/participants/{participant}"),
@@ -762,17 +830,22 @@ impl ChatService {
     // ------------------------------------------------------------- calls
 
     /// Calls the other side of direct message `channel`.
-    pub(crate) fn start_call(&self, channel: Id) {
+    pub fn start_call(&self, channel: Id) {
         let inner = Arc::clone(&self.inner);
         self.inner.runtime.spawn(async move {
-            let old = lock(&inner.voice).take();
+            let old = lock(&inner.voice_link().active).take();
             if let Some(old) = old {
                 old.close(true).await;
             }
             let result = async {
                 let value = inner
                     .client
-                    .chat(Method::POST, &format!("/api/v2/chat/dm/{channel}/call"), Some(serde_json::json!({})))
+                    .account()
+                    .chat(
+                        Method::POST,
+                        &format!("/api/v2/chat/dm/{channel}/call"),
+                        Some(serde_json::json!({})),
+                    )
                     .await?;
                 let call: Call = serde_json::from_value(value)?;
                 Ok::<_, anyhow::Error>(call)
@@ -782,7 +855,9 @@ impl ChatService {
                 Ok(call) => begin_call(&inner, call),
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "call not started");
-                    update(&inner, |s| s.errors.push(crate::i18n::t().voice.failed.to_owned()));
+                    update(&inner, |s| {
+                        s.errors.push(crate::i18n::t().voice.failed.to_owned())
+                    });
                 }
             }
         });
@@ -790,16 +865,25 @@ impl ChatService {
 
     /// Answers call `id` on this device (`take`: a call of this account
     /// on another device moves here).
-    pub(crate) fn answer_call(&self, id: &str, take: bool) {
+    pub fn answer_call(&self, id: &str, take: bool) {
         let inner = Arc::clone(&self.inner);
         let id = id.to_owned();
         self.inner.runtime.spawn(async move {
-            let old = lock(&inner.voice).take();
+            let old = lock(&inner.voice_link().active).take();
             if let Some(old) = old {
                 old.close(true).await;
             }
             let action = if take { "move" } else { "answer" };
-            match inner.client.chat(Method::POST, &format!("/api/v2/chat/calls/{id}/{action}"), None).await {
+            match inner
+                .client
+                .account()
+                .chat(
+                    Method::POST,
+                    &format!("/api/v2/chat/calls/{id}/{action}"),
+                    None,
+                )
+                .await
+            {
                 Ok(value) => {
                     if let Ok(call) = serde_json::from_value::<Call>(value) {
                         begin_call(&inner, call);
@@ -807,69 +891,47 @@ impl ChatService {
                 }
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "call not answered");
-                    update(&inner, |s| s.errors.push(crate::i18n::t().voice.failed.to_owned()));
+                    update(&inner, |s| {
+                        s.errors.push(crate::i18n::t().voice.failed.to_owned())
+                    });
                 }
             }
         });
     }
 
-    pub(crate) fn decline_call(&self, id: &str) {
-        self.fire(Method::POST, format!("/api/v2/chat/calls/{id}/decline"), None);
+    pub fn decline_call(&self, id: &str) {
+        self.fire(
+            Method::POST,
+            format!("/api/v2/chat/calls/{id}/decline"),
+            None,
+        );
     }
 }
 
-fn play_sound(inner: &Arc<Inner>, sound: Sound) {
-    let settings = lock(&inner.voice_settings).clone();
+fn play_sound<B: VoiceFrontend>(inner: &Arc<Inner<B>>, sound: Sound) {
+    let settings = lock(&inner.voice_link().settings).clone();
     if let Some(level) = settings.sound_level(sound) {
-        sounds::play(sound, settings.output.clone(), level);
-    }
-}
-
-/// Keeps the settings' microphone: drained, recording the test, closed
-/// when no longer shown.
-async fn preview_loop(inner: Arc<Inner>) {
-    let mut tick = tokio::time::interval(Duration::from_millis(20));
-    loop {
-        tick.tick().await;
-        let mut slot = lock(&inner.preview);
-        let Some(p) = slot.as_mut() else { return };
-        let gain = f32::from(lock(&inner.voice_settings).input_volume) / 100.0;
-        let mut done = None;
-        if let Some((at, buffer)) = p.recording.as_mut() {
-            while let Some(block) = p.capture.blocks.pop() {
-                buffer.extend(block.iter().map(|s| (s * gain).clamp(-1.0, 1.0)));
-            }
-            if at.elapsed() >= TEST {
-                done = Some(std::mem::take(buffer));
-            }
-        } else {
-            while p.capture.blocks.pop().is_some() {}
-        }
-        if let Some(samples) = done {
-            p.recording = None;
-            p.playing = Some(Instant::now() + Duration::from_millis(samples.len() as u64 / 48) + Duration::from_millis(200));
-            p.polled = Instant::now();
-            let settings = lock(&inner.voice_settings).clone();
-            sounds::play_recording(samples, settings.output.clone(), f32::from(settings.volume) / 100.0);
-        }
-        let busy = p.recording.is_some() || p.playing.is_some_and(|t| Instant::now() < t);
-        if !busy && p.polled.elapsed() > PREVIEW_KEEP || inner.stop.is_cancelled() {
-            *slot = None;
-            return;
-        }
+        inner.frontend.play(sound, settings.output.clone(), level);
     }
 }
 
 /// This device takes part in `call` (calling, or answered).
-fn begin_call(inner: &Arc<Inner>, call: Call) {
-    let settings = lock(&inner.voice_settings).clone();
+fn begin_call<B: VoiceFrontend>(inner: &Arc<Inner<B>>, call: Call) {
+    let settings = lock(&inner.voice_link().settings).clone();
     let (tx, rx) = mpsc::unbounded_channel();
     let channel = call.channel_id;
     let answered = call.state == "active";
-    match CallVoice::new(Arc::clone(&inner.client), inner.outgoing.clone(), call.clone(), settings, tx) {
+    match CallVoice::new(
+        inner.voice_link().media.clone(),
+        Arc::clone(&inner.client),
+        inner.outgoing.clone(),
+        call.clone(),
+        settings,
+        tx,
+    ) {
         Ok(voice) => {
             watch(inner, rx);
-            let (muted, deafened) = *lock(&inner.voice_self);
+            let (muted, deafened) = *lock(&inner.voice_link().toggles);
             voice.engine.set_self(muted, deafened);
             update(inner, |s| {
                 s.my_voice = Some(MyVoice {
@@ -885,7 +947,7 @@ fn begin_call(inner: &Arc<Inner>, call: Call) {
                     snap.calls.push(call.clone());
                 }
             });
-            *lock(&inner.voice) = Some(Active::Call(Arc::clone(&voice)));
+            *lock(&inner.voice_link().active) = Some(Active::Call(Arc::clone(&voice)));
             toggles(inner, voice.engine.clone());
             if answered {
                 // The callee's side waits for the caller's offer.
@@ -898,10 +960,10 @@ fn begin_call(inner: &Arc<Inner>, call: Call) {
 }
 
 /// A `voice.*` or `call.*` push for the session this device is in.
-pub(super) fn push(inner: &Arc<Inner>, kind: &str, data: &Value) {
-    let active = lock(&inner.voice).clone();
+fn push<B: VoiceFrontend>(inner: &Arc<Inner<B>>, kind: &str, data: &Value) {
+    let active = lock(&inner.voice_link().active).clone();
     if active.is_none() && kind.starts_with("voice.") {
-        let mut joining = lock(&inner.voice_joining);
+        let mut joining = lock(&inner.voice_link().joining);
         if let Some((channel, waiting)) = joining.as_mut()
             && data["channel_id"].as_str() == Some(channel.to_string().as_str())
         {
@@ -918,7 +980,8 @@ pub(super) fn push(inner: &Arc<Inner>, kind: &str, data: &Value) {
             }
         }
         (types::CONTROL_REQUEST, Some(Active::Channel(v))) => {
-            if let Ok(request) = serde_json::from_value::<farwing_protocol::chat::ControlRequest>(data.clone())
+            if let Ok(request) =
+                serde_json::from_value::<farwing_protocol::chat::ControlRequest>(data.clone())
                 && request.channel_id == v.channel
             {
                 update(inner, |s| {
@@ -928,7 +991,9 @@ pub(super) fn push(inner: &Arc<Inner>, kind: &str, data: &Value) {
             }
         }
         (types::CONTROL_ANSWERED, Some(Active::Channel(_))) => {
-            if let Ok(answer) = serde_json::from_value::<farwing_protocol::chat::ControlAnswered>(data.clone()) {
+            if let Ok(answer) =
+                serde_json::from_value::<farwing_protocol::chat::ControlAnswered>(data.clone())
+            {
                 update(inner, |s| {
                     if s.control.as_ref().is_none_or(|c| c.id != answer.id) {
                         return;
@@ -941,13 +1006,16 @@ pub(super) fn push(inner: &Arc<Inner>, kind: &str, data: &Value) {
                         s.open_device = Some(answer.sharer_device.clone());
                     } else {
                         s.control = None;
-                        s.errors.push(crate::i18n::t().voice.control_declined.to_owned());
+                        s.errors
+                            .push(crate::i18n::t().voice.control_declined.to_owned());
                     }
                 });
             }
         }
         (types::CONTROL_ENDED, Some(Active::Channel(_))) => {
-            if let Ok(ended) = serde_json::from_value::<farwing_protocol::chat::ControlEnded>(data.clone()) {
+            if let Ok(ended) =
+                serde_json::from_value::<farwing_protocol::chat::ControlEnded>(data.clone())
+            {
                 update(inner, |s| {
                     s.control_asks.retain(|r| r.id != ended.id);
                     if s.control_given.as_ref().is_some_and(|r| r.id == ended.id) {
@@ -955,13 +1023,15 @@ pub(super) fn push(inner: &Arc<Inner>, kind: &str, data: &Value) {
                     }
                     if s.control.as_ref().is_some_and(|c| c.id == ended.id) {
                         s.control = None;
-                        s.errors.push(crate::i18n::t().voice.control_ended.to_owned());
+                        s.errors
+                            .push(crate::i18n::t().voice.control_ended.to_owned());
                     }
                 });
             }
         }
         (types::VOICE_DEMAND, Some(Active::Channel(v))) => {
-            if let Ok(demand) = serde_json::from_value::<farwing_protocol::chat::VoiceDemand>(data.clone())
+            if let Ok(demand) =
+                serde_json::from_value::<farwing_protocol::chat::VoiceDemand>(data.clone())
                 && demand.channel_id == v.channel
             {
                 v.demand(&demand.kinds);
@@ -975,17 +1045,20 @@ pub(super) fn push(inner: &Arc<Inner>, kind: &str, data: &Value) {
             }
         }
         (types::VOICE_STATE, Some(Active::Channel(v))) => {
-            if let Ok(state) = serde_json::from_value::<farwing_protocol::chat::VoiceChannelState>(data.clone())
+            if let Ok(state) =
+                serde_json::from_value::<farwing_protocol::chat::VoiceChannelState>(data.clone())
                 && state.channel_id == v.channel
             {
-                inner.runtime.spawn(async move { v.state(state.participants).await });
+                inner
+                    .runtime
+                    .spawn(async move { v.state(state.participants).await });
             }
         }
         (types::VOICE_MOVED, Some(Active::Channel(v))) => {
             if let Ok(moved) = serde_json::from_value::<VoiceMoved>(data.clone())
                 && moved.channel_id == v.channel
             {
-                lock(&inner.voice).take();
+                lock(&inner.voice_link().active).take();
                 if moved.to.is_some() {
                     play_sound(inner, Sound::Removed);
                 }
@@ -1002,7 +1075,7 @@ pub(super) fn push(inner: &Arc<Inner>, kind: &str, data: &Value) {
             if let Ok(left) = serde_json::from_value::<VoiceLeft>(data.clone())
                 && left.channel_id == v.channel
             {
-                lock(&inner.voice).take();
+                lock(&inner.voice_link().active).take();
                 if left.reason == "disconnected" {
                     play_sound(inner, Sound::Removed);
                 }
@@ -1032,7 +1105,7 @@ pub(super) fn push(inner: &Arc<Inner>, kind: &str, data: &Value) {
             if let Ok(ended) = serde_json::from_value::<CallEnded>(data.clone())
                 && ended.call_id == c.id()
             {
-                lock(&inner.voice).take();
+                lock(&inner.voice_link().active).take();
                 update(inner, |s| s.end_voice());
                 inner.runtime.spawn(async move { c.close().await });
             }

@@ -5,14 +5,13 @@ pub(crate) mod encode_group;
 #[cfg(feature = "host")]
 pub(crate) mod pipeline;
 pub(crate) mod sending;
-#[cfg(feature = "controller")]
-pub(crate) mod video;
 
 #[cfg(feature = "host")]
 pub(crate) use farwing_client_core::media::publish::{
-    ActiveEncoding, EncoderCodec, EncoderMode, EncodingSettings, VideoConfig, send_control,
+    ActiveEncoding, EncoderCodec, EncoderMode, EncodingSettings, VideoConfig, format, parameters,
+    recovery, send_control,
 };
-pub(crate) use farwing_client_core::media::publish::{format, parameters, recovery};
+#[cfg(feature = "host")]
 pub(crate) use sending::transport;
 
 /// For measurements, restrict this process to one encoder family.

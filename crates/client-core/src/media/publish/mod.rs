@@ -9,6 +9,7 @@ pub mod parameters;
 pub mod recovery;
 #[cfg(feature = "host")]
 pub mod send_control;
+pub mod sending;
 #[cfg(feature = "controller")]
 pub mod video;
 
