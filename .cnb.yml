@@ -340,10 +340,6 @@ $:
       env:
         GITHUB_REPO: ChenXu233/yonder
         GITHUB_WORKFLOW: windows-build.yml
-        # v0.2.2 recovery: the repository-scoped GitHub token can sync but
-        # cannot dispatch Actions. This public asset was produced by the
-        # windows-build workflow for the same release source commit.
-        WINDOWS_ARTIFACT_URL: https://github.com/ChenXu233/yonder/releases/download/windows-artifact-v0.2.2/yonder-windows-artifact-0.2.2.zip
       stages:
         - name: check version and release layout
           timeout: 10m
