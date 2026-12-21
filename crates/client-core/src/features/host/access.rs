@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 mod registry;
+pub mod runtime;
 pub use registry::{ConnectionInfo, EndedConnection, Participant, Registry};
 
 /// The session ends as closed by the host, not as a media failure.

@@ -19,13 +19,17 @@ pub mod host {
     pub mod access;
     pub mod annotation;
     pub mod assist;
+    pub mod audio;
     pub mod cameras;
+    pub mod clipboard;
     pub mod displays;
+    pub mod forwarding;
     pub mod input;
     pub mod microphone;
     pub mod notifications;
     pub mod operations;
     pub mod participants;
+    pub mod screens;
     pub mod settings;
     pub mod shared_view;
 
