@@ -3,7 +3,7 @@ use super::Lease;
 use crate::features::file_transfer::host::{agent::Backend, notices};
 use anyhow::Result;
 use farwing_client_core::features::file_transfer::host;
-pub(crate) use host::{Receiver, Status, run};
+pub(crate) use host::Status;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -12,16 +12,16 @@ impl host::Access for Lease {
     type Executor = Backend;
 
     fn requested(&self) -> bool {
-        self.requested()
+        self.shared().requested()
     }
     fn file_access(&self) -> bool {
-        self.file_access()
+        self.shared().file_access()
     }
     fn file_status(&self, status: Status) {
-        self.file_status(status);
+        self.shared().file_status(status);
     }
     fn file_notices(&self, updates: Vec<notices::Notice>) {
-        self.file_notices(updates);
+        self.shared().file_notices(updates);
     }
 }
 

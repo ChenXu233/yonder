@@ -1,101 +1,39 @@
-//! Incoming requests and local participants belong to the hosting process.
-use super::{PresenceEvent, PresenceState};
+//! Windows identity, access and direct-listener wiring for the shared host room.
+use super::PresenceEvent;
 use crate::account::{api::RealtimeTicket, client::AuthenticatedClient};
 use crate::session::host_client::HostClient;
 use anyhow::Result;
-use farwing_client_core::session::{host::Session, presence, signal::router::Router};
-use farwing_protocol::realtime::{Envelope, types};
+use farwing_client_core::{
+    features::host::operations::power,
+    session::{host::hosting, signal::router::Router},
+    transport::direct::host::Supervisor,
+};
 use std::sync::{Arc, mpsc::Sender};
 use tokio_util::sync::CancellationToken;
 
 pub(super) async fn run(
     client: &HostClient,
     events: Sender<PresenceEvent>,
-    task_cancel: CancellationToken,
+    cancel: CancellationToken,
 ) -> Result<()> {
-    // This process hosts: its participants' records go up with its account.
-    if let Some(account) = client.account() {
-        let cancel = task_cancel.clone();
-        tokio::spawn(async move { crate::account::records::upload(&account, &cancel).await });
-    }
-    let _assistance = crate::features::host::assist::Running::start(client.clone());
-    let offline = client.offline();
-    let _wol = (!offline).then(|| crate::features::host::wol::Running::start(client.clone()));
-    let _wol_setup =
-        (!offline).then(|| crate::features::host::wol::setup::Running::start(client.clone()));
-    // One host session serves server and direct participants
-    // (`docs/protocol/v2-design.md` §12). It outlives each server connection,
-    // and runs on its own while the server is unreachable or not used.
-    let router = Router::new();
-    let direct =
-        crate::transport::direct::host::Supervisor::start(client.clone(), Arc::clone(&router));
-    let mut host = Session::new(client.clone(), router, client.host.power.bind());
-    let result = if offline {
-        let _ = events.send(PresenceEvent::State(PresenceState::Offline));
-        host.serve_offline(&task_cancel).await
-    } else {
-        let direct_enabled = crate::transport::nat::settings::current().direct;
-        crate::transport::signal::PROFILE
-            .serve(client, &mut host, direct_enabled, &events, &task_cancel)
-            .await
-    };
-    tracing::info!("host presence closing: host session");
-    host.close().await;
-    tracing::info!("host presence closing: direct endpoint");
-    drop(direct);
-    tracing::info!("host presence closed");
-    result
+    hosting::run(client, crate::transport::signal::PROFILE, events, cancel).await
 }
 
-impl presence::Endpoint for HostClient {
-    type Client = AuthenticatedClient;
-
-    fn account_client(&self) -> Option<Arc<AuthenticatedClient>> {
-        HostClient::account(self)
+impl hosting::Backend for HostClient {
+    type Account = AuthenticatedClient;
+    fn account(&self) -> Option<Arc<AuthenticatedClient>> {
+        self.identity.account()
     }
-
-    fn ended(&self) -> CancellationToken {
-        HostClient::ended(self)
-    }
-
     async fn ticket(&self) -> Result<RealtimeTicket> {
-        self.presence_ticket().await
+        self.identity.presence_ticket().await
     }
-
-    async fn wait_requested(&self) -> Result<()> {
-        if self.is_guest() {
-            let mut desired = self.host.subscribe();
-            while !self.host.requested() {
-                desired.changed().await?;
-            }
-        }
-        Ok(())
+    fn start_direct(&self, router: Arc<Router>) -> Supervisor {
+        crate::transport::direct::host::start(self.clone(), router)
     }
-
-    fn online(&self, online: bool) {
-        self.host.wol.online(online);
+    fn direct_enabled(&self) -> bool {
+        crate::transport::nat::settings::current().direct
     }
-
-    fn host_push(&self, push: &Envelope, cancel: &CancellationToken) -> bool {
-        if self.host.assistance.push(push) || self.is_guest() {
-            return true;
-        }
-        if push.kind == types::WOL_WAKE {
-            if self.host.wol_permitted() {
-                self.host.wol.push(push, cancel);
-            }
-            return true;
-        }
-        self.host.power.push(push)
-    }
-
-    /// Keep host access decisions available to direct participants while offline.
-    fn refresh_access(&self) {
-        let client = self.clone();
-        tokio::spawn(async move {
-            if let Err(error) = client.refresh_account_cache().await {
-                tracing::debug!(error = %format!("{error:#}"), "account device cache not refreshed");
-            }
-        });
+    fn power(&self) -> &power::Handle {
+        &self.host.power
     }
 }

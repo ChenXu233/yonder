@@ -5,6 +5,7 @@ pub(crate) mod audio;
 pub(crate) mod decoder;
 #[cfg(feature = "controller")]
 pub(crate) mod decoder_pool;
+#[cfg(feature = "controller")]
 pub(crate) mod microphone;
 pub mod preferences;
 #[cfg(feature = "publish")]
@@ -12,20 +13,24 @@ pub(crate) mod publish;
 pub mod selection;
 
 pub use crate::platform::display::detect_local_display;
-#[cfg(feature = "publish")]
-pub(crate) use farwing_client_core::media::{capture, encoding};
 pub use farwing_client_core::media::{
     CodecPreference, ConnectionMediaOptions, FrameRateChoice, LocalDisplayInfo, TransportChoice,
     VideoCodec,
 };
 #[cfg(feature = "controller")]
 pub(crate) use farwing_client_core::media::{ConnectionMediaProfile, decode_api, decoder_result};
-pub(crate) use farwing_client_core::media::{camera, desktop_tracks, geometry, video_color};
+pub(crate) use farwing_client_core::media::{camera, geometry, video_color};
+#[cfg(feature = "controller")]
+pub(crate) use farwing_client_core::media::desktop_tracks;
+#[cfg(feature = "publish")]
+pub(crate) use farwing_client_core::media::{capture, encoding};
 // Frame encryption is used by publishing and by the host; a build that only
 // views has it inside the shared session.
 #[allow(unused_imports)]
 pub(crate) use farwing_client_core::media::frame_crypto;
-pub(crate) use farwing_net::{av1, frame_meta, video_format};
+pub(crate) use farwing_net::av1;
+#[cfg(feature = "controller")]
+pub(crate) use farwing_net::{frame_meta, video_format};
 
 /// Probe the local decoders in the background, before a viewer connects
 /// with this decoding mode. `delay` lets a background start settle first.

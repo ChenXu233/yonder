@@ -223,7 +223,7 @@ pub async fn host(
             if client.host.power_allowed() { "是" } else { "否（在设备中心连接设置中开启）" }
         );
         println!("正在准备本机采集与编码能力……");
-        let mut probe = crate::session::startup::Probe::start(&client.host);
+        let mut probe = crate::session::startup::start(&client.host);
         let mut presence = None::<ActivePresence>;
         let mut assist_id = String::new();
         let mut announced = false;
@@ -1408,7 +1408,7 @@ fn direct_host() -> Result<(Option<String>, crate::transport::direct::managed::H
         let (account, state) = managed::query().context("无法读取后台服务的直连状态")?;
         Ok((Some(account), state))
     } else {
-        Ok((None, managed::HostDirect::current()))
+        Ok((None, managed::current()))
     }
 }
 

@@ -9,11 +9,7 @@
 
 pub(crate) use crate::protocol::keyboard::{KEYBOARD, CONSUMER};
 #[cfg(test)]
-use crate::protocol::keyboard::modifier;
-#[cfg(feature = "host")]
-pub(crate) use crate::protocol::keyboard::LOCKS;
-#[cfg(any(feature = "host", test))]
-pub(crate) use crate::protocol::keyboard::lock_index;
+use crate::protocol::keyboard::{lock_index, modifier};
 
 const K: u32 = KEYBOARD;
 const C: u32 = CONSUMER;
@@ -365,6 +361,7 @@ mod tests {
         assert_eq!(scan(K | 0x32), Some(0x2b));
         assert_eq!(scan(K | 0x46), Some(0xe037));
         assert_eq!(scan(K | 0x48), Some(0x45));
+        assert_eq!(scan(K | 0xa5), None);
     }
 
     #[test]

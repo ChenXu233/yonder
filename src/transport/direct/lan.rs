@@ -3,8 +3,6 @@
 use farwing_client_core::transport::direct::lan;
 #[cfg(feature = "controller")]
 pub(crate) use farwing_client_core::transport::direct::lan::Found;
-#[cfg(feature = "host")]
-pub(crate) use farwing_client_core::transport::direct::lan::{Announcer, Responder};
 
 #[cfg(feature = "controller")]
 pub(crate) async fn discover(wait: std::time::Duration) -> anyhow::Result<Vec<Found>> {

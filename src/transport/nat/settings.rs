@@ -2,17 +2,8 @@
 use crate::transport::NETWORK;
 pub(crate) use farwing_client_core::transport::nat::Settings;
 
-pub(crate) fn load() -> Settings {
-    NETWORK.load()
-}
-
 pub(crate) fn current() -> Settings {
     NETWORK.current()
-}
-
-#[cfg(feature = "host")]
-pub(crate) fn subscribe() -> tokio::sync::watch::Receiver<Settings> {
-    NETWORK.subscribe()
 }
 
 #[cfg(feature = "host")]

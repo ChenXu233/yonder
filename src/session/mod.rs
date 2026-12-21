@@ -9,7 +9,7 @@ pub(crate) mod host;
 pub(crate) mod host_client;
 #[cfg(any(feature = "controller", feature = "host"))]
 pub(crate) mod presence;
-#[cfg(feature = "host")]
+#[cfg(feature = "desktop")]
 pub(crate) use farwing_client_core::session::reconnect;
 #[cfg(feature = "host")]
 pub(crate) mod startup;

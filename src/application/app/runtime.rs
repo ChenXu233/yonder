@@ -983,7 +983,7 @@ pub(super) async fn gui_worker_loop(
             if probe.is_none() {
                 probe = Some((
                     catalog_generation,
-                    crate::session::startup::Probe::start(&owner.hosting.host),
+                    crate::session::startup::start(&owner.hosting.host),
                 ));
             }
             if let Some((_, running)) = &mut probe

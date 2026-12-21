@@ -13,8 +13,6 @@ use farwing_client_core::features::clipboard::{
     Backend, Clipboard as Exchange, MAX_FILES, Session,
     exchange::{FILE_BLOCK, MAX_DATA},
 };
-#[cfg(feature = "host")]
-pub(crate) use farwing_client_core::features::clipboard::{is_bulk, reject_request};
 pub(crate) use farwing_client_core::features::drag_drop::FileSummary;
 pub(crate) use native::FileOffer;
 use std::{

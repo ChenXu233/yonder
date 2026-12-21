@@ -2,7 +2,7 @@
 #[cfg(feature = "host")]
 mod host;
 #[cfg(feature = "host")]
-pub(crate) use host::Host;
+pub(crate) use host::start;
 #[cfg(feature = "controller")]
 pub(crate) mod service;
 #[cfg(feature = "desktop")]

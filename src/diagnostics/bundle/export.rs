@@ -30,24 +30,23 @@ pub(crate) struct Input {
     pub summary: Value,
     pub private_values: Vec<String>,
 }
-pub(crate) struct Exported {
-    pub path: PathBuf,
-    pub logs: usize,
-    pub warnings: usize,
-    ephemeral: bool,
-}
-impl Drop for Exported {
-    fn drop(&mut self) {
-        if self.ephemeral {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
+pub(crate) use farwing_client_core::diagnostics::bundle::export::Exported;
+use farwing_client_core::diagnostics::bundle::export::{Export, ExportedResult};
+
 pub(crate) struct Task {
     pub receiver: std::sync::mpsc::Receiver<std::result::Result<Exported, String>>,
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<Progress>>,
 }
+impl Export for Task {
+    fn try_recv(&self) -> Result<ExportedResult, std::sync::mpsc::TryRecvError> {
+        self.receiver.try_recv()
+    }
+    fn progress(&self) -> Progress {
+        self.progress()
+    }
+}
+
 impl Drop for Task {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
@@ -420,12 +419,7 @@ fn export(
         drop(file);
         cancelled(cancel)?;
         fs::rename(&temporary, &path)?;
-        Ok(Exported {
-            path: path.clone(),
-            logs,
-            warnings: warnings.len(),
-            ephemeral,
-        })
+        Ok(Exported::new(path.clone(), logs, warnings.len(), ephemeral))
     })();
     result
 }

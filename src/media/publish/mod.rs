@@ -8,11 +8,8 @@ pub(crate) mod sending;
 
 #[cfg(feature = "host")]
 pub(crate) use farwing_client_core::media::publish::{
-    ActiveEncoding, EncoderCodec, EncoderMode, EncodingSettings, VideoConfig, format, parameters,
-    recovery, send_control,
+    EncoderCodec, EncoderMode, EncodingSettings, format,
 };
-#[cfg(feature = "host")]
-pub(crate) use sending::transport;
 
 /// For measurements, restrict this process to one encoder family.
 #[cfg(feature = "host")]

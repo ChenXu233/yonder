@@ -2,9 +2,8 @@
 mod overlay;
 
 pub(crate) use farwing_client_core::features::host::participants::{
-    MemberView, Membership, PointerView, Profile, Refusal, broadcast_host_event, display_changed,
-    host_event_after, members, release_control, set_watching, snapshot, subscribe, take_control, touch,
-    validate_holder, holds_control,
+    MemberView, Membership, PointerView, Profile, broadcast_host_event, members, snapshot,
+    subscribe,
 };
 
 pub(crate) fn join(

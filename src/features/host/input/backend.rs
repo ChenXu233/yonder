@@ -1,9 +1,5 @@
 //! Local and service execution share the same engine and ownership contract.
-use super::{
-    broker::Remote,
-    engine::{Engine, Geometry},
-    wire::Event,
-};
+use super::{Geometry, broker::Remote, engine::Engine, wire::Event};
 use crate::i18n::t;
 use anyhow::Result;
 
@@ -13,10 +9,13 @@ pub(super) enum Backend {
     Local(Engine),
     Service(Remote),
 }
-impl Backend {
+impl farwing_client_core::features::host::input::Backend for Backend {
+    fn supports_key(usage: u32) -> bool {
+        crate::platform::windows::input::keyboard::scan(usage).is_some()
+    }
     /// The background host, like the portable host, injects through the
     /// service's input agent.
-    pub fn new(require_service: bool, permitted: impl Fn() -> bool) -> Result<Self> {
+    fn new(require_service: bool, permitted: impl Fn() -> bool) -> Result<Self> {
         Ok(match Remote::connect(permitted)? {
             Some(remote) => Self::Service(remote),
             None => {
@@ -29,23 +28,23 @@ impl Backend {
             }
         })
     }
-    pub fn service(&self) -> bool {
+    fn service(&self) -> bool {
         matches!(self, Self::Service(_))
     }
-    pub fn healthy(&self) -> bool {
+    fn healthy(&self) -> bool {
         match self {
             Self::Local(_) => true,
             Self::Service(remote) => remote.healthy(),
         }
     }
-    pub fn backend(&self) -> &str {
+    fn backend(&self) -> &str {
         match self {
             Self::Local(e) => e.backend(),
             Self::Service(e) => e.backend(),
         }
     }
     /// `hold` is the owner's held-key timeout.
-    pub fn apply(
+    fn apply(
         &mut self,
         events: Vec<Event>,
         geometry: Geometry,
@@ -64,19 +63,19 @@ impl Backend {
             Self::Service(e) => e.apply(events, geometry, hold, permitted),
         }
     }
-    pub fn release(&mut self) -> Result<()> {
+    fn release(&mut self) -> Result<()> {
         match self {
             Self::Local(e) => e.release(),
             Self::Service(e) => e.release(),
         }
     }
-    pub fn synchronize(&mut self, geometry: Geometry) -> Result<()> {
+    fn synchronize(&mut self, geometry: Geometry) -> Result<()> {
         match self {
             Self::Local(e) => e.synchronize(geometry),
             Self::Service(e) => e.synchronize(geometry),
         }
     }
-    pub fn tick(&mut self) -> Result<()> {
+    fn tick(&mut self) -> Result<()> {
         match self {
             Self::Local(e) => e.tick(),
             Self::Service(e) => e.tick(),

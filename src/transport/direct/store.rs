@@ -5,12 +5,15 @@ use crate::account::api::DeviceList;
 use crate::transport::NETWORK;
 #[cfg(feature = "host")]
 use anyhow::Result;
+pub(crate) use farwing_client_core::transport::direct::store::KnownHost;
+#[cfg(feature = "controller")]
+pub(crate) use farwing_client_core::transport::direct::store::OwnDevice;
+#[cfg(feature = "desktop")]
+pub(crate) use farwing_client_core::transport::direct::store::device_id_of;
 #[cfg(feature = "host")]
 pub(crate) use farwing_client_core::transport::direct::store::{
-    FriendDevice, TrustedDevice, device_id_of, with_view,
+    FriendDevice, TrustedDevice, with_view,
 };
-#[cfg(any(feature = "controller", feature = "host"))]
-pub(crate) use farwing_client_core::transport::direct::store::{KnownHost, OwnDevice};
 
 #[cfg(feature = "host")]
 mod hosting;
@@ -25,11 +28,6 @@ pub(crate) fn known_hosts() -> Vec<KnownHost> {
 #[cfg(feature = "controller")]
 pub(crate) fn known_host(device_id: &str) -> Option<KnownHost> {
     NETWORK.records.known_host(device_id)
-}
-
-#[cfg(feature = "host")]
-pub(crate) fn remember_host(host: KnownHost) {
-    NETWORK.records.save_known_host(host)
 }
 
 #[cfg(feature = "host")]
@@ -49,11 +47,6 @@ pub(crate) fn device_list(user_id: &str) -> Option<DeviceList> {
 #[cfg(feature = "controller")]
 pub(crate) fn own_devices(user_id: &str) -> Vec<OwnDevice> {
     NETWORK.records.own_devices(user_id)
-}
-
-#[cfg(feature = "host")]
-pub(crate) fn own_device(user_id: &str, public_key: &str) -> Option<OwnDevice> {
-    NETWORK.records.own_device(user_id, public_key)
 }
 
 #[cfg(feature = "controller")]

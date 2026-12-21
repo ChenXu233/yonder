@@ -1,6 +1,5 @@
 //! Local controlled-device services; access policy and media sessions have separate owners.
 mod access;
-pub(crate) use farwing_client_core::features::host::shared_view;
 pub(crate) mod bandwidth;
 pub(crate) mod cameras;
 pub(crate) mod listen;
@@ -23,7 +22,7 @@ pub(crate) use settings::HostSettings;
 pub(crate) use settings::Store as SettingsStore;
 pub(crate) mod wol;
 
-use crate::media::publish::{EncodingSettings, VideoConfig, format, parameters, recovery};
+use crate::media::publish::{EncodingSettings, format};
 use std::sync::{Mutex, MutexGuard};
 
 pub(crate) fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -33,7 +32,7 @@ pub(crate) fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub(crate) use access::{
-    AccessRequest, ActiveEncoding, Handle, Lease, RemoteAction, SessionLease, Status,
+    AccessRequest, Handle, Lease, RemoteAction, SessionLease, Status,
 };
 
 use crate::platform::{capture, encoder};

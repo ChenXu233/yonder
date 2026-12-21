@@ -9,10 +9,6 @@ use farwing_client_core::features::drag_drop::{
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
-#[cfg(feature = "host")]
-pub(crate) use shared::{HostPolicy, Outgoing, Role};
-#[cfg(feature = "host")]
-pub(crate) type Endpoint = shared::Endpoint<Windows>;
 #[cfg(feature = "controller")]
 pub(crate) use shared::Stage;
 #[cfg(feature = "controller")]

@@ -28,9 +28,6 @@ mod warmup;
 #[cfg(feature = "host")]
 pub(crate) use warmup::{keep_for_reconnect, warm_up};
 
-#[cfg(feature = "host")]
-pub(crate) use super::desktop_state::session_locked;
-
 fn active_source_names(targets: Vec<super::display::topology::Target>) -> Option<Vec<String>> {
     if targets
         .iter()

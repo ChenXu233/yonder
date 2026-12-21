@@ -9,6 +9,7 @@ pub(crate) mod drag_drop;
 pub(crate) mod file_transfer;
 #[cfg(feature = "host")]
 pub(crate) mod host;
+#[cfg(feature = "controller")]
 pub(crate) use farwing_client_core::features::remote_cursor;
 #[cfg(feature = "controller")]
 pub(crate) use farwing_client_core::features::participants;
