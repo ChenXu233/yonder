@@ -3,6 +3,7 @@ use crate::controls::{ACCENT, paint_close, quiet_button};
 use crate::theme::{self, HOVER, LINE, MUTED, SURFACE, TEXT};
 use egui::{Color32, RichText, Stroke, vec2};
 
+pub mod fullscreen;
 mod icons;
 pub use icons::{AnnotationIcon, paint_annotation_icon, paint_plugin_icon};
 mod caption;

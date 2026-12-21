@@ -1,16 +1,22 @@
-//! User-local player shortcuts. Hook reads are atomic and never perform file IO.
+//! Windows keyboard and file ownership for the shared shortcut profile.
 use crate::i18n::t;
 mod watcher;
-use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+#[cfg(feature = "desktop")]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
+use farwing_client_core::features::viewer_shortcuts as shortcuts;
+use shortcuts::Runtime;
+#[cfg(feature = "desktop")]
+use shortcuts::Settings;
+pub(crate) use shortcuts::{Action, Binding};
+#[cfg(feature = "desktop")]
+use std::time::Duration;
 use std::{
-    io::Read,
     path::PathBuf,
     sync::{
-        Mutex, OnceLock,
+        OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
 };
 pub(crate) use watcher::Watcher;
 use windows::Win32::UI::{
@@ -23,181 +29,68 @@ use windows::Win32::{
     System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Action {
-    ReleaseMouse,
-    Fullscreen,
-    Close,
-    Performance,
-    MiniWindow,
-}
-impl Action {
-    pub const ALL: [Self; 5] = [
-        Self::ReleaseMouse,
-        Self::Fullscreen,
-        Self::Close,
-        Self::Performance,
-        Self::MiniWindow,
-    ];
-    pub fn label(self) -> &'static str {
-        let t = &t().viewer;
-        match self {
-            Self::ReleaseMouse => t.shortcut_release_control,
-            Self::Fullscreen => t.shortcut_fullscreen,
-            Self::Close => t.shortcut_close,
-            Self::Performance => t.shortcut_performance,
-            Self::MiniWindow => t.shortcut_mini_window,
+fn binding_label(binding: Binding) -> String {
+    let key = binding.key;
+    if (96..=111).contains(&key) || key >= 186 {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyNameTextW, MAPVK_VK_TO_VSC};
+        let scan = unsafe { MapVirtualKeyW(u32::from(key), MAPVK_VK_TO_VSC) };
+        let mut buffer = [0u16; 64];
+        let count = unsafe { GetKeyNameTextW((scan << 16) as i32, &mut buffer) };
+        if count > 0 {
+            return binding.label(
+                "Win",
+                Some(String::from_utf16_lossy(&buffer[..count as usize])),
+            );
         }
     }
-    fn index(self) -> usize {
-        self as usize
-    }
+    crate::ui::shortcuts::label(key, binding.modifiers)
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Binding {
-    pub key: u16,
-    pub modifiers: u8,
+
+fn check_platform(binding: Binding) -> Result<()> {
+    ensure!(
+        !(binding.key == 46 && binding.modifiers & 5 == 5)
+            && !(binding.key == 76 && binding.modifiers & 8 != 0),
+        t().viewer.shortcut_reserved_by_windows
+    );
+    Ok(())
 }
-impl Binding {
-    pub fn label(self) -> String {
-        if self.key >= 96 && self.key <= 111 || self.key >= 186 {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyNameTextW, MAPVK_VK_TO_VSC};
-            let scan = unsafe { MapVirtualKeyW(u32::from(self.key), MAPVK_VK_TO_VSC) };
-            let mut buffer = [0u16; 64];
-            let count = unsafe { GetKeyNameTextW((scan << 16) as i32, &mut buffer) };
-            if count > 0 {
-                let mut names = Vec::new();
-                for (bit, name) in [(1, "Ctrl"), (2, "Shift"), (4, "Alt"), (8, "Win")] {
-                    if self.modifiers & bit != 0 {
-                        names.push(name.to_owned());
-                    }
-                }
-                names.push(String::from_utf16_lossy(&buffer[..count as usize]));
-                return names.join(" + ");
-            }
-        }
-        crate::ui::shortcuts::label(self.key, self.modifiers)
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Settings {
-    schema: u8,
-    pub bindings: [Option<Binding>; 5],
-}
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            schema: 1,
-            bindings: [90, 70, 81, 83, 77].map(|key| Some(Binding { key, modifiers: 7 })),
-        }
-    }
-}
-impl Settings {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(self.schema == 1, t().viewer.shortcut_format_unsupported);
-        for (index, binding) in self.bindings.iter().enumerate() {
-            if let Some(b) = binding {
-                ensure!(
-                    (8..=254).contains(&b.key)
-                        && !matches!(b.key,16..=18|91..=92|160..=165|229|231)
-                        && b.modifiers <= 15,
-                    t().viewer.shortcut_key_unsupported
-                );
-                ensure!(
-                    !(b.key == 27 && b.modifiers == 0),
-                    t().viewer.shortcut_esc_needs_modifier
-                );
-                ensure!(
-                    !(b.key == 46 && b.modifiers & 5 == 5)
-                        && !(b.key == 76 && b.modifiers & 8 != 0),
-                    t().viewer.shortcut_reserved_by_windows
-                );
-                if let Some(other) = self.bindings[..index].iter().position(|v| v == binding) {
-                    bail!((t().viewer.shortcut_duplicate)(Action::ALL[other].label()));
-                }
-            }
-        }
-        Ok(())
-    }
-    /// 12 bits a binding: the key (below 255) and four modifier bits.
-    fn packed(&self) -> u64 {
-        self.bindings.iter().enumerate().fold(0, |value, (i, b)| {
-            value | (b.map_or(0, |b| u64::from(b.key) | (u64::from(b.modifiers) << 8)) << (i * 12))
-        })
-    }
-    fn unpack(packed: u64) -> Self {
-        Self {
-            schema: 1,
-            bindings: std::array::from_fn(|i| {
-                let word = ((packed >> (i * 12)) & 0xFFF) as u16;
-                (word != 0).then_some(Binding {
-                    key: word & 255,
-                    modifiers: (word >> 8) as u8,
-                })
-            }),
-        }
-    }
-}
-struct Cache {
-    revision: u64,
-    checked: Option<Instant>,
-    bytes: Option<Vec<u8>>,
-    error: Option<String>,
-}
-struct Runtime {
-    active: AtomicU64,
-    capture: AtomicU64,
-    typing: AtomicU64,
-    cache: Mutex<Cache>,
-}
-fn runtime() -> &'static Runtime {
+
+static CAPTURE: AtomicU64 = AtomicU64::new(0);
+static TYPING: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn runtime() -> &'static Runtime {
     static R: OnceLock<Runtime> = OnceLock::new();
-    R.get_or_init(|| Runtime {
-        active: AtomicU64::new(Settings::default().packed()),
-        capture: AtomicU64::new(0),
-        typing: AtomicU64::new(0),
-        cache: Mutex::new(Cache {
-            revision: 0,
-            checked: None,
-            bytes: None,
-            error: None,
-        }),
-    })
+    R.get_or_init(|| Runtime::new(check_platform))
 }
+
 pub(crate) fn revision() -> u64 {
-    runtime().active.load(Ordering::Acquire)
+    runtime().revision()
 }
+
 pub(crate) fn match_key(key: u16, modifiers: u8) -> Option<Action> {
-    let s = Settings::unpack(revision());
-    Action::ALL
-        .into_iter()
-        .find(|a| s.bindings[a.index()] == Some(Binding { key, modifiers }))
+    runtime().match_key(key, modifiers)
 }
+
 pub(crate) fn label(action: Action) -> String {
     bound(action).unwrap_or_else(|| t().controls.shortcut_unbound.into())
 }
 /// The action's shortcut, or `None` while it has none.
 pub(crate) fn bound(action: Action) -> Option<String> {
-    Settings::unpack(revision()).bindings[action.index()].map(Binding::label)
+    runtime().binding(action).map(binding_label)
 }
 pub(crate) fn capture_active() -> bool {
-    let owner = runtime().capture.load(Ordering::Acquire);
+    let owner = CAPTURE.load(Ordering::Acquire);
     owner != 0 && owner == unsafe { GetForegroundWindow().0 as u64 }
 }
 pub(crate) fn set_text_owner(owner: u64, active: bool) {
     if active {
-        runtime().typing.store(owner, Ordering::Release);
+        TYPING.store(owner, Ordering::Release);
     } else {
-        let _ = runtime()
-            .typing
-            .compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire);
+        let _ = TYPING.compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 pub(crate) fn suspended() -> bool {
     capture_active() || {
-        let owner = runtime().typing.load(Ordering::Acquire);
+        let owner = TYPING.load(Ordering::Acquire);
         owner != 0 && owner == unsafe { GetForegroundWindow().0 as u64 }
     }
 }
@@ -231,77 +124,17 @@ pub(crate) fn physical_key(key: winit::keyboard::PhysicalKey) -> Option<u16> {
         .map(|scan| unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) as u16 })
         .filter(|key| *key != 0)
 }
+
 pub(crate) fn modifiers(m: winit::keyboard::ModifiersState) -> u8 {
-    u8::from(m.control_key())
-        | (u8::from(m.shift_key()) << 1)
-        | (u8::from(m.alt_key()) << 2)
-        | (u8::from(m.super_key()) << 3)
+    shortcuts::modifiers(m.control_key(), m.shift_key(), m.alt_key(), m.super_key())
 }
 fn path() -> Result<PathBuf> {
     let base = crate::product::local_data_dir().context(t().viewer.no_local_settings_dir)?;
-    Ok(base.join("shortcuts.json"))
+    Ok(base.join(shortcuts::FILE_NAME))
 }
-fn read(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let mut bytes = Vec::new();
-    file.take(8193).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 8192, t().viewer.shortcut_settings_too_large);
-    Ok(Some(bytes))
-}
+
 fn refresh() {
-    let revision = {
-        let mut cache = runtime().cache.lock().unwrap_or_else(|e| e.into_inner());
-        if cache
-            .checked
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
-        {
-            return;
-        }
-        cache.checked = Some(Instant::now());
-        cache.revision
-    };
-    let result = path().and_then(|p| read(&p));
-    apply_refresh(runtime(), revision, result);
-}
-fn apply_refresh(state: &Runtime, revision: u64, result: Result<Option<Vec<u8>>>) {
-    let mut cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.revision != revision {
-        return;
-    }
-    cache.revision = cache.revision.wrapping_add(1);
-    match result {
-        Ok(bytes) => {
-            if bytes == cache.bytes && cache.error.is_none() {
-                return;
-            }
-            let parsed = bytes
-                .as_ref()
-                .map_or_else(
-                    || Ok(Settings::default()),
-                    |b| {
-                        serde_json::from_slice::<Settings>(b)
-                            .context(t().viewer.shortcut_settings_invalid)
-                    },
-                )
-                .and_then(|s| {
-                    s.validate()?;
-                    Ok(s)
-                });
-            cache.bytes = bytes;
-            match parsed {
-                Ok(s) => {
-                    state.active.store(s.packed(), Ordering::Release);
-                    cache.error = None;
-                }
-                Err(e) => cache.error = Some(e.to_string()),
-            }
-        }
-        Err(e) => cache.error = Some(e.to_string()),
-    }
+    runtime().refresh(path);
 }
 #[cfg(feature = "desktop")]
 struct FileGuard(HANDLE);
@@ -315,8 +148,7 @@ impl Drop for FileGuard {
     }
 }
 #[cfg(feature = "desktop")]
-fn save(expected: &Option<Vec<u8>>, settings: &Settings) -> Result<()> {
-    settings.validate()?;
+fn lock_file() -> Result<(PathBuf, FileGuard)> {
     let name = windows::core::HSTRING::from(crate::product::local_object("Shortcuts.Settings"));
     let handle = unsafe { CreateMutexW(None, false, &name) }?;
     let wait = unsafe { WaitForSingleObject(handle, 3000) };
@@ -326,21 +158,8 @@ fn save(expected: &Option<Vec<u8>>, settings: &Settings) -> Result<()> {
         }
         bail!(t().viewer.shortcut_saving_elsewhere);
     }
-    let _guard = FileGuard(handle);
-    let path = path()?;
-    ensure!(
-        &read(&path)? == expected,
-        t().viewer.shortcut_changed_elsewhere
-    );
-    let bytes = serde_json::to_vec_pretty(settings)?;
-    crate::storage::write_bytes(&path, &bytes)?;
-    let mut cache = runtime().cache.lock().unwrap_or_else(|e| e.into_inner());
-    cache.revision = cache.revision.wrapping_add(1);
-    runtime().active.store(settings.packed(), Ordering::Release);
-    cache.bytes = Some(bytes);
-    cache.error = None;
-    cache.checked = Some(Instant::now());
-    Ok(())
+    let guard = FileGuard(handle);
+    Ok((path()?, guard))
 }
 
 #[cfg(feature = "desktop")]
@@ -372,12 +191,7 @@ impl Editor {
     }
     pub fn cancel_recording(&mut self) {
         if self.owner != 0 {
-            let _ = runtime().capture.compare_exchange(
-                self.owner,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            let _ = CAPTURE.compare_exchange(self.owner, 0, Ordering::AcqRel, Ordering::Acquire);
         }
         self.recording = None;
         self.pending_binding = None;
@@ -398,28 +212,22 @@ impl Editor {
             self.cancel_recording();
         } else if self.pending_unsupported {
             self.pending_unsupported = false;
-            self.error = Some(t().viewer.shortcut_key_unsupported.into());
+            self.error = Some(t().features.shortcut_key_unsupported.into());
         }
     }
     fn reload(&mut self) {
         self.cancel_recording();
-        let cache = runtime().cache.lock().unwrap_or_else(|e| e.into_inner());
-        let s = Settings::unpack(revision());
-        self.draft = Some(s.clone());
-        self.baseline = Some(s);
-        self.expected = cache.bytes.clone();
-        self.error = cache.error.clone();
+        let snapshot = runtime().snapshot();
+        self.draft = Some(snapshot.settings.clone());
+        self.baseline = Some(snapshot.settings);
+        self.expected = snapshot.bytes;
+        self.error = snapshot.error;
     }
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         if self.recording.is_none()
             && self.draft.is_some()
             && self.draft == self.baseline
-            && self.expected
-                != runtime()
-                    .cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .bytes
+            && runtime().changed_since(self.expected.as_deref())
         {
             self.reload();
         }
@@ -517,10 +325,12 @@ impl Editor {
                             };
                         let b = Binding {
                             key,
-                            modifiers: u8::from(modifiers.ctrl)
-                                | (u8::from(modifiers.shift) << 1)
-                                | (u8::from(modifiers.alt) << 2)
-                                | (u8::from(win) << 3),
+                            modifiers: shortcuts::modifiers(
+                                modifiers.ctrl,
+                                modifiers.shift,
+                                modifiers.alt,
+                                win,
+                            ),
                         };
                         self.pending_binding = Some(b);
                         self.pending_unsupported = false;
@@ -535,10 +345,7 @@ impl Editor {
             let win = unsafe { GetAsyncKeyState(91) < 0 || GetAsyncKeyState(92) < 0 };
             let (keys_down, mods) = ui.input(|i| (!i.keys_down.is_empty(), i.modifiers));
             if keys_down && let Some(binding) = &mut self.pending_binding {
-                binding.modifiers |= u8::from(mods.ctrl)
-                    | (u8::from(mods.shift) << 1)
-                    | (u8::from(mods.alt) << 2)
-                    | (u8::from(win) << 3);
+                binding.modifiers |= shortcuts::modifiers(mods.ctrl, mods.shift, mods.alt, win);
             }
             let released = !keys_down
                 && !mods.any()
@@ -560,7 +367,7 @@ impl Editor {
                 ui.set_width(ui.available_width());
                 for (index, action) in Action::ALL.into_iter().enumerate() {
                     let binding =
-                        self.draft.as_ref().unwrap().bindings[action.index()].map(Binding::label);
+                        self.draft.as_ref().unwrap().bindings[action.index()].map(binding_label);
                     match crate::ui::controls::shortcut_row(
                         ui,
                         index,
@@ -569,7 +376,7 @@ impl Editor {
                         self.recording == Some(action),
                         self.pending_binding
                             .filter(|_| self.recording == Some(action))
-                            .map(Binding::label)
+                            .map(binding_label)
                             .as_deref(),
                         index == 3,
                     ) {
@@ -578,7 +385,7 @@ impl Editor {
                             self.cancel_recording();
                             self.recording = Some(action);
                             self.owner = unsafe { GetForegroundWindow().0 as u64 };
-                            runtime().capture.store(self.owner, Ordering::Release);
+                            CAPTURE.store(self.owner, Ordering::Release);
                             self.error = None;
                         }
                         crate::ui::controls::ShortcutRowAction::Cancel => self.cancel_recording(),
@@ -592,10 +399,8 @@ impl Editor {
             });
         ui.add_space(16.0);
         let validation = if self.recording.is_none() {
-            self.draft
-                .as_ref()
-                .unwrap()
-                .validate()
+            runtime()
+                .validate(self.draft.as_ref().unwrap())
                 .err()
                 .map(|e| e.to_string())
         } else {
@@ -637,7 +442,11 @@ impl Editor {
                     )
                     .clicked()
                 {
-                    match save(&self.expected, self.draft.as_ref().unwrap()) {
+                    match runtime().save(
+                        self.expected.as_deref(),
+                        self.draft.as_ref().unwrap(),
+                        lock_file,
+                    ) {
                         Ok(()) => self.reload(),
                         Err(e) => self.error = Some(e.to_string()),
                     }
@@ -659,4 +468,22 @@ impl Editor {
             });
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_reserves_secure_attention_and_lock_screen() {
+    use shortcuts::modifiers;
+    let reserved = |key, mask| {
+        check_platform(Binding {
+            key,
+            modifiers: mask,
+        })
+        .is_err()
+    };
+    assert!(reserved(46, modifiers(true, false, true, false)));
+    assert!(reserved(46, modifiers(true, true, true, false)));
+    assert!(reserved(76, modifiers(false, false, false, true)));
+    assert!(!reserved(46, modifiers(true, false, false, false)));
+    assert!(!reserved(76, modifiers(true, true, true, false)));
 }

@@ -13,7 +13,8 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 | 主控：登录、连接、观看 | 共享库已覆盖，有可运行的参考（第 4 节） |
 | 观看窗口 | 解码切换、画面队列、追帧和尺寸计算已共享。使用 egui 时还可直接复用观看控件与紧凑性能面板 |
 | 设备在线状态与列表 | 共享库负责实时连接、断线恢复、推送合并、设备分组和详情缓存。应用负责账号存储、进程协调和界面 |
-| 主控：键鼠输入、声音与麦克风、文件、端口转发 | 状态机、处理和传输在共享库，应用接上采集、设备选择和界面（第 4、5 节） |
+| 主控：键鼠、触控、笔与观看快捷键 | 输入归属、坐标映射、快捷键匹配和窗口焦点策略已共享。应用采集原生事件并执行系统操作 |
+| 主控：声音与麦克风、文件、端口转发 | 状态机、处理和传输在共享库，应用接上采集、设备选择和界面（第 4、5 节） |
 | 主控：远程诊断、被控端升级后的重连 | 诊断下载、完整性校验和重连在共享库，应用负责选择保存目录和展示进度（第 4 节） |
 | 主控：剪贴板 | 请求、传输、流量控制和内存后端已共享。应用负责本机格式与系统剪贴板（第 4 节） |
 | 主控：拖放 | 握手、双向拖放、文件交换、原手势交还和取消已共享。应用接入本机拖放、文件对象和指针操作（第 4 节） |
@@ -142,6 +143,23 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 3. **画面与输入对齐。** 将宽高比和旋转应用到画面尺寸，再把画面尺寸、客户区尺寸和标题栏高度交给 [`video_rect`](../../crates/client-core/src/media/geometry/viewer.rs)。渲染、鼠标映射与覆盖层使用同一矩形。窗口尺寸调整使用 `WindowAspect`，工作区和标题栏均按物理像素传入。平台决定何时响应窗口事件和提交尺寸请求。
 4. **绘制界面。** 在创建 egui 上下文后设置字体并调用 [`theme::configure`](../../crates/ui/src/theme.rs)。[`viewer`](../../crates/ui/src/viewer.rs) 接收标签与当前状态，调用方处理返回的交互结果。`screen_tab` 的关闭提示传 `None` 时，图标区域也用于选择标签。[`hud::compact`](../../crates/ui/src/hud.rs) 接收双声道线性电平、静音状态和文本绘制回调。性能快照、告警与本地化仍由应用提供，参考 [Windows 适配](../../src/application/viewer/hud.rs)。
 
+### 观看窗口的输入与重绘
+
+启用 `controller`。窗口输入策略放在 `farwing_client_core::features::remote_input`，可直接用于其他窗口框架。使用 egui 的应用还可复用 `farwing-ui` 的重绘调度和全屏工具栏。
+
+| 接入点 | 应用传入 | 共享实现负责 |
+| --- | --- | --- |
+| [`key_route::KeyRoute`](../../crates/client-core/src/features/remote_input/key_route.rs) | 稳定的本地按键和鼠标按钮槽位、窗口标识、事件时间、可选的物理键码 | 区分当前窗口与上次取得控制时按住的键，关联采集与窗口两路事件，按顺序取出就绪事件 |
+| [`pointer`](../../crates/client-core/src/features/remote_input/pointer.rs) | 客户区物理坐标、画面矩形、缩放比例、界面遮挡判断和屏幕尺寸 | 判断画面命中、限制拖动范围、映射绝对和相对鼠标、处理滚轮、触点编号与笔事件 |
+| [`window::WindowInput`](../../crates/client-core/src/features/remote_input/window.rs) | 每个窗口各一份状态，输入修饰键、按下、失焦和遮挡事件 | 决定是否取消拖放、执行一次快捷键、消费重复按键或释放输入。应用根据 `Dispatch` 执行操作 |
+| [`viewer_shortcuts::Runtime`](../../crates/client-core/src/features/viewer_shortcuts.rs) | 每份配置一个实例，提供系统保留组合检查、文件路径和跨进程锁 | 读取、校验和匹配 `shortcuts.json`，保存时比较旧内容，刷新失败时保留上次有效的绑定 |
+
+**按键先分用途。** 快捷键沿用本机配置格式第 1 版的键号和四个修饰位，用 `key_code`、`modifiers` 和 `Runtime::match_key` 匹配。发送远程按键时需要单独映射为协议的 HID 用法码。本地槽位、配置键号和 HID 用法码不能互换。原生键盘布局、输入法和全局快捷键冲突由平台处理。参考 [Windows 键盘采集](../../src/application/viewer/windows_keyboard.rs)和[快捷键配置](../../src/application/viewer_shortcuts.rs)。
+
+**焦点决定输入归属。** 每次取得控制时只采样有对应抬起事件的物理按键和按钮，键盘与鼠标使用互不冲突的槽位。输入法组合事件和合成文本消息不能参与按键归零判断，否则会一直等待并不存在的抬起事件。失去控制时调用 `KeyRoute::deactivate`，并通过 `RemoteInput` 暂停原窗口的输入。只提供窗口事件的平台可以从 `KeyRoute::window` 开始。拖放期间 Esc 优先取消拖放。窗口失焦和被遮挡都会释放输入，只有失焦才清除本地修饰键、拖放和文本输入归属。鼠标移动和按键边沿交给 `MouseTarget::report`，中途移出画面也要交付原窗口的抬起事件。参考 [Windows 指针采集](../../src/application/viewer/windows_mouse.rs)和[观看窗口](../../src/application/viewer/windows_presenter/player.rs)。
+
+**每个窗口单独调度重绘。** [`FrameSchedule`](../../crates/ui/src/window.rs) 使用显示器刷新率（毫赫兹）和单调时钟。用 `request` 传入当前会话代次及 egui 绘制轮次，窗口移动或 DPI 变化时更新刷新率。等待动画限制在约 60 Hz，播放窗口的交互重绘跟随显示器。视频帧仍由呈现线程单独调度。全屏时可用 [`FullscreenChrome`](../../crates/ui/src/viewer/fullscreen.rs) 管理工具栏的展开、自动收起与鼠标命中，应用提供按钮和本地化提示。
+
 ### 网络配置和直连
 
 每份应用配置建立一个 [`NetworkProfile`](../../crates/client-core/src/transport/nat.rs)。`ConnectionPeer::network()` 返回 `&'static NetworkProfile`，可以用 `static LazyLock` 让同一配置下的会话和后台监视任务复用它。Windows 的[创建入口](../../src/transport/mod.rs)分别在用户进程和后台服务中运行，后台服务的设置仍通过原有管道管理。
@@ -228,7 +246,7 @@ Windows 被控端由[用户会话代理](../../src/features/host/clipboard/agent
 | 协商 | `SignalSession::negotiate`：应答与连接的时限、代次、身份校验、候选交换、错误分类 | 实现 `ControllerEndpoint` |
 | 观看 | `ViewerControl`：HELLO、显示列表、选屏、采集请求；`preferred_track` 选轨 | 把 CONTROL 和 SESSION 两条通道的消息交给它 |
 | 完整的观看控制 | `controller::handle::StreamControlHandle`：在上一行之上再管画质与帧率、显示设置、控制权、批注、摄像头、麦克风协商、偏好保存 | 本机设备的接口（第 5 节）；没有的设备用 `NoDevice` |
-| 键鼠输入 | `features::remote_input::RemoteInput`：事件队列、按键状态、节流、失败后的释放与恢复 | 把采集到的按键和鼠标事件交给它 |
+| 键鼠输入 | `features::remote_input` 提供按键归属、指针映射、窗口策略和 `RemoteInput` 发送队列 | 采集本地事件、读取键盘布局、执行输入捕获和释放（第 4 节） |
 | 声音与麦克风 | `farwing_audio::playback::AudioPlayback`：收包、抖动缓冲、解码、混音、输出到设备。`farwing_audio::microphone::Microphone`：采集、编码、发送。两者实现了下面两行要用的 `Playback` 和 `Microphone` 接口 | 把它们放进 `ControlEndpoints`；设备选择、音量和电平的界面 |
 | 连接对象 | `session::controller::peer::SessionPeer`：RTC 连接、桌面会话的轨道、麦克风发送、统计和关闭顺序都在里面，并且实现了 `ControllerEndpoint`。`install_rtp_forwarder` 给出收到的轨道，声音直接交给播放 | 在 `bind` 回调里打开并绑定通道；NAT 设置（`farwing_net::nat::Config`） |
 | 经服务器转发 | `SessionPeer::start_forwarding`：跟随被控的转发指示，加入和离开转发房间、选层、更换帧密钥，画面和声音在关键帧处无缝切换 | 服务器接口（`ServerApi`）、会话号，以及读取“积极打洞”设置的函数 |
@@ -292,7 +310,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 
 - 协调同一设备的多个进程，选择前台连接或常驻服务，读取服务快照并转发本机操作。
 
-- 键鼠输入的采集。按键需要映射成线上的键码，网页端的映射在 [`server/web/src/lib/input.ts`](../../server/web/src/lib/input.ts)，消息定义见 [对端消息定义](../protocol/peer-messages.md)。
+- Win32 原始输入、钩子、焦点和按键采样、扫描码转换、输入法、光标捕获及快捷键文件监听。网页端的映射在 [`server/web/src/lib/input.ts`](../../server/web/src/lib/input.ts)，消息定义见 [对端消息定义](../protocol/peer-messages.md)。
 - 剪贴板格式注册、系统通知、OLE 延迟读取与消息泵，以及拖放窗口、文件对象、选区图像、鼠标状态和原手势的系统操作。
 - 文件路径和目录句柄、临时文件提交、文件传输与端口转发的界面。
 - 本机解码能力和显示器探测、窗口呈现、网络变化通知、本地唤醒、升级提示与输入拦截、诊断日志脱敏与打包、保存目录选择。
@@ -310,7 +328,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 | [观看会话](../../crates/client-core/src/session/controller/viewing.rs)与[远程输入](../../crates/client-core/src/features/remote_input.rs) | 已可使用。实现 `Presentation` 和 `VideoPlayer`，把本地输入事件交给共享的输入状态机 |
 | [桌面界面库](../../crates/ui/src) | 可复用主题、菜单行、输入控件、连接进度、画面标签、标题栏按钮和紧凑性能面板。应用提供本地化标签，参考 [Windows 文案接线](../../src/ui/controls/viewer_caption.rs) |
 | [解码切换](../../crates/client-core/src/media/decoder/stream.rs)、[画面队列](../../crates/client-core/src/media/present_queue.rs)与[画面几何](../../crates/client-core/src/media/geometry/viewer.rs) | 可直接使用，平台只需适配解码帧、显示参数和渲染资源。可独立于 egui 使用 |
-| [窗口循环](../../src/ui/windows.rs)与[画面呈现](../../src/application/viewer/windows_presenter/renderer.rs) | 可提取 `winit` 事件处理和布局。Win32 消息钩子、窗口句柄和 DX11 呈现需要对应平台的实现 |
+| [窗口循环](../../src/ui/windows.rs)与[画面呈现](../../src/application/viewer/windows_presenter/renderer.rs) | 已可复用窗口输入策略、重绘调度和全屏工具栏。平台仍负责原生事件循环、窗口创建与销毁、焦点与尺寸操作、设备和呈现 |
 
 要用到其中一项时，不要复制代码。先提一个只做提取的 PR：把与平台无关的部分从根包移到共享库，Windows 的行为不变。它合并之后再提平台侧的 PR。提取类的改动越小越容易合并，一次只动一个功能。
 

@@ -55,7 +55,7 @@ pub(crate) use performance::{
 pub(crate) use updates::update_actions;
 pub(crate) use viewer_caption::{
     connection_details_header, device_menu_header, screen_add, screen_tab, viewer_caption_button,
-    viewer_device_button, viewer_fullscreen_handle,
+    viewer_device_button,
 };
 
 #[cfg(feature = "desktop")]

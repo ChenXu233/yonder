@@ -1,22 +1,9 @@
 //! Viewer window: menus, toolbar, panels and notices (src/application/viewer).
 pub(crate) struct Viewer {
     // Player shortcuts (src/application/viewer_shortcuts.rs)
-    pub shortcut_release_control: &'static str,
-    pub shortcut_fullscreen: &'static str,
-    pub shortcut_close: &'static str,
-    pub shortcut_performance: &'static str,
-    pub shortcut_mini_window: &'static str,
-    pub shortcut_format_unsupported: &'static str,
-    pub shortcut_key_unsupported: &'static str,
-    pub shortcut_esc_needs_modifier: &'static str,
     pub shortcut_reserved_by_windows: &'static str,
-    /// Action name
-    pub shortcut_duplicate: fn(&str) -> String,
     pub no_local_settings_dir: &'static str,
-    pub shortcut_settings_too_large: &'static str,
-    pub shortcut_settings_invalid: &'static str,
     pub shortcut_saving_elsewhere: &'static str,
-    pub shortcut_changed_elsewhere: &'static str,
     pub shortcut_reader_failed: &'static str,
     pub shortcut_settings: &'static str,
     pub restore_defaults: &'static str,
@@ -439,21 +426,9 @@ pub(crate) struct Viewer {
 }
 
 pub(crate) const ZH_CN: Viewer = Viewer {
-    shortcut_release_control: "退出键鼠控制",
-    shortcut_fullscreen: "切换全屏",
-    shortcut_close: "关闭串流窗口",
-    shortcut_performance: "切换性能监控",
-    shortcut_mini_window: "切换小窗",
-    shortcut_format_unsupported: "不支持此快捷键配置格式",
-    shortcut_key_unsupported: "不支持此按键",
-    shortcut_esc_needs_modifier: "Esc 需配合修饰键",
     shortcut_reserved_by_windows: "此组合由 Windows 保留",
-    shortcut_duplicate: |action| format!("与“{action}”重复"),
     no_local_settings_dir: "无法确定本地设置目录",
-    shortcut_settings_too_large: "快捷键配置过大",
-    shortcut_settings_invalid: "快捷键配置无效",
     shortcut_saving_elsewhere: "其他窗口正在保存快捷键",
-    shortcut_changed_elsewhere: "快捷键已在其他窗口修改",
     shortcut_reader_failed: "无法启动快捷键设置读取线程",
     shortcut_settings: "快捷键设置",
     restore_defaults: "恢复默认",
@@ -822,21 +797,9 @@ pub(crate) const ZH_CN: Viewer = Viewer {
 };
 
 pub(crate) const EN: Viewer = Viewer {
-    shortcut_release_control: "Release keyboard and mouse",
-    shortcut_fullscreen: "Toggle full screen",
-    shortcut_close: "Close viewer window",
-    shortcut_performance: "Toggle performance monitor",
-    shortcut_mini_window: "Toggle mini window",
-    shortcut_format_unsupported: "Unsupported shortcut settings format",
-    shortcut_key_unsupported: "Key not supported",
-    shortcut_esc_needs_modifier: "Esc needs a modifier key",
     shortcut_reserved_by_windows: "Reserved by Windows",
-    shortcut_duplicate: |action| format!("Already used by \"{action}\""),
     no_local_settings_dir: "Can't find the local settings folder",
-    shortcut_settings_too_large: "Shortcut settings file too large",
-    shortcut_settings_invalid: "Invalid shortcut settings",
     shortcut_saving_elsewhere: "Another window is saving shortcuts",
-    shortcut_changed_elsewhere: "Shortcuts were changed in another window",
     shortcut_reader_failed: "Can't start reading shortcut settings",
     shortcut_settings: "Shortcuts",
     restore_defaults: "Restore defaults",

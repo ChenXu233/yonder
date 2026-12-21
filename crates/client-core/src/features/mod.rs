@@ -9,6 +9,8 @@ pub mod remote_input;
 #[cfg(feature = "controller")]
 pub mod remote_upgrade;
 #[cfg(feature = "controller")]
+pub mod viewer_shortcuts;
+#[cfg(feature = "controller")]
 pub mod viewing_settings;
 pub mod wol;
 

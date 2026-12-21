@@ -10,7 +10,10 @@ use anyhow::{Result, bail};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+pub mod key_route;
+pub mod pointer;
 pub mod polling;
+pub mod window;
 mod recovery;
 pub use recovery::{InputRecovery, InputWork};
 

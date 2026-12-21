@@ -3,3 +3,4 @@ pub mod controls;
 pub mod hud;
 pub mod theme;
 pub mod viewer;
+pub mod window;

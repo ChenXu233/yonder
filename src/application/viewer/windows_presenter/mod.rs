@@ -12,13 +12,13 @@ pub(crate) use connection::ConnectingWindowsRunConfig;
 #[cfg(feature = "desktop")]
 pub(crate) use connection::ConnectingWindowsRunner;
 pub(in crate::application::viewer) use connection::{
-    WindowsConnectionApp, run, run_connecting, ui_frame_interval,
+    WindowsConnectionApp, run, run_connecting,
 };
 pub(in crate::application::viewer) use player::ThreadedWindowsApp;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
-pub(in crate::application::viewer) use swapchain::video_rect;
+use connection::monitor_rate;
 use windows::Win32::Foundation::HWND;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::WindowEvent;

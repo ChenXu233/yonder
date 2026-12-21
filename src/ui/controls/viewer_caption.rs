@@ -2,10 +2,6 @@
 use crate::i18n::t;
 use farwing_ui::viewer::{self, ViewerCaptionIcon};
 
-pub(crate) fn viewer_fullscreen_handle(ui: &mut egui::Ui) -> (egui::Response, egui::Rect) {
-    viewer::viewer_fullscreen_handle(ui, t().controls.show_fullscreen_toolbar)
-}
-
 pub(crate) fn viewer_caption_button(
     ui: &mut egui::Ui,
     icon: ViewerCaptionIcon,
