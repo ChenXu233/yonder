@@ -1,4 +1,4 @@
-//! Windows file access for the controller's shared transfer tasks.
+//! Windows file access for the shared transfer tasks of both roles.
 use super::{
     model::{FileEntry, FileInfo, PartialFile},
     storage, wire,

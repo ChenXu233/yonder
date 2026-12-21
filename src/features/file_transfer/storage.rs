@@ -285,9 +285,6 @@ pub(super) fn open_source(root: &Path, item: &FileInfo) -> Result<File> {
     );
     Ok(f)
 }
-pub(super) fn confirm(root: &Path, item: &FileInfo, plan: &wire::ItemPlan) -> Result<u64> {
-    resume::confirm(item, plan, || open_source(root, item))
-}
 // Hold ancestor directory handles without FILE_SHARE_DELETE until finalization.
 // This prevents a selected parent being swapped for a junction during a write.
 pub(super) fn parents(root: &Path, relative: &Path, create: bool) -> Result<Vec<File>> {
@@ -739,10 +736,16 @@ mod tests {
         std::fs::create_dir_all(source.join("d")).unwrap();
         std::fs::write(source.join("d/f.bin"), b"abcdef").unwrap();
         same.modified_ns = modified_ns(&std::fs::metadata(source.join("d/f.bin")).unwrap());
-        assert_eq!(confirm(&source, &same, &resumed.plan).unwrap(), 4);
+        assert_eq!(
+            resume::confirm(&same, &resumed.plan, || open_source(&source, &same)).unwrap(),
+            4
+        );
         std::fs::write(source.join("d/f.bin"), b"abXdef").unwrap();
         same.modified_ns = modified_ns(&std::fs::metadata(source.join("d/f.bin")).unwrap());
-        assert_eq!(confirm(&source, &same, &resumed.plan).unwrap(), 0);
+        assert_eq!(
+            resume::confirm(&same, &resumed.plan, || open_source(&source, &same)).unwrap(),
+            0
+        );
         // An existing target is kept under the rename policy.
         std::fs::write(root.join("d/f.bin"), b"old").unwrap();
         let mut receiving = open(&root, &key, &resumed.partial, 4).unwrap();
