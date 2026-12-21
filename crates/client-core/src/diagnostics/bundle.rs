@@ -1,4 +1,7 @@
 //! Shared bundle limits and progress labels for local exports and remote downloads.
+#[cfg(feature = "host")]
+pub mod export;
+
 pub const ARCHIVE_LIMIT: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

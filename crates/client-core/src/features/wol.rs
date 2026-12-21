@@ -13,6 +13,22 @@ pub struct Target {
     prefix: u8,
 }
 
+/// A physical IPv4 address. Supply the inventory in route preference order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Interface {
+    pub index: u32,
+    pub name: String,
+    pub mac: [u8; 6],
+    pub ip: Ipv4Addr,
+    pub prefix: u8,
+    pub default_metric: Option<u64>,
+}
+impl Interface {
+    pub fn registration(&self) -> LanInfo {
+        LanInfo::new(self.mac, self.ip, self.prefix)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanInfo {
     pub mac: String,

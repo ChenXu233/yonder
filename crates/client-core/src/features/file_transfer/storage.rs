@@ -1,16 +1,12 @@
-//! FILE v2 history and the controller's local filesystem operations.
+//! Local FILE v2 operations for either role, and the controller's history.
 use super::{
     model::{FileEntry, FileInfo, PartialFile},
     plan::Holding,
-    state::Record,
 };
-use crate::i18n::t;
-use anyhow::{Result, ensure};
-use sha2::{Digest, Sha256};
+use anyhow::Result;
 use std::{
     fs::File,
     future::Future,
-    io::Read,
     path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
@@ -56,7 +52,18 @@ pub trait LocalFiles: 'static {
     fn cleanup(root: &Path, key: &str, items: &[PartialFile]) -> Result<()>;
 }
 
+#[cfg(feature = "controller")]
+use {
+    super::state::Record,
+    crate::i18n::t,
+    anyhow::ensure,
+    sha2::{Digest, Sha256},
+    std::io::Read,
+};
+
+#[cfg(feature = "controller")]
 pub struct Store(PathBuf);
+#[cfg(feature = "controller")]
 impl Store {
     pub fn new(data_dir: &Path, account: &str, device: &str) -> Result<Self> {
         crate::account::api::validate_device_id(device)?;

@@ -17,15 +17,28 @@ pub mod wol;
 #[cfg(feature = "host")]
 pub mod host {
     pub mod access;
+    pub mod annotation;
     pub mod assist;
+    pub mod cameras;
+    pub mod displays;
+    pub mod input;
+    pub mod microphone;
+    pub mod notifications;
+    pub mod operations;
     pub mod participants;
     pub mod settings;
     pub mod shared_view;
+
+    pub(crate) fn lock<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        value.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 pub mod stream_control {
     pub mod camera;
     pub mod control_turn;
+    #[cfg(feature = "host")]
+    pub mod publisher;
     #[cfg(feature = "controller")]
     pub mod controller;
     #[cfg(feature = "controller")]
@@ -48,9 +61,11 @@ pub mod clipboard {
 pub mod drag_drop;
 
 pub mod file_transfer {
+    #[cfg(feature = "host")]
+    pub mod host;
     #[cfg(feature = "controller")]
     pub mod service;
-    #[cfg(feature = "controller")]
+    #[cfg(any(feature = "controller", feature = "host"))]
     pub mod storage;
     #[cfg(feature = "controller")]
     mod tasks;
@@ -73,6 +88,8 @@ pub mod file_transfer {
 }
 
 pub mod port_mapping {
+    #[cfg(feature = "host")]
+    pub mod host;
     #[cfg(feature = "controller")]
     pub mod service;
     pub mod rules;
