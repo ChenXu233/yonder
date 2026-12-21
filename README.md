@@ -79,7 +79,7 @@ cargo fast-test --lib          # 本地迭代的单元测试
 - [Farwing Protocol 规范](docs/protocol/farwing-protocol.md) 与 [对端消息定义](docs/protocol/peer-messages.md)；[v2 设计与决策记录](docs/protocol/v2-design.md)
 - [迁移状态与验证结果](docs/migration-status.md)
 - [系统组件身份](docs/dev/identity.md)
-- [新平台接入说明](docs/dev/new-platform.md)
+- [新平台接入说明](docs/dev/new-platform.md) · [解耦收尾审计](docs/dev/decoupling-closeout.md) · [仓库开发约束](AGENT.md)
 
 ## 许可与来源
 

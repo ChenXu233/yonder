@@ -2,7 +2,16 @@
 
 Farwing 目前只有 Windows 客户端。从 0.2.0 起，协议、网络和客户端的业务逻辑已经从 Windows 程序里拆成独立的库。新平台的客户端在这些库之上另建一个应用，不改动 Windows 程序。
 
-本文说明现在能接入什么、工程怎么建、一个最小的主控怎么组装，以及提交前要做的检查。
+先选要交付的客户端角色，再进入对应章节。
+
+| 目标 | 首先要跑通的路径 | 第一个可观察的结果 |
+| --- | --- | --- |
+| 新增主控端 | [独立工程](#3-建立工程) → [主控回环](#最小主控从连接到出画面) → [观看窗口](#接入观看窗口) | 先收到并解码 H.264 首帧，再在本机窗口呈现 |
+| 在通话中发画面 | [角色特性](#选择角色和设备库) → [语音频道和私信通话](#语音频道和私信通话) | 保持本机被控关闭，通话对端能收到已授权的音视频 |
+| 新增桌面被控端 | [设备登记](#设备注册和资料发布) → [会话](#接入被控会话) → [媒体后端](#接入被控媒体后端) → [功能通道](#被控端声音输入与功能通道) | 两名观看者复用一条管线，单独撤销一人的控制权不影响另一人 |
+| 需要后台常驻 | [连接归属](#常驻进程协助与系统操作) → [直连](#网络配置和直连) | 前台观察后台状态，维护暂停保留登录，退出登录后旧身份不再自动恢复 |
+
+开发前先看[仓库开发约束](../../AGENT.md)。涉及非 Windows 被控端上线时，先核对[协议限制](#7-协议上要注意的)。
 
 Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证兼容旧版本。按本文接入的代码需要跟着 `next` 分支走。
 
@@ -21,7 +30,10 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 | 文字聊天 | 连接、消息、历史、附件和通知状态在共享库里，应用负责显示、下载位置和本机缓存保护 |
 | 语音频道与私信通话 | 语音会话、轨道、音频处理和视频收发已共享。应用接入本机采集、呈现和设备回调 |
 | 被控：会话与权限 | 已共享准入、会话编排、参与者生命周期和授权策略，见第 4 节 |
-| 被控：采集、编码、注入输入 | 原生后端尚未拆出，暂不接收 |
+| 被控：屏幕采集、编码与显示器 | 共享采集接口、编码器选择、多观看者管线与布局恢复策略，平台接入设备和系统操作，见第 4 节 |
+| 被控端输入与批注 | 共享输入授权、按键释放、触笔与触点状态、批注模型。应用提供输入注入和绘制窗口 |
+| 被控端文件、拖放、端口与诊断 | 共享通道、流量控制、任务与撤权处理。应用提供用户会话、本机文件操作和脱敏归档 |
+| 本机服务与远程协助 | 共享身份选择、常驻状态同步、授权流程及电源和唤醒请求调度。应用提供进程通信、确认界面和设备操作 |
 
 目前在 Windows 运行共享库测试，另为 Linux x86_64 和 ARM64 交叉链接核心库和主控回环测试。尚未在 Windows 以外的系统上实际运行这些测试。第一批接入同时也是这些库在该平台上的第一次运行，遇到库本身的问题请单独报告或单独修复。
 
@@ -54,17 +66,19 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 
 1. 应用依赖库，库不依赖应用。库需要本机信息时，由应用传入值、事件，或实现库里定义的接口（第 5 节）。
 2. 不在 Windows 根包（仓库根目录的 `src/`）里加其他平台的条件编译。根包顶部的 `compile_error!` 是有意保留的。
-3. 不在 `farwing-net` 和 `farwing-client-core` 里加平台接口、窗口类型或 `unsafe`。`farwing-client-core` 设了 `#![forbid(unsafe_code)]`。`farwing-audio` 的抖动缓冲是 C++ 库，它的 `unsafe` 只在这一处绑定里；它同样不放平台接口。
+3. `farwing-net` 和 `farwing-client-core` 只依赖平台无关的类型和接口。系统 API、原生窗口和设备句柄由应用封装。`farwing-client-core` 设了 `#![forbid(unsafe_code)]`。`farwing-audio` 的抖动缓冲使用 C++，`unsafe` 限于这处绑定。
 4. 不改 `vendor/`。Windows 客户端和服务端共用这套 WebRTC 补丁，确有问题请先开 issue。
 5. 不另写握手、重连、保活、码率或文件协议。共享实现不够用时，改共享实现。
 
 ## 3. 建立工程
 
-应用放在 `apps/<平台>/`，是一个独立的 Cargo 根，有自己的锁文件，和 [`server/`](../../server) 的做法一样。
+下面以 `apps/linux/` 为例，先验证依赖和平台识别。目录名可以换成其他平台。每个应用都有自己的 `[workspace]` 和锁文件，根包仍负责 Windows。示例只打印本机平台和应用版本，不登录、不注册设备，也不打开采集设备。
+
+把这段内容保存到 `apps/linux/Cargo.toml`。
 
 ```toml
 [package]
-name = "farwing-linux"
+name = "farwing-platform-probe"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -72,8 +86,14 @@ license = "AGPL-3.0-only"
 
 [workspace]
 
+[features]
+default = ["controller"]
+controller = ["farwing-client-core/controller"]
+publish = ["farwing-client-core/publish"]
+host = ["farwing-client-core/host", "publish"]
+
 [dependencies]
-farwing-client-core = { path = "../../crates/client-core", default-features = false, features = ["controller"] }
+farwing-client-core = { path = "../../crates/client-core", default-features = false }
 farwing-net = { path = "../../crates/net" }
 farwing-protocol = { path = "../../crates/protocol" }
 
@@ -89,25 +109,65 @@ webrtc-srtp = { path = "../../vendor/webrtc-srtp" }
 webrtc-util = { path = "../../vendor/webrtc-util" }
 ```
 
-- **观看控件**可选。采用 egui 的桌面应用添加 `farwing-ui = { path = "../../crates/ui" }`，与它使用同一版本的 egui。核心库和网络库均不依赖界面库。
-- **声音**：要播放声音或发送麦克风时，再加 `farwing-audio = { path = "../../crates/audio", features = ["controller"] }`。它会构建 [`vendor/webrtc_neteq`](../../vendor/webrtc_neteq)，需要 C++ 编译器；声音设备经 `cpal` 访问，Linux 上是 ALSA，构建时要有它的开发文件。这个库目前只在 Windows 上构建和运行过。
-- **角色特性**：`controller` 是主控；`publish` 是在通话中发布摄像头和屏幕；`host` 是被控，包含 `publish`。新平台先只开 `controller`，这也足够使用共享的文字聊天服务。接入语音频道或通话时，核心库和音频库都开启 `controller,publish`。
-- **确认 WebRTC 来源**：用 `cargo tree` 检查 `webrtc` 和上面八个包都解析到仓库的 `vendor/`。漏掉补丁时版本号仍然相同，但代码不同，连接行为会和 Windows 端不一致。
-- **仓库外的原型**：不想先建目录时，可以在任意位置建工程，每次调用 Cargo 都带上 `--config <farwing>/.cargo/farwing-rtc.toml`，从第一次解析依赖起就要带。[`xtask/tests/rtc_sources.rs`](../../xtask/tests/rtc_sources.rs) 检查的就是这条路径。
-- **工具链**：Rust stable，开发使用 1.95。x86 和 x86_64 上要构建 AV1 软解的汇编内核，需要 NASM；其他架构不构建这部分。
-
-应用启动时先做两件事：
+把下面的入口保存到 `apps/linux/src/main.rs`。
 
 ```rust
-// 线上使用的版本号属于可执行程序；不设置时用的是核心库自己的包版本。
-farwing_client_core::product::set_version(env!("CARGO_PKG_VERSION"));
-// 共享文案的语言由应用决定。
-farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
+use farwing_client_core::{account::DeviceProfile, i18n, product};
+
+fn main() {
+    product::set_version(env!("CARGO_PKG_VERSION"));
+    i18n::set(i18n::Language::ZhCn);
+
+    let profile = DeviceProfile {
+        platform: product::platform(),
+        name: "Farwing test".to_owned(),
+        os: std::env::consts::OS.to_owned(),
+        hardware: None,
+    };
+    println!("{} {} {}", profile.name, profile.platform.as_str(), product::version());
+}
 ```
 
-本机平台由核心库按编译目标得出（`product::platform()`），不需要应用传入。
+在仓库根目录运行以下命令。第一次检查会生成应用自己的 `Cargo.lock`，后续检查带上 `--locked`，把锁文件随应用一起提交。
 
-## 4. 最小主控：从连接到出画面
+```sh
+cargo check --manifest-path apps/linux/Cargo.toml
+cargo run --locked --manifest-path apps/linux/Cargo.toml
+cargo check --locked --manifest-path apps/linux/Cargo.toml --no-default-features --features host
+cargo tree --locked --manifest-path apps/linux/Cargo.toml --edges normal,build --prefix none
+```
+
+在 Linux 上运行时应打印 `Farwing test linux 0.1.0`，在 Windows 上则为 `Farwing test windows 0.1.0`。目录名不会影响平台识别。[`product::platform()`](../../crates/client-core/src/product.rs) 按编译目标返回平台枚举，未识别时返回 `Unknown`。登记时应用要显式填写 [`DeviceProfile.platform`](../../crates/client-core/src/account/mod.rs)。在首次登记或建连前调用 `set_version`，线上报告的应用版本取自可执行程序。
+
+### 选择角色和设备库
+
+示例清单的三个特性把应用的角色传给核心库。按下表给 `cargo check --locked --manifest-path apps/linux/Cargo.toml` 追加参数。声音库是独立的可选依赖，表中最后一列需要在添加它时单独设置。
+
+| 接入范围 | 追加参数 | 使用 `farwing-audio` 时开启 |
+| --- | --- | --- |
+| 仅账号和设备列表 | `--no-default-features` | 无需声音库 |
+| 主控、文字聊天 | 默认启用 `controller` | 播放声音时启用 `controller` |
+| 主控加通话发布 | `--features publish` | `controller,publish` |
+| 仅被控 | `--no-default-features --features host` | `publish` |
+| 主控与被控 | `--features host` | `controller,publish` |
+
+`farwing-client-core/host` 会启用该库的 `publish`，不会自动启用声音库的发布能力。若要在本机实现完整的被控后端，按实际引用在上面的 `[dependencies]` 里增加相应依赖。例如，采用现有音频发送器并实现 `peer::Platform` 的仅被控应用可加入以下内容。
+
+```toml
+farwing-audio = { path = "../../crates/audio", default-features = false, features = ["publish"] }
+webrtc = { path = "../../vendor/webrtc" }
+anyhow = "1.0"
+tokio = { version = "1.49", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+```
+
+- **工具链。** 使用 Rust stable，本仓库开发时使用 1.95。x86 和 x86_64 的 AV1 软件解码需要 NASM。声音库会编译 [NetEq](../../vendor/webrtc_neteq)，需要 C++ 编译器。Linux 上使用 `cpal` 访问声音设备时需安装 ALSA 开发文件。若采用 egui，添加 [`farwing-ui`](../../crates/ui/Cargo.toml) 并与它使用同一版 egui。
+- **核对来源。** 检查上面 `cargo tree` 的输出，`webrtc` 和补丁表中的八个包都应指向本仓库的 `vendor/`。版本号一致无法证明源码相同。应用直接使用 WebRTC 类型时也要使用同一份路径依赖。
+- **仓库外的工程。** 将依赖路径改成实际位置。从首次解析依赖起，每次 Cargo 调用都带上 `--config <farwing>/.cargo/farwing-rtc.toml`。参考[独立工作区测试](../../xtask/tests/rtc_sources.rs)。
+
+## 4. 组装主控与被控
+
+### 最小主控从连接到出画面
 
 先运行 [主控回环测试](../../crates/client-core/tests/portable_controller.rs)。两条用例都用真实 RTC 连接、FCT 握手和 H.264 软解，不需要窗口或音频设备。
 
@@ -127,6 +187,22 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 5. 每次登录创建一份 [`DeviceSync`](../../crates/client-core/src/account/device_sync.rs)。定期调用 `poll(&client, emit)`，窗口隐藏时也要继续。收到 `DeviceChanged` 时调用 `change`，切回在线或收到 `DevicesResync` 时调用 `resynchronize`。通过 `detail` 请求设备详情。应用给结果附上本次登录的标识，见 [设备中心事件转换](../../src/application/app/device_sync.rs)。
 6. 退出时等待 `DeviceSync::reset` 和 `ActivePresence::close`。单独关闭在线连接会保留登录。账号失效时，在线任务只清除匹配的登录凭据并发出 `AccountEnded`。独立观看窗口可用 `run_viewer` 跟随账号退出。
 
+### 设备注册和资料发布
+
+每个配置档在 Tokio 运行时内调用一次 [`registration::runtime::Runtime::start`](../../crates/client-core/src/account/registration/runtime.rs)。提供 `IdentityStore` 与 `Backend`，保留运行时，通过 `handle()` 获取可克隆句柄。首次登记调用 `ensure(false).await`。常驻进程代办时通过 `delegate_initialization` 和 `delegate_change` 转交命令。停止该配置档时等待 `Runtime::close`。参见 [Windows 设备会话](../../src/session/device_session.rs)。
+
+要区分下面三种信息。它们分别影响设备列表、授权和本次连接上能使用的功能。
+
+| 阶段 | 决策入口 | 接入注意事项 |
+| --- | --- | --- |
+| 设备登记 | [`Request::send(profile, supports_host, report)`](../../crates/client-core/src/account/registration.rs) | 当前只有一个布尔开关。传 `true` 会公布[整套被控能力](../../crates/client-core/src/account/feature_ability.rs)，含被控、文件、端口、电源、唤醒和协助。传 `false` 会发送空能力表并关闭本次上报的文件策略，保留已保存的策略 |
+| 设备授权 | [`DevicePolicy` 的登记处理](../../crates/client-core/src/account/auth/mod.rs) | 反映机主允许的操作。实际请求仍受参与者授权、当前租约和本机权限限制 |
+| 会话协商 | [`HELLO` 功能表](../../crates/client-core/src/protocol/peer.rs) | 只公布该实现已支持的会话功能。握手成功不能代替授权 |
+
+主控端和未完成全套被控能力的原型先传 `supports_host = false`。不要仅根据 Cargo 的 `host` 开关宣布设备可被控。若需在设备列表里逐项公布部分被控能力，需先单独评审注册接口与兼容性。
+
+登录生效后由账号持有者调用 [`client::publication::Publisher::schedule`](../../crates/client-core/src/account/client/publication.rs)。应用提供已保存的登录身份、设备资料、壁纸来源与刷新通知。共享库安排发布和重试，并在登录身份变更后停止旧任务。参见 [Windows 资料采集](../../src/account/client/publication.rs)。
+
 ### 接入完整主控
 
 以下会话接口都在 [`session::controller`](../../crates/client-core/src/session/controller) 下，启用 `controller` 特性即可使用。接入完整客户端时，先接好应用的设备和窗口，再调用共享的编排入口。
@@ -143,6 +219,8 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 2. **排队和呈现。** 为本地解码帧实现 [`Picture`](../../crates/client-core/src/media/present_queue.rs)，返回 90 kHz 的 RTP 时间戳。创建 `PresentQueue::new(catch_up)`，通过 `set_refresh` 传入所在显示器的刷新率。低延迟模式启用追帧，影院模式调用 `set_catch_up(false)`。解码线程 `push` 后处理被替换的帧，呈现线程用 `take` 取帧。暂时不能显示时用 `restore` 还帧，实际显示成功后调用 `shown`。应用负责线程同步和纹理所有权。
 3. **画面与输入对齐。** 将宽高比和旋转应用到画面尺寸，再把画面尺寸、客户区尺寸和标题栏高度交给 [`video_rect`](../../crates/client-core/src/media/geometry/viewer.rs)。渲染、鼠标映射与覆盖层使用同一矩形。窗口尺寸调整使用 `WindowAspect`，工作区和标题栏均按物理像素传入。平台决定何时响应窗口事件和提交尺寸请求。
 4. **绘制界面。** 在创建 egui 上下文后设置字体并调用 [`theme::configure`](../../crates/ui/src/theme.rs)。[`viewer`](../../crates/ui/src/viewer.rs) 接收标签与当前状态，调用方处理返回的交互结果。`screen_tab` 的关闭提示传 `None` 时，图标区域也用于选择标签。[`hud::compact`](../../crates/ui/src/hud.rs) 接收双声道线性电平、静音状态和文本绘制回调。性能快照、告警与本地化仍由应用提供，参考 [Windows 适配](../../src/application/viewer/hud.rs)。
+
+多屏观看可直接使用 [`session::controller::screens::Playback<P, D>`](../../crates/client-core/src/session/controller/screens.rs)。让解码实例实现 `Decoder`，窗口把可见屏幕和焦点交给 `set_visible`、`focus`，用 `open` 取得对应的解码器。共享库跟踪轨道变化并复用解码器。窗口关闭时调用 `close_decoders`。参考 [Windows 多屏播放](../../src/application/viewer/screens.rs)。
 
 ### 观看窗口的输入与重绘
 
@@ -174,20 +252,80 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 | 局域网发现 | [`direct::lan`](../../crates/client-core/src/transport/direct/lan.rs) 负责查询、应答、签名核验和去重，优先采用物理局域网网卡收到的地址 | 主控给 `discover` 传入等待时间和 IPv4 地址列表。被控端给 `Responder::start` 提供公告内容和可重复调用的网卡枚举函数 |
 | 直连记录 | [`NetworkProfile::records`](../../crates/client-core/src/transport/direct/store.rs) 保存已知主机和账号设备列表。`host` 特性还提供信任设备与好友授权记录 | 账号退出时清理账号缓存。应用自行保管密钥，后台服务保留自己的配置目录 |
 | 服务器地址变化 | [`ServerUpdates`](../../crates/client-core/src/account/server_changed.rs) 处理 `server.changed` 和票据中的新地址。确认可访问且原配置仍有效后才保存 | 提供当前服务器的读取、保存和临时覆盖状态。见 [Windows 服务器配置](../../src/account/server.rs) |
-| 局域网唤醒 | [`features::wol`](../../crates/client-core/src/features/wol.rs) 解析目标，选择同网段网卡并构造唤醒包和广播目的地址 | 枚举有序的物理网卡并绑定发送。中继仍由宿主在发送时检查授权、连接和网卡变化 |
+| 局域网唤醒 | [`features::wol`](../../crates/client-core/src/features/wol.rs) 解析目标、选择同网段网卡、构造唤醒包和广播目的地址 | 枚举物理网卡、提供网络变化通知，实际发送时遵守许可回调 |
 
-新平台主控可以直接连接现有 Windows 被控端。被控端直连的 [TLS 配置和 ICE 端口选择](../../crates/client-core/src/transport/direct/listener.rs) 已可共享，监听、授权确认和常驻进程仍由宿主负责。
+新平台主控可以直接连接现有 Windows 被控端。接入被控直连时实现 [`transport::direct::host::Client`](../../crates/client-core/src/transport/direct/host.rs)，提供设备身份、协助入口和网卡枚举。每份配置复用一个 `Listener`，在 `start_direct` 中调用 `start(client, router, network)` 并返回 `Supervisor`。共享库负责监听、局域网公告、准入及 [TLS 与 ICE 端口配置](../../crates/client-core/src/transport/direct/listener.rs)。
+
+设置界面与后台分进程时，用 [`managed::HostDirect` 与 `apply`](../../crates/client-core/src/transport/direct/managed.rs) 同步设置。收到 `Applied` 后，断开 `end_sessions_of` 指定设备的现有会话，按 `restart_presence` 决定是否重建在线连接。撤销信任时需要同步结束目标设备的活动会话。参见 [Windows 服务处理](../../src/platform/windows/host_service/resident/runtime.rs)。
 
 ### 接入被控会话
 
-启用 `farwing-client-core` 的 `host` 特性。被控端可以单独使用会话驱动，不要求本机同时具备主控或窗口界面。完整的非 Windows 被控端仍需接入原生媒体与输入服务，直连记录还有第 7 节所述的协议限制。
+在 `farwing-client-core` 开启 `host` 可单独编译被控逻辑。要让它真正接受连接，还需提供身份、授权、设备接口及会话入口。建议先用内存设备验证，再连接本机资源。
 
-1. **为每次登录或访客身份创建一份会话。** 实现 [`session::host::Backend`、`Access` 和 `MediaPeer`](../../crates/client-core/src/session/host/backend.rs)。用 `Session::new(backend, router, events)` 创建[驱动](../../crates/client-core/src/session/host/driver.rs)，直连监听和驱动共用一个 `Router`。没有额外本机事件时传入 `()`。有服务器时通过 `presence::Profile::serve` 驱动它，仅直连时调用 `serve_offline`。信令重连复用原会话，退出时等待 `close`。参见 [Windows 在线状态接线](../../src/session/presence/hosting.rs)。
-2. **先校验权限，再占用名额。** 驱动负责校验入会请求、用途及权限上限。用 [`Authority` 和 `Grants`](../../crates/client-core/src/features/host/access.rs) 维护本机许可和绑定到单个会话的授权。变更授权时，同一参与者的准备任务和各路媒体都应看到更新。失去本次用途所需权限时，驱动结束该参与者的会话。通过 [`Registry<T>`](../../crates/client-core/src/features/host/access/registry.rs) 管理本机参与者和轨道，`T` 留给原生资源。登记、检查租约及人数限制在同一把锁下完成。禁止某人控制时保留观看，断开该参与者时释放其名额。
-3. **同步登记，异步准备媒体。** 在 `Backend::prepare` 返回前占用名额。返回的任务负责准备媒体并交付一个持有登记凭据的 `MediaPeer`。布局由同一房间的参与者共用，最后一人离开到下一次轮询之间可能还留着旧布局，复用前确认它仍可附着。准备失败要归还引用和名额。取消通知也可能在准备任务返回之后到达，成功交付但已失效的连接会由驱动调用 `close`。参见 [Windows 后端](../../src/session/host.rs)。
-4. **处理本机事件。** 可选的 `LocalEvents` 负责应用自己的确认和系统操作。只有确认需要结束全部会话时，才等待 `handle` 收到的 `disconnect`。单个参与者的离开、禁控和撤权不走这条路径。
+1. **建立身份和授权。** 每个账号或访客身份创建一份 [`access::runtime::Handle<W>`](../../crates/client-core/src/features/host/access/runtime.rs)，`W` 类型用于本机唤醒设置状态。注入 `Hooks` 和协助句柄，用 `restore` 载入设置，向 `persist_settings` 提供保存函数。用 [`Identity::signed_in`、`guest` 或 `local`](../../crates/client-core/src/session/host/identity.rs) 绑定同一份授权状态。访客凭据只在内存中保存。
+2. **选择上线方式。** 实现 [`session::host::Backend` 与 `Access`](../../crates/client-core/src/session/host/backend.rs)。需要账号、协助、直连、电源和唤醒的完整应用再实现 [`hosting::Backend`](../../crates/client-core/src/session/host/hosting.rs)，调用 `hosting::run`。它会调用应用的 `start_direct` 并创建会话，让服务器与直连共用一个 `Router`。同一配置只保留一个上线驱动和直连监听，参与者各自持有连接。退出时它先关闭会话，再释放直连监听。参见 [Windows 上线入口](../../src/session/presence/hosting.rs)。
+3. **准备参与者。** 在 `Backend::prepare` 中调用 [`preparation::prepare`](../../crates/client-core/src/session/host/preparation.rs)。`reserve` 用 [`Lease::peer_lease`](../../crates/client-core/src/features/host/access/runtime/lease.rs) 同步占位，取得唯一的 `SessionLease`。随后绑定资料、会话和取消令牌，附着已有布局或创建新布局。异步任务按用途准备媒体，协商前复核许可。准备失败要归还本次名额和布局引用。禁控时释放输入，保留该参与者的观看能力。
+4. **交付连接。** 通用 [`peer::Peer<P>`](../../crates/client-core/src/session/host/peer/runtime.rs) 已实现 `MediaPeer`。在 `preparation::Backend::start` 里直接返回 `Peer::new(start).await`。它负责 [RTC 协商和重启](../../crates/client-core/src/session/host/peer/rtc.rs)、[通道绑定](../../crates/client-core/src/session/host/peer/channels.rs)、[CONTROL 分发](../../crates/client-core/src/session/host/peer/ingress.rs)、媒体任务和退出清理。自行提供连接实现时才需要实现 `MediaPeer`。
 
-[无设备驱动测试](../../crates/client-core/src/session/host/driver/tests.rs) 展示了离线信令、准备期间撤权、名额回收和服务器断开后的直连保留。Windows 的设备探测、显示器恢复和系统操作仍需单独验收。
+#### 对齐通用被控后端的类型
+
+下表使用与 Windows 相同的组装方式。`H` 表示持有身份的宿主，`P` 表示本机设备实现，`L` 表示可克隆的租约，`G` 表示一位参与者独占的守卫，`D` 表示共享布局的本机实现。
+
+| 在谁上实现 | 关联类型要对应 | Windows 参考 |
+| --- | --- | --- |
+| `H` 实现 `session::host::Backend` | `Access = L`、`Peer = peer::Peer<P>`、`Layout = Arc<D>` | [会话入口](../../src/session/host.rs) |
+| `H` 实现 `preparation::Backend` | `Screens = P`、`Owner = G` | [占位与绑定](../../src/session/host.rs) |
+| `P` 实现 `peer::Platform` | `Forwarder = H`、`Owner = G`。守卫实现 `Deref<Target = L>`，另提供声音后端和本机任务存活凭据 | [平台组装](../../src/features/host/peer/mod.rs) |
+| `P` 实现 `screens::Backend` | `Lease = L`、`Layout = D`，再提供显示目标与侦听类型 | [屏幕适配](../../src/features/host/peer/screens.rs) |
+
+同一个 `L` 贯穿 [`screens::Access`](../../crates/client-core/src/features/host/screens/backend.rs) 和 `peer::Lease` 以及它们要求的功能接口。回调可以克隆租约，只有守卫持有名额。数据会话也会初始化屏幕池、输入会话和麦克风接收端。真实设备按授权和请求打开。正常退出和析构补清理合计只归还一次布局引用。准备任务可能被取消，本机布局后端还需在最后一个所有者销毁时恢复未归还的本机改动。
+
+#### 精简服务入口
+
+只接入部分服务时，可用 [`Session::new(backend, router, events)`](../../crates/client-core/src/session/host/driver.rs) 自行驱动会话。没有本机事件就传入 `()`。使用服务器时实现 [`presence::Endpoint`](../../crates/client-core/src/session/presence/online.rs) 并调用 `Profile::serve`，仅直连时调用 `serve_offline`。信令重连复用同一份会话，退出时等待 `close`。实现 `LocalEvents` 时，只有确认要结束全部会话才等待 `disconnect`。单人离开或撤权时只处理所属连接。参见[无设备驱动测试](../../crates/client-core/src/session/host/driver/tests.rs)。
+
+### 常驻进程、协助与系统操作
+
+应用持有配置档的服务权限期间，由定时器或本机命令驱动 `Resident`。先调用 `poll_probe().await` 回收准备结果，再用 `IdentitySelector::select` 选择当前身份，调用 `maintain(...).await` 推进上线。维护暂停用 `pause().await` 保留登录，仅直连模式变化时用 `restart_presence().await` 重建连接，退出账号用 `retire()` 阻止旧身份再次启动。`Identity::close` 会调用应用提供的账号关闭回调，应将关闭资源与主动退出登录分开。参见 [Windows 常驻循环](../../src/platform/windows/host_service/resident/runtime.rs)。
+
+| 场景 | 可复用流程 | 本机接入点 |
+| --- | --- | --- |
+| 常驻被控 | [`resident::IdentitySelector` 与 `Resident`](../../crates/client-core/src/session/host/resident.rs) 选择登录、访客或仅直连身份，维护在线任务与[启动探测](../../crates/client-core/src/session/host/startup.rs) | 实现 `resident::Host`，提供本机身份、启动、暂停和退出所需的操作。应用协调单实例与服务生命周期 |
+| 前台观察 | [`observer::observe`](../../crates/client-core/src/session/host/observer.rs) 跟踪登录代次、快照版本、设备变化与用户操作 | 实现 `Observer`，经本机授权的通信通道读取快照并提交操作。见 [Windows 观察端](../../src/session/presence/resident.rs) |
+| 远程协助 | [`features::host::assist`](../../crates/client-core/src/features/host/assist/service.rs) 维护请求、确认、密码轮换和准入 | 用 `Handle::new(network.records.clone(), session_locked)` 复用直连记录。只有本机界面确实能应答时才持续调用 `touch_ui()`。直接确认要求最近 3 秒内见过界面，且锁屏查询明确返回 `Some(false)` |
+| 远程电源 | [`operations::power`](../../crates/client-core/src/features/host/operations/power.rs) 只接收已认证在线连接的命令，检查授权并协调断开与应答 | 实现 `power::Backend` 提供能力探测、本机许可与系统执行。不要从对端数据通道直接调用系统电源操作 |
+| 局域网唤醒 | [`operations::wol`](../../crates/client-core/src/features/host/operations/wol.rs) 分别决定能否登记本机和代唤醒其他设备 | 实现 `wol::Backend` 和 [`setup::Backend`](../../crates/client-core/src/features/host/operations/wol/setup.rs)，提供网卡、驱动属性和启动设置。每次实际发送及重试都调用 `valid` 核实权限 |
+
+### 接入被控媒体后端
+
+启用 `host`，它包含 `publish`。可以从[内存屏幕示例](../../crates/client-core/src/media/publish/pipeline/tests.rs)开始，先打通一条软件编码流，再接入硬件和显示器写操作。下面的接口都在 `farwing-client-core`。
+
+1. **枚举屏幕并打开采集源。** 把系统枚举结果转换成 [`media::capture::Screen`](../../crates/client-core/src/media/capture.rs)，为每个输出提供稳定的 `identity`。用 [`inventory::Refresh`](../../crates/client-core/src/media/capture/inventory.rs) 在后台刷新清单。`Screen::refreshed` 优先按身份找回原屏幕，没有身份时才匹配适配器和设备名。`needs_reopen` 允许仅更新名称。实现 `FrameSource`，返回持有原生纹理或缓冲区的 `Frame<T>`，共享缓冲区在缓存帧释放之前要保持有效。重开采集源后更新 `generation`，管线会丢弃旧帧和跨设备传输状态，重建编码器并请求关键帧。重试节奏见 [`recovery::Recovery`](../../crates/client-core/src/media/capture/recovery.rs)。
+2. **探测和选择编码器。** 为 [`encoder::Cache`](../../crates/client-core/src/media/publish/encoder/cache.rs) 实现 `Provider`，提供适配器、版本、可选缓存路径和探测入口。通过 [`Probe` 和 `probe`](../../crates/client-core/src/media/publish/encoder/probe.rs) 实际编码样帧，验证可见尺寸、色度和位深。先试采集适配器，再试其余硬件，最后试软件 AVC。内存复用取决于采集与渲染适配器、HDR 和设备清单。磁盘恢复还核对版本、驱动和 GPU 兼容模式，按当前清单重映射设备编号。Windows 的子进程隔离见[探测入口](../../src/features/host/desktop.rs)。用 [`Prepared::new` 和 `select`](../../crates/client-core/src/media/publish/encoder/stream.rs) 协商解码能力和每条轨道的候选。遇到 `End::Candidate` 时，记录这条轨道失败的候选再选。
+3. **为观看者共享管线。** 实现 [`pipeline::Backend` 和 `Encoder`](../../crates/client-core/src/media/publish/pipeline/backend.rs)。采集线程创建后端，先释放传输、编码器和采集源，最后释放后端。单条管线调参期间适配器、编码后端和格式保持不变。跨设备传输槽全忙时返回 `Ok(None)` 跳过当前帧，成功时让 `Delivery` 持有帧到编码完成。参见 [Windows 实现](../../src/media/publish/pipeline.rs)。
+4. **让每条轨道加入同一个注册表。** 用 [`encode_group::Registry::new`](../../crates/client-core/src/media/publish/encode_group/runtime.rs) 注册 `pipeline::spawn::<B>`，其中 `B` 是本机后端。启动回调在持锁期间执行，启动线程后立即返回。`Joining` 提供各自的时钟和发送队列，持有 `Membership` 并通过 `vote` 更新传输预算。共享库负责匹配、投票、背压、关键帧和时间戳换算。最后一名成员释放后，管线停止。
+5. **管理布局与恢复。** [`features::host::displays`](../../crates/client-core/src/features/host/displays.rs) 提供初选、复用、容量检查和请求校验。用 `LayoutUsers` 跟踪实际参与者。修改布局或 DPI 前持久化 [`Journal`](../../crates/client-core/src/features/host/displays/recovery.rs)，操作后回报实际快照。最后一人离开时按恢复计划只归还仍由 Farwing 管理的改动，保留用户在会话期间的手动调整。平台负责串行执行系统调用、创建和移除虚拟屏幕、持久化恢复记录及检测异常退出。平台把输出的稳定标识、激活状态、可用性与第三方虚拟屏标记交给 [`Maintenance::observe`](../../crates/client-core/src/features/host/displays/fallback.rs)，按 `Keep`、`Ensure`、`Retire` 决定兜底屏的去留。用 [`Journal::cleanup_plan`](../../crates/client-core/src/features/host/displays/lifecycle.rs) 确认退出时是否要先补兜底屏或保留恢复记录。`Preference::reopen` 只恢复手动添加的虚拟屏。参见 [Windows 显示器管理](../../src/features/host/displays/mod.rs)。
+6. **管理多屏与摄像头。** 实现 [`screens::Backend`、`Access`、`Layout`、`Target`](../../crates/client-core/src/features/host/screens/backend.rs)，用 [`Monitor`](../../crates/client-core/src/features/host/screens/inventory.rs) 给同一桌面的参与者共享枚举结果。`Screens<B>` 负责选轨、暂停与恢复、切屏和[会话请求分发](../../crates/client-core/src/features/host/screens/messages.rs)。无头回退期间，平台通过 `probe` 验证实际能否取得画面。[恢复逻辑](../../crates/client-core/src/features/host/screens/headless.rs) 核对显示器身份，正在观看时等替代屏交付画面后才撤回回退屏。将 [`cameras::Devices`](../../crates/client-core/src/features/host/cameras.rs) 交给同一批观看者复用。首位观看者选定的采集参数保留到最后一个 `Use` 释放。本机负责枚举、画面调整和隐私提示。
+7. **接入多人转发。** 在 [`forwarding::Backend`](../../crates/client-core/src/features/host/forwarding.rs) 中提供服务器房间接口、网络配置、同一份编码组注册表和可选的声音发送入口。由 `Rooms` 决定是否转发，[上行](../../crates/client-core/src/features/host/forwarding/uplink.rs) 为每个转发中的编码组发送一次。收到观看者确认后才暂停其原有媒体，转发失败时恢复直发。
+
+验收时先让两名观看者请求相同配置，确认只打开一个编码器，关闭其中一个窗口后另一个仍能收帧。再在有独立测试显示器的设备上验证改名、热插拔、跨显卡传输、硬编回退和原布局恢复。
+
+### 被控端声音、输入与功能通道
+
+以下入口由 `Peer` 统一组装。实现对应的本机接口即可，接收端应使用同一参与者的租约。表中的 `host` 指 `features::host`。
+
+| 功能 | 共享入口 | 应用提供 |
+| --- | --- | --- |
+| 桌面声音 | [`host::audio::Audio<B>`](../../crates/client-core/src/features/host/audio.rs) 跟踪授权、设备变化、声音质量和转发状态，同一参与者的多个屏幕共用声音 | 实现 `AudioOwner` 和 `Backend`。提供系统回环、设备变更、通话声音排除与发送器 |
+| 麦克风 | [`host::microphone::Session`](../../crates/client-core/src/features/host/microphone.rs) 通过同一 `Registry` 混合获准的主控音频。主控收听被控端麦克风可用 [`farwing_audio::listen::Listen`](../../crates/audio/src/listen.rs)，开启音频库的 `publish` 特性 | 向 `Session::new` 提供 `Access` 与 `Backend`，用 `Bridge` 写入本机音频设备，`Routing` 管理默认设备 |
+| 键鼠、触摸与笔 | [`host::input::Registry`](../../crates/client-core/src/features/host/input.rs) 统一控制令牌、通道绑定和撤权清理。[`engine::State`](../../crates/client-core/src/features/host/input/engine.rs) 维护按键、锁定键、超时和触点状态 | 为同一桌面共享一个注册表。用 `Backend` 选择本地或服务执行，接入 `input::engine::Injector` 和 `input::pointers::Inject`。每次物理输入前检查许可，桌面切换前释放按住的键和按钮 |
+| 批注 | [`host::annotation::Receiver`](../../crates/client-core/src/features/host/annotation.rs) 按会话处理绘制、撤销恢复和失效重置 | 实现 `Overlay`，在绘制线程检查用户与桌面可用性并绘制模型。会话关闭时销毁本地覆盖窗口 |
+| 剪贴板与拖放 | [`host::clipboard`](../../crates/client-core/src/features/host/clipboard.rs) 绑定 `SESSION` 和 `BULK` 通道。`Policy` 区分自动同步、手动拉取和独立的拖放令牌 | 实现 `Access` 与 `Backend`，在交互用户的上下文运行 [`Local`](../../crates/client-core/src/features/host/clipboard/local.rs)。通过 [`Queue` 和 `Worker`](../../crates/client-core/src/features/host/clipboard/worker.rs) 传递授权版本、处理背压和取消。系统剪贴板和原生拖放接口见下文 |
+| 文件 | [`file_transfer::host`](../../crates/client-core/src/features/file_transfer/host.rs) 的 `Engine<S>` 处理文件操作、取消与续传，[`Executor`](../../crates/client-core/src/features/file_transfer/host/channels.rs) 承接通道授权版本和收发队列 | 在用户权限下实现 `Store` 和 `LocalFiles`，提供路径规则、目标占用、断点记录和落盘。用 [`Local::exchange`](../../crates/client-core/src/features/file_transfer/host/local.rs) 在本机工作线程上切换授权并批量交换数据，跨进程时输入和输出都要携带授权版本 |
+| 端口转发 | [`port_mapping::host`](../../crates/client-core/src/features/port_mapping/host.rs) 管理 TCP、UDP 和撤权关闭 | 实现 `Access`。权限每变更一次就更新策略版本，即使关闭后立即重开也要让旧连接失效 |
+| 诊断 | [`diagnostics::remote::host::Host`](../../crates/client-core/src/diagnostics/remote/host.rs) 处理许可、请求进度和按接收额度发送归档 | 用 `Backend` 提供当前权限及本机脱敏导出。实现 [`Export`](../../crates/client-core/src/diagnostics/bundle/export.rs)，仅对临时归档标记 `ephemeral`，释放时共享库会清理该文件 |
+
+**归还默认音频设备。** 最后一个获准的发送者离开和工作线程正常停止时，共享库会调用 `Routing::reset`。让 `reset` 能重复调用，只归还本次接管的默认扬声器和麦克风，保留用户自行切换的设备。具体后端还应在 `Drop` 中处理异常退出时未归还的设备。委托给服务时也要撤销托管请求。参见 [Windows 路由](../../src/features/host/microphone/routing.rs) 和[本地恢复实现](../../src/platform/windows/virtual_audio/defaults.rs)。
 
 ### 文字聊天
 
@@ -217,7 +355,7 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 2. **接入系统剪贴板。** 在 `activate` 和 `remove` 中管理本机监听。用户复制时通过 `Session::offer` 发布可用格式。对端的 `offer` 回调安装延迟读取对象，实际粘贴时再调用 `Session::data`、`descriptors` 或 `read_file`。收到 `request` 时，用 `respond`、`respond_data` 或 `refuse` 回应。不自动同步时，用户仍可在获准后主动调用 `pull`。这些读取方法和 `pull` 都会阻塞，连续 30 秒没有进展才超时。请从专用线程或 `spawn_blocking` 中调用，让负责接收远端响应的异步任务能继续运行。
 3. **处理线程和权限。** 需要切换到系统线程的命令使用弱引用，执行时用 `Session::valid(epoch)` 核对原会话。同步粘贴等待期间，平台可实现 `pump` 处理系统消息。暂停时共享库取消等待并使旧数据失效，仍允许发送终止和释放消息。Windows 的 [OLE 适配](../../src/features/clipboard/mod.rs) 与[系统线程](../../src/features/clipboard/native.rs)可以作为参考。
 
-Windows 被控端由[用户会话代理](../../src/features/host/clipboard/agent.rs)控制剪贴板授权。拖放有自己的授权和文件交换，关闭普通剪贴板自动同步不会代替拖放权限检查。
+Windows 的[用户会话代理](../../src/features/host/clipboard/agent.rs) 在普通用户权限下执行剪贴板操作。拖放使用自己的授权和文件交换，关闭普通剪贴板自动同步后仍需单独检查拖放许可。
 
 ### 接入文件拖放
 
@@ -318,9 +456,9 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 
 ## 6. 仍在 Windows 程序里的部分
 
-共享库负责在线连接、设备同步、主控会话、重连、通道、观看控制、音频处理、剪贴板交换、拖放会话、文件传输任务与历史、端口转发规则与运行状态。Windows 应用仍负责下列功能。
+接入新平台时，从第 4 节的共享入口开始。Windows 根包负责把这些入口连接到下列本机资源。
 
-- 协调同一设备的多个进程，选择前台连接或常驻服务，读取服务快照并转发本机操作。
+- 协调同一设备的进程归属，启动与停止系统服务，验证本机通信对端身份并传递服务快照。
 
 - Win32 原始输入、钩子、焦点和按键采样、扫描码转换、输入法、光标捕获及快捷键文件监听。网页端的映射在 [`server/web/src/lib/input.ts`](../../server/web/src/lib/input.ts)，消息定义见 [对端消息定义](../protocol/peer-messages.md)。
 - 剪贴板格式注册、系统通知、OLE 延迟读取与消息泵，以及拖放窗口、文件对象、选区图像、鼠标状态和原手势的系统操作。
@@ -329,11 +467,13 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 - 系统音频设备接线、按键状态、回声参考、本机摄像头与窗口采集、解码呈现。
 - 聊天、通话和设备选择界面，图片纹理、DPAPI 缓存保护、下载路径选择和麦克风试录。
 - 设备中心专用样式、系统字体、品牌素材、托盘和窗口循环，见 [`src/ui`](../../src/ui)。
-- 被控端的本机采集、编码器接入、输入注入、显示器布局恢复、参与者提示和系统操作。
+- 被控端的原生采集、显卡和编码器驱动、系统显示配置读写、虚拟屏幕驱动及恢复记录存储。输入注入、参与者提示和系统操作也由应用接入。
 
 ### 桌面窗口有哪些可以复用
 
-新桌面端可以沿用现有界面和交互设计。下表区分已经放入共享库的代码和仍需从 Windows 根包提取的代码。
+设备中心可以先用 [`account::device_status::resolve`](../../crates/client-core/src/account/device_status.rs) 合并连接、播放和转发状态，用 [`recents::merge`](../../crates/client-core/src/account/recents.rs) 合并本机历史与账号最近设备。这两项需要 `controller`。协助目标与访问码使用 [`account::assist`](../../crates/client-core/src/account/assist.rs)，电源请求的回执和进度使用 [`account::power`](../../crates/client-core/src/account/power.rs)。聊天搜索、群组列表、邀请码和邀请链接见 [`chat::service`](../../crates/client-core/src/features/chat/service/actions.rs)。
+
+启用 `host` 后，用 [`features::host::notifications::Tickets`](../../crates/client-core/src/features/host/notifications.rs) 建立通知与目标的对应关系。切换登录时调用 `set_generation`，刷新通知时调用 `refresh`，点击后通过 `route` 取得当前仍有效的动作。应用负责显示通知、打开窗口及执行本机操作。
 
 | 现有实现 | 新桌面端如何复用 |
 | --- | --- |
@@ -342,21 +482,25 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 | [解码切换](../../crates/client-core/src/media/decoder/stream.rs)、[画面队列](../../crates/client-core/src/media/present_queue.rs)与[画面几何](../../crates/client-core/src/media/geometry/viewer.rs) | 可直接使用，平台只需适配解码帧、显示参数和渲染资源。可独立于 egui 使用 |
 | [窗口循环](../../src/ui/windows.rs)与[画面呈现](../../src/application/viewer/windows_presenter/renderer.rs) | 已可复用窗口输入策略、重绘调度和全屏工具栏。平台仍负责原生事件循环、窗口创建与销毁、焦点与尺寸操作、设备和呈现 |
 
-要用到其中一项时，不要复制代码。先提一个只做提取的 PR：把与平台无关的部分从根包移到共享库，Windows 的行为不变。它合并之后再提平台侧的 PR。提取类的改动越小越容易合并，一次只动一个功能。
+需要复用的逻辑若仍在根包里，先单独提取到共享库并验证 Windows 行为，再提交平台适配。
 
 ## 7. 协议上要注意的
 
 - **版本必须相同。** 客户端和服务端、客户端和客户端之间都要求协议版本一致，见 [Farwing Protocol 规范](../protocol/farwing-protocol.md) 第 1.1 节。协议升级时所有端一起升级。
-- **只声明真正具备的能力。** 设备登记时的能力和 HELLO 里的功能表都是这样。底层回环测试用空的功能表完成了 HELLO 和选屏，共享连接测试只额外声明了文件能力。新平台可以从空表开始，做完一项加一项。
+- **登记能力与会话能力分开处理。** 设备登记目前只有完整被控开关，握手功能可以逐项协商。详见[设备注册和资料发布](#设备注册和资料发布)。
+- **桌面被控的目标限制。** [`Platform::is_desktop`](../../crates/protocol/src/lib.rs) 只接受 Windows、macOS、Linux。[账号连接的目标筛选](../../crates/client-core/src/session/controller/target.rs) 会拒绝把 Android 或 iOS 设备当成桌面被控端。
 - **被控方向有已知缺口。** 例如直连记录（`DirectRecord`）只带主控的平台，被控会被当成 Windows。接入非 Windows 被控之前要先改协议，这需要单独讨论。
 - **共享文案有两种语言。** [`crates/client-core/src/i18n`](../../crates/client-core/src/i18n) 里每条文字都有简体中文和 English，新增时两种都要写，规则见 [界面语言](../i18n.md)。
 
 ## 8. 验证
 
-在仓库根目录运行。在目标平台运行各库的测试，可跳过未接入的声音和界面库。最后一条检查独立工程能否拿到同一套 WebRTC 来源。
+共享入口、原生职责和验收场景汇总见[解耦收尾审计](decoupling-closeout.md)。
+
+在仓库根目录运行下列命令。在目标平台运行已接入的库，未接入的声音和界面库可跳过。最后一条单独检查 WebRTC 的实际依赖来源，内部会离线运行 `cargo tree`。新环境先为根包、`server`、`crates/net`、`crates/client-core`、`crates/audio` 和 `xtask` 备齐依赖缓存，可按工程执行 `cargo fetch --locked --manifest-path <清单路径>`。
 
 ```sh
 cargo test --locked --manifest-path crates/net/Cargo.toml --lib
+cargo test --locked --manifest-path crates/client-core/Cargo.toml --no-default-features --features host --lib
 cargo test --locked --manifest-path crates/client-core/Cargo.toml --all-features --lib
 cargo test --locked --manifest-path crates/client-core/Cargo.toml --features controller --test portable_controller
 cargo test --locked --manifest-path crates/audio/Cargo.toml --features controller,publish --lib
@@ -364,7 +508,13 @@ cargo test --locked --manifest-path crates/ui/Cargo.toml --lib --test viewer
 cargo test --locked --manifest-path xtask/Cargo.toml --test rtc_sources
 ```
 
-然后是应用自己的检查：能登录、能列出设备、连接后出画面、断网再恢复后画面继续、关闭窗口后进程干净退出。
+仅被控测试用来发现对主控代码的意外依赖。全特性套件才包含[直连配对回环](../../crates/client-core/src/transport/direct/host/tests.rs)和[双端 RTC 回环](../../crates/client-core/src/session/host/peer/rtc/tests.rs)。单独排查 ICE 重启时可以运行以下命令。
+
+```sh
+cargo test --locked --manifest-path crates/client-core/Cargo.toml --all-features --lib host_answers_early_ice_and_keeps_control_across_restart
+```
+
+回环测试覆盖真实连接协商、CONTROL 握手、提前到达的候选、ICE 重启和关闭。完整的 `Peer`、原生设备和窗口呈现仍需应用验收。主控至少验证登录、设备列表、首帧呈现、断网恢复和关窗退出。被控增加双人观看、单人撤权、重连、最后一人离开时归还布局和设备。报告中分开记录编译、回环、实机与尚未验证的场景。
 
 ## 9. 提交 PR
 
