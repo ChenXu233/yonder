@@ -17,7 +17,7 @@ pub(crate) use windows::{camera, capture, source};
 pub(crate) use windows::{input::keyboard::key_down, voice_video, window_capture};
 #[cfg(all(windows, feature = "host"))]
 pub(crate) use windows::{
-    encoder, host_service::service::secure_attention_available,
+    desktop_state, encoder, host_service::service::secure_attention_available,
     input::pointer::available as pointer_input_available, transfer,
 };
 

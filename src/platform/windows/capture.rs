@@ -201,16 +201,7 @@ pub(super) fn display_identity(name: &str) -> Option<String> {
     (end > 0).then(|| String::from_utf16_lossy(&device.DeviceID[..end]).to_ascii_lowercase())
 }
 pub(crate) fn refresh(selected: &Screen) -> Result<Screen> {
-    let mut found = screens()?
-        .into_iter()
-        .find(|s| match &selected.identity {
-            Some(identity) => s.identity.as_ref() == Some(identity),
-            None => s.adapter == selected.adapter && s.device_name == selected.device_name,
-        })
-        .ok_or(SourceGone)?;
-    found.id = selected.id;
-    found.render_adapter = selected.render_adapter;
-    Ok(found)
+    Ok(selected.refreshed(screens()?)?)
 }
 pub(crate) fn create_device(luid: u64) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     #[cfg(feature = "host")]
@@ -259,16 +250,7 @@ fn new_device(luid: u64) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct Frame {
-    pub width: u32,
-    pub height: u32,
-    pub texture: ID3D11Texture2D,
-    pub captured: std::time::Instant,
-    pub is_new: bool,
-    pub hdr_metadata: Option<crate::media::video_color::HdrMetadata>,
-    pub(crate) _storage: Option<std::sync::Arc<()>>,
-}
+pub(crate) type Frame = crate::media::capture::Frame<ID3D11Texture2D>;
 
 enum Backend {
     Dxgi(Duplication),
@@ -429,9 +411,7 @@ impl Desktop {
             .flatten()
         {
             let current = current?;
-            // A presentation-only name change does not invalidate capture resources.
-            self.screen.display_name.clone_from(&current.display_name);
-            if current != self.screen {
+            if self.screen.needs_reopen(&current) {
                 let mut replacement = Self::open_local(&current)?;
                 replacement.generation = self.generation.wrapping_add(1);
                 *self = replacement;
@@ -439,7 +419,7 @@ impl Desktop {
         }
         if self.refreshed.elapsed() >= std::time::Duration::from_secs(1) {
             if self.inventory.is_none() {
-                self.inventory = Some(inventory::Refresh::new()?);
+                self.inventory = Some(inventory::start()?);
             }
             self.inventory.as_mut().unwrap().request(&self.screen)?;
             self.refreshed = std::time::Instant::now();
@@ -521,8 +501,7 @@ impl Desktop {
                 // Re-establish only the same physical output. Never reselect by
                 // a reused enumeration index after unplug/replug or desktop loss.
                 let current = refresh(&self.screen)?;
-                self.screen.display_name.clone_from(&current.display_name);
-                if current != self.screen {
+                if self.screen.needs_reopen(&current) {
                     // Do not consume a mode change by merely overwriting the
                     // inventory: the backend still owns the previous geometry.
                     let mut replacement = Self::open_local(&current)?;
@@ -555,4 +534,3 @@ struct RecoveryProbe {
     capture: Duplication,
     expires: std::time::Instant,
 }
-

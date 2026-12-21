@@ -51,7 +51,7 @@ fn job(encoded: &str) -> u32 {
         enter_input_desktop()?;
         match job {
             Job::Layout(layout) => {
-                layout.apply()?;
+                Topology::apply(&layout)?;
             }
             Job::Dpi { identity, dpi } => Topology::query(false)?
                 .metadata()?

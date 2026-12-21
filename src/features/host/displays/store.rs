@@ -1,50 +1,14 @@
 //! Durable display recovery intent, separate from optional controller preferences.
 use crate::i18n::t;
-use crate::platform::display::topology::SavedTopology;
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Virtual {
-    pub guid: String,
-    pub identity: Option<String>,
-    pub width: u32,
-    pub height: u32,
-    pub hz: u32,
-    pub dpi: u32,
-    pub kind: i32,
-    pub modes: Vec<(u32, u32)>,
-    pub layout: Option<crate::platform::display::topology::SavedTarget>,
-}
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(super) struct Preference {
-    /// The virtual displays it had added. A super screen is not kept: it
-    /// replaces the host's layout and turns the host's own screens off, so
-    /// it lasts only while its controller asked for it.
-    pub manual: Vec<Virtual>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Journal {
-    pub mode_changes: Vec<super::recovery::ModeChange>,
-    pub owner_pid: u32,
-    pub owner_birth: u64,
-    pub retired: bool,
-    pub token: String,
-    pub baseline: SavedTopology,
-    pub dpi: Vec<(String, u32)>,
-    pub owned: Vec<Virtual>,
-    pub super_baseline: Option<SavedTopology>,
-    pub super_dpi: Vec<(String, u32)>,
-    pub applied: Option<SavedTopology>,
-    pub desired: Option<SavedTopology>,
-    pub applied_dpi: Vec<(String, u32)>,
-    pub desired_dpi: Vec<(String, u32)>,
-}
+use super::Preference;
 
 pub(super) fn root() -> Result<PathBuf> {
     if crate::platform::windows::host_service::resident::is_owner()

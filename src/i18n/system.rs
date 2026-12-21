@@ -500,16 +500,6 @@ pub(crate) struct System {
     // == capture, encoders, GPU ==
     // encoder.rs, software_encoder.rs
     pub encode_cancelled: &'static str,
-    pub encode_preparation_cancelled: &'static str,
-    pub encode_no_desktop_frame: &'static str,
-    pub encode_no_sequence_header: &'static str,
-    pub encode_format_mismatch: &'static str,
-    /// error
-    pub encode_desktop_no_frame: fn(&str) -> String,
-    pub encode_no_first_frame: &'static str,
-    /// error
-    pub encode_no_encoder: fn(&str) -> String,
-    pub encode_no_candidate: &'static str,
     pub encode_no_hardware_candidate: &'static str,
     pub encode_software_readback_texture: &'static str,
     pub encode_software_readback_overflow: &'static str,
@@ -1164,14 +1154,6 @@ pub(crate) const ZH_CN: System = System {
     // == capture, encoders, GPU ==
     // encoder.rs, software_encoder.rs
     encode_cancelled: "编码已取消",
-    encode_preparation_cancelled: "被控准备已取消",
-    encode_no_desktop_frame: "未取得所选桌面的画面",
-    encode_no_sequence_header: "编码器未输出可验证的序列头",
-    encode_format_mismatch: "编码器输出的码流与请求的格式不一致",
-    encode_desktop_no_frame: |error| format!("所选桌面未提供可采集的画面：{error}"),
-    encode_no_first_frame: "未取得桌面首帧",
-    encode_no_encoder: |error| format!("所选桌面无可用的视频编码器：{error}"),
-    encode_no_candidate: "无编码候选",
     encode_no_hardware_candidate: "当前采集适配器无可用的硬件编码器",
     encode_software_readback_texture: "无法创建软件编码读回纹理",
     encode_software_readback_overflow: "软件编码读回大小溢出",
@@ -1813,14 +1795,6 @@ pub(crate) const EN: System = System {
     // == capture, encoders, GPU ==
     // encoder.rs, software_encoder.rs
     encode_cancelled: "Encoding cancelled",
-    encode_preparation_cancelled: "Host preparation cancelled",
-    encode_no_desktop_frame: "No frame from the selected desktop",
-    encode_no_sequence_header: "The encoder output no verifiable sequence header",
-    encode_format_mismatch: "The encoder output doesn't match the requested format",
-    encode_desktop_no_frame: |error| format!("The selected desktop provided no frame to capture: {error}"),
-    encode_no_first_frame: "No first desktop frame",
-    encode_no_encoder: |error| format!("No video encoder available for the selected desktop: {error}"),
-    encode_no_candidate: "No encoder candidates",
     encode_no_hardware_candidate: "No hardware encoder available on the capture adapter",
     encode_software_readback_texture: "Couldn't create the software encoder readback texture",
     encode_software_readback_overflow: "Software encoder readback size overflow",

@@ -52,8 +52,8 @@ impl video::Frame for Frame {
 }
 
 enum Input {
-    Camera(Box<dyn source::FrameSource>),
-    Desktop(Box<dyn source::FrameSource>),
+    Camera(Box<source::FrameSource>),
+    Desktop(Box<source::FrameSource>),
     Window(
         window_capture::WindowId,
         window_capture::Capture,
