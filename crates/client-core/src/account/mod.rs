@@ -5,12 +5,16 @@ pub mod auth;
 pub mod client;
 pub mod compat;
 pub mod device_change;
+#[cfg(feature = "controller")]
+pub mod device_status;
 pub mod device_sync;
 pub mod feature_ability;
 mod http;
 pub mod login;
 pub mod notices;
 pub mod power;
+#[cfg(feature = "controller")]
+pub mod recents;
 #[cfg(feature = "host")]
 pub mod records;
 pub mod registration;

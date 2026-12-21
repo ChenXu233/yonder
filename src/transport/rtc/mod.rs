@@ -3,7 +3,6 @@
 
 mod peer;
 
-pub(crate) use farwing_client_core::session::controller::tracks::VideoTrackSource;
 pub use farwing_client_core::session::controller::tracks::{
     ForwardedTrack, MediaKind, RtpForwardConfig, RtpForwarder,
 };

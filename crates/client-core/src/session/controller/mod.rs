@@ -5,6 +5,7 @@ pub mod connection;
 pub mod direct;
 mod record;
 pub mod resolve;
+pub mod screens;
 pub mod viewing;
 pub mod forward;
 pub mod forwarding;

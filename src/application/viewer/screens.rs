@@ -1,33 +1,20 @@
-//! One device connection, independent video-track decoders and local windows.
+//! Bind the shared multi-screen player to the native decoder and its window.
+use super::{NativeViewerSession, ViewerDisplayHandle, ViewerLaunchConfig};
+use crate::features::stream_control::{DisplayTopologyStatus, RemoteScreen, StreamControlHandle};
 use crate::i18n::t;
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
-
-use anyhow::{Context, Result, anyhow, bail};
-use tokio::sync::watch;
-
-use super::NativeViewerSession;
-use super::ViewerDisplayHandle;
-use super::ViewerLaunchConfig;
-use crate::features::stream_control::{RemoteScreen, StreamControlHandle};
 use crate::media::{ConnectionMediaProfile, VideoCodec};
-use crate::transport::rtc::{NativePeer, VideoTrackSource};
+use crate::transport::rtc::NativePeer;
+use anyhow::{Result, bail};
+use farwing_client_core::session::controller::screens::{Decoder, Issue, Playback};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct ScreenPlayback {
     pub(crate) device_switch: Option<super::device_switch::DeviceSwitcher>,
-    peer: Weak<NativePeer>,
+    playback: Arc<Playback<NativePeer, NativeViewerSession>>,
     control: StreamControlHandle,
     profile: ConnectionMediaProfile,
     alias: String,
-    visible: watch::Sender<Vec<i32>>,
-    runtime: tokio::runtime::Handle,
-    decoders: Arc<std::sync::Mutex<HashMap<i32, Arc<NativeViewerSession>>>>,
-    opening: Arc<tokio::sync::Mutex<()>>,
-    capture_lock: Arc<tokio::sync::Mutex<HashSet<i32>>>,
-    visibility_update: Arc<AtomicBool>,
 }
 
 impl ScreenPlayback {
@@ -37,139 +24,37 @@ impl ScreenPlayback {
         alias: &str,
         initial: i32,
     ) -> Self {
-        let control = peer.stream_control_handle();
-        let (visible, mut receiver) = watch::channel(vec![initial]);
-        let activity_control = control.clone();
-        let capture_lock = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
-        let activity_lock = Arc::clone(&capture_lock);
-        peer.spawn_viewing_task(async move {
-            let mut inactive = HashMap::<i32, Instant>::new();
-            let mut tick = tokio::time::interval(Duration::from_millis(250));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    changed = receiver.changed() => if changed.is_err() { break; },
-                    _ = tick.tick() => {},
-                }
-                let visible = receiver.borrow_and_update().clone();
-                let screens = activity_control.snapshot().screens;
-                inactive.retain(|id, _| screens.iter().any(|screen| screen.id == *id));
-                activity_lock.lock().await.retain(|id| screens.iter().any(|screen| screen.id == *id));
-                for screen in screens {
-                    if screen.id < 0 { continue; }
-                    if visible.contains(&screen.id) {
-                        inactive.remove(&screen.id);
-                    } else if screen.video_track_index >= 0 {
-                        let since = inactive.entry(screen.id).or_insert_with(Instant::now);
-                        if since.elapsed() >= Duration::from_secs(5) {
-                            let mut stopped = activity_lock.lock().await;
-                            if receiver.borrow().contains(&screen.id) || stopped.contains(&screen.id) { continue; }
-                            stopped.insert(screen.id);
-                            // No -1/all-screen operation: other windows keep playing.
-                            if let Err(error) = activity_control.set_screen_capture(screen.id, false).await {
-                                tracing::warn!(screen_id = screen.id, %error, "stop inactive screen capture failed");
-                            }
-                        }
-                    }
-                }
-            }
-        });
         Self {
             device_switch: None,
-            peer: Arc::downgrade(peer),
-            control,
+            playback: Playback::new(peer, initial, message),
+            control: peer.stream_control_handle(),
             profile,
             alias: alias.to_owned(),
-            visible,
-            runtime: tokio::runtime::Handle::current(),
-            decoders: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            opening: Arc::new(tokio::sync::Mutex::new(())),
-            capture_lock,
-            visibility_update: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub(crate) fn topology(&self) -> crate::features::stream_control::DisplayTopologyStatus {
-        self.control.snapshot().topology
+    pub(crate) fn topology(&self) -> DisplayTopologyStatus {
+        self.playback.topology()
     }
 
     pub(crate) fn screens(&self) -> Vec<RemoteScreen> {
-        self.control
-            .snapshot()
-            .screens
-            .into_iter()
-            .filter(|screen| screen.id >= 0)
-            .collect()
+        self.playback.screens()
     }
 
-    pub(crate) fn set_visible(&self, mut screens: Vec<i32>) {
-        screens.sort_unstable();
-        screens.dedup();
-        let changed = self.visible.send_if_modified(|current| {
-            if *current == screens {
-                false
-            } else {
-                *current = screens;
-                true
-            }
-        });
-        let wanted = self.visible.borrow().clone();
-        let needs_update = super::mutex_lock(&self.decoders).values().any(|session| {
-            session.is_software()
-                && session.decode_paused() == wanted.contains(&session.screen_id())
-        });
-        if !(changed || needs_update) || self.visibility_update.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let factory = self.clone();
-        self.runtime.spawn(async move {
-            let _opening = factory.opening.lock().await;
-            let visible = factory.visible.borrow().clone();
-            let sessions = super::mutex_lock(&factory.decoders)
-                .values()
-                .cloned()
-                .collect::<Vec<_>>();
-            // Release hidden CPU decoders before resuming the selected one.
-            // Late RTP for a paused decoder is retired without decoding.
-            for session in &sessions {
-                if session.is_software()
-                    && !visible.contains(&session.screen_id())
-                    && let Err(error) = session.pause_software().await
-                {
-                    tracing::debug!(%error, "hidden software decoder already stopped");
-                }
-            }
-            for session in sessions {
-                if session.is_software()
-                    && factory.visible.borrow().contains(&session.screen_id())
-                    && session.resume_decode()
-                {
-                    if let Some(peer) = factory.peer.upgrade() {
-                        match factory.capture_track(&peer, session.screen_id()).await {
-                            Ok(track) => {
-                                let _ = peer.request_keyframe(track.metadata.ssrc).await;
-                            }
-                            Err(error) => {
-                                tracing::warn!(%error, "resume software screen capture failed")
-                            }
-                        }
-                    }
-                }
-            }
-            factory.visibility_update.store(false, Ordering::Release);
-        });
+    pub(crate) fn set_visible(&self, screens: Vec<i32>) {
+        self.playback.set_visible(screens);
     }
 
     pub(crate) fn focus(&self, screen_id: i32) {
-        if let Some(peer) = self.peer.upgrade()
-            && let Some(screen) = self
-                .screens()
-                .into_iter()
-                .find(|screen| screen.id == screen_id)
-            && let Some(track) = peer.video_tracks().get(screen.video_track_index)
-        {
-            peer.select_viewed_video_track(track.index);
-        }
+        self.playback.focus(screen_id);
+    }
+
+    pub(crate) fn register(&self, session: Arc<NativeViewerSession>) {
+        self.playback.register(session);
+    }
+
+    pub(crate) fn close_decoders(&self) {
+        self.playback.close_decoders();
     }
 
     pub(crate) fn open(
@@ -183,166 +68,69 @@ impl ScreenPlayback {
         tokio::task::JoinHandle<()>,
         tokio::sync::oneshot::Receiver<Result<Arc<NativeViewerSession>>>,
     ) {
-        let replace_software = replace.is_some_and(|id| {
-            super::mutex_lock(&self.decoders)
-                .values()
-                .any(|session| session.screen_id() == id && session.is_software())
-        });
-        self.visible.send_modify(|visible| {
-            visible.retain(|id| {
-                Some(*id) != cancelled_pending && !(replace_software && Some(*id) == replace)
-            });
-            if !visible.contains(&screen_id) {
-                visible.push(screen_id);
-            }
-        });
-        let (send, receive) = tokio::sync::oneshot::channel();
-        let factory = self.clone();
-        let task = self.runtime.spawn(async move {
-            let result = factory.open_screen(screen_id, display, replace).await;
-            let _ = send.send(result);
-            ready();
-        });
-        (task, receive)
-    }
-
-    pub(crate) fn register(&self, session: Arc<NativeViewerSession>) {
-        super::mutex_lock(&self.decoders).insert(session.track_index, session);
-    }
-
-    pub(crate) fn close_decoders(&self) {
-        for session in super::mutex_lock(&self.decoders).values() {
-            session.close_handle().close();
-        }
-        super::mutex_lock(&self.decoders).clear();
-    }
-
-    async fn capture_track(
-        &self,
-        peer: &NativePeer,
-        screen_id: i32,
-    ) -> Result<Arc<VideoTrackSource>> {
-        let generation = {
-            let mut stopped = self.capture_lock.lock().await;
-            let snapshot = self.control.snapshot();
-            let screen = snapshot
-                .screens
-                .iter()
-                .find(|screen| screen.id == screen_id)
-                .context(t().viewer.display_disconnected)?;
-            if screen.video_track_index < 0 || stopped.contains(&screen_id) {
-                // Keep restart required until the new mapping arrives, including cancellation.
-                // A local stop may already be sent while its ScreenSources is still in flight.
-                stopped.insert(screen_id);
-                if screen.display.is_camera() {
-                    self.control.open_camera(screen_id).await?;
-                } else {
-                    self.control.set_screen_capture(screen_id, true).await?;
-                }
-                Some(snapshot.screens_generation)
-            } else {
-                None
-            }
-        };
-        let track = tokio::time::timeout(Duration::from_secs(12), async {
-            loop {
-                let snapshot = self.control.snapshot();
-                let screen = snapshot
-                    .screens
-                    .iter()
-                    .find(|screen| screen.id == screen_id)
-                    .context(t().viewer.display_disconnected)?;
-                if generation.is_none_or(|generation| snapshot.screens_generation > generation)
-                    && screen.video_track_index >= 0
-                    && let Some(track) = peer.video_tracks().get(screen.video_track_index)
-                {
-                    return Ok::<_, anyhow::Error>(track);
-                }
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-        })
-        .await
-        .map_err(|_| anyhow!(t().viewer.display_no_video))??;
-        if generation.is_some() {
-            self.capture_lock.lock().await.remove(&screen_id);
-        }
-        Ok(track)
-    }
-
-    async fn open_screen(
-        &self,
-        screen_id: i32,
-        display: ViewerDisplayHandle,
-        replace: Option<i32>,
-    ) -> Result<Arc<NativeViewerSession>> {
-        let switch_started = Instant::now();
-        let _opening = self.opening.lock().await;
-        let peer = self
-            .peer
-            .upgrade()
-            .context(t().viewer.viewer_connection_closed)?;
-        let existing_sessions = super::mutex_lock(&self.decoders)
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        for session in existing_sessions {
-            if session.is_software()
-                && session.screen_id() != screen_id
-                && (Some(session.screen_id()) == replace
-                    || !self.visible.borrow().contains(&session.screen_id()))
-            {
-                self.visible
-                    .send_modify(|visible| visible.retain(|id| *id != session.screen_id()));
-                session.pause_software().await?;
-            }
-        }
-        let track = self.capture_track(&peer, screen_id).await?;
-        let screen = self
-            .screens()
-            .into_iter()
-            .find(|screen| screen.id == screen_id && screen.video_track_index == track.index)
-            .context(t().viewer.display_mapping_changed)?;
-        tracing::debug!(
+        let alias = self.alias.clone();
+        let profile = self.profile;
+        let control = self.control.clone();
+        self.playback.open(
             screen_id,
-            elapsed_ms = switch_started.elapsed().as_secs_f64() * 1000.0,
-            "screen switch mapping ready"
-        );
-        let existing = { super::mutex_lock(&self.decoders).get(&track.index).cloned() };
-        if let Some(session) = existing {
-            let rebound = session.bind_screen(&screen);
-            if session.resume_decode() || rebound {
-                peer.request_keyframe(track.metadata.ssrc).await?;
-            }
-            tracing::debug!(
-                screen_id,
-                elapsed_ms = switch_started.elapsed().as_secs_f64() * 1000.0,
-                "screen switch decoder reused"
-            );
-            return Ok(session);
-        }
-        let mut session = NativeViewerSession::launch(ViewerLaunchConfig {
-            codec: codec(&track.metadata.codec)?,
-            decoder: self.profile.decoder,
-            title: format!("{}{alias}", crate::VIEWER_TITLE_PREFIX, alias = self.alias),
-            initial_width: screen.width,
-            initial_height: screen.height,
-            frame_rate: self.profile.stream_fps,
-            performance: track.performance.clone(),
-            stream_control: self.control.clone(),
-            display,
-        })
-        .await?;
-        session.track_index = track.index;
-        session.bind_screen(&screen);
-        track.add_sink(session.video_sink()).await;
-        track.start();
-        peer.request_keyframe(track.metadata.ssrc).await?;
-        tokio::time::timeout(Duration::from_secs(12), session.startup())
-            .await
-            .context(t().viewer.screen_decoder_timeout)??;
-        let session = Arc::new(session);
-        self.register(Arc::clone(&session));
-        Ok(session)
+            move |track, (width, height)| async move {
+                let mut session = NativeViewerSession::launch(ViewerLaunchConfig {
+                    codec: codec(&track.metadata.codec)?,
+                    decoder: profile.decoder,
+                    title: format!("{}{alias}", crate::VIEWER_TITLE_PREFIX),
+                    initial_width: width,
+                    initial_height: height,
+                    frame_rate: profile.stream_fps,
+                    performance: track.performance.clone(),
+                    stream_control: control,
+                    display,
+                })
+                .await?;
+                session.track_index = track.index;
+                Ok(session)
+            },
+            replace,
+            cancelled_pending,
+            ready,
+        )
+    }
+}
+
+impl Decoder for NativeViewerSession {
+    fn track_index(&self) -> i32 {
+        self.track_index
+    }
+    fn screen_id(&self) -> i32 {
+        self.screen_id()
+    }
+    fn bind_screen(&self, screen: &RemoteScreen) -> bool {
+        self.bind_screen(screen)
+    }
+    fn is_software(&self) -> bool {
+        self.is_software()
+    }
+    fn decode_paused(&self) -> bool {
+        self.decode_paused()
+    }
+    async fn pause_software(&self) -> Result<()> {
+        self.pause_software().await
+    }
+    fn resume_decode(&self) -> bool {
+        self.resume_decode()
+    }
+    fn close(&self) {
+        self.close_handle().close()
+    }
+}
+
+fn message(issue: Issue) -> &'static str {
+    let text = &t().viewer;
+    match issue {
+        Issue::Disconnected => text.display_disconnected,
+        Issue::NoVideo => text.display_no_video,
+        Issue::Closed => text.viewer_connection_closed,
+        Issue::MappingChanged => text.display_mapping_changed,
+        Issue::DecoderTimeout => text.screen_decoder_timeout,
     }
 }
 

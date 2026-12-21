@@ -3,21 +3,7 @@ use crate::account::api::DeviceInfo;
 use crate::i18n::t;
 use crate::ui::theme;
 
-#[derive(Clone, Copy)]
-enum State {
-    Online,
-    Offline,
-    Unknown,
-    Restricted,
-    OtherDevice,
-    Connecting,
-    Connected,
-    Viewing,
-    Controlling,
-    Forwarding,
-    Closing,
-    PowerPending,
-}
+use farwing_client_core::account::device_status::{self, Activity, State};
 
 pub(crate) struct DeviceStatus {
     state: State,
@@ -68,41 +54,17 @@ pub(super) fn resolve(
         .and_then(|id| crate::session::controller::gui_connection_activity(id, &device.device_id));
     let mapping = controller
         .and_then(|id| crate::features::port_mapping::service::status(id, &device.device_id));
-    let forwarding =
-        mapping.as_ref().is_some_and(|s| s.enabled && s.connected) && activity.is_some();
-    let state = if power_pending {
-        State::PowerPending
-    } else if viewer.is_some() && closing {
-        State::Closing
-    } else if activity
-        .as_ref()
-        .is_some_and(|s| s.viewing && s.controlling)
-    {
-        State::Controlling
-    } else if viewer == Some(true) && activity.is_some() {
-        State::Viewing
-    } else if viewer.is_some() {
-        State::Connecting
-    } else if activity.as_ref().is_some_and(|s| s.viewing) {
-        State::Viewing
-    } else if forwarding {
-        State::Forwarding
-    } else if activity.is_some() {
-        State::Connected
-    } else if mapping.as_ref().is_some_and(|s| s.enabled && s.busy) {
-        State::Connecting
-    } else if device.is_offline() {
-        State::Offline
-    } else if !device.is_connected() {
-        State::Unknown
-    } else if device.participant_count() > 0 {
-        State::OtherDevice
-    } else if device.platform.is_desktop()
-        && (!device.controllable || !device.controlled_support)
-    {
-        State::Restricted
-    } else {
-        State::Online
-    };
+    let activity = activity.map(|s| Activity {
+        viewing: s.viewing,
+        controlling: s.controlling,
+    });
+    let state = device_status::resolve(
+        device,
+        activity,
+        mapping.as_ref(),
+        viewer,
+        closing,
+        power_pending,
+    );
     DeviceStatus { state }
 }
