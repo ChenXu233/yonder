@@ -4,7 +4,6 @@
 **/target/
 captures/
 /logs/
-/AGENTS.md
 /tools/
 # Portable build tools (NASM) and local edit scripts.
 /.tools/
@@ -15,6 +14,8 @@ captures/
 *.markdown
 !/README.md
 !/FORK.md
+!/AGENT.md
+!/AGENTS.md
 !/docs/
 !/docs/**/
 !/docs/**/*.md

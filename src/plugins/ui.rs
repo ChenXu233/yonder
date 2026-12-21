@@ -238,30 +238,6 @@ impl AnalysisController {
         Ok(())
     }
 }
-pub(crate) fn paint_plugin_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let center = rect.center();
-    let stroke = egui::Stroke::new(crate::ui::theme::ICON_STROKE, color);
-    painter.rect_stroke(
-        egui::Rect::from_center_size(center + egui::vec2(0.0, -1.0), egui::vec2(12.0, 9.0)),
-        2.5,
-        stroke,
-        egui::StrokeKind::Inside,
-    );
-    for x in [-3.0, 3.0] {
-        painter.line_segment(
-            [center + egui::vec2(x, -5.0), center + egui::vec2(x, -9.0)],
-            stroke,
-        );
-    }
-    painter.line(
-        vec![
-            center + egui::vec2(0.0, 3.5),
-            center + egui::vec2(0.0, 7.0),
-            center + egui::vec2(4.0, 7.0),
-        ],
-        stroke,
-    );
-}
 impl Drop for AnalysisController {
     fn drop(&mut self) {
         self.stop();

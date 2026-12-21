@@ -477,7 +477,7 @@ impl ApplicationHandler<Event> for Runner {
                 return;
             }
             let current = state.context.cumulative_pass_nr();
-            if current == event.pass || current == event.pass.saturating_add(1) {
+            if event.current_pass(current) {
                 state.schedule(event.when);
             }
         }

@@ -62,16 +62,8 @@ impl Property {
         }
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Adapter {
-    pub key: AdapterKey,
-    pub name: String,
-    pub description: String,
-    pub index: u32,
-    pub connected: bool,
-    pub items: Vec<Property>,
-    pub errors: Vec<String>,
-}
+pub(crate) type Adapter =
+    farwing_client_core::features::host::operations::wol::setup::Adapter<AdapterKey, Property>;
 
 pub(crate) fn inspect(
     target: Option<&AdapterKey>,

@@ -2,8 +2,11 @@
 //! `InjectSyntheticPointerInput`, Windows 10 1809+;
 //! `docs/protocol/touch-pen-brief.md` §2). The three functions are looked up
 //! at run time: linking them would keep older systems from starting.
-use anyhow::{Result, bail, ensure};
 use crate::i18n::t;
+use anyhow::{Result, bail, ensure};
+use farwing_client_core::features::host::input::pointers::{
+    PenAction, PenPoint, Phase, TOUCH_SLOTS, TouchPoint,
+};
 use std::sync::LazyLock;
 use windows::Win32::{
     Foundation::{ERROR_NOT_READY, GetLastError, HANDLE, POINT, RECT},
@@ -11,9 +14,9 @@ use windows::Win32::{
     UI::{
         Input::Pointer::*,
         WindowsAndMessaging::{
-            PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
-            PEN_MASK_TILT_X, PEN_MASK_TILT_Y, POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, TOUCH_MASK_CONTACTAREA,
-            TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE,
+            PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
+            PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, POINTER_INPUT_TYPE, PT_PEN,
+            PT_TOUCH, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE,
         },
     },
 };
@@ -21,8 +24,6 @@ use windows::core::{BOOL, w};
 
 /// `POINTER_FEEDBACK_DEFAULT`: follow the host user's touch feedback setting.
 const FEEDBACK_DEFAULT: i32 = 1;
-/// Windows synthetic touch devices are created for this many contacts.
-pub(crate) const TOUCH_SLOTS: u32 = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -100,12 +101,16 @@ impl Device {
         let api = API.as_ref().expect("device exists only with the API");
         // Two calls closer than 0.1 ms may be refused as not ready.
         for attempt in 0..3 {
-            if unsafe { (api.inject)(self.handle, frames.as_ptr(), frames.len() as u32) }.as_bool() {
+            if unsafe { (api.inject)(self.handle, frames.as_ptr(), frames.len() as u32) }.as_bool()
+            {
                 return Ok(());
             }
             let error = unsafe { GetLastError() };
             if error != ERROR_NOT_READY || attempt == 2 {
-                bail!("{}", (t().system.input_pointer_inject_failed)(&format!("{error:?}")));
+                bail!(
+                    "{}",
+                    (t().system.input_pointer_inject_failed)(&format!("{error:?}"))
+                );
             }
             let start = std::time::Instant::now();
             while start.elapsed() < std::time::Duration::from_micros(200) {
@@ -125,16 +130,22 @@ impl Device {
             .iter()
             .map(|c| PointerTypeInfo {
                 kind: PT_TOUCH,
-                info: PointerUnion { touch: c.info() },
+                info: PointerUnion {
+                    touch: touch_info(c),
+                },
             })
             .collect();
         self.inject(&frames)
     }
     pub fn pen_frame(&self, pen: &PenPoint) -> Result<()> {
-        ensure!(self.kind == PT_PEN, "{}", t().system.input_pen_frame_invalid);
+        ensure!(
+            self.kind == PT_PEN,
+            "{}",
+            t().system.input_pen_frame_invalid
+        );
         self.inject(&[PointerTypeInfo {
             kind: PT_PEN,
-            info: PointerUnion { pen: pen.info() },
+            info: PointerUnion { pen: pen_info(pen) },
         }])
     }
 }
@@ -147,147 +158,106 @@ impl Drop for Device {
     }
 }
 
-/// What a contact does in this frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Phase {
-    Down,
-    Update,
-    Up,
-    Cancel,
-}
-
-/// One touch contact in desktop pixels.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TouchPoint {
-    /// Windows pointer id, 0..=9.
-    pub id: u32,
-    pub phase: Phase,
-    pub primary: bool,
-    pub x: i32,
-    pub y: i32,
-    /// Contact area; zero = not reported.
-    pub area: RECT,
-    /// 0..=1024; 0 = not reported.
-    pub pressure: u32,
-    pub orientation: u32,
-}
-
-impl TouchPoint {
-    fn info(&self) -> POINTER_TOUCH_INFO {
-        let flags = match self.phase {
-            Phase::Down => POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN,
-            Phase::Update => POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE,
-            Phase::Up => POINTER_FLAG_UP,
-            Phase::Cancel => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
-        } | if self.primary {
-            POINTER_FLAG_PRIMARY
-        } else {
-            POINTER_FLAG_NONE
-        };
-        let mut mask = 0;
-        let area = self.area;
-        if area.right > area.left && area.bottom > area.top {
-            mask |= TOUCH_MASK_CONTACTAREA;
-        }
-        if self.pressure > 0 {
-            mask |= TOUCH_MASK_PRESSURE;
-        }
-        if self.orientation > 0 {
-            mask |= TOUCH_MASK_ORIENTATION;
-        }
-        POINTER_TOUCH_INFO {
-            pointerInfo: POINTER_INFO {
-                pointerType: PT_TOUCH,
-                pointerId: self.id,
-                pointerFlags: flags,
-                sourceDevice: HANDLE::default(),
-                ptPixelLocation: POINT { x: self.x, y: self.y },
-                ..Default::default()
+fn touch_info(point: &TouchPoint) -> POINTER_TOUCH_INFO {
+    let flags = match point.phase {
+        Phase::Down => POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN,
+        Phase::Update => POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE,
+        Phase::Up => POINTER_FLAG_UP,
+        Phase::Cancel => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
+    } | if point.primary {
+        POINTER_FLAG_PRIMARY
+    } else {
+        POINTER_FLAG_NONE
+    };
+    let mut mask = 0;
+    let area = point.area;
+    if area.right > area.left && area.bottom > area.top {
+        mask |= TOUCH_MASK_CONTACTAREA;
+    }
+    if point.pressure > 0 {
+        mask |= TOUCH_MASK_PRESSURE;
+    }
+    if point.orientation > 0 {
+        mask |= TOUCH_MASK_ORIENTATION;
+    }
+    POINTER_TOUCH_INFO {
+        pointerInfo: POINTER_INFO {
+            pointerType: PT_TOUCH,
+            pointerId: point.id,
+            pointerFlags: flags,
+            sourceDevice: HANDLE::default(),
+            ptPixelLocation: POINT {
+                x: point.x,
+                y: point.y,
             },
-            touchFlags: 0,
-            touchMask: mask,
-            rcContact: area,
-            orientation: self.orientation,
-            pressure: self.pressure,
             ..Default::default()
-        }
+        },
+        touchFlags: 0,
+        touchMask: mask,
+        rcContact: RECT {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        },
+        orientation: point.orientation,
+        pressure: point.pressure,
+        ..Default::default()
     }
 }
 
-/// What the pen does in this sample.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PenAction {
-    Hover,
-    Down,
-    Move,
-    Up,
-    /// Out of range.
-    Leave,
-    /// Cancel a contact (`UP|CANCELED`).
-    Cancel,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PenPoint {
-    pub action: PenAction,
-    pub x: i32,
-    pub y: i32,
-    /// 0..=1024.
-    pub pressure: u32,
-    pub rotation: u32,
-    pub tilt_x: i32,
-    pub tilt_y: i32,
-    pub barrel: bool,
-    /// The eraser end points down; `erasing` while it touches.
-    pub inverted: bool,
-    pub erasing: bool,
-}
-
-impl PenPoint {
-    fn info(&self) -> POINTER_PEN_INFO {
-        let contact = matches!(self.action, PenAction::Down | PenAction::Move);
-        let flags = match self.action {
-            PenAction::Hover => POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
-            PenAction::Down => {
-                POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN | POINTER_FLAG_FIRSTBUTTON
-            }
-            PenAction::Move => {
-                POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE | POINTER_FLAG_FIRSTBUTTON
-            }
-            PenAction::Up => POINTER_FLAG_INRANGE | POINTER_FLAG_UP,
-            PenAction::Leave => POINTER_FLAG_UPDATE,
-            PenAction::Cancel => POINTER_FLAG_INRANGE | POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
-        } | POINTER_FLAG_PRIMARY;
-        let button = match self.action {
-            PenAction::Down => POINTER_CHANGE_FIRSTBUTTON_DOWN,
-            PenAction::Up | PenAction::Cancel => POINTER_CHANGE_FIRSTBUTTON_UP,
-            _ => POINTER_CHANGE_NONE,
-        };
-        let mut pen_flags = 0;
-        if self.barrel && self.action != PenAction::Leave {
-            pen_flags |= PEN_FLAG_BARREL;
+fn pen_info(point: &PenPoint) -> POINTER_PEN_INFO {
+    let contact = matches!(point.action, PenAction::Down | PenAction::Move);
+    let flags = match point.action {
+        PenAction::Hover => POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
+        PenAction::Down => {
+            POINTER_FLAG_INRANGE
+                | POINTER_FLAG_INCONTACT
+                | POINTER_FLAG_DOWN
+                | POINTER_FLAG_FIRSTBUTTON
         }
-        if self.inverted && self.action != PenAction::Leave {
-            pen_flags |= PEN_FLAG_INVERTED;
-            if contact && self.erasing {
-                pen_flags |= PEN_FLAG_ERASER;
-            }
+        PenAction::Move => {
+            POINTER_FLAG_INRANGE
+                | POINTER_FLAG_INCONTACT
+                | POINTER_FLAG_UPDATE
+                | POINTER_FLAG_FIRSTBUTTON
         }
-        POINTER_PEN_INFO {
-            pointerInfo: POINTER_INFO {
-                pointerType: PT_PEN,
-                pointerId: 0,
-                pointerFlags: flags,
-                ptPixelLocation: POINT { x: self.x, y: self.y },
-                ButtonChangeType: button,
-                ..Default::default()
+        PenAction::Up => POINTER_FLAG_INRANGE | POINTER_FLAG_UP,
+        PenAction::Leave => POINTER_FLAG_UPDATE,
+        PenAction::Cancel => POINTER_FLAG_INRANGE | POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
+    } | POINTER_FLAG_PRIMARY;
+    let button = match point.action {
+        PenAction::Down => POINTER_CHANGE_FIRSTBUTTON_DOWN,
+        PenAction::Up | PenAction::Cancel => POINTER_CHANGE_FIRSTBUTTON_UP,
+        _ => POINTER_CHANGE_NONE,
+    };
+    let mut pen_flags = 0;
+    if point.barrel && point.action != PenAction::Leave {
+        pen_flags |= PEN_FLAG_BARREL;
+    }
+    if point.inverted && point.action != PenAction::Leave {
+        pen_flags |= PEN_FLAG_INVERTED;
+        if contact && point.erasing {
+            pen_flags |= PEN_FLAG_ERASER;
+        }
+    }
+    POINTER_PEN_INFO {
+        pointerInfo: POINTER_INFO {
+            pointerType: PT_PEN,
+            pointerId: 0,
+            pointerFlags: flags,
+            ptPixelLocation: POINT {
+                x: point.x,
+                y: point.y,
             },
-            penFlags: pen_flags,
-            penMask: PEN_MASK_PRESSURE | PEN_MASK_ROTATION | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
-            pressure: if contact { self.pressure.min(1024) } else { 0 },
-            rotation: self.rotation % 360,
-            tiltX: self.tilt_x.clamp(-90, 90),
-            tiltY: self.tilt_y.clamp(-90, 90),
-        }
+            ButtonChangeType: button,
+            ..Default::default()
+        },
+        penFlags: pen_flags,
+        penMask: PEN_MASK_PRESSURE | PEN_MASK_ROTATION | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+        pressure: if contact { point.pressure.min(1024) } else { 0 },
+        rotation: point.rotation % 360,
+        tiltX: point.tilt_x.clamp(-90, 90),
+        tiltY: point.tilt_y.clamp(-90, 90),
     }
 }

@@ -140,6 +140,7 @@ CNB 在主线推送和 PR 上用 `--check` 离线核对登记、提交与来源�
 - [迁移状态与验证结果](docs/migration-status.md)
 - [系统组件身份](docs/dev/identity.md)
 - [改动归属与上游回馈](docs/distro/ownership.md) · [补丁登记表](docs/distro/patches.toml)
+- [新平台接入说明](docs/dev/new-platform.md) · [解耦收尾审计](docs/dev/decoupling-closeout.md) · [仓库开发约束](AGENT.md)
 
 ## 许可与来源
 
@@ -155,7 +156,7 @@ Yonder 沿用上游的 [AGPL-3.0-only](LICENSE) 许可。上游版权、许可�
 - [rav1d](https://github.com/memorysafety/rav1d) / dav1d：AV1 软件解码核心及 SIMD 实现。
 - [Cisco OpenH264](licenses/openh264-algorithms.txt)：软件编码器的码率控制、屏幕变化检测与运动搜索等算法参考。
 - [WebRTC](https://webrtc.googlesource.com/src/+/refs/branch-heads/5481/)、[WebRTC-rs](https://github.com/webrtc-rs/webrtc) 与 [goog_cc](https://github.com/kixelated/goog_cc)：实时传输、音频接收处理与拥塞控制基础。
-- Opus / [SpeexDSP](src/media/audio/COPYING.SpeexDSP)：音频编解码与重采样算法。
+- Opus / [SpeexDSP](crates/audio/src/COPYING.SpeexDSP)：音频编解码与重采样算法。
 - egui / [egui-directx11](https://github.com/NekomaruQwQ/egui-directx11)：图形界面与渲染基础。
 - [coturn](https://github.com/coturn/coturn) 与 [webrtc-rs turn](https://github.com/webrtc-rs/webrtc)：TURN 中继（外部部署或服务端内置）。
 

@@ -10,8 +10,7 @@ use crate::ui::controls::{DialogIcon, dialog_frame, dialog_header};
 use crate::ui::theme::{HOVER, MUTED, SELECTED, TEXT};
 use egui::{RichText, Sense, vec2};
 use farwing_protocol::chat::{Channel, ChannelKind, GroupState, Id, Notify, Role, perm};
-use reqwest::Method;
-use serde_json::json;
+use crate::features::chat::service::{GroupList, invite_link};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Tab {
@@ -158,10 +157,10 @@ pub(super) fn show(ctx: &egui::Context, chat: &ChatService, state: &ChatState, c
                 if ui.selectable_label(chat_ui.settings.tab == *tab, *label).clicked() && chat_ui.settings.tab != *tab {
                     chat_ui.settings.tab = *tab;
                     match tab {
-                        Tab::Invites => chat.ask("s-invites", Method::GET, format!("/api/v2/chat/groups/{}/invites", g.group.id), None),
-                        Tab::Bans => chat.ask("s-bans", Method::GET, format!("/api/v2/chat/groups/{}/bans", g.group.id), None),
-                        Tab::Requests => chat.ask("s-requests", Method::GET, format!("/api/v2/chat/groups/{}/requests", g.group.id), None),
-                        Tab::Audit => chat.ask("s-audit", Method::GET, format!("/api/v2/chat/groups/{}/audit", g.group.id), None),
+                        Tab::Invites => chat.load_group_list(g.group.id, GroupList::Invites),
+                        Tab::Bans => chat.load_group_list(g.group.id, GroupList::Bans),
+                        Tab::Requests => chat.load_group_list(g.group.id, GroupList::Requests),
+                        Tab::Audit => chat.load_group_list(g.group.id, GroupList::Audit),
                         Tab::Members | Tab::Overview => chat.load_members(g.group.id),
                         _ => {}
                     }
@@ -193,7 +192,7 @@ pub(super) fn show(ctx: &egui::Context, chat: &ChatService, state: &ChatState, c
         if let Some(path) = paths.into_iter().next()
             && let Ok(bytes) = std::fs::read(path)
         {
-            chat.upload_square(format!("/api/v2/chat/groups/{}/icon", g.group.id), bytes);
+            chat.upload_group_icon(g.group.id, bytes);
         }
     }
 }
@@ -212,7 +211,7 @@ fn overview(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &
                     s.icon_pick = Some(super::file_picker::FilePicker::open(c.change_icon));
                 }
                 if !g.group.icon.is_empty() && ui.button(c.remove_icon).clicked() {
-                    chat.fire(Method::DELETE, format!("/api/v2/chat/groups/{id}/icon"), None);
+                    chat.delete_group_icon(id);
                 }
             });
         }
@@ -234,14 +233,10 @@ fn overview(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &
         .clicked()
     {
         if group_changed {
-            chat.fire(
-                Method::PATCH,
-                format!("/api/v2/chat/groups/{id}"),
-                Some(json!({"name": s.name.trim(), "description": s.description.trim()})),
-            );
+            chat.edit_group(id, &s.name, &s.description);
         }
         if nickname_changed {
-            chat.fire(Method::PATCH, format!("/api/v2/chat/groups/{id}/members/@me"), Some(json!({"nickname": s.nickname.trim()})));
+            chat.set_nickname(id, &s.nickname);
         }
     }
     ui.add_space(10.0);
@@ -250,13 +245,13 @@ fn overview(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &
         let mut approval = g.group.join_approval;
         ui.horizontal(|ui| {
             if crate::ui::controls::switch(ui, &mut public).changed() {
-                chat.fire(Method::PATCH, format!("/api/v2/chat/groups/{id}"), Some(json!({"public": public})));
+                chat.set_group_public(id, public);
             }
             ui.label(c.public);
         });
         ui.horizontal(|ui| {
             if crate::ui::controls::switch(ui, &mut approval).changed() {
-                chat.fire(Method::PATCH, format!("/api/v2/chat/groups/{id}"), Some(json!({"join_approval": approval})));
+                chat.set_join_approval(id, approval);
             }
             ui.label(c.approval);
         });
@@ -299,7 +294,7 @@ fn overview(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &
             if ui.add_enabled(s.transfer_to.is_some(), egui::Button::new(c.transfer)).clicked()
                 && let Some(u) = s.transfer_to.take()
             {
-                chat.ask("transfer", Method::POST, format!("/api/v2/chat/groups/{id}/transfer"), Some(json!({"user": u})));
+                chat.transfer_group(id, &u);
             }
         });
         if ui.add(egui::Button::new(RichText::new(c.dissolve).color(crate::ui::theme::RED))).clicked() {
@@ -352,7 +347,7 @@ fn roles(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi, g: &GroupS
         ui.vertical(|ui| {
             ui.set_width(200.0);
             if ui.button(c.new_role).clicked() {
-                chat.fire(Method::POST, format!("/api/v2/chat/groups/{id}/roles"), Some(json!({"name": c.new_role, "permissions": 0})));
+                chat.create_role(id, c.new_role);
             }
             let others: Vec<Id> = sorted.iter().filter(|r| r.id != id).map(|r| r.id).collect();
             for r in &sorted {
@@ -370,10 +365,10 @@ fn roles(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi, g: &GroupS
                         let j = order.len() - 1 - i;
                         if ui.small_button(c.move_up).clicked() && j + 1 < order.len() {
                             order.swap(j, j + 1);
-                            chat.fire(Method::PUT, format!("/api/v2/chat/groups/{id}/roles/order"), Some(json!({"roles": order})));
+                            chat.order_roles(id, &order);
                         } else if ui.small_button(c.move_down).clicked() && j > 0 {
                             order.swap(j, j - 1);
-                            chat.fire(Method::PUT, format!("/api/v2/chat/groups/{id}/roles/order"), Some(json!({"roles": order})));
+                            chat.order_roles(id, &order);
                         }
                     });
                 }
@@ -408,16 +403,7 @@ fn roles(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi, g: &GroupS
             perm_checks(ui, &mut draft.permissions, &ALL_PERMS);
             ui.horizontal(|ui| {
                 if ui.add(crate::ui::controls::primary(c.save)).clicked() {
-                    chat.fire(
-                        Method::PATCH,
-                        format!("/api/v2/chat/groups/{id}/roles/{}", draft.id),
-                        Some(json!({
-                            "name": (!everyone).then(|| draft.name.clone()),
-                            "color": draft.color,
-                            "mentionable": draft.mentionable,
-                            "permissions": draft.permissions,
-                        })),
-                    );
+                    chat.edit_role(id, draft);
                 }
                 if !everyone && ui.button(RichText::new(c.delete_role).color(crate::ui::theme::RED)).clicked() {
                     confirm = Some((draft.id, draft.name.clone()));
@@ -470,16 +456,7 @@ fn channels(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &
                     }
                     ui.horizontal(|ui| {
                         if ui.add_enabled(!name.trim().is_empty(), crate::ui::controls::primary(c.create)).clicked() {
-                            chat.fire(
-                                Method::POST,
-                                "/api/v2/chat/channels".into(),
-                                Some(json!({
-                                    "group_id": id,
-                                    "kind": kind.as_str(),
-                                    "name": name.trim(),
-                                    "parent_id": if *kind == ChannelKind::Category { None } else { *parent },
-                                })),
-                            );
+                            chat.create_channel(id, *kind, name, *parent);
                             done = true;
                         } else if ui.button(t().common.cancel).clicked() {
                             done = true;
@@ -543,8 +520,7 @@ fn channels(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &
                         ui.label(parts::muted(v.no_limit));
                     }
                 });
-                let owner = state.me().is_some_and(|u| u.user_id == g.group.owner_id);
-                if owner && state.snap.as_ref().is_some_and(|s| s.limits.voice_compat) {
+                if state.can_change_voice_compat(g) {
                     ui.horizontal(|ui| {
                         crate::ui::controls::switch(ui, &mut draft.voice_compat);
                         ui.label(v.compat);
@@ -553,23 +529,7 @@ fn channels(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &
             }
             ui.horizontal(|ui| {
                 if ui.add(crate::ui::controls::primary(c.save)).clicked() {
-                    let category = draft.kind == ChannelKind::Category;
-                    chat.fire(
-                        Method::PATCH,
-                        format!("/api/v2/chat/channels/{}", draft.id),
-                        Some(json!({
-                            "name": draft.name.trim(),
-                            "topic": (!category).then(|| draft.topic.clone()),
-                            "parent_id": if category { serde_json::Value::Null } else { json!(draft.parent_id) },
-                            "slow_mode_s": (!category).then_some(draft.slow_mode_s),
-                            "voice_bitrate": (draft.kind == ChannelKind::Voice).then_some(draft.voice_bitrate),
-                            "voice_limit": (draft.kind == ChannelKind::Voice).then_some(draft.voice_limit),
-                            "voice_compat": (draft.kind == ChannelKind::Voice
-                                && state.snap.as_ref().is_some_and(|s| s.limits.voice_compat)
-                                && state.me().is_some_and(|u| u.user_id == g.group.owner_id))
-                            .then_some(draft.voice_compat),
-                        })),
-                    );
+                    chat.edit_channel(state, g, draft);
                 }
                 if ui.button(RichText::new(c.delete_channel).color(crate::ui::theme::RED)).clicked() {
                     confirm = Some((draft.id, draft.name.clone()));
@@ -617,11 +577,7 @@ fn channels(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &
                             if ui.selectable_label(state == v, label).clicked() && state != v {
                                 let allow = if v == 2 { current.allow | bit } else { current.allow & !bit };
                                 let deny = if v == 0 { current.deny | bit } else { current.deny & !bit };
-                                chat.fire(
-                                    Method::PUT,
-                                    format!("/api/v2/chat/channels/{}/overwrites/{role}", draft.id),
-                                    Some(json!({"allow": allow, "deny": deny})),
-                                );
+                                chat.overwrite_channel(draft.id, role, allow, deny);
                             }
                         }
                     });
@@ -711,14 +667,14 @@ fn members(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &m
                         let muted = m.muted_until.is_some_and(|u| u > chrono::Utc::now().timestamp());
                         if muted {
                             if ui.button(c.unmute).clicked() {
-                                chat.fire(Method::PATCH, format!("/api/v2/chat/groups/{id}/members/{uid}"), Some(json!({"muted_until": null})));
+                                chat.mute_member(id, &uid, None);
                             }
                         } else {
                             egui::ComboBox::from_id_salt(("chat-mute", &uid)).selected_text(c.mute).show_ui(ui, |ui| {
                                 for (i, secs) in MUTES.iter().enumerate() {
                                     if ui.selectable_label(false, c.mute_durations[i]).clicked() {
                                         let until = chrono::Utc::now().timestamp() + secs;
-                                        chat.fire(Method::PATCH, format!("/api/v2/chat/groups/{id}/members/{uid}"), Some(json!({"muted_until": until})));
+                                        chat.mute_member(id, &uid, Some(until));
                                     }
                                 }
                             });
@@ -735,7 +691,7 @@ fn members(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &m
                                     } else {
                                         roles.retain(|x| *x != r.id);
                                     }
-                                    chat.fire(Method::PATCH, format!("/api/v2/chat/groups/{id}/members/{uid}"), Some(json!({"roles": roles})));
+                                    chat.set_member_roles(id, &uid, &roles);
                                 }
                             }
                         });
@@ -769,7 +725,7 @@ fn members(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &m
                 });
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new(c.ban).color(crate::ui::theme::RED)).clicked() {
-                        chat.fire(Method::PUT, format!("/api/v2/chat/groups/{id}/bans/{uid}"), Some(json!({"reason": reason, "delete_hours": hours})));
+                        chat.ban_member(id, uid, reason, *hours);
                         done = true;
                     }
                     if ui.button(t().common.cancel).clicked() {
@@ -803,7 +759,7 @@ fn date(at: i64) -> String {
 fn invites(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, g: &GroupState) {
     let c = &t().chat;
     let base = chat.server_base();
-    let Some(list) = answer_list(state, "s-invites", "invites") else {
+    let Some(list) = answer_list(state, GroupList::Invites.key(), "invites") else {
         ui.add(egui::Spinner::new());
         return;
     };
@@ -814,7 +770,7 @@ fn invites(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, g: &GroupSt
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(format!("{base}/chat/invite/{code}")).monospace().color(if revoked { MUTED } else { TEXT }));
+                    ui.label(RichText::new(invite_link(&base, code)).monospace().color(if revoked { MUTED } else { TEXT }));
                     let uses = i["uses"].as_u64().unwrap_or(0);
                     let max = i["max_uses"].as_u64().map_or(c.unlimited.to_owned(), |m| m.to_string());
                     let expires = i["expires_at"].as_i64().map_or(c.never.to_owned(), date);
@@ -823,11 +779,11 @@ fn invites(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, g: &GroupSt
                 if !revoked {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(c.revoke).clicked() {
-                            chat.fire(Method::DELETE, format!("/api/v2/chat/invites/{code}"), None);
-                            chat.ask("s-invites", Method::GET, format!("/api/v2/chat/groups/{}/invites", g.group.id), None);
+                            chat.revoke_invite(code);
+                            chat.load_group_list(g.group.id, GroupList::Invites);
                         }
                         if ui.button(t().chat.copy_link).clicked() {
-                            ui.ctx().copy_text(format!("{base}/chat/invite/{code}"));
+                            ui.ctx().copy_text(invite_link(&base, code));
                         }
                     });
                 }
@@ -839,7 +795,7 @@ fn invites(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, g: &GroupSt
 
 fn bans(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, g: &GroupState) {
     let c = &t().chat;
-    let Some(list) = answer_list(state, "s-bans", "bans") else {
+    let Some(list) = answer_list(state, GroupList::Bans.key(), "bans") else {
         ui.add(egui::Spinner::new());
         return;
     };
@@ -854,8 +810,8 @@ fn bans(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, g: &GroupState
             ui.label(parts::muted(format!("{} · {}{}", user_name(&b["by"]), date(b["at"].as_i64().unwrap_or(0)), if reason.is_empty() { String::new() } else { format!(" · {reason}") })));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(c.unban).clicked() {
-                    chat.fire(Method::DELETE, format!("/api/v2/chat/groups/{}/bans/{uid}", g.group.id), None);
-                    chat.ask("s-bans", Method::GET, format!("/api/v2/chat/groups/{}/bans", g.group.id), None);
+                    chat.unban_member(g.group.id, &uid);
+                    chat.load_group_list(g.group.id, GroupList::Bans);
                 }
             });
         });
@@ -864,7 +820,7 @@ fn bans(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, g: &GroupState
 
 fn requests(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, g: &GroupState) {
     let c = &t().chat;
-    let Some(list) = answer_list(state, "s-requests", "requests") else {
+    let Some(list) = answer_list(state, GroupList::Requests.key(), "requests") else {
         ui.add(egui::Spinner::new());
         return;
     };
@@ -877,10 +833,10 @@ fn requests(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, g: &GroupS
             ui.label(RichText::new(user_name(&r["user"])).color(TEXT));
             ui.label(parts::muted(date(r["at"].as_i64().unwrap_or(0))));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for (answer, label) in [("reject", c.reject), ("approve", c.approve)] {
+                for (approve, label) in [(false, c.reject), (true, c.approve)] {
                     if ui.button(label).clicked() {
-                        chat.fire(Method::POST, format!("/api/v2/chat/groups/{}/requests/{uid}/{answer}", g.group.id), None);
-                        chat.ask("s-requests", Method::GET, format!("/api/v2/chat/groups/{}/requests", g.group.id), None);
+                        chat.answer_join_request(g.group.id, &uid, approve);
+                        chat.load_group_list(g.group.id, GroupList::Requests);
                     }
                 }
             });
@@ -889,7 +845,7 @@ fn requests(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, g: &GroupS
 }
 
 fn audit(ui: &mut egui::Ui, state: &ChatState) {
-    let Some(list) = answer_list(state, "s-audit", "entries") else {
+    let Some(list) = answer_list(state, GroupList::Audit.key(), "entries") else {
         ui.add(egui::Spinner::new());
         return;
     };

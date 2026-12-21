@@ -265,3 +265,19 @@ include = "Android 通过公共接口协商信令与控制权，订阅单屏 H.2
 exclude = "独立的上游通用媒体补丁、被控、麦克风和未协商的能力。"
 reason = "应用生命周期、Keystore 首次注册与只接收视频的主控适配依赖 Android 平台。"
 verify = "主机回环验证握手、单屏捕获和显式取权；ARM64 链接成功，设备操作按 Android 验收说明核对。"
+
+[[patch]]
+id = "YD-005"
+title = "共享界面的 Yonder 品牌配色与产品名"
+layer = "distro"
+status = "not-applicable"
+source_commits = ["d0f0c9865d97ace7de09b2119cbc937f58e04662"]
+paths = [
+  "crates/ui/src/theme.rs",
+  "crates/ui/src/controls.rs",
+  "crates/ui/src/viewer/caption.rs",
+  "crates/client-core/src/diagnostics/remote/controller.rs",
+]
+include = "在共享 farwing-ui 主题里保留 Yonder 青色品牌配色、主按钮填充与对比度测试；远程诊断包文件名使用运行时产品名。"
+exclude = "上游控件布局、交互行为与其他平台适配。"
+verify = "farwing-ui 的品牌配色对比度测试通过；诊断包文件名随产品名设置变化，未设置时回退 Farwing。"

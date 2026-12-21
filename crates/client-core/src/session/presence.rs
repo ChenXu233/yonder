@@ -1,9 +1,14 @@
 //! Presence state, account notifications and reconnect policy shared by all roles.
+mod active;
+mod online;
+
 use super::signal::{SignalFailure, SignalSession};
 use crate::account::api::{ApiFailure, RealtimeTicket};
 use crate::account::device_change::DeviceChange;
+pub use active::ActivePresence;
 use anyhow::Result;
 use farwing_protocol::realtime::{Envelope, SessionEnd, reason, types};
+pub use online::{Endpoint, Participants, Profile};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::account::power::PowerAction;
+use crate::account::power::{PowerAction, PowerOutcome};
 use crate::i18n::t;
 
 pub(super) struct PowerConfirmation {
@@ -65,27 +65,40 @@ impl DeviceCenterApp {
         let mut dismiss = Vec::new();
         let text = &t().settings;
         for (id, progress) in &self.power_progress {
-            let message = if progress.waiting {
+            let status = match progress.outcome() {
+                PowerOutcome::Waiting(summary) => summary.as_str(),
+                PowerOutcome::Confirmed => match progress.action {
+                    PowerAction::Wake => t().app.power_online,
+                    PowerAction::Shutdown => t().app.power_offline,
+                    PowerAction::Reboot => t().app.power_back_online,
+                },
+                PowerOutcome::TimedOut => match progress.action {
+                    PowerAction::Wake => t().app.power_timeout_online,
+                    PowerAction::Shutdown => t().app.power_timeout_offline,
+                    PowerAction::Reboot => t().app.power_timeout_restart,
+                },
+            };
+            let message = if progress.waiting() {
                 format!(
                     "{} · {}\n{}",
                     display_alias(&progress.device),
-                    progress.message,
+                    status,
                     (text.power_waited)(progress.elapsed())
                 )
             } else {
-                format!("{} · {}", display_alias(&progress.device), progress.message)
+                format!("{} · {}", display_alias(&progress.device), status)
             };
             if crate::ui::controls::observe_notice_action(
                 ui.ctx(),
                 ("device-power-result", id),
                 text.power_notice_title,
-                if progress.waiting {
+                if progress.waiting() {
                     crate::ui::controls::DialogIcon::Waiting
                 } else {
                     crate::ui::controls::DialogIcon::Info
                 },
                 Some(&message),
-                if progress.waiting {
+                if progress.waiting() {
                     text.stop_waiting
                 } else {
                     t().common.got_it

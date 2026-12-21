@@ -1,60 +1,9 @@
-//! The local cache of chat (`docs/protocol/chat-design.md` §12.1): each
-//! channel's latest messages, shown at once when it opens and replaced by
-//! the server's answer. Files under the profile, encrypted for this Windows
-//! user (DPAPI); removed when the account signs out.
-use farwing_protocol::chat::{Id, Message};
-use std::path::{Path, PathBuf};
+//! Protect this profile's message cache using the interactive user's DPAPI key.
+#[cfg(any(feature = "desktop", test))]
+pub(crate) use farwing_client_core::features::chat::cache::Cache;
 
-/// Messages kept per channel.
-pub(crate) const PER_CHANNEL: usize = 200;
-
-#[derive(Clone)]
-pub(crate) struct Cache {
-    dir: PathBuf,
-}
-
-impl Cache {
-    /// The cache of `user` on `server` under `profile_dir`.
-    pub(crate) fn new(profile_dir: &Path, server: &str, user: &str) -> Self {
-        use sha2::{Digest, Sha256};
-        let key: String = Sha256::digest(format!("{server}\n{user}"))[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        Self {
-            dir: profile_dir.join("cache").join("chat").join(key),
-        }
-    }
-
-    fn file(&self, channel: Id) -> PathBuf {
-        self.dir.join(format!("{channel}.bin"))
-    }
-
-    pub(crate) fn load(&self, channel: Id) -> Option<Vec<Message>> {
-        let bytes = std::fs::read(self.file(channel)).ok()?;
-        let plain = protect(&bytes, false).ok()?;
-        serde_json::from_slice(&plain).ok()
-    }
-
-    pub(crate) fn store(&self, channel: Id, messages: &[Message]) {
-        let start = messages.len().saturating_sub(PER_CHANNEL);
-        let Ok(json) = serde_json::to_vec(&messages[start..]) else { return };
-        let Ok(sealed) = protect(&json, true) else { return };
-        if std::fs::create_dir_all(&self.dir).is_ok() {
-            let tmp = self.dir.join(format!("{channel}.tmp"));
-            if std::fs::write(&tmp, sealed).is_ok() {
-                let _ = std::fs::rename(&tmp, self.file(channel));
-            }
-        }
-    }
-
-    /// Remove every account's chat cache under `profile_dir`.
-    pub(crate) fn clear_all(profile_dir: &Path) {
-        let _ = std::fs::remove_dir_all(profile_dir.join("cache").join("chat"));
-    }
-}
-
-fn protect(bytes: &[u8], encrypt: bool) -> anyhow::Result<Vec<u8>> {
+#[cfg(windows)]
+pub(super) fn protect(bytes: &[u8], encrypt: bool) -> anyhow::Result<Vec<u8>> {
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
@@ -68,9 +17,25 @@ fn protect(bytes: &[u8], encrypt: bool) -> anyhow::Result<Vec<u8>> {
     // by the system and freed below after copying.
     unsafe {
         if encrypt {
-            CryptProtectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output)?;
+            CryptProtectData(
+                &input,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )?;
         } else {
-            CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output)?;
+            CryptUnprotectData(
+                &input,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )?;
         }
         let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         std::ptr::write_bytes(output.pbData, 0, output.cbData as usize);
@@ -79,14 +44,21 @@ fn protect(bytes: &[u8], encrypt: bool) -> anyhow::Result<Vec<u8>> {
     }
 }
 
+#[cfg(not(windows))]
+pub(super) fn protect(_: &[u8], _: bool) -> anyhow::Result<Vec<u8>> {
+    anyhow::bail!("no local protection on this platform")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use farwing_client_core::features::chat::cache::PER_CHANNEL;
+    use farwing_protocol::chat::{Id, Message};
 
     #[test]
     fn messages_survive_a_round_trip_and_are_not_plain() {
         let dir = std::env::temp_dir().join(format!("farwing-chat-cache-{}", std::process::id()));
-        let cache = Cache::new(&dir, "https://example", "u");
+        let cache = Cache::new(&dir, "https://example", "u", protect);
         let messages: Vec<Message> = (1..=250)
             .map(|i| Message {
                 id: Id(i),

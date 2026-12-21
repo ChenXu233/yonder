@@ -189,7 +189,7 @@ impl Duplication {
                 std::time::Instant::now()
             },
             is_new: presented || pointer_changed,
-            _storage: None,
+            storage: None,
             hdr_metadata: if hdr { source.source_hdr } else { None },
         }))
     }

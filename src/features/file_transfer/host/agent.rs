@@ -1,5 +1,8 @@
 //! Same protocol engine in portable mode and in an ordinary-user service child.
+#[cfg(test)]
+mod tests;
 use super::*;
+use shared::{BATCH, Policy};
 use crate::i18n::t;
 use crate::platform::windows::host_service::{pipe::Pipe, process, vault, wake::Wake};
 use prost::Message as _;
@@ -12,10 +15,6 @@ use std::{
 };
 static PREFIX: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| crate::product::pipe_name("Files."));
-/// Frames per direction in one exchange with the executor.
-const BATCH: usize = 16;
-/// Bytes of outgoing frames per exchange.
-const BATCH_BYTES: usize = 1024 * 1024;
 /// How long an idle worker sleeps between looks at its session and policy;
 /// queued frames wake it at once.
 const IDLE: Duration = Duration::from_millis(100);
@@ -47,7 +46,7 @@ struct Reply {
 pub(crate) struct Backend {
     pub notices: notices::Journal,
     pub input: mpsc::Sender<(u64, Vec<u8>)>,
-    policy: Arc<Mutex<(u64, bool, Capabilities)>>,
+    policy: Arc<Mutex<Policy>>,
     pub ready: Arc<AtomicBool>,
     pub error: Arc<Mutex<Option<String>>>,
     pub output: mpsc::Receiver<(u64, Packet)>,
@@ -61,7 +60,7 @@ impl Backend {
         let worker_wake = wake.clone();
         let (input, rx) = mpsc::channel(32);
         let (tx, output) = mpsc::channel(32);
-        let policy = Arc::new(Mutex::new((0, false, Capabilities::default())));
+        let policy = Arc::new(Mutex::new(Policy::default()));
         let settings = policy.clone();
         let ready = Arc::new(AtomicBool::new(false));
         let available = ready.clone();
@@ -92,16 +91,10 @@ impl Backend {
     }
     pub fn policy(&self, enabled: bool, capabilities: Capabilities) -> u64 {
         let mut state = super::super::lock(&self.policy);
-        let changed = state.1 != enabled || state.2 != capabilities;
-        if state.1 != enabled {
-            state.0 = state.0.wrapping_add(1);
-            state.1 = enabled;
-        }
-        state.2 = capabilities;
-        if changed {
+        if state.update(enabled, capabilities) {
             self.wake.notify();
         }
-        state.0
+        state.revision
     }
     /// A frame was queued on `input`.
     pub fn notify(&self) {
@@ -113,121 +106,22 @@ impl Backend {
         self.notices.take()
     }
 }
-struct Local {
-    journal: notices::Journal,
-    scope: String,
-    revision: u64,
-    engine: Option<Engine>,
-    /// Moves the engine's frames to `rx` and wakes the worker.
-    forward: Option<tokio::task::JoinHandle<()>>,
-    wake: Arc<Wake>,
-    tx: mpsc::Sender<Packet>,
-    rx: mpsc::Receiver<Packet>,
-    runtime: tokio::runtime::Runtime,
+type Local = shared::Local<filesystem::Store>;
+
+fn open_local(scope: String, wake: Arc<Wake>) -> Result<Local> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .thread_name("file-transfer-user")
+        .build()?;
+    Ok(Local::new(scope, filesystem::Store::new, runtime, Arc::new(move || wake.notify())))
 }
-impl Local {
-    fn new(scope: String, wake: Arc<Wake>) -> Result<Self> {
-        let (tx, rx) = mpsc::channel(32);
-        Ok(Self {
-            journal: Default::default(),
-            scope,
-            revision: 0,
-            engine: None,
-            forward: None,
-            wake,
-            tx,
-            rx,
-            runtime: tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .thread_name("file-transfer-user")
-                .build()?,
-        })
-    }
-    fn exchange(&mut self, request: Request) -> Result<Reply> {
-        ensure!(
-            request.scope == self.scope && request.packets.len() <= BATCH,
-            "{}",
-            t().features.transfer_agent_request_invalid
-        );
-        if (!request.enabled || request.close || request.revision != self.revision)
-            && self.engine.is_some()
-        {
-            let engine = self.engine.take().unwrap();
-            let denied = if request.close {
-                Vec::new()
-            } else {
-                engine.revoked()
-            };
-            self.runtime.block_on(engine.close());
-            // Nothing of the closed engine may follow.
-            if let Some(forward) = self.forward.take() {
-                forward.abort();
-                let _ = self.runtime.block_on(forward);
-            }
-            while self.rx.try_recv().is_ok() {}
-            for packet in denied {
-                self.tx.try_send(packet)?;
-            }
-        }
-        self.revision = request.revision;
-        if request.enabled && !request.close && self.engine.is_none() {
-            let (output, mut frames) = mpsc::channel(32);
-            let (tx, wake) = (self.tx.clone(), self.wake.clone());
-            self.forward = Some(self.runtime.spawn(async move {
-                while let Some(packet) = frames.recv().await {
-                    if tx.send(packet).await.is_err() {
-                        break;
-                    }
-                    wake.notify();
-                }
-            }));
-            self.engine = Some(Engine::new(&self.scope, output, self.journal.clone())?);
-        }
-        let mut packets = Vec::new();
-        for packet in request.packets {
-            ensure!(packet.len() <= MAX_FRAME, "{}", t().features.transfer_agent_message_too_large);
-            let rejected = if let Some(engine) = &mut self.engine {
-                match self.runtime.block_on(engine.receive(&packet)) {
-                    Ok(()) => None,
-                    Err(error) => {
-                        tracing::warn!(error = %format!("{error:#}"), "host file request rejected");
-                        Some(failure(&error))
-                    }
-                }
-            } else {
-                Some(Failure::new(code::DENIED, t().features.transfer_permission_off))
-            };
-            if let Some(failure) = rejected {
-                // A business rejection belongs to this request, not the user
-                // executor. Replies have bounded space independent of a busy
-                // transfer's output queue; unrelated tasks continue running.
-                packets.extend(reject(&packet, &failure));
-            }
-        }
-        let mut bytes = packets.iter().map(|p| p.data.len()).sum::<usize>();
-        while packets.len() < BATCH && bytes < BATCH_BYTES {
-            match self.rx.try_recv() {
-                Ok(p) => {
-                    bytes += p.data.len();
-                    packets.push(p);
-                }
-                Err(_) => break,
-            }
-        }
-        Ok(Reply {
-            packets,
-            notices: self.journal.take(),
-            wake: None,
-        })
-    }
-}
-impl Drop for Local {
-    fn drop(&mut self) {
-        if let Some(engine) = self.engine.take() {
-            self.runtime.block_on(engine.close());
-        }
-    }
+
+fn exchange_local(local: &mut Local, request: Request) -> Result<Reply> {
+    let (packets, notices) = local.exchange(
+        &request.scope, request.revision, request.enabled, request.close, request.packets,
+    )?;
+    Ok(Reply { packets, notices, wake: None })
 }
 
 struct Remote {
@@ -295,7 +189,7 @@ fn worker(
     scope: String,
     mut input: mpsc::Receiver<(u64, Vec<u8>)>,
     output: mpsc::Sender<(u64, Packet)>,
-    policy: Arc<Mutex<(u64, bool, Capabilities)>>,
+    policy: Arc<Mutex<Policy>>,
     ready: Arc<AtomicBool>,
     stop: CancellationToken,
     updates: notices::Journal,
@@ -306,7 +200,7 @@ fn worker(
     let mut local = if system {
         None
     } else {
-        Some(Local::new(scope.clone(), wake.clone())?)
+        Some(open_local(scope.clone(), wake.clone())?)
     };
     let mut remote: Option<Remote> = None;
     let mut retry = Instant::now();
@@ -339,7 +233,7 @@ fn worker(
                     Err(_) => break,
                 }
             }
-            let (revision, requested, capabilities) = *super::super::lock(&policy);
+            let Policy { revision, enabled: requested, capabilities } = *super::super::lock(&policy);
             let packets = packets
                 .into_iter()
                 .filter(|(g, _)| *g == revision)
@@ -368,7 +262,7 @@ fn worker(
             };
             let received = !request.packets.is_empty();
             let reply = if let Some(local) = &mut local {
-                local.exchange(request)?
+                exchange_local(local, request)?
             } else if let Some(remote) = &mut remote {
                 remote.exchange(&request, &stop)?
             } else {
@@ -438,15 +332,11 @@ fn worker(
             tracing::debug!(%error, "file user job ended without a clean finish reply");
         }
     }
-    if let Some(local) = &mut local {
-        if let Some(engine) = local.engine.take() {
-            local.runtime.block_on(engine.close());
-        }
-        for notice in local.journal.take() {
+    if let Some(local) = local {
+        for notice in local.close() {
             updates.publish(notice);
         }
     }
-    drop(local);
     if stop.is_cancelled() { Ok(()) } else { result }
 }
 pub(crate) fn run(name: &str, parent: u32) -> Result<()> {
@@ -485,9 +375,9 @@ pub(crate) fn run(name: &str, parent: u32) -> Result<()> {
         )?;
         let close = request.close;
         if local.is_none() {
-            local = Some(Local::new(request.scope.clone(), wake.clone())?);
+            local = Some(open_local(request.scope.clone(), wake.clone())?);
         }
-        let mut reply = local.as_mut().unwrap().exchange(request)?;
+        let mut reply = exchange_local(local.as_mut().unwrap(), request)?;
         reply.wake = wake_name.take();
         pipe.send_raw(reply.encode_to_vec(), permitted)?;
         if close {

@@ -41,6 +41,7 @@ fn independent_controller_uses_the_same_rtc_sources() -> Result<()> {
         &root.join("server"),
         &root.join("crates/net"),
         &root.join("crates/client-core"),
+        &root.join("crates/audio"),
     ] {
         let mut cargo = Command::new(env!("CARGO"));
         cargo.current_dir(workspace);

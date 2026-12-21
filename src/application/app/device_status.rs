@@ -14,7 +14,7 @@ impl DeviceCenterApp {
                 .is_some_and(|s| s.closing),
             self.power_progress
                 .get(&device.device_id)
-                .is_some_and(|p| p.waiting),
+                .is_some_and(|p| p.waiting()),
         )
     }
 }

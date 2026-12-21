@@ -1,0 +1,196 @@
+//! One CONTROL ingress shared by SCTP and mixed KCP: input, file control and
+//! the peer `HELLO`. Transport callbacks validate their binding, then use this
+//! same receiver. Input remains synchronous.
+use super::ReportTarget;
+use crate::features::stream_control::wire::ForwardStatus;
+use anyhow::Context;
+use farwing_net::channel::WeakChannel;
+use farwing_net::fct::{ControlReceiver, FctControl};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub struct ControlIngress {
+    pub input: crate::features::host::input::Receiver,
+    /// `VideoFeedback` goes to the video track it names.
+    pub recovery: Arc<crate::media::publish::recovery::Inbox>,
+    /// Receives this participant's `POINTER` frames.
+    pub membership: Option<Arc<crate::features::host::participants::Membership>>,
+    pub files: crate::features::file_transfer::host::Receiver,
+    pub report_target: ReportTarget,
+    pub kcp: FctControl,
+    pub cancel: CancellationToken,
+}
+impl ControlIngress {
+    pub fn start(
+        self,
+        hello: fn() -> crate::protocol::peer::Hello,
+        forwarding: impl Fn(&ForwardStatus) + Send + Sync + 'static,
+    ) -> (ControlReceiver, tokio::task::JoinHandle<()>) {
+        let Self {
+            input,
+            recovery,
+            membership,
+            files,
+            report_target,
+            kcp,
+            cancel,
+        } = self;
+        struct ControlWork {
+            bytes: Vec<u8>,
+            handshake: bool,
+        }
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel::<(u16, u64, ControlWork)>();
+        let control_stop = cancel.clone();
+        let control_target = report_target.clone();
+        let control_input = input.clone();
+        let control_files = files.clone();
+        let control_receiver: farwing_net::fct::ControlReceiver =
+            Arc::new(move |stream_id, bytes| {
+                if control_stop.is_cancelled() {
+                    return Ok(());
+                }
+                let Some(generation) = control_input.generation(stream_id) else {
+                    return Ok(());
+                };
+                if control_input.receive(stream_id, bytes)? {
+                    return Ok(());
+                }
+                if let Some(body) =
+                    crate::protocol::peer::body_of(crate::protocol::peer::FrameType::Pointer, bytes)
+                {
+                    match (
+                        &membership,
+                        crate::protocol::participants::decode_pointer(body),
+                    ) {
+                        (Some(membership), Ok(pointer)) => membership.pointer(pointer),
+                        (_, Err(error)) => tracing::debug!(%error, "invalid participant pointer"),
+                        (None, Ok(_)) => {}
+                    }
+                    return Ok(());
+                }
+                if let Some(body) =
+                    crate::protocol::peer::body_of(crate::protocol::peer::FrameType::Session, bytes)
+                {
+                    use crate::features::stream_control::wire::{SessionBody, SessionMessage};
+                    match <SessionMessage as prost::Message>::decode(body) {
+                        Ok(SessionMessage {
+                            body: Some(SessionBody::VideoFeedback(feedback)),
+                        }) => {
+                            recovery.deliver(&feedback);
+                            return Ok(());
+                        }
+                        Ok(SessionMessage {
+                            body: Some(SessionBody::ForwardStatus(status)),
+                        }) => {
+                            forwarding(&status);
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                // A participant may ask for its own cursor colour (again
+                // later in the session to change it; 0 = the given colour).
+                let responses = crate::features::stream_control::publisher::receive(bytes, hello)?;
+                if let (Some(membership), Some(color)) = (&membership, responses.cursor_color) {
+                    membership.set_color(color);
+                }
+                if let Some(caps) = responses.files {
+                    control_files.capabilities(caps);
+                }
+                control_target.send_if_modified(|routes| routes.received(&responses));
+                for response in responses.messages {
+                    control_tx
+                        .send((
+                            stream_id,
+                            generation,
+                            ControlWork {
+                                bytes: response,
+                                handshake: responses.handshake_request,
+                            },
+                        ))
+                        .context("host CONTROL response queue closed")?;
+                }
+                Ok(())
+            });
+        let control_kcp = kcp.clone();
+        let control_stop = cancel.clone();
+        let response_input = input.clone();
+        let control_target = report_target.clone();
+        let response_work = async move {
+            loop {
+                let item = tokio::select! { _=control_stop.cancelled()=>break, item=control_rx.recv()=>item };
+                let Some((id, generation, work)) = item else {
+                    break;
+                };
+                if response_input.generation(id) != Some(generation) {
+                    continue;
+                }
+                let ControlWork { bytes, handshake } = work;
+                let messages = vec![bytes];
+                for bytes in messages {
+                    if response_input.generation(id) != Some(generation)
+                        || control_stop.is_cancelled()
+                    {
+                        break;
+                    }
+                    let result = {
+                        // Mixed KCP can deliver the initial request between bind
+                        // and on_open. Keep its reply until that exact channel
+                        // opens; do not drop it or wait for the HID executor.
+                        let mut routes = control_target.subscribe();
+                        let channel = loop {
+                            if response_input.generation(id) != Some(generation) {
+                                break None;
+                            }
+                            let channel = routes
+                                .borrow_and_update()
+                                .control
+                                .as_ref()
+                                .and_then(WeakChannel::upgrade)
+                                .filter(|channel| channel.id() == id);
+                            if channel.is_some() {
+                                break channel;
+                            }
+                            tokio::select! {
+                                _ = control_stop.cancelled() => break None,
+                                result = routes.changed() => if result.is_err() { break None; },
+                            }
+                        };
+                        let Some(channel) = channel else {
+                            continue;
+                        };
+                        // Reply via the negotiated carrier, never replay across carriers.
+                        let result = control_kcp.send_control(&channel, bytes).await;
+                        if result.is_ok() && handshake {
+                            tracing::debug!(
+                                stream_id = id,
+                                "host CONTROL handshake response submitted"
+                            );
+                            control_target.send_if_modified(|routes| {
+                                if response_input.generation(id) != Some(generation)
+                                    || routes.handshake_answered
+                                    || !routes
+                                        .control
+                                        .as_ref()
+                                        .is_some_and(|current| current.ptr_eq(&channel.downgrade()))
+                                {
+                                    return false;
+                                }
+                                routes.handshake_answered = true;
+                                routes.revision = routes.revision.wrapping_add(1);
+                                true
+                            });
+                        }
+                        result
+                    };
+                    if let Err(error) = result {
+                        tracing::warn!(%error,"host CONTROL response failed");
+                    }
+                }
+            }
+        };
+        let control_responses = tokio::spawn(response_work);
+        (control_receiver, control_responses)
+    }
+}

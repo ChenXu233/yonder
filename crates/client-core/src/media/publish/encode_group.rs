@@ -1,4 +1,7 @@
 //! Shared-stream identity, admission, voting and per-viewer timestamps.
+mod runtime;
+pub use runtime::{Forwarded, Group, Joining, MAX_ENCODERS, Membership, Registry};
+
 use super::ActiveEncoding;
 use super::format::{Backend, Format};
 use super::parameters::Target;

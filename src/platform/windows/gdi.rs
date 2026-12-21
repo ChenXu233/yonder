@@ -228,7 +228,7 @@ impl Capture {
                 texture,
                 captured,
                 is_new: true,
-                _storage: None,
+                storage: None,
                 hdr_metadata: None,
             })
         }

@@ -1,12 +1,37 @@
 use super::*;
 use crate::account::api::AssistJoined;
 use crate::account::assist::{
-    AssistCodes, SavedDevice, SavedKind, SavedLists, normalize_connect_id,
+    AssistCodes, AssistRequest, Preflight, SavedDevice, SavedKind, SavedLists, normalize_connect_id,
 };
 use crate::i18n::t;
 use farwing_protocol::api::{AssistPending, FavoriteItem};
 
 impl<D: AccountDevice> AccountSession<D> {
+    /// An explicit confirmation request bypasses saved codes. A guest has
+    /// no account-scoped code store.
+    pub async fn assist_preflight(
+        &self,
+        target: String,
+        code: String,
+        ask: bool,
+        publisher_id: Option<String>,
+    ) -> Result<Preflight> {
+        let ask = ask && code.is_empty();
+        let (code, publisher_id) = if ask || self.is_guest() {
+            (code, publisher_id)
+        } else {
+            self.resolve_assist_code(target.clone(), code, publisher_id)
+                .await?
+        };
+        let mut request = AssistRequest::new(&target, code)?;
+        request.expected_publisher_id = publisher_id;
+        if request.has_code() {
+            return Ok(Preflight::Ready(request));
+        }
+        let reply = self.assist_join(&request.target, Vec::new(), ask).await;
+        finish_preflight(request, ask, reply, async |id| self.assist_cancel(id).await).await
+    }
+
     /// Ask a host for assistance with the controller half of the PAKE.
     pub async fn assist_join(
         &self,
@@ -243,5 +268,83 @@ impl<D: AccountDevice> AccountSession<D> {
         })
         .await
         .context(t().session.code_cleanup_interrupted)?
+    }
+}
+
+async fn finish_preflight(
+    mut request: AssistRequest,
+    ask: bool,
+    reply: Result<AssistPending>,
+    cancel: impl AsyncFnOnce(&str) -> Result<()>,
+) -> Result<Preflight> {
+    match reply {
+        Ok(pending) if ask || pending.trusted || !pending.mode.needs_password() => {
+            request.pending = Some(pending);
+            return Ok(Preflight::Ready(request));
+        }
+        Ok(pending) => {
+            // A fresh join with the code will replace this provisional request.
+            let _ = cancel(&pending.request_id).await;
+        }
+        Err(error)
+            if !ask
+                && crate::account::api::failure_code(&error)
+                    == Some(crate::account::api::ErrorCode::AssistCodeRequired) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(Preflight::NeedsCode {
+        target: request.target,
+        publisher_id: request.expected_publisher_id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::api::AssistMode;
+
+    fn pending(mode: AssistMode, trusted: bool) -> AssistPending {
+        AssistPending {
+            request_id: "pending".into(),
+            mode,
+            trusted,
+            pake: Vec::new(),
+            key_confirm: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_cancels_only_a_request_that_needs_a_new_join() -> Result<()> {
+        let mut cancelled = Vec::new();
+        for (ask, trusted, mode) in [
+            (true, false, AssistMode::Password),
+            (false, true, AssistMode::Password),
+            (false, false, AssistMode::Confirmation),
+        ] {
+            let result = finish_preflight(
+                AssistRequest::new("123456789", String::new())?,
+                ask,
+                Ok(pending(mode, trusted)),
+                async |_| unreachable!(),
+            )
+            .await?;
+            let Preflight::Ready(request) = result else {
+                panic!("expected a pending join")
+            };
+            assert_eq!(request.pending.unwrap().request_id, "pending");
+        }
+        let result = finish_preflight(
+            AssistRequest::new("123456789", String::new())?,
+            false,
+            Ok(pending(AssistMode::PasswordConfirmation, false)),
+            async |id| {
+                cancelled.push(id.to_owned());
+                Ok(())
+            },
+        )
+        .await?;
+        assert_eq!(cancelled, ["pending"]);
+        assert!(matches!(result, Preflight::NeedsCode { .. }));
+        Ok(())
     }
 }

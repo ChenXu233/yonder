@@ -1,8 +1,6 @@
 //! One protected service boundary; physical state remains in the session agent.
-use super::{
-    engine::{Engine, Geometry},
-    wire::Event,
-};
+use super::{Geometry, backend::Backend, engine::Engine, wire::Event};
+use farwing_client_core::features::host::input::Backend as _;
 use crate::i18n::t;
 use crate::platform::windows::host_service::{
     pipe::{NAME, Pipe},
@@ -258,7 +256,7 @@ pub(crate) fn agent(name: &str, parent: u32) -> Result<()> {
                     "输入批次长度无效"
                 );
                 for event in &events {
-                    event.validate()?;
+                    event.validate(Backend::supports_key)?;
                 }
                 geometry.validate()?;
                 engine.hold_timeout(hold);

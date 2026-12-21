@@ -2,6 +2,7 @@ use super::*;
 use crate::application::viewer::screens::ScreenPlayback;
 use crate::features::stream_control::RemoteScreen;
 use crate::i18n::t;
+use farwing_ui::window::{FrameSchedule, Surface};
 use std::collections::HashMap;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -277,10 +278,18 @@ struct ScreenWindow {
     selected: Option<i32>,
     failed_screen: Option<(i32, i32, Option<crate::features::stream_control::wire::DisplayKind>)>,
     close: bool,
-    last_frame: Option<Instant>,
-    repaint: Option<Instant>,
-    interval: Duration,
+    frames: FrameSchedule,
     window: Window,
+}
+
+impl ScreenWindow {
+    fn surface(&self) -> Surface {
+        if self.app.is_some() {
+            Surface::Playing
+        } else {
+            Surface::OpeningScreen
+        }
+    }
 }
 
 pub(super) struct ScreenWindows {
@@ -332,9 +341,7 @@ impl ScreenWindows {
             selected: Some(screen_id),
             failed_screen: None,
             close: false,
-            last_frame: None,
-            repaint: Some(Instant::now()),
-            interval: ui_frame_interval(&window),
+            frames: FrameSchedule::new(monitor_rate(&window), Some(Instant::now())),
             window,
         };
         let mut group = Self {
@@ -400,7 +407,7 @@ impl ScreenWindows {
             event,
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
         ) {
-            slot.interval = ui_frame_interval(&slot.window);
+            slot.frames.set_refresh(monitor_rate(&slot.window));
         }
         if *event == WindowEvent::Focused(true)
             && let Some(id) = slot.selected
@@ -408,18 +415,10 @@ impl ScreenWindows {
             self.factory.focus(id);
         }
         if *event == WindowEvent::RedrawRequested {
-            if slot.window.is_minimized().unwrap_or(false) {
-                slot.repaint = None;
+            let drawable = !slot.window.is_minimized().unwrap_or(false);
+            if !slot.frames.begin_redraw(Instant::now(), drawable, slot.surface()) {
                 return;
             }
-            if let Some(earliest) = slot.last_frame.map(|at| at + slot.interval)
-                && Instant::now() < earliest
-            {
-                slot.repaint = Some(earliest);
-                return;
-            }
-            slot.repaint = None;
-            slot.last_frame = Some(Instant::now());
         }
         if let Some(app) = slot.app.as_mut() {
             if let Err(error) = app.on_window_event(&slot.window, event, event_loop) {
@@ -440,9 +439,6 @@ impl ScreenWindows {
     }
 
     pub fn repaint(&mut self, event: UiRepaintEvent) {
-        if event.generation != self.generation {
-            return;
-        }
         let Some(slot) = self.windows.get_mut(&event.window) else {
             return;
         };
@@ -453,18 +449,12 @@ impl ScreenWindows {
                 .map(|app| &app.egui_context)
         });
         if let Some(context) = context {
-            let pass = context.cumulative_pass_nr();
-            if pass == event.pass || pass == event.pass.saturating_add(1) {
-                let interval = if slot.app.is_some() {
-                    slot.interval
-                } else {
-                    slot.interval.max(super::connection::WAITING_FRAME_INTERVAL)
-                };
-                let when = slot
-                    .last_frame
-                    .map_or(event.when, |at| event.when.max(at + interval));
-                slot.repaint = Some(slot.repaint.map_or(when, |old| old.min(when)));
-            }
+            slot.frames.request(
+                event,
+                self.generation,
+                context.cumulative_pass_nr(),
+                slot.surface(),
+            );
         }
     }
 
@@ -686,7 +676,7 @@ impl ScreenWindows {
             self.windows.insert(
                 id,
                 ScreenWindow {
-                    interval: ui_frame_interval(&window),
+                    frames: FrameSchedule::new(monitor_rate(&window), Some(Instant::now())),
                     window,
                     app: None,
                     pending: None,
@@ -694,8 +684,6 @@ impl ScreenWindows {
                     selected: None,
                     failed_screen: None,
                     close: false,
-                    last_frame: None,
-                    repaint: Some(Instant::now()),
                 },
             );
             id
@@ -1071,13 +1059,10 @@ impl ScreenWindows {
             {
                 app.refresh_mouse(&slot.window, event_loop);
             }
-            if let Some(at) = slot.repaint {
-                if at <= now {
-                    slot.window.request_redraw();
-                    slot.repaint = None;
-                } else {
-                    wake = wake.min(at);
-                }
+            if slot.frames.take_due(now) {
+                slot.window.request_redraw();
+            } else if let Some(at) = slot.frames.deadline() {
+                wake = wake.min(at);
             }
         }
         // Retire old owners first; only the foreground window installs input

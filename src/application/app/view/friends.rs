@@ -376,21 +376,11 @@ impl DeviceCenterApp {
                 self.friends.confirm_remove = Some(user.clone());
             }
             if call && let Some(chat) = &self.chat {
-                chat.ask(
-                    "call_dm",
-                    reqwest::Method::POST,
-                    "/api/v2/chat/dm".into(),
-                    Some(serde_json::json!({ "user": user.user_id })),
-                );
+                chat.open_dm(&user.user_id, true);
                 self.center_ui.page = Page::Chat;
             }
             if message && let Some(chat) = &self.chat {
-                chat.ask(
-                    "open_dm",
-                    reqwest::Method::POST,
-                    "/api/v2/chat/dm".into(),
-                    Some(serde_json::json!({ "user": user.user_id })),
-                );
+                chat.open_dm(&user.user_id, false);
                 self.center_ui.page = Page::Chat;
             }
         }

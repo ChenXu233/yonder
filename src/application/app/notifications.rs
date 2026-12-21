@@ -3,7 +3,8 @@
 mod files;
 mod worker;
 use super::DeviceCenterApp;
-use crate::features::host::assist;
+use farwing_client_core::features::host::notifications::{self as shared, Invalid, Route, Target, Tickets};
+pub(crate) use farwing_client_core::features::host::notifications::Verb;
 use crate::i18n::t;
 use crate::ui::{App, controls, theme};
 use std::collections::{HashMap, HashSet};
@@ -61,17 +62,6 @@ pub(crate) struct Card {
     pub no_trust: bool,
     pub busy: bool,
     pub connected: bool,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Verb {
-    Allow,
-    /// Allow and trust the asking device from now on.
-    Trust,
-    Reject,
-    Open,
-    Dismiss,
-    OpenFolder,
-    Disconnect,
 }
 #[derive(Clone, Copy)]
 pub(crate) enum ButtonKind {
@@ -171,54 +161,24 @@ pub(crate) struct Action {
 }
 impl Action {
     pub(crate) fn parse(uri: &str) -> anyhow::Result<Self> {
-        let prefix = format!("{}://", crate::product::notification_scheme());
-        let s = uri
-            .strip_prefix(prefix.as_str())
-            .ok_or_else(|| anyhow::anyhow!(t().app.invalid_notification_uri))?;
-        let (verb, ticket) = s
-            .split_once('/')
-            .ok_or_else(|| anyhow::anyhow!(t().app.invalid_notification_parameters))?;
-        anyhow::ensure!(
-            ticket.len() == 32 && ticket.bytes().all(|c| c.is_ascii_hexdigit()),
-            t().app.invalid_notification_id
-        );
-        let verb = match verb {
-            "allow" => Verb::Allow,
-            "trust" => Verb::Trust,
-            "reject" => Verb::Reject,
-            "open" => Verb::Open,
-            "folder" => Verb::OpenFolder,
-            "disconnect" => Verb::Disconnect,
-            _ => anyhow::bail!(t().app.unsupported_notification_action),
-        };
-        Ok(Self {
-            ticket: ticket.into(),
-            verb,
-        })
+        let (ticket, verb) = shared::parse_uri(&crate::product::notification_scheme(), uri)
+            .map_err(|error| {
+                let text = &t().app;
+                anyhow::anyhow!(match error {
+                    Invalid::Scheme => text.invalid_notification_uri,
+                    Invalid::Parameters => text.invalid_notification_parameters,
+                    Invalid::Ticket => text.invalid_notification_id,
+                    Invalid::Verb => text.unsupported_notification_action,
+                })
+            })?;
+        Ok(Self { ticket, verb })
     }
+
     pub(crate) fn uri(ticket: &str, verb: Verb) -> String {
-        let verb = match verb {
-            Verb::Allow => "allow",
-            Verb::Trust => "trust",
-            Verb::Reject => "reject",
-            Verb::OpenFolder => "folder",
-            Verb::Disconnect => "disconnect",
-            _ => "open",
-        };
-        format!(
-            "{}://{verb}/{ticket}",
-            crate::product::notification_scheme()
-        )
+        shared::uri(&crate::product::notification_scheme(), ticket, verb)
     }
 }
-struct Target {
-    disconnect: Option<String>,
-    folder: Option<std::path::PathBuf>,
-    generation: u64,
-    request: Option<assist::Confirmation>,
-    /// A chat message's channel: "view" opens it.
-    chat: Option<i64>,
-}
+
 struct EndNotice {
     id: String,
     peer: String,
@@ -311,17 +271,13 @@ pub(super) struct Center {
     events: mpsc::Receiver<Action>,
     sender: mpsc::Sender<Action>,
     worker: worker::Worker,
-    targets: HashMap<String, Target>,
+    tickets: Tickets,
     cards: Vec<Card>,
-    /// Each card's ticket and when it first appeared.
-    keys: HashMap<String, (String, i64)>,
     dismissed: HashSet<String>,
     view: Arc<Mutex<Vec<Card>>>,
     alive: Arc<AtomicBool>,
     opening: Arc<AtomicBool>,
-    generation: u64,
     mode_revision: u64,
-    claimed: HashSet<String>,
     preview: HashSet<String>,
     feedback: Option<(String, i64)>,
     assist_error: Option<String>,
@@ -352,16 +308,13 @@ impl Center {
             worker: worker::Worker::new(ctx.clone()),
             sender,
             events,
-            targets: HashMap::new(),
+            tickets: Tickets::default(),
             cards: Vec::new(),
-            keys: HashMap::new(),
             dismissed: HashSet::new(),
             view: Default::default(),
             alive: Default::default(),
             opening: Default::default(),
-            generation: 0,
             mode_revision: 0,
-            claimed: HashSet::new(),
             preview: HashSet::new(),
             feedback: None,
             assist_error: None,
@@ -415,30 +368,6 @@ impl Center {
     pub fn available(&self) -> bool {
         !self.cards.is_empty()
     }
-    fn claim(&mut self, action: &Action, generation: u64) -> Option<assist::Action> {
-        if !matches!(action.verb, Verb::Allow | Verb::Trust | Verb::Reject)
-            || self.claimed.contains(&action.ticket)
-        {
-            return None;
-        }
-        let target = self.targets.get(&action.ticket)?;
-        if target.generation != generation {
-            return None;
-        }
-        let p = target
-            .request
-            .as_ref()
-            .filter(|p| !p.responding && p.expires_at > chrono::Utc::now().timestamp())?
-            .clone();
-        self.claimed.insert(action.ticket.clone());
-        self.targets.remove(&action.ticket);
-        Some(assist::Action::Answer {
-            id: p.id,
-            token: p.token,
-            allow: action.verb != Verb::Reject,
-            trust: action.verb == Verb::Trust,
-        })
-    }
     fn update(
         &mut self,
         generation: u64,
@@ -457,15 +386,11 @@ impl Center {
                 worker::Event::Error(error) => self.error = error,
             }
         }
-        if generation != self.generation {
-            self.generation = generation;
-            self.keys.clear();
+        if self.tickets.set_generation(generation) {
             self.dismissed.clear();
-            self.claimed.clear();
             self.preview.clear();
             self.feedback = None;
             self.assist_error = None;
-            self.targets.clear();
             self.ended = EndNotices::default();
             self.last_source.clear();
         }
@@ -664,40 +589,29 @@ impl Center {
         for (id, card) in &self.chat {
             items.push((format!("chat:{id}"), card.clone(), None));
         }
-        let valid: HashSet<_> = items.iter().map(|(key, _, _)| key.clone()).collect();
-        self.keys.retain(|key, _| valid.contains(key));
-        let mut cards = Vec::new();
-        let mut targets = HashMap::new();
-        for (key, mut card, request) in items {
-            let chat = key.strip_prefix("chat:").and_then(|id| id.parse().ok());
-            let (ticket, at) = self
-                .keys
-                .entry(key)
-                .or_insert_with(|| (uuid::Uuid::new_v4().simple().to_string(), now))
-                .clone();
-            card.ticket = ticket.clone();
-            card.at = at;
-            card.busy |= self.claimed.contains(&ticket);
-            if card.confirmation && card.busy {
-                card.detail = text.submitting_ellipsis.into();
-            }
-            targets.insert(
-                ticket,
-                Target {
-                    disconnect: card.disconnect.clone(),
-                    folder: card.transfer.as_ref().and_then(|t| t.folder.clone()),
-                    generation,
-                    request,
-                    chat,
-                },
-            );
-            cards.push(card);
-        }
-        self.dismissed.retain(|t| targets.contains_key(t));
-        self.targets = targets;
-        self.claimed.retain(|t| self.targets.contains_key(t));
-        self.preview.retain(|t| self.targets.contains_key(t));
-        self.cards = cards;
+        let entries = items.into_iter().map(|(key, card, request)| {
+            let target = Target {
+                disconnect: card.disconnect.clone(),
+                folder: card.transfer.as_ref().and_then(|t| t.folder.clone()),
+                request,
+                chat: key.strip_prefix("chat:").and_then(|id| id.parse().ok()),
+            };
+            (key, target, card)
+        });
+        self.cards = self.tickets.refresh(now, entries)
+            .into_iter()
+            .map(|(ticket, mut card)| {
+                card.ticket = ticket.id;
+                card.at = ticket.at;
+                card.busy |= ticket.busy;
+                if card.confirmation && card.busy {
+                    card.detail = text.submitting_ellipsis.into();
+                }
+                card
+            })
+            .collect();
+        self.dismissed.retain(|id| self.tickets.contains(id));
+        self.preview.retain(|id| self.tickets.contains(id));
         let shown = self
             .cards
             .iter()
@@ -894,52 +808,46 @@ impl DeviceCenterApp {
         self.notifications
             .update(self.login_generation, host, snapshot, active, ended);
         while let Ok(action) = self.notifications.events.try_recv() {
-            let Some(target) = self.notifications.targets.get(&action.ticket) else {
-                continue;
-            };
-            if target.generation != self.login_generation
-                || self.exit_requested
-                || self.logout_pending
-            {
+            if self.exit_requested || self.logout_pending {
                 continue;
             }
-            match action.verb {
-                Verb::Disconnect => {
-                    if let (Some(session), Some(host)) =
-                        (target.disconnect.as_deref(), self.host.as_ref())
-                    {
-                        host.disconnect_session(session);
+            let Some(route) = self.notifications.tickets.route(
+                &action.ticket,
+                action.verb,
+                self.login_generation,
+                chrono::Utc::now().timestamp(),
+            ) else {
+                continue;
+            };
+            match route {
+                Route::Disconnect(session) => {
+                    if let Some(host) = &self.host {
+                        host.disconnect_session(&session);
                     }
                 }
-                Verb::Dismiss => {
+                Route::Dismiss => {
                     self.notifications.dismissed.insert(action.ticket);
                 }
-                Verb::OpenFolder => {
-                    if let Some(folder) = target.folder.clone() {
-                        self.notifications.worker.open_folder(folder);
-                    }
-                }
-                Verb::Open => {
-                    if let Some(channel) = target.chat {
+                Route::OpenFolder(folder) => self.notifications.worker.open_folder(folder),
+                Route::Open(channel) => {
+                    if let Some(channel) = channel {
                         self.open_chat(farwing_protocol::chat::Id(channel));
                     }
                     let _ = crate::ui::window_manager::send(
                         crate::ui::window_manager::Request::ShowMain,
                     );
                 }
-                Verb::Allow | Verb::Trust | Verb::Reject => {
-                    if let Some(answer) = self.notifications.claim(&action, self.login_generation) {
-                        if self
-                            .worker
-                            .commands
-                            .send(super::messages::GuiCommand::HostAssist {
-                                generation: self.login_generation,
-                                action: answer,
-                            })
-                            .is_err()
-                        {
-                            self.notifications.error = Some(t().app.submit_failed.into());
-                        }
+                Route::Answer(answer) => {
+                    if self
+                        .worker
+                        .commands
+                        .send(super::messages::GuiCommand::HostAssist {
+                            generation: self.login_generation,
+                            action: answer,
+                        })
+                        .is_err()
+                    {
+                        self.notifications.error = Some(t().app.submit_failed.into());
                     }
                 }
             }

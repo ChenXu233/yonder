@@ -348,7 +348,7 @@ impl RenderWorker {
                                             if gap >= Duration::from_millis(150) {
                                                 tracing::debug!(
                                                     gap_ms = gap.as_millis() as u64,
-                                                    decoded_meanwhile = queue.pushed.saturating_sub(pushed + 1),
+                                                    decoded_meanwhile = queue.pushed().saturating_sub(pushed + 1),
                                                     waiting = queue.len(),
                                                     catching_up = queue.catching_up(now),
                                                     not_ready,
@@ -357,7 +357,7 @@ impl RenderWorker {
                                                 );
                                             }
                                         }
-                                        last_shown = Some((now, queue.pushed));
+                                        last_shown = Some((now, queue.pushed()));
                                         not_ready = 0;
                                     }
                                     *mutex_lock(&worker_video_size) =

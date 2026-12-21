@@ -3,35 +3,16 @@
 //! the bulk channel.
 #[cfg(feature = "host")]
 pub(crate) mod host;
-pub(crate) use farwing_client_core::features::file_transfer::wire;
-#[cfg(windows)]
-pub(crate) use farwing_client_core::features::file_transfer::model;
-#[cfg(windows)]
+pub(crate) use farwing_client_core::features::file_transfer::{model, wire};
 mod storage;
+#[cfg(any(feature = "controller", feature = "host"))]
+mod local;
 #[cfg(feature = "controller")]
-#[cfg(windows)]
-pub(crate) use storage::Store;
-#[cfg(feature = "controller")]
-#[cfg(windows)]
 pub(crate) mod service;
-#[cfg(feature = "controller")]
-#[cfg(windows)]
-mod tasks;
 #[cfg(feature = "desktop")]
-#[cfg(windows)]
 pub(crate) mod ui;
 
 #[cfg(feature = "controller")]
-mod controller;
-#[cfg(feature = "controller")]
-pub(crate) use controller::Transport;
-#[cfg(all(windows, feature = "controller"))]
-pub(crate) use controller::{Inbound, Registration};
-use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
-
-pub(crate) fn lock<T>(v: &Mutex<T>) -> MutexGuard<'_, T> {
-    v.lock().unwrap_or_else(|e| e.into_inner())
-}
-/// How long a request waits for its response.
-pub(crate) const TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) use farwing_client_core::features::file_transfer::controller::Transport;
+#[cfg(feature = "host")]
+pub(crate) use farwing_client_core::features::file_transfer::lock;

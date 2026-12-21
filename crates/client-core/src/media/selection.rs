@@ -1,5 +1,18 @@
 //! Local implementation preferences. Capabilities and hard limits remain separate.
 use serde::{Deserialize, Serialize};
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EncodingAdapter {
+    #[serde(default)]
+    pub id: Option<crate::media::selection::GpuId>,
+    /// Current adapter key (a LUID on Windows). It can change across restarts.
+    pub luid: u64,
+    pub vendor: u32,
+    pub name: String,
+    /// User-mode driver version; 0 when unknown.
+    #[serde(default)]
+    pub driver: u64,
+}
+
 #[cfg(feature = "publish")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn candidate_rank(

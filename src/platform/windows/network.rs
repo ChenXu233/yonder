@@ -4,10 +4,8 @@ use super::host_lifecycle::{RESUMED, watch_resume};
 use anyhow::Result;
 use farwing_net::nat::Network;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+pub(crate) use farwing_client_core::transport::NetworkChanges as Changes;
+use std::sync::Arc;
 use windows::Win32::{
     Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE},
     NetworkManagement::IpHelper::*,
@@ -158,17 +156,6 @@ impl ConnectionEvents {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Changes {
-    pub revision: AtomicU64,
-    pub notify: tokio::sync::Notify,
-}
-impl Changes {
-    fn changed(&self) {
-        self.revision.fetch_add(1, Ordering::AcqRel);
-        self.notify.notify_one();
-    }
-}
 pub(crate) struct Watcher {
     handles: Vec<HANDLE>,
     context: Option<Box<Arc<Changes>>>,

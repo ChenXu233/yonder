@@ -12,7 +12,10 @@ use crate::application::viewer::{
     ConnectionProgressApp, NativeViewerSession, PerformancePanelMode, StreamControlUi, mutex_lock,
     show_stream_control_window,
 };
-use crate::application::viewer_shortcuts::Action as ViewerShortcut;
+use crate::application::viewer_shortcuts::{self, Action as ViewerShortcut};
+use farwing_client_core::features::remote_input::window::{
+    Dispatch, Event as InputEvent, InputAccess, KeyPress, ModeChange, WindowInput,
+};
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::StreamControlHandle;
 use crate::platform::graphics::window_hwnd;
@@ -28,30 +31,16 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
-pub(in crate::application::viewer) fn viewer_shortcut(
-    modifiers: winit::keyboard::ModifiersState,
-    key: winit::keyboard::PhysicalKey,
-) -> Option<ViewerShortcut> {
-    if crate::application::viewer_shortcuts::suspended() {
-        return None;
-    }
-    crate::application::viewer_shortcuts::match_key(
-        crate::application::viewer_shortcuts::physical_key(key)?,
-        crate::application::viewer_shortcuts::modifiers(modifiers),
-    )
-}
-
 pub(in crate::application::viewer) struct ThreadedWindowsApp {
     fullscreen_chrome: super::fullscreen::FullscreenChrome,
     drag: Option<crate::application::viewer::windows_drag::WindowDrag>,
     _shortcuts: crate::application::viewer_shortcuts::Watcher,
     pub(in crate::application::viewer) annotation:
         crate::application::viewer::annotation::AnnotationUi,
-    pub(in crate::application::viewer) modifiers: winit::keyboard::ModifiersState,
+    input: WindowInput,
     pub(in crate::application::viewer) mouse:
         crate::application::viewer::windows_mouse::WindowMouse,
     presence: crate::application::viewer::participants::Presence,
-    pub(in crate::application::viewer) last_mouse_mode: crate::features::remote_input::MouseMode,
     pub(super) screen_tabs: ScreenTabBar,
     pub(in crate::application::viewer) close_requested: bool,
     pub(in crate::application::viewer) title: String,
@@ -111,7 +100,7 @@ impl ThreadedWindowsApp {
             &session.stream_control,
             &self.egui_context,
         );
-        self.last_mouse_mode = crate::features::remote_input::MouseMode::View;
+        self.input.mode_changed(crate::features::remote_input::MouseMode::View);
         self.renderer.stop();
         self.performance.pause_presentation();
         let size = self.video_window.resize(window, window.inner_size())?;
@@ -179,8 +168,7 @@ impl ThreadedWindowsApp {
                 &stream_control,
                 &connecting.egui_context,
             ),
-            last_mouse_mode: crate::features::remote_input::MouseMode::View,
-            modifiers: winit::keyboard::ModifiersState::empty(),
+            input: WindowInput::default(),
             screen_tabs: ScreenTabBar::default(),
             close_requested: false,
             title,
@@ -213,64 +201,87 @@ impl ThreadedWindowsApp {
         })
     }
 
+    fn input_event(&mut self, window: &Window, event: &WindowEvent) -> Dispatch {
+        use winit::event::ElementState;
+        use winit::keyboard::{KeyCode, PhysicalKey};
+
+        let input = match event {
+            WindowEvent::ModifiersChanged(modifiers) => {
+                InputEvent::Modifiers(viewer_shortcuts::modifiers(modifiers.state()))
+            }
+            WindowEvent::Focused(false) => InputEvent::FocusLost,
+            WindowEvent::Occluded(true) => InputEvent::Occluded,
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic,
+                ..
+            } if key.state == ElementState::Pressed =>
+            {
+                let escape = key.physical_key == PhysicalKey::Code(KeyCode::Escape);
+                let own_message = crate::platform::windows::input::system::own_message();
+                InputEvent::Press(KeyPress {
+                    escape,
+                    dragging: escape && self.stream_control.drag_drop().interactive(),
+                    repeat: key.repeat,
+                    synthetic: *is_synthetic,
+                    focused: window.has_focus(),
+                    own_message,
+                    accepts_host_input: own_message
+                        && self.stream_control.mouse().accepts_host_input(),
+                    editing: self.egui_context.text_edit_focused(),
+                    suspended: viewer_shortcuts::suspended(),
+                })
+            }
+            _ => return Dispatch::Pass,
+        };
+        self.input
+            .event(input, viewer_shortcuts::runtime(), || match event {
+                WindowEvent::KeyboardInput { event, .. } => {
+                    viewer_shortcuts::physical_key(event.physical_key)
+                }
+                _ => None,
+            })
+    }
+
     pub(in crate::application::viewer) fn on_window_event(
         &mut self,
         window: &Window,
         event: &WindowEvent,
         event_loop: &ActiveEventLoop,
     ) -> Result<()> {
-        if let WindowEvent::ModifiersChanged(modifiers) = event {
-            self.modifiers = modifiers.state();
-        }
-        if matches!(event, WindowEvent::KeyboardInput {event:key,..}
-            if key.state == winit::event::ElementState::Pressed
-                && key.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape))
-            && self.stream_control.drag_drop().interactive()
-        {
-            self.stream_control.drag_drop().cancel_gesture(false);
-            window.request_redraw();
-            return Ok(());
-        }
-        if let WindowEvent::KeyboardInput {
-            event: key,
-            is_synthetic: false,
-            ..
-        } = event
-            && window.has_focus()
-            && (!crate::platform::windows::input::system::own_message()
-                || self.stream_control.mouse().accepts_host_input())
-            && !self.egui_context.text_edit_focused()
-            && key.state == winit::event::ElementState::Pressed
-            && let Some(shortcut) = viewer_shortcut(self.modifiers, key.physical_key)
-        {
-            if !key.repeat {
+        let dispatch = self.input_event(window, event);
+        match dispatch {
+            Dispatch::CancelDrag => {
+                self.stream_control.drag_drop().cancel_gesture(false);
+                window.request_redraw();
+                return Ok(());
+            }
+            Dispatch::Shortcut(shortcut) => {
                 self.apply_shortcut(window, shortcut)?;
                 window.request_redraw();
                 if !self.close_requested {
                     self.refresh_mouse(window, event_loop);
                 }
+                return Ok(());
             }
-            return Ok(());
+            Dispatch::ConsumeRepeat => return Ok(()),
+            Dispatch::Pass | Dispatch::Release { .. } => {}
         }
         let response = self.egui_winit.on_window_event(window, event);
         if let WindowEvent::Focused(focused) = event {
             tracing::debug!(focused, mouse_mode = ?self.stream_control.mouse().mode(),
                 "viewer input focus changed");
         }
-        if matches!(
-            event,
-            WindowEvent::Focused(false) | WindowEvent::Occluded(true)
-        ) {
+        if let Dispatch::Release { lost_focus } = dispatch {
             self.annotation.finish();
             #[cfg(feature = "plugins")]
             self.renderer.plugins.disarm();
             self.mouse.release(window);
-        }
-        if matches!(event, WindowEvent::Focused(false)) {
-            self.stream_control.drag_drop().cancel_gesture(true);
-            self.modifiers = winit::keyboard::ModifiersState::empty();
-            if let Ok(hwnd) = window_hwnd(window) {
-                crate::application::viewer_shortcuts::set_text_owner(hwnd.0 as u64, false);
+            if lost_focus {
+                self.stream_control.drag_drop().cancel_gesture(true);
+                if let Ok(hwnd) = window_hwnd(window) {
+                    viewer_shortcuts::set_text_owner(hwnd.0 as u64, false);
+                }
             }
         }
         if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
@@ -421,18 +432,16 @@ impl ThreadedWindowsApp {
             self.mouse.release(window);
             return;
         }
-        let mode = self.stream_control.mouse().mode();
-        if self.last_mouse_mode != crate::features::remote_input::MouseMode::View
-            && mode == crate::features::remote_input::MouseMode::View
-            && self.stream_control.mouse().error().is_some()
-        {
-            self.stream_control.reconcile_mouse_failure();
+        match self.input.mode_changed(self.stream_control.mouse().mode()) {
+            ModeChange::LeaveControl if self.stream_control.mouse().error().is_some() => {
+                self.stream_control.reconcile_mouse_failure();
+            }
+            ModeChange::EnterControl => {
+                self.stream_control_ui.open = false;
+                window.request_redraw();
+            }
+            _ => {}
         }
-        if self.last_mouse_mode != mode && mode != crate::features::remote_input::MouseMode::View {
-            self.stream_control_ui.open = false;
-            window.request_redraw();
-        }
-        self.last_mouse_mode = mode;
         // The visible transition owns the obscured desktop, like a local menu.
         // Release held input while it is shown; the title bar remains interactive.
         let display_transition = self.stream_control.annotation_snapshot().enabled
@@ -443,7 +452,7 @@ impl ThreadedWindowsApp {
             || self
                 .stream_control
                 .remote_upgrade()
-                .is_some_and(|upgrade| upgrade.owns_input(window.id()))
+                .is_some_and(|upgrade| upgrade.started_at().is_some())
             || self.startup_backdrop.is_some()
             || self.display_transition_visible
             || crate::application::viewer::stream_menu::topology_menu::owns_input(
@@ -459,20 +468,21 @@ impl ThreadedWindowsApp {
                 .pending_display_resolution(self._session.screen_id())
                 .is_some();
         let display_transition = display_transition || camera || super::mini::active(window);
-        // Nothing covers the picture: no menu, pending tab or display change.
-        let unobstructed = !display_transition
-            && !self.stream_control_ui.open
-            && !self.plugin_menu_open
-            && !self.screen_tabs.is_pending()
-            && !window.is_minimized().unwrap_or(false);
-        // ...and the keyboard and pointer are the picture's.
-        let attentive = unobstructed
-            && window.has_focus()
-            && !self.egui_context.any_popup_open()
-            && !self.egui_context.text_edit_focused();
+        let covered = display_transition
+            || self.stream_control_ui.open
+            || self.plugin_menu_open
+            || self.screen_tabs.is_pending();
+        let access = InputAccess::resolve(
+            covered,
+            window.is_minimized().unwrap_or(false),
+            window.has_focus(),
+            self.egui_context.any_popup_open(),
+            self.egui_context.text_edit_focused(),
+        );
+        let attentive = access == InputAccess::Attentive;
         if let Some(drag) = &self.drag {
             drag.geometry(
-                unobstructed
+                (access != InputAccess::Blocked)
                     .then(|| {
                         crate::application::viewer::windows_mouse::Target::for_window(
                             window,
@@ -504,10 +514,7 @@ impl ThreadedWindowsApp {
             self._session.track_index,
             &self.renderer.current_video_size,
             self.intercept_shortcuts,
-            self.stream_control_ui.open
-                || self.plugin_menu_open
-                || self.screen_tabs.is_pending()
-                || display_transition,
+            attentive,
             event_loop,
         );
     }
@@ -542,7 +549,8 @@ impl ThreadedWindowsApp {
         let output = self.egui_context.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             if fullscreen {
-                chrome_action = self.fullscreen_chrome.show(
+                chrome_action = super::fullscreen::show(
+                    &mut self.fullscreen_chrome,
                     &ctx,
                     PlayerTitleBar {
                         screens: &mut self.screen_tabs,
@@ -698,7 +706,7 @@ impl ThreadedWindowsApp {
                 );
             }
             if let Some(upgrade) = self.stream_control.remote_upgrade() {
-                upgrade.show(&ctx);
+                crate::features::remote_upgrade::show(&ctx, &upgrade);
             }
             if let Some(drag) = &self.drag {
                 drag.show(&ctx);

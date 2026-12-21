@@ -9,13 +9,9 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
-pub(crate) enum Event {
-    Unavailable,
-    Captured(Vec<PathBuf>, bool),
-    Resumed(super::original::Original),
-    Released,
-    Failed(String),
-}
+pub(crate) type Event =
+    farwing_client_core::features::drag_drop::PortalEvent<super::original::Original>;
+
 pub(crate) struct Portal {
     stop: Arc<AtomicBool>,
     resume: Arc<Mutex<Option<Position>>>,
@@ -41,7 +37,10 @@ impl Portal {
             })?;
         Ok(Self { stop, resume })
     }
-    pub fn resume(&self, point: Position) {
+}
+
+impl farwing_client_core::features::drag_drop::Portal for Portal {
+    fn resume(&self, point: Position) {
         *super::super::lock(&self.resume) = Some(point);
     }
 }

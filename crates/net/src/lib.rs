@@ -2,6 +2,7 @@
 
 pub mod av1;
 pub mod channel;
+pub mod chat;
 mod codec_parameters;
 pub mod dial;
 pub mod fct;

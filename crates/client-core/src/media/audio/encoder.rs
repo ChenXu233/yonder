@@ -97,6 +97,15 @@ impl Config {
     }
 }
 
+/// The Opus settings the other side asked for in its description.
+pub fn remote_config(
+    description: &webrtc::peer_connection::sdp::session_description::RTCSessionDescription,
+) -> anyhow::Result<Option<Config>> {
+    farwing_net::rtc::negotiation::remote_opus(description)?
+        .map(|p| Config::negotiated(&p.fmtp, p.ptime))
+        .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

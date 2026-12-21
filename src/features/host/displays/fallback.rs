@@ -1,31 +1,32 @@
 //! Machine-owned headless display. It is deliberately absent from session
 //! journals/preferences: closing a connection must not unplug the only screen.
-use crate::i18n::t;
 use super::*;
+use crate::i18n::t;
 use crate::platform::display::{
     topology::VirtualProvider,
     virtual_driver::{FALLBACK_ID, Output},
 };
-use serde::{Deserialize, Serialize};
+use policy::fallback::{self as plan, Action, Mode as Record};
 use std::time::Instant;
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Record {
-    width: u32,
-    height: u32,
-    hz: u32,
+pub(super) fn outputs(targets: &[Target]) -> impl Iterator<Item = plan::Output<'_>> + Clone {
+    targets.iter().map(|t| plan::Output {
+        identity: &t.identity,
+        active: t.active,
+        available: t.available,
+        foreign: t.foreign(),
+    })
 }
 
 fn path() -> Result<PathBuf> {
     // Display recovery is independent from account login/authorization. The
     // background host keeps using the machine directory even after the account
     // vault is disabled.
-    let root =
-        if crate::platform::windows::host_service::vault::is_host_identity()? {
-            crate::platform::windows::host_service::vault::root()?.join("displays")
-        } else {
-            store::root()?
-        };
+    let root = if crate::platform::windows::host_service::vault::is_host_identity()? {
+        crate::platform::windows::host_service::vault::root()?.join("displays")
+    } else {
+        store::root()?
+    };
     Ok(root.join("fallback.json"))
 }
 fn clear_record() -> Result<()> {
@@ -39,12 +40,6 @@ fn clear_record() -> Result<()> {
 /// adapter, under another adapter and target ID than the driver reports.
 fn output_identity(output: Output) -> Result<Option<String>> {
     Ok(Topology::query(false)?.identity_of(output.adapter, output.target))
-}
-pub(super) fn target<'a>(identity: &str, targets: &'a [Target]) -> Option<&'a Target> {
-    targets.iter().find(|t| t.identity == identity)
-}
-fn replacement(t: &Target, own: Option<&str>) -> bool {
-    t.active && t.available && !t.foreign() && own.is_none_or(|identity| identity != t.identity)
 }
 pub(crate) fn pin() -> Result<Option<Driver>> {
     if Driver::device_instance().is_err() {
@@ -62,7 +57,7 @@ pub(super) fn screen(driver: &Driver) -> Result<Option<capture::Screen>> {
         return Ok(None);
     };
     let targets = Topology::query(true)?.metadata()?;
-    let Some(target) = target(&identity, &targets) else {
+    let Some(target) = targets.iter().find(|t| t.identity == identity) else {
         return Ok(None);
     };
     let Some(mut screen) = capture::screens()?
@@ -71,7 +66,9 @@ pub(super) fn screen(driver: &Driver) -> Result<Option<capture::Screen>> {
     else {
         return Ok(None);
     };
-    screen.render_adapter = crate::platform::graphics::encoding_adapters()?.first().map(|a| a.luid);
+    screen.render_adapter = crate::platform::graphics::encoding_adapters()?
+        .first()
+        .map(|a| a.luid);
     Ok(Some(screen))
 }
 
@@ -87,23 +84,17 @@ pub(super) fn ensure(
     let existing = driver.fallback()?;
     let existing_identity = existing.map(output_identity).transpose()?.flatten();
     let targets = Topology::query(true)?.metadata()?;
-    if targets.iter().any(|t| {
-        replacement(t, existing_identity.as_deref()) && !ignore.contains(&t.identity)
-    }) {
+    if plan::replacement(
+        outputs(&targets),
+        existing_identity.as_deref(),
+        ignore,
+        None,
+    )
+    .is_some()
+    {
         return screen(driver);
     }
-    let saved = store::read::<Record>(&path()?)?;
-    let record = saved.unwrap_or(Record {
-        width: width.clamp(2, 16384),
-        height: height.clamp(2, 16384),
-        hz: 144,
-    });
-    validate_modes(&[(record.width, record.height)])?;
-    ensure!(
-        (1..=144).contains(&record.hz),
-        "{}",
-        t().features.screen_fallback_refresh_invalid
-    );
+    let record = Record::resolve(store::read::<Record>(&path()?)?, width, height)?;
     store::write(&path()?, &record)?; // Intent survives an owner/driver restart.
     if let Some(screen) = screen(driver)? {
         return Ok(Some(screen));
@@ -141,26 +132,8 @@ pub(super) fn ensure(
     // Re-read after arrival: keep newly connected physical monitors and do not
     // re-activate a virtual screen that its owner already reclaimed.
     let mut layout = Topology::query(true)?.snapshot()?;
-    if !layout.targets.iter().any(|t| t.identity == identity) {
-        let left = layout
-            .targets
-            .iter()
-            .map(|t| i64::from(t.left) + i64::from(t.width))
-            .max()
-            .unwrap_or(0);
-        layout.targets.push(SavedTarget {
-            identity: identity.clone(),
-            source_group: format!("fallback/{FALLBACK_ID}"),
-            left: i32::try_from(left)?,
-            top: 0,
-            width: record.width,
-            height: record.height,
-            rotation: 1,
-            refresh_numerator: record.hz,
-            refresh_denominator: 1,
-            scan_line_ordering: 1,
-        });
-        layout.apply()?;
+    if record.place(&mut layout, &identity, format!("fallback/{FALLBACK_ID}"))? {
+        Topology::apply(&layout)?;
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     let selected = loop {
@@ -183,7 +156,15 @@ pub(super) fn ensure(
     let mut desktop = capture::Desktop::open_selected(&selected)?;
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if desktop.next(20, crate::media::geometry::Tier::P720, false, false, (1280, 720))?.is_some()
+        if desktop
+            .next(
+                20,
+                crate::media::geometry::Tier::P720,
+                false,
+                false,
+                (1280, 720),
+            )?
+            .is_some()
             && desktop.available
         {
             tracing::info!(screen=%identity,backend=desktop.backend_name(), "persistent headless display ready");
@@ -205,9 +186,7 @@ pub(super) fn retire(driver: &Driver, replacement_identity: Option<&str>) -> Res
     };
     let own = output_identity(output)?;
     let targets = Topology::query(true)?.metadata()?;
-    if !targets.iter().any(|t| {
-        replacement(t, own.as_deref()) && replacement_identity.is_none_or(|id| id == t.identity)
-    }) {
+    if plan::replacement(outputs(&targets), own.as_deref(), &[], replacement_identity).is_none() {
         return Ok(false);
     }
     // The driver checks live per-handle pins atomically with removal. A second
@@ -231,55 +210,41 @@ pub(super) fn retire(driver: &Driver, replacement_identity: Option<&str>) -> Res
 
 #[derive(Default)]
 pub(crate) struct Maintainer {
-    returning: Option<(String, Instant)>,
+    policy: plan::Maintenance,
 }
 impl Maintainer {
     pub(crate) fn tick(&mut self) -> Result<()> {
         if Driver::device_instance().is_err() {
-            self.returning = None;
+            self.policy = plan::Maintenance::default();
             return Ok(());
         }
         let _serial = display::recovery::Serial::acquire()?;
         let driver = Driver::open()?;
         let (own, users) = driver.fallback_state()?;
         if own.is_none() && !path()?.is_file() {
-            self.returning = None;
+            self.policy = plan::Maintenance::default();
             return Ok(());
         }
         // An active connection owns the capture handoff, including super-screen
         // restoration. File cleanup releases pins even after a process crash.
         if users != 0 {
-            self.returning = None;
+            self.policy = plan::Maintenance::default();
             return Ok(());
         }
         let own_identity = own.map(output_identity).transpose()?.flatten();
         let targets = Topology::query(true)?.metadata()?;
-        let other = targets
-            .iter()
-            .find(|t| replacement(t, own_identity.as_deref()));
-        if let Some(other) = other {
-            let now = Instant::now();
-            let (id, since) = self
-                .returning
-                .get_or_insert_with(|| (other.identity.clone(), now));
-            if id != &other.identity {
-                *id = other.identity.clone();
-                *since = now;
+        match self
+            .policy
+            .observe(own_identity.as_deref(), outputs(&targets), Instant::now())
+        {
+            Action::Keep => {}
+            Action::Retire(other) => {
+                retire(&driver, Some(other))?;
             }
-            if now.duration_since(*since) >= Duration::from_secs(2) {
-                retire(&driver, Some(&other.identity))?;
-            }
-        } else {
-            self.returning = None;
-            if own_identity.as_deref().is_some_and(|identity| {
-                target(identity, &targets).is_some_and(|t| t.active && t.available)
-            }) {
-                // An idle, already active fallback needs neither a capture
-                // inventory nor another durable write of the same intent.
-                return Ok(());
-            }
-            if own.is_some() || store::read::<Record>(&path()?)?.is_some() {
-                ensure(&driver, 1920, 1080, &[], false)?;
+            Action::Ensure => {
+                if own.is_some() || store::read::<Record>(&path()?)?.is_some() {
+                    ensure(&driver, 1920, 1080, &[], false)?;
+                }
             }
         }
         Ok(())
@@ -300,7 +265,7 @@ pub(crate) fn start_background() {
                 let mut last_error = String::new();
                 loop {
                     if crate::platform::windows::host_service::install::running().unwrap_or(false) {
-                        owner.returning = None;
+                        owner.policy = plan::Maintenance::default();
                         std::thread::sleep(Duration::from_secs(2));
                         continue;
                     }

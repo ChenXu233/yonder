@@ -1,0 +1,49 @@
+[package]
+name = "farwing-audio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+description = "Farwing audio: Opus, jitter buffering, mixing, resampling, echo cancellation, microphone and playback"
+
+[workspace]
+
+[features]
+default = []
+controller = ["farwing-client-core/controller"]
+publish = [
+    "farwing-client-core/publish", "dep:realfft", "dep:farwing-rtc-wire",
+    "dep:nnnoiseless", "dep:rand", "dep:serde", "dep:sonora", "dep:tokio-util",
+]
+
+[dependencies]
+farwing-client-core = { path = "../client-core", default-features = false }
+farwing-net = { path = "../net" }
+farwing-rtc-wire = { path = "../rtc-wire", optional = true }
+anyhow = "1.0"
+bytes = "1.11.1"
+cpal = "0.18.2"
+crossbeam-queue = "0.3.14"
+nnnoiseless = { version = "0.5", optional = true, default-features = false }
+opusic-c = "1.6.1"
+rand = { version = "0.9", optional = true }
+realfft = { version = "3.5", optional = true }
+serde = { version = "1.0", features = ["derive"], optional = true }
+sonora = { version = "0.3", optional = true }
+tokio = { version = "1.49", features = ["macros", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"], optional = true }
+tracing = "0.1.44"
+webrtc = { path = "../../vendor/webrtc" }
+
+[build-dependencies]
+cc = "1.2"
+
+[patch.crates-io]
+dtls = { path = "../../vendor/dtls" }
+interceptor = { path = "../../vendor/interceptor" }
+rtcp = { path = "../../vendor/rtcp" }
+turn = { path = "../../vendor/turn" }
+webrtc-ice = { path = "../../vendor/webrtc-ice" }
+webrtc-sctp = { path = "../../vendor/webrtc-sctp" }
+webrtc-srtp = { path = "../../vendor/webrtc-srtp" }
+webrtc-util = { path = "../../vendor/webrtc-util" }

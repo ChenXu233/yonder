@@ -7,17 +7,15 @@ use crate::platform::windows::host_service::{
     process, requests, user_backend, vault,
 };
 use crate::{
-    account::auth::CredentialStores,
+    account::auth::{CredentialStores, SessionStore},
     session::{
         device_session::DeviceRuntime,
         host_client::HostClient,
-        presence::{
-            ActivePresence, PresenceEvent, PresenceMode, PresenceState,
-            resident::{Identity, snapshot},
-        },
+        presence::resident::{restore, snapshot},
     },
 };
 use anyhow::{Context, Result, ensure};
+use farwing_client_core::session::host::resident::{IdentitySelector, Resident};
 use std::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
@@ -601,28 +599,16 @@ async fn run_authorized_account(
     let stores = CredentialStores::for_profile();
     let store = stores.sessions()?;
     let device = DeviceRuntime::start(stores)?;
-    let mut client: Option<HostClient> = None;
-    let mut presence: Option<ActivePresence> = None;
-    let mut probe: Option<crate::session::startup::Probe> = None;
+    let mut resident = Resident::<HostClient>::default();
+    let mut identities = IdentitySelector::default();
     let mut initializers = tokio::task::JoinSet::new();
-    let mut online = PresenceState::Offline;
-    let mut device_changes = crate::account::device_change::relay::Relay::new();
-    // Snapshot requests, answered once the state differs from what their
-    // sender has (or at once without a revision).
     let mut watchers: Vec<Watcher> = Vec::new();
-    let mut blocked = String::new();
-    let mut next_start = std::time::Instant::now();
-    // Whether a signed-out host goes without a server: read every few
-    // seconds, and kept when the setting cannot be read for a moment.
-    let mut serverless_checked: Option<(std::time::Instant, bool)> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result: Result<()> = async {
         while running() {
             if !vault::applies()? {break;}
-            if let Some(Err(error)) = match &mut probe { Some(p) => p.ended().await, None => None } {
-                tracing::debug!(%error, "resident media preparation ended");
-            }
+            resident.poll_probe().await;
             let command =
                 tokio::select! { value = incoming.recv() => value, _ = tick.tick() => None, _ = initializers.join_next(), if !initializers.is_empty() => None };
             if incoming.is_closed() && command.is_none() {
@@ -640,16 +626,7 @@ async fn run_authorized_account(
                         tracing::info!("background host pausing");
                         initializers.abort_all();
                         while initializers.join_next().await.is_some() {}
-                        if let Some(p) = probe.take() { p.cancel().await; }
-                        if let Some(current)=client.take(){
-                            // Maintenance suspends hosting, not the account.
-                            // Retiring the identity tells ActivePresence that
-                            // authentication was revoked and clears saved login.
-                            current.host.retire();
-                            if let Some(p)=presence.take(){p.close().await;}
-                            current.close().await;
-                        }
-                        online=PresenceState::Offline;
+                        resident.pause().await;
                         let deadline=std::time::Instant::now()+Duration::from_secs(10);
                         while !(activity::idle() && user_backend::idle().unwrap_or(false)) && std::time::Instant::now()<deadline {
                             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -659,8 +636,8 @@ async fn run_authorized_account(
                         if idle {Ok(Reply::Done)}else{Err(anyhow::anyhow!("{}", t().system.service_resources_not_released))}
                     },
                     Request::Quiescent => {
-                        if client.as_ref().is_none_or(|c|c.host.status().connection.is_none())
-                            && probe.as_ref().is_none_or(|p| !p.running()) && initializers.is_empty() && activity::idle() && user_backend::idle()? {Ok(Reply::Done)}
+                        if resident.current().is_none_or(|c|c.host.status().connection.is_none())
+                            && !resident.probing() && initializers.is_empty() && activity::idle() && user_backend::idle()? {Ok(Reply::Done)}
                         else{Err(anyhow::anyhow!("{}", t().system.service_resident_sessions_active))}
                     },
                     Request::Reconnect => {
@@ -668,10 +645,10 @@ async fn run_authorized_account(
                         Ok(Reply::Done)
                     },
                     Request::PrepareUpdate => {
-                        if let Some(current)=&client {current.host.prepare_update().await.map(|_|Reply::Done)} else {Ok(Reply::Done)}
+                        if let Some(current)=resident.current() {current.host.prepare_update().await.map(|_|Reply::Done)} else {Ok(Reply::Done)}
                     },
                     Request::CancelUpdate => {
-                        if let Some(current)=&client {current.host.cancel_update();}
+                        if let Some(current)=resident.current() {current.host.cancel_update();}
                         Ok(Reply::Done)
                     },
                     Request::Snapshot { ui, device_cursor, language, seen } => {
@@ -685,7 +662,7 @@ async fn run_authorized_account(
                             until: std::time::Instant::now() + WATCH,
                             reply,
                         });
-                        serve_watchers(&mut watchers, client.as_ref(), &device_changes, &online);
+                        serve_watchers(&mut watchers, &resident);
                         continue;
                     }
                     Request::Initialize { force } => {
@@ -711,12 +688,12 @@ async fn run_authorized_account(
                         .map(|_| Reply::Done),
                     request => {
                         async {
-                            let current = client.as_ref().context(t().system.service_account_not_restored)?;
+                            let current = resident.current().context(t().system.service_account_not_restored)?;
                             let account = current.generation();
                             match request {
                                 Request::DirectState => Ok(Reply::DirectState {
                                     account,
-                                    state: Box::new(crate::transport::direct::managed::HostDirect::current()),
+                                    state: Box::new(crate::transport::direct::managed::current()),
                                 }),
                                 Request::Direct { account: expected, action } => {
                                     ensure!(expected == account, "{}", t().system.service_account_changed);
@@ -767,8 +744,7 @@ async fn run_authorized_account(
                                 }
                                 Request::Retire { account: expected } => {
                                     ensure!(expected == account, "{}", t().system.service_account_changed);
-                                    blocked = account;
-                                    current.retire();
+                                    resident.retire();
                                     Ok(Reply::Done)
                                 }
                                 _ => anyhow::bail!("{}", t().system.service_invalid_command),
@@ -778,12 +754,9 @@ async fn run_authorized_account(
                     }
                 };
                 let _ = reply.send(result.unwrap_or_else(Reply::from_error));
-                if restart_presence
-                    && let Some(p) = presence.take()
-                {
+                if restart_presence {
                     tracing::info!("direct-only setting changed; rebuilding the host presence");
-                    p.close().await;
-                    online = PresenceState::Offline;
+                    resident.restart_presence().await;
                 }
             }
             if paused()? || !vault::applies()? {
@@ -794,107 +767,29 @@ async fn run_authorized_account(
                 }
                 continue;
             }
-            if client.is_none()
+            if resident.current().is_none()
                 && let Err(error) = crate::transport::direct::managed::take_over()
             {
                 tracing::warn!(error = %format!("{error:#}"), "handed-over direct records not adopted");
             }
-            let identity = Identity::load(&store, &device, &mut serverless_checked)?;
-            if client.as_ref().is_some_and(|c| !identity.matches(c)) {
-                if let Some(p) = probe.take() { p.cancel().await; }
-                if let Some(current) = client.take() {
-                    current.retire();
-                    if let Some(p) = presence.take() {
-                        p.close().await;
-                    }
-                    current.close().await;
-                }
-                online = PresenceState::Offline;
-            }
-            if client.is_none()
-                && identity.generation() != blocked
-                && std::time::Instant::now() >= next_start
-            {
-                match identity.restore(&device) {
-                    Ok(c) => {
-
-                        probe = Some(crate::session::startup::Probe::start(&c.host));
-                        device_changes.reset();
-                        client = Some(c);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "unattended account restoration failed");
-                        next_start = std::time::Instant::now() + Duration::from_secs(3);
-                    }
-                }
-            }
-            if presence.is_none()
-                && let Some(c) = &client
-                && probe.as_ref().is_none_or(crate::session::startup::Probe::online)
-            {
-                presence = Some(ActivePresence::start_host(c.clone(), PresenceMode::InProcess));
-            }
-            if let Some(p) = &presence {
-                while let Ok(event) = p.events.try_recv() {
-                    match event {
-                        PresenceEvent::State(state) => {
-                            if matches!(state, PresenceState::Online)
-                                && !matches!(online, PresenceState::Online) {
-                                device_changes.reset();
-                            }
-                            online = state;
-                        },
-                        PresenceEvent::DeviceChanged(change) => device_changes.push(change),
-                        PresenceEvent::Warning(error) => {
-                            tracing::warn!(%error, "unattended presence")
-                        }
-                        _ => (),
-                    }
-                }
-            }
-            if presence.as_ref().is_some_and(|p| p.task.is_finished()) {
-                let result = presence
-                    .take()
-                    .unwrap()
-                    .task
-                    .await
-                    .unwrap_or_else(|e| Err(e.into()));
-                online = PresenceState::Offline;
-                if let Some(p) = probe.take() { p.cancel().await; }
-                if let Some(c) = client.take() {
-                    if result
-                        .as_ref()
-                        .err()
-                        .and_then(|e| e.downcast_ref::<crate::transport::signal::SignalFailure>())
-                        .is_some_and(|e| {
-                            matches!(e, crate::transport::signal::SignalFailure::Kicked(_))
-                        })
-                    {
-                        blocked = c.generation();
-                    }
-                    c.host.retire();
-                    c.close().await;
-                }
-                next_start =
-                    std::time::Instant::now() + device.handle().startup_retry_delay().await?;
-            }
-            serve_watchers(&mut watchers, client.as_ref(), &device_changes, &online);
+            let identity = identities.select(
+                store.load()?.map(|saved| saved.generation()),
+                || Ok(device.handle().identity().client_identity()?.client_id),
+                HostClient::serverless_setting,
+            )?;
+            resident.maintain(
+                identity,
+                |identity| restore(identity, &device),
+                || async { device.handle().startup_retry_delay().await },
+            ).await?;
+            serve_watchers(&mut watchers, &resident);
         }
         Ok(())
     }
     .await;
     initializers.abort_all();
     while initializers.join_next().await.is_some() {}
-    if let Some(p) = probe.take() {
-        p.cancel().await;
-    }
-    if let Some(c) = client {
-        c.host.retire();
-        if let Some(p) = presence {
-            p.close().await;
-        }
-        c.close().await;
-    }
+    resident.pause().await;
     device.close().await;
     result
 }
@@ -912,14 +807,12 @@ struct Watcher {
 /// whose wait is over.
 fn serve_watchers(
     watchers: &mut Vec<Watcher>,
-    client: Option<&HostClient>,
-    device_changes: &crate::account::device_change::relay::Relay,
-    online: &PresenceState,
+    resident: &Resident<HostClient>,
 ) {
     if watchers.is_empty() {
         return;
     }
-    let Some(current) = client else {
+    let Some(current) = resident.current() else {
         for watcher in watchers.drain(..) {
             let _ = watcher
                 .reply
@@ -935,7 +828,7 @@ fn serve_watchers(
         if watcher.ui {
             current.host.assistance.touch_ui();
         }
-        let state = snapshot(current, device_changes, online, watcher.device_cursor.as_ref());
+        let state = snapshot(current, resident.changes(), resident.online(), watcher.device_cursor.as_ref());
         if watcher.seen != Some(state.revision) || now >= watcher.until {
             let _ = watcher.reply.send(Reply::Snapshot(Box::new(state)));
         } else {

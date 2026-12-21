@@ -66,6 +66,17 @@ pub struct AssistRequest {
     pub pending: Option<farwing_protocol::api::AssistPending>,
     pub expected_publisher_id: Option<String>,
 }
+
+#[cfg(feature = "controller")]
+pub enum Preflight {
+    /// Continue an existing confirmation or connect using the chosen code.
+    Ready(AssistRequest),
+    NeedsCode {
+        target: String,
+        publisher_id: Option<String>,
+    },
+}
+
 impl AssistRequest {
     pub fn new(target: &str, connect_code: String) -> Result<Self> {
         let request = Self {

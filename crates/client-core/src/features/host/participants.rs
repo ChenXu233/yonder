@@ -495,14 +495,15 @@ pub fn snapshot() -> Vec<MemberView> {
         .collect()
 }
 
+/// The hub is process-wide; tests that join must not overlap.
+#[cfg(test)]
+pub(super) static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::participants::{button, phase};
     use prost::Message as _;
-
-    /// The hub is process-wide; tests that join must not overlap.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn control_token_is_first_come_until_released() {

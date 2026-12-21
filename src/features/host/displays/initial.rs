@@ -30,25 +30,13 @@ impl Session {
         let screens = tokio::task::spawn_blocking(capture::screens)
             .await
             .context(t().features.screen_read_interrupted)??;
-        screens
-            .iter()
-            .find(|s| s.identity.is_some() && s.identity == previous.identity)
-            .or_else(|| screens.iter().find(|s| s.primary))
-            .or(screens.first())
-            .cloned()
-            .context(t().features.screen_none_available)
+        policy::select_existing(&screens, previous).cloned()
     }
     /// The mode of `screen` before this session first changed the layout;
     /// `None` while it has not.
     pub(crate) fn initial_size(&self, screen: &capture::Screen) -> Option<(u32, u32)> {
         let state = lock(&self.state);
-        state
-            .journal
-            .baseline
-            .targets
-            .iter()
-            .find(|t| screen.identity.as_deref() == Some(t.identity.as_str()))
-            .map(|saved| (saved.width, saved.height))
+        state.journal.baseline.target(screen.identity.as_deref()?).map(|t| (t.width, t.height))
     }
 }
 
@@ -64,13 +52,10 @@ impl State {
         tracing::info!(screens = screens.len(), "host initial display selection");
         // The fallback screen the host creates takes the controller's
         // display size.
-        let virtual_size = options
-            .display
-            .filter(|d| d.width > 0 && d.height > 0)
-            .map_or((1920, 1080), |d| (d.width, d.height));
+        let virtual_size = policy::fallback_size(options.display.map(|d| (d.width, d.height)));
         let mut automatic = None;
         let targets = Topology::query(true)?.metadata()?;
-        if !targets.iter().any(|t| t.available && !t.foreign()) {
+        if policy::fallback::needed(fallback::outputs(&targets)) {
             automatic = fallback::ensure(
                 self.fallback_driver()?,
                 virtual_size.0,
@@ -80,56 +65,27 @@ impl State {
             )?;
             screens = capture::screens()?;
         }
-        let saved = self.preferences.manual.clone();
-        ensure!(
-            saved.len() <= 3 && saved.len() + screens.len() <= 5,
-            "{}",
-            t().features.screen_saved_layout_too_many
-        );
+        let saved = self.preferences.reopen(screens.len(), || {
+            crate::platform::desktop_state::desktop_available()
+                || crate::platform::windows::host_service::resident::is_owner()
+        })?;
         self.restoring = true;
-        // On a lock or sign-in screen they come back with the next
-        // connection after sign-in; this one starts on what is there.
-        let saved = if saved.is_empty()
-            || crate::features::host::clipboard::agent::desktop_available()
-            || crate::platform::windows::host_service::resident::is_owner()
-        {
-            saved
-        } else {
-            tracing::info!(count = saved.len(), "saved virtual screens wait for the desktop");
-            Vec::new()
-        };
         let restore = (|| -> Result<()> {
-            for mut spec in saved {
+            for spec in saved {
                 validate_modes(&[(spec.width, spec.height)])?;
-                spec.identity = None;
                 self.create(spec, lease, false)?;
             }
-            // Physical modes belong to the current desktop owner. Previous
-            // connections may remember virtual resources, but must not replay
-            // a physical resolution/DPI over a game or a local user's choice.
             Ok(())
         })();
         self.restoring = false;
         restore?;
         let mut screens = capture::screens()?;
         for screen in &mut screens {
-            if let Some(owned) =
-                self.journal.owned.iter().find(|o| {
-                    o.identity.is_some() && o.identity.as_ref() == screen.identity.as_ref()
-                })
-            {
-                screen.id = display::source_id(&format!("farwing-virtual/{}", owned.guid))?;
+            if let Some(owned) = self.journal.owned_screen(screen) {
+                screen.id = display::source_id(&owned.source_key())?;
                 screen.render_adapter = self.render_adapter;
             }
         }
-        // The host's screens are viewed as they are; the primary one first.
-        let selected = if let Some(automatic) = automatic.as_ref() {
-            screens.iter().find(|s| s.identity == automatic.identity)
-        } else {
-            screens.iter().find(|s| s.primary).or(screens.first())
-        }
-        .cloned()
-        .context(t().features.screen_requested_unavailable)?;
-        Ok(selected)
+        policy::select_initial(&screens, automatic.as_ref()).cloned()
     }
 }

@@ -358,7 +358,7 @@ impl Driver {
         }
         let value = process::session(std::process::id()).is_ok_and(|session| {
             session != 0 && session == process::active_session() && process::logged_on(session)
-        }) && crate::features::host::clipboard::agent::desktop_available();
+        }) && crate::platform::desktop_state::desktop_available();
         self.gate = Some((now, value));
         value
     }

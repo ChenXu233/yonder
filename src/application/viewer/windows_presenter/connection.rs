@@ -12,6 +12,7 @@ use crate::ui::chrome::{
 };
 use crate::ui::window_manager::{Event as UiEvent, Repaint as UiRepaintEvent};
 use anyhow::{Context, Result, anyhow, bail};
+use farwing_ui::window::{FrameSchedule, Surface};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -56,20 +57,10 @@ pub(in crate::application::viewer) fn run_connecting(
     run_player(config, true)
 }
 
-/// Before a picture plays (connecting, waiting for the device), the screen
-/// animates only a spinner: redrawing it at a fast display's full rate
-/// (165 Hz) costs a tenth of a core for nothing. Input still redraws at the
-/// display's rate.
-pub(in crate::application::viewer) const WAITING_FRAME_INTERVAL: Duration =
-    Duration::from_micros(16_667);
-
-pub(in crate::application::viewer) fn ui_frame_interval(window: &Window) -> Duration {
-    let millihertz = window
+pub(super) fn monitor_rate(window: &Window) -> Option<u32> {
+    window
         .current_monitor()
         .and_then(|monitor| monitor.refresh_rate_millihertz())
-        .filter(|rate| *rate != 0)
-        .unwrap_or(60_000);
-    Duration::from_secs_f64(1000.0 / f64::from(millihertz))
 }
 
 pub(in crate::application::viewer) fn run_player(
@@ -119,9 +110,7 @@ pub(crate) struct ConnectingWindowsRunner {
     pub(in crate::application::viewer) connecting: Option<WindowsConnectionApp>,
     pub(in crate::application::viewer) fatal_error: Option<String>,
     pub(in crate::application::viewer) next_ui_update: Instant,
-    pub(in crate::application::viewer) next_repaint: Option<Instant>,
-    pub(in crate::application::viewer) last_ui_frame: Option<Instant>,
-    pub(in crate::application::viewer) ui_frame_interval: Duration,
+    frames: FrameSchedule,
     pub(in crate::application::viewer) repaint_proxy: EventLoopProxy<UiEvent>,
     pub(in crate::application::viewer) ui_generation: u64,
 }
@@ -136,7 +125,7 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
                     .progress
                     .take()
                     .expect("connecting window is created only once");
-                self.ui_frame_interval = ui_frame_interval(&window);
+                self.frames.set_refresh(monitor_rate(&window));
                 match WindowsConnectionApp::new(
                     &window,
                     self.alias.clone(),
@@ -152,7 +141,7 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
                             );
                             return;
                         }
-                        self.last_ui_frame = Some(Instant::now());
+                        self.frames.frame_started(Instant::now());
                         if self
                             .display_sender
                             .take()
@@ -208,24 +197,17 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
             event,
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
         ) {
-            self.ui_frame_interval = ui_frame_interval(window);
+            self.frames.set_refresh(monitor_rate(window));
         }
         if event == WindowEvent::RedrawRequested {
-            // Input events still enter egui immediately; coalesce their draw
-            // requests to the local monitor cadence, never the stream's FPS.
-            if window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true) {
-                self.next_repaint = None;
-                return;
-            }
-            if let Some(earliest) = self.last_ui_frame.map(|at| at + self.ui_frame_interval)
-                && Instant::now() < earliest
+            let drawable =
+                !window.is_minimized().unwrap_or(false) && window.is_visible().unwrap_or(true);
+            if !self
+                .frames
+                .begin_redraw(Instant::now(), drawable, Surface::Connecting)
             {
-                self.next_repaint =
-                    Some(self.next_repaint.map_or(earliest, |old| old.min(earliest)));
                 return;
             }
-            self.next_repaint = None;
-            self.last_ui_frame = Some(Instant::now());
         }
         let result = if let Some(app) = self.connecting.as_mut() {
             app.on_window_event(window, &event)
@@ -266,21 +248,13 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
             screens.repaint(event);
             return;
         }
-        // Match egui's callback contract: requests from the just
-        // completed pass are valid; older requests have already been serviced.
-        // A replaced room has a new Context and must reject the old callbacks.
-        let context = self.connecting.as_ref().map(|app| &app.egui_context);
-        if event.generation == self.ui_generation
-            && let Some(context) = context
-        {
-            let current = context.cumulative_pass_nr();
-            if current == event.pass || current == event.pass.saturating_add(1) {
-                let interval = self.ui_frame_interval.max(WAITING_FRAME_INTERVAL);
-                let when = self
-                    .last_ui_frame
-                    .map_or(event.when, |at| event.when.max(at + interval));
-                self.next_repaint = Some(self.next_repaint.map_or(when, |old| old.min(when)));
-            }
+        if let Some(app) = &self.connecting {
+            self.frames.request(
+                event,
+                self.ui_generation,
+                app.egui_context.cumulative_pass_nr(),
+                Surface::Connecting,
+            );
         }
         if self.close_requested {
             self.exit(event_loop);
@@ -315,18 +289,19 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
         }
         let now = Instant::now();
         let maintenance_due = now >= self.next_ui_update;
-        let repaint_due = self.next_repaint.is_some_and(|when| now >= when);
+        let repaint_due = self.frames.take_due(now);
         if maintenance_due || repaint_due {
             if let Some(window) = self.window.as_ref() {
                 window.request_redraw();
             }
-            self.next_repaint = None;
+            self.frames.clear_request();
             if maintenance_due {
                 self.next_ui_update = now + Duration::from_millis(33);
             }
         }
         let wake_at = self
-            .next_repaint
+            .frames
+            .deadline()
             .map_or(self.next_ui_update, |when| when.min(self.next_ui_update));
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
     }
@@ -357,9 +332,7 @@ impl ConnectingWindowsRunner {
             connecting: None,
             fatal_error: None,
             next_ui_update: Instant::now(),
-            next_repaint: None,
-            last_ui_frame: None,
-            ui_frame_interval: Duration::from_secs_f64(1.0 / 60.0),
+            frames: FrameSchedule::new(None, None),
             repaint_proxy: proxy,
             embedded,
             ui_generation: 1,
@@ -444,7 +417,7 @@ impl ConnectingWindowsRunner {
                     // render/decoder owners before attaching a new media peer.
                     self.connecting.take();
                     self.ui_generation = self.ui_generation.wrapping_add(1);
-                    self.next_repaint = None;
+                    self.frames.clear_request();
                     let window = self
                         .window
                         .as_ref()

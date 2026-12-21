@@ -134,7 +134,7 @@ impl DeviceCenterApp {
         if managed::managed() {
             managed::remote()
         } else {
-            Some(HostDirect::current())
+            Some(managed::current())
         }
     }
 

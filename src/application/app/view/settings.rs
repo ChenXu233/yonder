@@ -577,7 +577,8 @@ impl DeviceCenterApp {
             |ui| {
                 ui.add_enabled(
                     edited.direct,
-                    egui::DragValue::new(&mut edited.direct_port).range(1024..=65_000),
+                    egui::DragValue::new(&mut edited.direct_port)
+                        .range(farwing_client_core::transport::nat::DIRECT_PORTS),
                 );
             },
         );

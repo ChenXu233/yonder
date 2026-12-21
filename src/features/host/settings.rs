@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-pub(crate) use farwing_client_core::features::host::settings::{CameraSettings, HostSettings};
+pub(crate) use farwing_client_core::features::host::settings::HostSettings;
 
 /// The owner's settings in a file (`host/<account>/<device>.json` in the
 /// profile, or under the machine's vault directory for the background host),
