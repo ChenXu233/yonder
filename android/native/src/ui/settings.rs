@@ -278,13 +278,6 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
         }
     });
 
-    controls::section(ui, "游标", "", |ui| {
-        let options = [(true, "画出远端游标"), (false, "不画")];
-        if let Some(value) = grid(ui, &options, model.cursor) {
-            model.cursor = value;
-        }
-    });
-
     controls::section(ui, "链接", "", |ui| {
         ui.add(egui::Label::new(RichText::new(link).size(SMALL).monospace().color(TEXT)).wrap());
         if controls::secondary_row(ui, "复制链接").clicked() {
@@ -322,7 +315,6 @@ mod tests {
         assert_eq!(model.tier, Tier::Auto);
         assert_eq!(model.fps, 60);
         assert_eq!(model.weak, Weak::FrameRate);
-        assert!(model.cursor);
     }
 
     /// The frame rates the page offers are the levels the protocol takes, and

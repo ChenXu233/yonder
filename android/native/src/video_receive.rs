@@ -1,10 +1,8 @@
-//! Bridge one upstream receive subscription into the bounded MediaCodec FIFO.
+//! Bridge the shared video sink into the bounded MediaCodec FIFO.
 use crate::{net::ReceiverCounters, video_output};
-use farwing_client_core::media::{VideoCodec, desktop_tracks};
-use farwing_net::{
-    rtc::{EncodedVideoFrame, SessionWorkers, controller::ControllerPeer, receive},
-    video_receiver::VideoDecodeResult,
-};
+use farwing_client_core::diagnostics::performance::PerformanceMonitor;
+use farwing_client_core::media::VideoCodec;
+use farwing_net::{rtc::EncodedVideoFrame, video_receiver::VideoDecodeResult};
 use std::sync::{Arc, mpsc};
 
 pub(crate) const MAX_ACCESS_UNIT_BYTES: usize = 8 << 20;
@@ -14,23 +12,21 @@ pub(crate) enum DecodeCommand {
     Picture(EncodedVideoFrame),
 }
 
+/// Follow the shared controller's video sink into the decoder. The shared
+/// peer hands every access unit of the subscribed track to this queue; the
+/// bridge seeds MediaCodec from the SDP and drops what the decoder cannot
+/// take until the next keyframe.
 pub(crate) fn subscribe(
-    peer: &ControllerPeer,
-    workers: &Arc<SessionWorkers>,
+    mut frames: tokio::sync::mpsc::UnboundedReceiver<EncodedVideoFrame>,
+    connection: Arc<webrtc::peer_connection::RTCPeerConnection>,
     display: (u32, u32),
     counters: Arc<ReceiverCounters>,
+    performance: PerformanceMonitor,
 ) -> video_output::Receiver {
-    let mut frames = receive::video_only(
-        peer.core(),
-        workers,
-        peer.rtcp_timing(),
-        desktop_tracks::VIDEO[0],
-    );
-    let (decoder, output) = spawn_h264_decoder(display, counters.clone());
-    let connection = peer.core().connection.clone();
-    workers.spawn(async move {
-        // Subscription precedes SDP installation. Seed before the first picture,
-        // never before the answer has been verified by the signal driver.
+    let (decoder, output) = spawn_h264_decoder(display, counters.clone(), performance);
+    tokio::spawn(async move {
+        // Seed before the first picture, never before the answer has been
+        // verified by the signal driver.
         let mut started = false;
         let mut needs_idr = true;
         while let Some(frame) = frames.recv().await {
@@ -75,6 +71,7 @@ pub(crate) fn subscribe(
 fn spawn_h264_decoder(
     display: (u32, u32),
     counters: std::sync::Arc<ReceiverCounters>,
+    performance: PerformanceMonitor,
 ) -> (
     std::sync::mpsc::SyncSender<DecodeCommand>,
     video_output::Receiver,
@@ -82,7 +79,7 @@ fn spawn_h264_decoder(
     let (sender, receiver) = std::sync::mpsc::sync_channel::<DecodeCommand>(4);
     let (frame_sender, frame_receiver) = video_output::channel();
     #[cfg(target_os = "android")]
-    crate::media_codec::spawn(receiver, frame_sender, counters, display);
+    crate::media_codec::spawn(receiver, frame_sender, counters, display, performance);
     #[cfg(not(target_os = "android"))]
     {
         let _ = display;
@@ -124,6 +121,13 @@ fn spawn_h264_decoder(
                                         }
                                         counters.decoded(started.elapsed());
                                         let decoded = std::time::Instant::now();
+                                        performance.record_decoded_frame(
+                                            decoded,
+                                            crop.width as u32,
+                                            crop.height as u32,
+                                            keyframe,
+                                            started.elapsed(),
+                                        );
                                         let image = crate::yuv::nv12_to_rgba(
                                             &packed,
                                             crop.width,

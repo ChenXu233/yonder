@@ -26,10 +26,11 @@ pub(crate) fn spawn(
     frames: Arc<Latest>,
     counters: std::sync::Arc<crate::net::ReceiverCounters>,
     display: (u32, u32),
+    performance: farwing_client_core::diagnostics::performance::PerformanceMonitor,
 ) {
     let _ = std::thread::Builder::new()
         .name("yonder-mediacodec".to_owned())
-        .spawn(move || run(commands, frames, counters, display));
+        .spawn(move || run(commands, frames, counters, display, performance));
 }
 
 fn run(
@@ -37,6 +38,7 @@ fn run(
     frames: Arc<Latest>,
     counters: std::sync::Arc<crate::net::ReceiverCounters>,
     display: (u32, u32),
+    performance: farwing_client_core::diagnostics::performance::PerformanceMonitor,
 ) {
     // Opening for a *ceiling* the stream never reaches is not free: the
     // emulator's software decoder accepts 3840x2160 at configure, reports
@@ -81,7 +83,7 @@ fn run(
     let mut awaiting_keyframe = false;
     // Match the output PTS to its picture, not to the oldest input. Codec
     // configuration buffers need not produce an output.
-    let mut queued: std::collections::VecDeque<(i64, Instant, Instant)> =
+    let mut queued: std::collections::VecDeque<(i64, Instant, Instant, bool)> =
         std::collections::VecDeque::new();
     loop {
         // Once decoded, pictures are independent. If the codec already has
@@ -100,11 +102,18 @@ fn run(
                         .iter()
                         .position(|(pts, ..)| *pts == info.presentation_time_us())
                         .and_then(|index| queued.remove(index));
-                    counters.decoded(
-                        timing.map_or(Duration::ZERO, |(_, submitted, _)| decoded - submitted),
-                    );
+                    let processing =
+                        timing.map_or(Duration::ZERO, |(_, submitted, _, _)| decoded - submitted);
+                    counters.decoded(processing);
                     let geometry =
                         *layout.get_or_insert_with(|| output_geometry(&codec.output_format()));
+                    performance.record_decoded_frame(
+                        decoded,
+                        geometry.0 as u32,
+                        geometry.1 as u32,
+                        timing.is_some_and(|(_, _, _, keyframe)| keyframe),
+                        processing,
+                    );
                     if let Some((older, ..)) = latest.replace((output, geometry, timing, decoded)) {
                         let _ = codec.release_output_buffer(older, false);
                         counters.dropped();
@@ -148,7 +157,7 @@ fn run(
                 } else {
                     nv12_to_rgba(data, width, height, stride, slice)
                 };
-                let timing = timing.map(|(_, submitted, assembled)| Timing {
+                let timing = timing.map(|(_, submitted, assembled, _)| Timing {
                     assembled,
                     submitted,
                     decoded,
@@ -235,7 +244,12 @@ fn run(
                     if frame.keyframe {
                         awaiting_keyframe = false;
                     }
-                    queued.push_back((pts as i64, Instant::now(), frame.assembled_at));
+                    queued.push_back((
+                        pts as i64,
+                        Instant::now(),
+                        frame.assembled_at,
+                        frame.keyframe,
+                    ));
                     if queued.len() > 32 {
                         queued.pop_front();
                     }

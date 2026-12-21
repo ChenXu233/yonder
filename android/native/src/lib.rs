@@ -19,13 +19,10 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(target_os = "android")]
 mod android_input;
-mod clipboard;
 mod control;
 mod deeplink;
 mod editor;
 mod ime;
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-mod input;
 mod intent;
 mod keyboard;
 mod latched;
@@ -164,6 +161,9 @@ struct ControllerApp {
     session_display: (u32, u32),
     video: Option<video_output::Receiver>,
     counters: Option<Arc<net::ReceiverCounters>>,
+    /// The shared monitor of the video track, so the frames this UI shows are
+    /// counted in the reports to the host.
+    performance: Option<farwing_client_core::diagnostics::performance::PerformanceMonitor>,
     video_texture: Option<egui::TextureHandle>,
     video_size: egui::Vec2,
     /// JVM and Activity borrowed from NativeActivity.
@@ -241,6 +241,7 @@ impl ControllerApp {
             session_display: (0, 0),
             video: None,
             counters: None,
+            performance: None,
             video_texture: None,
             video_size: egui::Vec2::ZERO,
             native: intent::Native::default(),
@@ -327,6 +328,7 @@ impl ControllerApp {
         self.video_texture = None;
         self.video_size = egui::Vec2::ZERO;
         self.counters = None;
+        self.performance = None;
         self.connecting = false;
         self.session_mode = SessionMode::Watch;
         self.connection_notice = None;
@@ -465,7 +467,7 @@ impl ControllerApp {
         let Some(control) = self.control.as_ref() else {
             return;
         };
-        if !control.permissions_known() {
+        if !control.permissions_known() || !control.ready() {
             return;
         }
         self.pending_control = false;
@@ -593,6 +595,7 @@ impl ControllerApp {
                     self.session_status = String::new();
                     self.video = session.video.take();
                     self.counters = Some(Arc::clone(&session.counters));
+                    self.performance = Some(session.performance.clone());
                     self.transport = Some(Arc::clone(&session.transport));
                     self.control = session.control.take();
                     // The mode outlives the session: a viewer who works in
@@ -892,7 +895,8 @@ impl ControllerApp {
             return;
         };
         let image = frame.image;
-        self.video_size = image.source_size;
+        let size = image.source_size;
+        self.video_size = size;
         if let Some(texture) = &mut self.video_texture {
             texture.set(image, egui::TextureOptions::LINEAR);
         } else {
@@ -904,7 +908,30 @@ impl ControllerApp {
         }
         // This ends at texture submission, before GPU presentation.
         if let Some(timing) = frame.timing {
-            self.latency.record(timing, std::time::Instant::now());
+            let now = std::time::Instant::now();
+            if let Some(performance) = self.performance.as_ref() {
+                use farwing_client_core::diagnostics::performance::RenderedFrameTiming;
+                performance.record_rendered_frame(RenderedFrameTiming {
+                    is_new_picture: Some(true),
+                    width: size.x as u32,
+                    height: size.y as u32,
+                    decoded_at: timing.decoded,
+                    local: now.saturating_duration_since(timing.converted),
+                    assembly: timing.submitted.saturating_duration_since(timing.assembled),
+                    input_queue: std::time::Duration::ZERO,
+                    decode_pipeline: timing.decoded.saturating_duration_since(timing.submitted),
+                    surface_transfer: std::time::Duration::ZERO,
+                    present_wait: std::time::Duration::ZERO,
+                    render_queue: now.saturating_duration_since(timing.converted),
+                    sender_capture_at: None,
+                    sender_capture: None,
+                    sender_encode: None,
+                    sender_pacer: None,
+                    sender_total: None,
+                    transport: None,
+                });
+            }
+            self.latency.record(timing, now);
         }
     }
 }

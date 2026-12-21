@@ -26,7 +26,7 @@ Android 当前只提供主控。
 点「操作」打开面板。
 
 - **控制与输入** 提供直接触控、触控板、直输与整段输入，选中的方式以高亮表示。
-- **显示** 提供画质档位、显示光标和观看设置。
+- **显示** 提供画质档位和观看设置。
 - **会话** 提供重新连接和断开连接。
 
 只观看的连接提供显示与会话两块。键盘和快捷键通过侧栏打开，快捷键包含修饰键和三行按键。
@@ -39,7 +39,7 @@ Android 当前只提供主控。
 - 触控板指针显示在画面内。失去控制权时快捷键面板关闭。
 - 屏幕旋转和外接键盘变化由 Activity 接管，观看中横竖屏互换会按新尺寸发起重连。
 
-观看设置提供画质、帧率、弱网策略、游标和链接。自定义码率与帧率展示真实数值，也可手动输入。
+观看设置提供画质、帧率、弱网策略和链接。自定义码率与帧率展示真实数值，也可手动输入。
 码率使用 Mbps，帧率设为 0 表示自动。数值在确认或失焦后生效。
 
 画质默认为 `auto`（由被控端按带宽决定档位），每台设备可单独保存覆盖值，
@@ -90,8 +90,8 @@ Android 当前只提供主控。
   一个一个字符显出来的内容，也是唯一能把长文本当成一次粘贴发出去的方式。
 
 两种方式共用的规则：一次最多 4096 个 UTF-16 码元；关闭键盘时不发送草稿；不超过 32 个可打印 ASCII 字符按
-美式键位发送（若符号不对，检查远端布局和输入法）；中文、表情或长文本通过远端剪贴板和 Ctrl+V 粘贴，
-**会替换远端剪贴板**，需被控端允许 `clipboard` 并开启剪贴板同步，目标程序也要支持 Ctrl+V。
+美式键位发送（若符号不对，检查远端布局和输入法）。中文、表情或长文本原先通过远端剪贴板粘贴；接入共享
+主控后手机还没有剪贴板设备，这类文字提交会提示需要远端剪贴板权限。
 不会读取手机剪贴板，不建议用直输发送密码 —— 密码请用「整段输入」。
 
 仅观看时不发送键鼠输入。切换操作方式、进入设置、失焦、断开连接或退出时释放按住的键和鼠标按钮；
@@ -101,7 +101,7 @@ Android 当前只提供主控。
 
 在仓库根目录运行 `cargo test --locked --manifest-path android/native/Cargo.toml --features host-preview --lib`。
 使用 Rust stable、系统 C/C++ 构建工具和 NASM（x86-64）；Linux 还需 `pkg-config`、Wayland 与 xkbcommon 开发包。
-测试不需要 Android SDK、图形会话或账号，包含本机 WebRTC 回环中的 HELLO、单屏捕获和显式取权。
+测试不需要 Android SDK、图形会话或账号；共享主控的回环覆盖（HELLO、单屏捕获和取权）在 client-core 的测试里。
 
 ## 工具链
 
@@ -169,15 +169,17 @@ yonder://watch/<device-id>?quality=custom&fps=30&weak=frame&cursor=1&bitrate=20
 
 - 通道：`HELLO` 与 `INPUT` 走 `farwing.control.v2` 协商的 FCT；`ControlTurn` 请求、`PERMISSIONS` 与 `PARTICIPANTS`
   都在 `farwing.session.v2` 上收发。
-- HELLO 声明 `clipboard: 1`，仅按需提供用户提交的文本，不声明文件能力。使用[标准剪贴板消息](../docs/protocol/peer-messages.md)。
+- 这些都是共享主控（[client-core 的 controller](../crates/client-core/src/session/controller/mod.rs)）的实现：
+  手机只提供解码器和触摸键鼠设备。手机不声明可选的 HELLO 能力（剪贴板交换、文件传输等）。
 - 取权之后才开始发 `INPUT`（被控端会丢弃非持有者的输入，但手机没必要对空气说话）。
 
 ## 传输与解码
 
-Android 使用 [client-core](../crates/client-core/src/lib.rs) 的账号接口、在线状态、会话协商和控制消息，
-由 [net](../crates/net/src/lib.rs) 处理 WSS、ICE、WebRTC、FCT 和视频包重排、重传与组帧。
-[平台接入](native/src/net/rtc.rs)通过 [RTP 配置](../crates/rtc-wire/src/lib.rs) 仅保留 H.264 和配套 RTX，
-不协商 RS-FEC、LTR/RFI 或音频。收到屏幕列表并完成握手后，主控请求将一个桌面送至 `video_0`。
+Android 使用 [client-core](../crates/client-core/src/lib.rs) 的共享主控：`ControllerConnection` 建立会话
+（一条 `SignalSession`、`ConnectionPeer` 和 `SessionPeer`），由它协商 HELLO、请求屏幕捕获、下发画质
+设置并投递输入；[平台接入](native/src/net/rtc.rs)只实现 `ConnectionPeer` 的静态钩子，并声明一个
+H.264 MediaCodec 解码器。轨道布局与桌面主控相同（`SessionPeer` 的音频和视频 transceiver），
+`prepare_video` 选中一个视频轨，`start_video` 把它的访问单元送进手机的解码队列。
 
 [Android 接收器](native/src/video_receive.rs)把完整视频帧交给有界解码队列，向共享接收器回报提交结果。
 队列溢出或输入过大时等待关键帧恢复。MediaCodec 已解码的画面只保留最新一帧，

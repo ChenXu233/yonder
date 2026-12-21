@@ -144,7 +144,9 @@ impl crate::ControllerApp {
                 let limit = state
                     .as_ref()
                     .and_then(|state| state.limits.as_ref())
-                    .map(|limits| format!("上限 {}", tier_view(limits.max_quality().session()).label()))
+                    .map(|limits| {
+                        format!("上限 {}", tier_view(limits.max_quality().session()).label())
+                    })
                     .unwrap_or_default();
                 let held = state
                     .as_ref()
@@ -208,7 +210,6 @@ impl crate::ControllerApp {
                     .map(|counters| counters.hud(&self.latency))
                     .unwrap_or_default();
                 let latched = self.latched.usages();
-                let cursor_on = self.stream_for_open_device().cursor;
                 {
                     let mut send = |actions: &[ui::gesture::Action]| {
                         if let Some(control) = token.as_ref() {
@@ -227,7 +228,6 @@ impl crate::ControllerApp {
                             summary: &summary,
                             limit: &limit,
                             held,
-                            cursor_on,
                             typing,
                             error: &error,
                             chrome: self.chrome.visible(),
@@ -307,13 +307,10 @@ impl crate::ControllerApp {
                     control.tap_key(usage, &self.latched.take());
                     self.chrome.hold();
                 }
-                if (action.toggle_cursor || action.quality.is_some())
+                if action.quality.is_some()
                     && let Some(transport) = self.transport.clone()
                 {
                     let mut stream = self.stream_for_open_device();
-                    if action.toggle_cursor {
-                        stream.cursor = !stream.cursor;
-                    }
                     if let Some(tier) = action.quality {
                         stream.quality = tier_of(tier);
                         stream.bitrate_kbps = 0;
@@ -458,7 +455,10 @@ impl crate::ControllerApp {
                 let effective = state
                     .as_ref()
                     .and_then(|state| state.effective_quality())
-                    .map(tier_view);
+                    .map(tier_view)
+                    // The snapshot has no host-reported tier; "自动" is not a tier
+                    // to name in the note "被控端在做…".
+                    .filter(|tier| *tier != Tier::Auto);
                 let effective_fps = state.as_ref().and_then(|state| state.effective_fps());
                 let error = self
                     .transport
@@ -538,7 +538,6 @@ pub(crate) fn model_of(stream: StreamSettings) -> Model {
             farwing_protocol::session::WeakNetwork::Bitrate => Weak::Bitrate,
             farwing_protocol::session::WeakNetwork::FrameRate => Weak::FrameRate,
         },
-        cursor: stream.cursor,
     }
 }
 
@@ -555,7 +554,6 @@ pub(crate) fn stream_of(model: Model) -> StreamSettings {
         },
         fps: model.fps,
         codec: Some(farwing_protocol::session::Codec::H264),
-        cursor: model.cursor,
         weak_network: match model.weak {
             Weak::Bitrate => farwing_protocol::session::WeakNetwork::Bitrate,
             Weak::FrameRate => farwing_protocol::session::WeakNetwork::FrameRate,

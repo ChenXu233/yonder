@@ -105,7 +105,6 @@ pub struct Model {
     /// 0: follow the screen.
     pub fps: u32,
     pub weak: Weak,
-    pub cursor: bool,
 }
 
 impl Default for Model {
@@ -115,7 +114,6 @@ impl Default for Model {
             mbps: 20,
             fps: 60,
             weak: Weak::FrameRate,
-            cursor: true,
         }
     }
 }

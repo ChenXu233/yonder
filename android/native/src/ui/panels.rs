@@ -53,7 +53,6 @@ pub enum Slot {
     Mode(gesture::Mode),
     Typing(Typing),
     Settings,
-    Cursor,
     Reconnect,
     Quality(Tier),
     Close,
@@ -65,7 +64,6 @@ impl Slot {
             Self::Mode(mode) => mode.label(),
             Self::Typing(typing) => typing.label(),
             Self::Settings => "观看设置",
-            Self::Cursor => "显示光标",
             Self::Reconnect => "重新连接",
             Self::Quality(tier) => tier.label(),
             Self::Close => "断开连接",
@@ -105,7 +103,7 @@ const DISPLAY: Section = Section {
             Slot::Quality(Tier::High),
             Slot::Quality(Tier::Ultra),
         ]),
-        row(&[Slot::Cursor, Slot::Settings]),
+        row(&[Slot::Settings]),
     ],
 };
 

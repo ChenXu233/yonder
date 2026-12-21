@@ -27,7 +27,6 @@ pub struct ViewerAction {
     pub reconnect: bool,
     /// A tier picked from the 显示 section.
     pub quality: Option<Tier>,
-    pub toggle_cursor: bool,
     /// The other way of driving, from the 直接触控 / 触控板 chip.
     pub toggle_mode: bool,
     /// The other way of getting text across, from the 直输 / 整段输入 chip.
@@ -56,8 +55,6 @@ pub struct Picture<'a> {
     pub limit: &'a str,
     /// The tier the sheet marks as chosen.
     pub held: Tier,
-    /// Whether the host draws its cursor into the picture.
-    pub cursor_on: bool,
     /// How the phone’s keyboard gets what it types across.
     pub typing: Typing,
     pub error: &'a str,
@@ -826,14 +823,13 @@ fn section(ui: &mut egui::Ui, section: &Section, view: &Picture<'_>, action: &mu
             } else {
                 TEXT
             };
-            if !chip(ui, rect, slot.label(), picked, color) || (picked && *slot != Slot::Cursor) {
+            if !chip(ui, rect, slot.label(), picked, color) || picked {
                 continue;
             }
             match *slot {
                 Slot::Mode(_) => action.toggle_mode = true,
                 Slot::Typing(typing) => action.typing = Some(typing),
                 Slot::Settings => action.settings = true,
-                Slot::Cursor => action.toggle_cursor = true,
                 Slot::Reconnect => action.reconnect = true,
                 Slot::Quality(tier) => action.quality = Some(tier),
                 Slot::Close => action.close = true,
@@ -849,7 +845,6 @@ fn picked(slot: Slot, view: &Picture<'_>) -> bool {
         Slot::Mode(mode) => view.control.mode == mode,
         Slot::Typing(typing) => view.typing == typing,
         Slot::Quality(tier) => view.held == tier,
-        Slot::Cursor => view.cursor_on,
         _ => false,
     }
 }
@@ -1213,7 +1208,6 @@ mod tests {
             summary: "超清 · 60 FPS",
             limit: "上限 原画",
             held: Tier::High,
-            cursor_on: true,
             typing: Typing::Direct,
             error: "",
             chrome: true,

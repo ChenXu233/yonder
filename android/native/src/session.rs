@@ -1,5 +1,5 @@
 //! Android presentation of the stream negotiated by the shared controller.
-pub use farwing_client_core::features::stream_control::{control_turn::TurnRequest, wire::*};
+pub use farwing_client_core::features::stream_control::wire::*;
 
 pub trait Picture {
     fn effective_quality(&self) -> Option<farwing_protocol::session::Quality>;
@@ -21,23 +21,6 @@ impl Picture for StreamState {
             .first()
             .map(|track| track.fps)
             .filter(|fps| *fps > 0)
-    }
-}
-
-pub fn refusal_text(error: &farwing_protocol::peer::PeerError) -> String {
-    use farwing_protocol::peer::error_code;
-    match error.code.as_str() {
-        error_code::UNSUPPORTED => "被控端不支持这项设置。".to_owned(),
-        error_code::BAD_REQUEST => {
-            if error.reason == "invalid" {
-                "这项画质设置超出被控端的能力。".to_owned()
-            } else if error.reason == "updating" {
-                "被控端正在更新设置，稍后再试。".to_owned()
-            } else {
-                "被控端未接受这项画质设置。".to_owned()
-            }
-        }
-        _ => "被控端未接受这项画质设置。".to_owned(),
     }
 }
 
