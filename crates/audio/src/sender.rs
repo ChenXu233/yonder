@@ -1,40 +1,16 @@
 //! Encode each audio direction from its own captured PCM and negotiated settings.
 use super::encoder::{Config as Encoding, create_encoder as make_encoder};
 use bytes::Bytes;
-use crossbeam_queue::ArrayQueue;
+pub use farwing_client_core::media::audio::source::{BLOCK, Frame, Source};
 pub use farwing_net::send::audio::RATE;
 use farwing_net::send::audio::{AudioSender, OpusFrame};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
 use webrtc::{
     rtp_transceiver::rtp_sender::RTCRtpSender,
     track::track_local::track_local_static_rtp::TrackLocalStaticRTP,
 };
-pub const BLOCK: usize = 480;
-pub struct Frame {
-    pub samples: [f32; BLOCK * 2],
-    pub timestamp: u32,
-    pub generation: u64,
-    pub created: Instant,
-}
-pub trait Source: Send + Sync {
-    fn current(&self, generation: u64) -> bool;
-    fn stopped(&self) -> &AtomicBool;
-    fn encoding(&self) -> Option<Encoding>;
-    fn frames(&self) -> &ArrayQueue<Frame>;
-    fn wake(&self) -> &Notify;
-    fn report_wake(&self) -> &Notify;
-    fn fault(&self, error: String);
-    fn send_error(&self, error: String);
-    /// The frame as sent: encrypted for end-to-end forwarding, else `None`.
-    fn seal(&self, _frame: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
-        Ok(None)
-    }
-}
+
 #[derive(Default)]
 pub struct Transmitter {
     pub rtp: AudioSender,

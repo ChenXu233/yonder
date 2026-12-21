@@ -9,6 +9,8 @@ pub mod dsp;
 #[cfg(feature = "publish")]
 pub mod echo;
 pub mod encoder;
+#[cfg(feature = "publish")]
+pub mod listen;
 pub mod microphone;
 pub mod mix;
 pub mod neteq;

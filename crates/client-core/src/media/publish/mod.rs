@@ -2,7 +2,12 @@
 use crate::media::geometry::Tier;
 
 #[cfg(feature = "host")]
+pub mod bandwidth;
+#[cfg(feature = "host")]
 pub mod encode_group;
+pub mod encoder;
+#[cfg(feature = "host")]
+pub mod pipeline;
 mod encoding_settings;
 pub mod format;
 pub mod parameters;

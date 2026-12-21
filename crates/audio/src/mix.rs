@@ -7,6 +7,7 @@ use super::neteq;
 use anyhow::Result;
 use bytes::Bytes;
 use crossbeam_queue::ArrayQueue;
+use farwing_client_core::media::audio::VoiceDecoder;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -63,10 +64,7 @@ impl Voice {
         if self.ended.load(Ordering::Acquire) {
             return;
         }
-        let Ok(samples) = opusic_c::utils::get_nb_samples(&data, opusic_c::SampleRate::Hz48000) else {
-            return;
-        };
-        if data.len() > super::MAX_PACKET || !(super::BLOCK..=super::MAX_SAMPLES).contains(&samples) {
+        if !Decoder::valid(&data) {
             return;
         }
         self.packets.force_push(Packet {
@@ -133,6 +131,31 @@ impl Decoder {
             *out += *sample * gain;
         }
         Ok(())
+    }
+}
+
+impl VoiceDecoder for Decoder {
+    fn valid(data: &[u8]) -> bool {
+        let Ok(frames) = opusic_c::utils::get_nb_samples(data, opusic_c::SampleRate::Hz48000)
+        else {
+            return false;
+        };
+        data.len() <= super::MAX_PACKET && (super::BLOCK..=super::MAX_SAMPLES).contains(&frames)
+    }
+    fn new(generation: u64) -> Result<Self> {
+        Decoder::new(generation)
+    }
+    fn generation(&self) -> u64 {
+        Decoder::generation(self)
+    }
+    fn insert(&mut self, data: &[u8], timestamp: u32, sequence: u16, arrived: Instant) {
+        Decoder::insert(self, data, timestamp, sequence, arrived);
+    }
+    fn add_to(&mut self, mix: &mut [f32; BLOCK_SAMPLES], scratch: &mut [f32; BLOCK_SAMPLES]) -> Result<()> {
+        Decoder::add_to(self, mix, scratch)
+    }
+    fn limit(sample: f32) -> f32 {
+        limit(sample)
     }
 }
 
