@@ -20,6 +20,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
+pub enum VoiceModeration {
+    Mute(bool),
+    Deafen(bool),
+    Move(Id),
+}
+
+impl From<VoiceModeration> for Value {
+    fn from(change: VoiceModeration) -> Self {
+        match change {
+            VoiceModeration::Mute(value) => serde_json::json!({"server_muted": value}),
+            VoiceModeration::Deafen(value) => serde_json::json!({"server_deafened": value}),
+            VoiceModeration::Move(channel) => serde_json::json!({"move_to": channel}),
+        }
+    }
+}
+
 pub trait VoiceFrontend: Frontend {
     type Media: Backend<Client = Self::Client>;
     type ShareTarget: Send + 'static;
@@ -811,11 +827,11 @@ impl<B: VoiceFrontend> ChatService<B> {
 
     /// A moderator's change to `participant` in `channel`: `server_muted`,
     /// `server_deafened` or `move_to`.
-    pub fn moderate_voice(&self, channel: Id, participant: u32, change: Value) {
+    pub fn moderate_voice(&self, channel: Id, participant: u32, change: impl Into<Value>) {
         self.fire(
             Method::PATCH,
             format!("/api/v2/chat/channels/{channel}/voice/participants/{participant}"),
-            Some(change),
+            Some(change.into()),
         );
     }
 

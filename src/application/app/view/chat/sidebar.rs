@@ -8,7 +8,6 @@ use crate::i18n::t;
 use crate::ui::theme::{ACCENT, GREEN, HOVER, LINE, MUTED, SELECTED, SIDEBAR, SURFACE, TEXT};
 use egui::{Align, Color32, Rect, RichText, Sense, Stroke, vec2};
 use farwing_protocol::chat::{ChannelKind, Id, Notify};
-use reqwest::Method;
 
 /// One item of the rail; whether it was clicked.
 fn rail_item(ui: &mut egui::Ui, active: bool, dot: bool, badge: u32, hint: &str, paint: impl FnOnce(&egui::Ui, Rect)) -> bool {
@@ -81,7 +80,7 @@ pub(super) fn rail(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, cha
                 chat_ui.dialog = Some(Dialog::Join { text: String::new() });
             }
             if rail_item(ui, false, false, 0, t().chat.discover, |ui, r| glyph_icon(ui, r, Glyph::Compass, false, GREEN)) {
-                chat.ask("discover", Method::GET, "/api/v2/chat/discover?q=".into(), None);
+                chat.discover_groups("");
                 chat_ui.dialog = Some(Dialog::Discover {
                     query: String::new(),
                     sent: String::new(),
@@ -178,7 +177,7 @@ fn group_side(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui:
             chat_ui.dialog = Some(Dialog::GroupSettings);
         }
         if p & perm::INVITE != 0 && parts::glyph_button(ui, Glyph::PersonAdd, t().chat.invite, false).clicked() {
-            chat.ask("friends", Method::GET, "/api/v2/friends".into(), None);
+            chat.load_friends();
             chat_ui.dialog = Some(Dialog::Invite {
                 group,
                 uses: 0,
@@ -259,7 +258,7 @@ fn dm_side(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &m
     let Some(snap) = &state.snap else { return };
     header(ui, t().chat.dms, |ui| {
         if parts::glyph_button(ui, Glyph::Plus, t().chat.start_dm, false).clicked() {
-            chat.ask("friends", Method::GET, "/api/v2/friends".into(), None);
+            chat.load_friends();
             chat_ui.dialog = Some(Dialog::StartDm);
         }
     });
@@ -277,10 +276,10 @@ fn dm_side(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &m
                     });
                     ui.horizontal(|ui| {
                         if ui.add(crate::ui::controls::primary(t().chat.accept)).clicked() {
-                            chat.ask("join", Method::POST, format!("/api/v2/chat/group-invites/{}/accept", inv.id), None);
+                            chat.answer_group_invite(inv.id, true);
                         }
                         if ui.button(t().chat.decline).clicked() {
-                            chat.fire(Method::POST, format!("/api/v2/chat/group-invites/{}/reject", inv.id), None);
+                            chat.answer_group_invite(inv.id, false);
                         }
                     });
                 });

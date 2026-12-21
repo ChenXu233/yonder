@@ -3,6 +3,7 @@
 //! messages with the composer, and the members or a panel on the right.
 use super::*;
 use crate::features::chat::ChatService;
+use crate::features::chat::service::Search;
 use crate::features::chat::list::Heights;
 use crate::features::chat::state::{ChatState, Connection};
 use farwing_protocol::chat::{Attachment, Id, Message};
@@ -148,7 +149,7 @@ pub(crate) struct ChatUi {
     /// More search results, after the first page.
     search_more: Vec<Message>,
     search_more_left: bool,
-    search_sent: String,
+    search_sent: Search,
     /// A short note at the bottom (copied, request sent).
     toast: Option<(String, std::time::Instant)>,
     /// The voice channel's pictures.
@@ -197,7 +198,7 @@ impl Default for ChatUi {
             picker_group: 0,
             search_more: Vec::new(),
             search_more_left: false,
-            search_sent: String::new(),
+            search_sent: Search::default(),
             toast: None,
             stage: stage::StageUi::default(),
         }

@@ -18,7 +18,9 @@ use farwing_client_core::features::{
 };
 pub(crate) use service::ImageKey;
 #[cfg(feature = "desktop")]
-pub(crate) use service::urlencode;
+pub(crate) use service::{GroupList, Search, SearchScope, invite_code, invite_link};
+#[cfg(feature = "desktop")]
+pub(crate) use farwing_client_core::features::chat::voice_link::VoiceModeration;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

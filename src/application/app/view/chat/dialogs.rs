@@ -10,8 +10,7 @@ use crate::ui::controls::{DialogAction, DialogIcon, dialog_actions, dialog_frame
 use crate::ui::theme::TEXT;
 use egui::{RichText, vec2};
 use farwing_protocol::chat::{GroupPreview, Id, Prefs, Status};
-use reqwest::Method;
-use serde_json::json;
+use crate::features::chat::service::{invite_code, invite_link};
 
 const EXPIRES: [Option<u64>; 7] = [Some(1800), Some(3600), Some(6 * 3600), Some(86400), Some(7 * 86400), Some(30 * 86400), None];
 const USES: [u32; 7] = [0, 1, 5, 10, 25, 50, 100];
@@ -25,15 +24,6 @@ fn ui_repaint_soon(ctx: &egui::Context, on: bool) {
 
 fn answer<'a>(state: &'a ChatState, key: &str) -> Option<&'a Answer> {
     state.answers.get(key)
-}
-
-/// Invite code from a link (`…/chat/invite/<code>`) or the code itself.
-fn invite_code(text: &str) -> String {
-    let v = text.trim();
-    match v.find("/chat/invite/") {
-        Some(i) => v[i + "/chat/invite/".len()..].chars().take_while(char::is_ascii_alphanumeric).collect(),
-        None => v.to_owned(),
-    }
 }
 
 fn preview_card(ui: &mut egui::Ui, chat: &ChatService, g: &GroupPreview, note: Option<&str>) -> bool {
@@ -87,19 +77,7 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                 ui.add(crate::ui::controls::singleline(description, crate::ui::controls::HEIGHT).desired_width(f32::INFINITY));
                 let (ok, cancel) = dialog_actions(ui, Some(DialogAction::new(c.create).enabled(!name.trim().is_empty())), Some(t().common.cancel));
                 if ok {
-                    chat.ask(
-                        "create",
-                        Method::POST,
-                        "/api/v2/chat/groups".into(),
-                        Some(json!({
-                            "name": name.trim(),
-                            "description": description.trim(),
-                            "admin_role": c.starter_admin,
-                            "category": c.starter_category,
-                            "text_channel": c.starter_text,
-                            "voice_channel": c.starter_voice,
-                        })),
-                    );
+                    chat.create_group(name, description);
                     keep = false;
                 }
                 keep &= !cancel;
@@ -107,11 +85,9 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
             keep &= !response.should_close();
         }
         Dialog::Join { text } => {
-            let code = invite_code(text);
-            let key = format!("invite:{code}");
-            let valid = code.len() == 10 && code.chars().all(|ch| ch.is_ascii_alphanumeric());
-            if valid && answer(state, &key).is_none() {
-                chat.ask(&key, Method::GET, format!("/api/v2/chat/invites/{code}"), None);
+            let invite = invite_code(text).map(|code| (format!("invite:{code}"), code));
+            if let Some((key, code)) = &invite && answer(state, key).is_none() {
+                chat.preview_invite(code);
             }
             let response = egui::Modal::new(egui::Id::new("chat-join")).frame(dialog_frame()).show(ctx, |ui| {
                 ui.set_width(420.0);
@@ -120,7 +96,7 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                 }
                 ui.label(parts::muted(c.invite_code));
                 ui.add(crate::ui::controls::singleline(text, crate::ui::controls::HEIGHT).desired_width(f32::INFINITY));
-                if valid && let Some(Answer::Done(v)) = answer(state, &key) {
+                if let Some((key, code)) = &invite && let Some(Answer::Done(v)) = answer(state, key) {
                     let g: GroupPreview = serde_json::from_value(v["group"].clone()).unwrap_or_default();
                     let note = if v["expired"].as_bool() == Some(true) {
                         Some(c.invite_expired)
@@ -131,7 +107,7 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                     };
                     ui.add_space(6.0);
                     if preview_card(ui, chat, &g, note) {
-                        chat.ask("join", Method::POST, format!("/api/v2/chat/invites/{code}/join"), None);
+                        chat.join_invite(code);
                         keep = false;
                     }
                 }
@@ -143,7 +119,7 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
         Dialog::Discover { query, sent } => {
             if *query != *sent {
                 *sent = query.clone();
-                chat.ask("discover", Method::GET, format!("/api/v2/chat/discover?q={}", crate::features::chat::service::urlencode(query.trim())), None);
+                chat.discover_groups(query);
             }
             let response = egui::Modal::new(egui::Id::new("chat-discover")).frame(dialog_frame()).show(ctx, |ui| {
                 ui.set_width(520.0);
@@ -162,7 +138,7 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                         for g in &list {
                             let note = mine.contains(&g.id).then_some(c.already_member);
                             if preview_card(ui, chat, g, note) {
-                                chat.ask("join", Method::POST, format!("/api/v2/chat/groups/{}/join", g.id), None);
+                                chat.join_group(g.id);
                                 keep = false;
                             }
                             ui.add_space(4.0);
@@ -207,18 +183,12 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                         });
                 });
                 if ui.add(crate::ui::controls::primary(c.create_invite)).clicked() {
-                    chat.ask(
-                        "invite",
-                        Method::POST,
-                        format!("/api/v2/chat/groups/{group}/invites"),
-                        Some(json!({"max_uses": (*uses > 0).then_some(*uses), "expires_s": EXPIRES[*expires]})),
-                    );
+                    chat.create_invite(group, *uses, EXPIRES[*expires]);
                 }
                 if let Some(Answer::Done(v)) = answer(state, "invite")
                     && let Some(code) = v["code"].as_str()
                 {
-                    let server = chat.server_base();
-                    let link = format!("{server}/chat/invite/{code}");
+                    let link = invite_link(&chat.server_base(), code);
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(RichText::new(&link).monospace().color(TEXT)).truncate());
                         if ui.button(t().chat.copy_link).clicked() {
@@ -244,7 +214,7 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                                     let key = format!("add:{group}:{user}");
                                     let sent = matches!(answer(state, &key), Some(Answer::Done(_)));
                                     if ui.add_enabled(!sent, egui::Button::new(if sent { c.invite_sent } else { c.invite })).clicked() {
-                                        chat.ask(&key, Method::POST, format!("/api/v2/chat/groups/{group}/add"), Some(json!({"user": user})));
+                                        chat.invite_friend(group, &user);
                                     }
                                 });
                             });
@@ -271,7 +241,7 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                             let user = f["user"]["user_id"].as_str().unwrap_or_default().to_owned();
                             let name = f["user"]["nickname"].as_str().filter(|n| !n.is_empty()).or(f["user"]["username"].as_str()).unwrap_or_default();
                             if ui.add(egui::Button::new(name).min_size(vec2(ui.available_width(), 30.0))).clicked() {
-                                chat.ask("open_dm", Method::POST, "/api/v2/chat/dm".into(), Some(json!({"user": user})));
+                                chat.open_dm(&user, false);
                                 keep = false;
                             }
                         }
@@ -398,7 +368,7 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                             chat_ui.settings.avatar_pick = Some(crate::platform::windows::file_dialog::pick_files(c.change_avatar.into()));
                         }
                         if !snap.me.avatar.is_empty() && ui.button(c.remove_avatar).clicked() {
-                            chat.fire(Method::DELETE, "/api/v2/me/avatar".into(), None);
+                            chat.delete_avatar();
                         }
                     });
                 });
@@ -469,11 +439,11 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                 if ok {
                     match action {
                         Confirmed::Delete(id) => chat.delete(*id),
-                        Confirmed::Leave(g) => chat.fire(Method::DELETE, format!("/api/v2/chat/groups/{g}/members/@me"), None),
-                        Confirmed::Dissolve(g) => chat.fire(Method::DELETE, format!("/api/v2/chat/groups/{g}"), None),
-                        Confirmed::Kick(g, u) => chat.fire(Method::DELETE, format!("/api/v2/chat/groups/{g}/members/{u}"), None),
-                        Confirmed::DeleteRole(g, r) => chat.fire(Method::DELETE, format!("/api/v2/chat/groups/{g}/roles/{r}"), None),
-                        Confirmed::DeleteChannel(ch) => chat.fire(Method::DELETE, format!("/api/v2/chat/channels/{ch}"), None),
+                        Confirmed::Leave(g) => chat.leave_group(*g),
+                        Confirmed::Dissolve(g) => chat.dissolve_group(*g),
+                        Confirmed::Kick(g, u) => chat.kick_member(*g, u),
+                        Confirmed::DeleteRole(g, r) => chat.delete_role(*g, *r),
+                        Confirmed::DeleteChannel(ch) => chat.delete_channel(*ch),
                     }
                     keep = false;
                 }
@@ -532,7 +502,7 @@ fn settle(chat: &ChatService, state: &ChatState, chat_ui: &mut ChatUi) {
         if let Some(p) = paths.into_iter().next()
             && let Ok(bytes) = std::fs::read(p)
         {
-            chat.upload_square("/api/v2/me/avatar".into(), bytes);
+            chat.upload_avatar(bytes);
         }
     }
 }
