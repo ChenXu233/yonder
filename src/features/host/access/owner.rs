@@ -207,7 +207,7 @@ impl Handle {
     }
     pub(crate) fn power_permitted(&self) -> bool {
         let state = lock(&self.ownership);
-        !self.guest && state.access.active() && state.access.allowed() && state.remote_power && !state.access.updating
+        state.access.power_permitted(self.guest, state.remote_power)
     }
     pub(crate) fn set_power_allowed(&self, allowed: bool) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
@@ -230,7 +230,7 @@ impl Handle {
     pub(crate) fn begin_power(&self) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
         anyhow::ensure!(
-            !self.guest && state.access.active() && state.access.allowed() && state.remote_power && !state.access.updating,
+            state.access.power_permitted(self.guest, state.remote_power),
             "{}", t().features.power_permission_revoked
         );
         state.access.power_executing = true;
@@ -438,7 +438,7 @@ impl Handle {
     }
     /// Whether the last visitor left since the previous call.
     pub(crate) fn take_visit_ended(&self) -> bool {
-        std::mem::take(&mut lock(&self.ownership).visit_ended)
+        lock(&self.ownership).participants.take_visit_ended()
     }
     pub(crate) fn set_assistance(&self, settings: super::super::assist::Settings) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);

@@ -21,7 +21,7 @@ pub(crate) use farwing_client_core::transport::direct::Target;
 #[cfg(feature = "host")]
 pub(crate) use farwing_client_core::transport::direct::{
     ROLE_CONTROLLER, ROLE_HOST, exported_key, hello,
-    listener::{apply_session_ports, server_tls, with_session_ports},
+    listener::{apply_session_ports, server_tls},
     read_frame, refusal, sanitize_name, verify_hello, write_frame,
 };
 

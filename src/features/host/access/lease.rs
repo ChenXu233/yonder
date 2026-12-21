@@ -60,9 +60,9 @@ impl Lease {
         let participant = self.access.participant;
         self.modify(|state| {
             if let Some(p) = participant.and_then(|key| state.participants.get_mut(&key)) {
-                visit.clone_into(&mut p.record.visit);
-                controller_device_id.clone_into(&mut p.record.controller_device_id);
-                p.record.direct = direct;
+                visit.clone_into(&mut p.local.record.visit);
+                controller_device_id.clone_into(&mut p.local.record.controller_device_id);
+                p.local.record.direct = direct;
             }
         });
     }
@@ -71,7 +71,7 @@ impl Lease {
         let participant = self.access.participant;
         self.modify(|state| {
             if let Some(p) = participant.and_then(|key| state.participants.get_mut(&key)) {
-                p.record.controlled = true;
+                p.local.record.controlled = true;
             }
         });
     }
@@ -80,7 +80,7 @@ impl Lease {
         let participant = self.access.participant;
         self.modify(|state| {
             if let Some(p) = participant.and_then(|key| state.participants.get_mut(&key)) {
-                p.record.camera = true;
+                p.local.record.camera = true;
             }
         });
     }
@@ -89,10 +89,10 @@ impl Lease {
         let participant = self.access.participant;
         self.modify(|state| {
             if let Some(p) = participant.and_then(|key| state.participants.get_mut(&key))
-                && !p.record.ports.contains(&target)
-                && p.record.ports.len() < farwing_protocol::api::HostReport::MAX_PORTS
+                && !p.local.record.ports.contains(&target)
+                && p.local.record.ports.len() < farwing_protocol::api::HostReport::MAX_PORTS
             {
-                p.record.ports.push(target);
+                p.local.record.ports.push(target);
             }
         });
     }
@@ -205,7 +205,7 @@ impl Lease {
     /// Changing the host's displays: `display` together with `control`
     /// (changing them is operating the host).
     pub(crate) fn display_allowed(&self) -> bool {
-        self.granted(farwing_protocol::caps::DISPLAY) && self.granted(farwing_protocol::caps::CONTROL)
+        self.grants.display(|| self.control())
     }
     /// Explicit extra-display requests need [`Self::display_allowed`]. This
     /// is separate from resolution conversion, headless recovery and
@@ -217,7 +217,7 @@ impl Lease {
         let mut state = lock(&self.handle.ownership);
         if self.current(&state) {
             match self.access.participant.and_then(|key| state.participants.get_mut(&key)) {
-                Some(p) => p.update_notice = Some(notice),
+                Some(p) => p.local.update_notice = Some(notice),
                 None => state.update_notice = Some(notice),
             }
         }
@@ -246,16 +246,8 @@ impl Lease {
     pub(crate) fn begin_stream(&self, track: usize) -> anyhow::Result<Self> {
         let mut state = lock(&self.handle.ownership);
         anyhow::ensure!(self.current(&state), "{}", t().features.host_permission_expired);
-        let generations = match self.access.participant {
-            Some(key) => {
-                &mut state
-                    .participants
-                    .get_mut(&key)
-                    .ok_or_else(|| anyhow::anyhow!(t().features.host_participant_left))?
-                    .stream_generations
-            }
-            None => &mut state.stream_generations,
-        };
+        let generations = state.participants.streams_mut(self.access)
+            .ok_or_else(|| anyhow::anyhow!(t().features.host_participant_left))?;
         let mut lease = self.clone();
         lease.access = self.access.begin_stream(generations, track);
         Ok(lease)
@@ -268,24 +260,16 @@ impl Lease {
                 update_media_summary(&mut state.status);
             }
             if let Some(p) = self.access.participant.and_then(|key| state.participants.get_mut(&key)) {
-                p.streams.remove(&self.access.track);
+                p.local.streams.remove(&self.access.track);
             }
-            let generations = match self.access.participant {
-                Some(key) => match state.participants.get_mut(&key) {
-                    Some(p) => &mut p.stream_generations,
-                    None => return,
-                },
-                None => &mut state.stream_generations,
-            };
-            self.access.invalidate_stream(generations);
+            if let Some(generations) = state.participants.streams_mut(self.access) {
+                self.access.invalidate_stream(generations);
+            }
         }
     }
     /// The first participant owns the single-connection status fields.
     pub(super) fn primary(&self, state: &Ownership) -> bool {
-        match self.access.participant {
-            Some(key) => state.participants.keys().next() == Some(&key),
-            None => true,
-        }
+        state.participants.primary_lease(self.access)
     }
     /// Update this stream's status for the participant, and in the
     /// single-connection status when this is the first participant.
@@ -295,7 +279,7 @@ impl Lease {
             return;
         }
         if let Some(p) = self.access.participant.and_then(|key| state.participants.get_mut(&key)) {
-            update(p.streams.entry(self.access.track).or_default());
+            update(p.local.streams.entry(self.access.track).or_default());
         }
         if self.primary(&state) {
             update(state.status.streams.entry(self.access.track).or_default());
@@ -332,20 +316,15 @@ impl Lease {
             } => anyhow::bail!("{}", t().features.host_media_cancelled),
         }
     }
+    fn uncancelled(&self) -> bool {
+        self.stop.as_ref().is_none_or(|stop| !stop.is_cancelled())
+            && self.assistance.as_ref().is_none_or(|stop| !stop.is_cancelled())
+    }
     pub(super) fn current(&self, state: &Ownership) -> bool {
-        self.current_owner(state)
-            && self.stop.as_ref().is_none_or(|stop| !stop.is_cancelled())
-            && self
-                .assistance
-                .as_ref()
-                .is_none_or(|stop| !stop.is_cancelled())
+        self.current_owner(state) && self.uncancelled()
     }
     pub(super) fn current_owner(&self, state: &Ownership) -> bool {
-        let generations = match self.access.participant {
-            Some(key) => state.participants.get(&key).map(|p| &p.stream_generations),
-            None => Some(&state.stream_generations),
-        };
-        self.access.current(&state.access, generations)
+        state.participants.current(&state.access, self.access)
     }
     pub(super) fn modify(&self, update: impl FnOnce(&mut Ownership)) {
         let mut state = lock(&self.handle.ownership);
@@ -363,32 +342,15 @@ impl Lease {
     /// Admit one participant. Other participants keep their sessions.
     pub(crate) fn peer_lease(&self) -> anyhow::Result<SessionLease> {
         let mut state = lock(&self.handle.ownership);
-        anyhow::ensure!(self.current(&state), "{}", t().features.peer_lease_expired);
-        let count = state.participants.len();
-        let (key, access) = state.access.admit(count)?;
-        if state.participants.is_empty() {
-            // A new first participant starts a fresh single-connection view.
+        anyhow::ensure!(self.uncancelled(), "{}", t().features.peer_lease_expired);
+        let first = state.participants.is_empty();
+        let Ownership { access: authority, participants, .. } = &mut *state;
+        let access = participants.admit(
+            authority, self.access, self.is_assistance(), LocalParticipant::default(),
+        )?;
+        if first {
             state.status.ended_connection = None;
-            state.stream_generations.clear();
         }
-        state.participants.insert(
-            key,
-            Participant {
-                stream_generations: Default::default(),
-                streams: Default::default(),
-                connection: ConnectionInfo {
-                    session_id: uuid::Uuid::new_v4().simple().to_string(),
-                    assistance: self.is_assistance(),
-                    participant: key,
-                    ..Default::default()
-                },
-                connected_since: None,
-                connected: false,
-                update_notice: None,
-                control: Control::default(),
-                record: Record::default(),
-            },
-        );
         refresh_connections(&mut state);
         state.status.error = None;
         Ok(SessionLease(Self {
@@ -405,7 +367,11 @@ impl Lease {
             return;
         }
         match self.access.participant {
-            Some(key) => end_participant(&mut state, key),
+            Some(key) => {
+                if let Some(participant) = state.participants.remove(key) {
+                    end_participant(&mut state, participant);
+                }
+            }
             None => {
                 self.access.finish_media(&mut state.access);
                 finish_session(&mut state);
@@ -440,13 +406,10 @@ impl Lease {
                 Handle::update_locked(state, ready, connected, message.into());
                 return;
             };
-            if connected && p.connected_since.is_none() {
-                p.connected_since = Some(std::time::Instant::now());
-            }
             if connected || p.connected {
                 state.last_controlled = Some(std::time::Instant::now());
             }
-            p.connected = connected;
+            p.set_connected(connected);
             refresh_connections(state);
             state.status.ready = ready;
             state.status.message = if state.status.connected {
@@ -483,15 +446,16 @@ impl Lease {
     pub(crate) fn port_changes(&self) -> watch::Receiver<u64> {
         self.handle.port_changed.subscribe()
     }
+    fn permissions(&self, state: &Ownership) -> Permissions<'_> {
+        Permissions {
+            current: self.current(state),
+            guest: self.handle.guest,
+            grants: &self.grants,
+        }
+    }
     pub(crate) fn port_policy(&self) -> (bool, u64) {
         let state = lock(&self.handle.ownership);
-        (
-            self.current(&state)
-                && self.granted(farwing_protocol::caps::PORTS)
-                && !self.handle.guest
-                && state.port_mapping,
-            state.port_revision,
-        )
+        (self.permissions(&state).ports(state.port_mapping), state.port_revision)
     }
     pub(crate) fn port_status(&self, status: crate::features::port_mapping::host::Status) {
         self.modify_primary(|s| s.status.ports = status);
@@ -504,35 +468,28 @@ impl Lease {
         }
     }
     pub(crate) fn file_access(&self) -> bool {
-        self.requested()
-            && self.granted(farwing_protocol::caps::FILES)
-            && !self.handle.guest
-            && self.handle.file_transfer_allowed()
+        let state = lock(&self.handle.ownership);
+        self.permissions(&state).files(state.file_transfer)
     }
     /// The participant may see this host's cameras now: granted, and the
     /// owner allows it.
     pub(crate) fn camera_access(&self) -> bool {
-        self.requested()
-            && self.granted(farwing_protocol::caps::CAMERA)
-            && lock(&self.handle.ownership).camera.allowed
+        let state = lock(&self.handle.ownership);
+        self.permissions(&state).camera(state.camera.allowed)
     }
     /// The participant may hear the microphone now (granted, the owner
     /// allows it), and which one.
     pub(crate) fn listen_access(&self) -> Option<Option<String>> {
-        if !self.requested() || !self.granted(farwing_protocol::caps::LISTEN) {
-            return None;
-        }
         let state = lock(&self.handle.ownership);
-        state.camera.listen.then(|| state.camera.microphone.clone())
+        self.permissions(&state).listen(state.camera.listen).then(|| state.camera.microphone.clone())
     }
     /// The owner's parameters for `camera`, if set.
     pub(crate) fn camera_defaults(&self, camera: &str) -> Option<crate::media::camera::Params> {
         lock(&self.handle.ownership).camera.defaults.get(camera).copied()
     }
     pub(crate) fn diagnostics_access(&self) -> bool {
-        self.requested()
-            && self.granted(farwing_protocol::caps::DIAGNOSTICS)
-            && !self.handle.guest
+        let state = lock(&self.handle.ownership);
+        self.permissions(&state).diagnostics()
     }
     pub(crate) fn file_scope(&self) -> String {
         let state = lock(&self.handle.ownership);
@@ -557,7 +514,7 @@ impl Lease {
         // A transfer's last report can come after its participant left (the
         // session ended as it completed): it still settles the notices shown
         // for the same account, but never resurrects an old account/session.
-        let present = self.access.participant.is_none_or(|key| state.participants.contains_key(&key));
+        let present = self.access.participant.is_none_or(|key| state.participants.get(&key).is_some());
         if present {
             if !self.current_owner(&state) {
                 return;
@@ -567,7 +524,7 @@ impl Lease {
         }
         if let Some(p) = self.access.participant.and_then(|key| state.participants.get_mut(&key)) {
             for notice in &updates {
-                p.record.file(notice);
+                p.local.record.file(notice);
             }
         }
         let notices = &mut state.status.file_transfers;

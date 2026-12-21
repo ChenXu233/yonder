@@ -12,8 +12,10 @@ mod status;
 pub(crate) use status::*;
 use sessions::*;
 
-pub(crate) use farwing_client_core::features::host::access::{AccessRequest, ParticipantLimit};
-use farwing_client_core::features::host::access::{Authority, Control, Grants, Lease as AccessLease, Streams};
+pub(crate) use farwing_client_core::features::host::access::AccessRequest;
+use farwing_client_core::features::host::access::{
+    Authority, Control, Grants, Lease as AccessLease, Participant, Permissions, Registry,
+};
 
 struct Ownership {
     access: Authority,
@@ -33,12 +35,8 @@ struct Ownership {
     audio_defaults: super::audio::DefaultDevices,
     audio_quality: crate::media::audio::encoder::Quality,
     audio_inventory: super::audio::Inventory,
-    stream_generations: Streams,
-    /// Concurrent participants, by local key in admission order.
-    participants: std::collections::BTreeMap<u64, Participant>,
+    participants: Registry<LocalParticipant>,
     dirty: bool,
-    /// The last visitor left (for a code that changes after each visit).
-    visit_ended: bool,
     last_controlled: Option<std::time::Instant>,
     connected_since: Option<std::time::Instant>,
     remote_action: Option<RemoteAction>,
@@ -106,17 +104,11 @@ struct Record {
 }
 
 
-/// One connected controller or viewer.
-struct Participant {
-    stream_generations: Streams,
-    /// This participant's own streams; the first participant's also fill
-    /// the single-connection `Status::streams`.
+/// Application-owned resources for one participant.
+#[derive(Default)]
+struct LocalParticipant {
     streams: std::collections::BTreeMap<usize, StreamStatus>,
-    connection: ConnectionInfo,
-    connected_since: Option<std::time::Instant>,
-    connected: bool,
     update_notice: Option<Arc<super::peer::UpdateNotice>>,
-    control: Control,
     record: Record,
 }
 
@@ -165,10 +157,8 @@ impl Default for Handle {
                 audio_defaults: Default::default(),
                 audio_quality: Default::default(),
                 audio_inventory: Default::default(),
-                stream_generations: Default::default(),
                 participants: Default::default(),
                 dirty: false,
-                visit_ended: false,
                 last_controlled: None,
                 connected_since: None,
                 remote_action: None,
@@ -200,7 +190,7 @@ impl Handle {
                 .participants
                 .values()
                 .filter(|p| p.connected)
-                .filter_map(|p| p.update_notice.clone())
+                .filter_map(|p| p.local.update_notice.clone())
                 .collect()
         };
         let mut result = Ok(());
@@ -334,11 +324,7 @@ impl Handle {
     /// stopping, a Windows session change) comes back by itself; access
     /// turned off doesn't.
     pub(crate) fn end_reason(&self) -> &'static str {
-        if lock(&self.ownership).access.active() {
-            farwing_protocol::realtime::reason::REVOKED
-        } else {
-            farwing_protocol::realtime::reason::HOST_CLOSED
-        }
+        lock(&self.ownership).access.end_reason()
     }
     pub(crate) fn requested(&self) -> bool {
         lock(&self.ownership).access.requested()
@@ -510,5 +496,30 @@ mod tests {
             assert_eq!(peer.granted(CONTROL), controls);
             assert_eq!(peer.grants().iter().any(|cap| cap == CONTROL), controls);
         }
+    }
+
+    #[test]
+    fn ending_one_session_releases_only_its_own_callbacks() -> anyhow::Result<()> {
+        let (handle, lease) = allowed();
+        handle.set_max_participants(2)?;
+        let first = lease.peer_lease()?;
+        first.bind_session("one");
+        first.update(true, true, "");
+        let second = lease.peer_lease()?;
+        second.bind_session("two");
+        second.update(true, true, "");
+        let left = first.begin_stream(1)?;
+        let remaining = second.begin_stream(1)?;
+        assert!(disconnect_session(&mut lock(&handle.ownership), "one", false));
+        assert!(!left.requested() && remaining.requested());
+        drop(first);
+        let status = handle.status();
+        assert!(status.connected && status.session_active);
+        assert_eq!(status.disconnect_target(), Some("two"));
+        assert_eq!(status.ended_connection.unwrap().connection.session_id, "one");
+        drop(second);
+        assert!(!remaining.requested());
+        assert!(!handle.status().session_active);
+        Ok(())
     }
 }

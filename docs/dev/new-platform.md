@@ -20,7 +20,8 @@ Farwing 尚未发布，共享库的接口和线上协议都还会变，不保证
 | 主控：拖放 | 握手、双向拖放、文件交换、原手势交还和取消已共享。应用接入本机拖放、文件对象和指针操作（第 4 节） |
 | 文字聊天 | 连接、消息、历史、附件和通知状态在共享库里，应用负责显示、下载位置和本机缓存保护 |
 | 语音频道与私信通话 | 语音会话、轨道、音频处理和视频收发已共享。应用接入本机采集、呈现和设备回调 |
-| 被控：采集、编码、注入输入 | 尚未拆出，暂不接收 |
+| 被控：会话与权限 | 已共享准入、会话编排、参与者生命周期和授权策略，见第 4 节 |
+| 被控：采集、编码、注入输入 | 原生后端尚未拆出，暂不接收 |
 
 目前在 Windows 运行共享库测试，另为 Linux x86_64 和 ARM64 交叉链接核心库和主控回环测试。尚未在 Windows 以外的系统上实际运行这些测试。第一批接入同时也是这些库在该平台上的第一次运行，遇到库本身的问题请单独报告或单独修复。
 
@@ -177,6 +178,17 @@ farwing_client_core::i18n::set(farwing_client_core::i18n::Language::ZhCn);
 
 新平台主控可以直接连接现有 Windows 被控端。被控端直连的 [TLS 配置和 ICE 端口选择](../../crates/client-core/src/transport/direct/listener.rs) 已可共享，监听、授权确认和常驻进程仍由宿主负责。
 
+### 接入被控会话
+
+启用 `farwing-client-core` 的 `host` 特性。被控端可以单独使用会话驱动，不要求本机同时具备主控或窗口界面。完整的非 Windows 被控端仍需接入原生媒体与输入服务，直连记录还有第 7 节所述的协议限制。
+
+1. **为每次登录或访客身份创建一份会话。** 实现 [`session::host::Backend`、`Access` 和 `MediaPeer`](../../crates/client-core/src/session/host/backend.rs)。用 `Session::new(backend, router, events)` 创建[驱动](../../crates/client-core/src/session/host/driver.rs)，直连监听和驱动共用一个 `Router`。没有额外本机事件时传入 `()`。有服务器时通过 `presence::Profile::serve` 驱动它，仅直连时调用 `serve_offline`。信令重连复用原会话，退出时等待 `close`。参见 [Windows 在线状态接线](../../src/session/presence/hosting.rs)。
+2. **先校验权限，再占用名额。** 驱动负责校验入会请求、用途及权限上限。用 [`Authority` 和 `Grants`](../../crates/client-core/src/features/host/access.rs) 维护本机许可和绑定到单个会话的授权。变更授权时，同一参与者的准备任务和各路媒体都应看到更新。失去本次用途所需权限时，驱动结束该参与者的会话。通过 [`Registry<T>`](../../crates/client-core/src/features/host/access/registry.rs) 管理本机参与者和轨道，`T` 留给原生资源。登记、检查租约及人数限制在同一把锁下完成。禁止某人控制时保留观看，断开该参与者时释放其名额。
+3. **同步登记，异步准备媒体。** 在 `Backend::prepare` 返回前占用名额。返回的任务负责准备媒体并交付一个持有登记凭据的 `MediaPeer`。布局由同一房间的参与者共用，最后一人离开到下一次轮询之间可能还留着旧布局，复用前确认它仍可附着。准备失败要归还引用和名额。取消通知也可能在准备任务返回之后到达，成功交付但已失效的连接会由驱动调用 `close`。参见 [Windows 后端](../../src/session/host.rs)。
+4. **处理本机事件。** 可选的 `LocalEvents` 负责应用自己的确认和系统操作。只有确认需要结束全部会话时，才等待 `handle` 收到的 `disconnect`。单个参与者的离开、禁控和撤权不走这条路径。
+
+[无设备驱动测试](../../crates/client-core/src/session/host/driver/tests.rs) 展示了离线信令、准备期间撤权、名额回收和服务器断开后的直连保留。Windows 的设备探测、显示器恢复和系统操作仍需单独验收。
+
 ### 文字聊天
 
 [聊天服务](../../crates/client-core/src/features/chat/service.rs) 与 [WebSocket 传输](../../crates/net/src/chat.rs) 分开。应用只通过聊天服务发起请求，不必自己处理连接票据、心跳、重连和服务端推送。
@@ -317,7 +329,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 - 系统音频设备接线、按键状态、回声参考、本机摄像头与窗口采集、解码呈现。
 - 聊天、通话和设备选择界面，图片纹理、DPAPI 缓存保护、下载路径选择和麦克风试录。
 - 设备中心专用样式、系统字体、品牌素材、托盘和窗口循环，见 [`src/ui`](../../src/ui)。
-- 被控端的本机采集、编码器接入、输入注入和宿主会话编排。
+- 被控端的本机采集、编码器接入、输入注入、显示器布局恢复、参与者提示和系统操作。
 
 ### 桌面窗口有哪些可以复用
 

@@ -382,14 +382,6 @@ impl HostClient {
             Identity::Local(_) => Ok(()),
         }
     }
-    /// Publish the local settings with remote control `allowed` or not.
-    pub async fn publish_policy(&self, allowed: bool) -> Result<()> {
-        self.publish(crate::account::api::DevicePolicy {
-            control: allowed,
-            ..self.desired_policy()
-        })
-        .await
-    }
     /// Remote boot of this device (`policy.wol`).
     pub(crate) async fn set_wol_enabled(&self, enabled: bool) -> Result<()> {
         anyhow::ensure!(!self.is_guest(), "{}", t().common.signed_out);

@@ -56,23 +56,16 @@ impl Record {
 }
 
 pub(super) fn finish_session(state: &mut Ownership) {
-    let participants = std::mem::take(&mut state.participants);
-    if let Some(primary) = participants.values().next() {
+    if let Some(primary) = state.participants.primary() {
         // The primary participant's clock covers single-connection views.
         state.connected_since = state.connected_since.or(primary.connected_since);
     }
     // Only the session owner has this clock. A GUI observer losing its IPC
     // connection must not manufacture a remote-session termination event.
     if let (Some(since), Some(connection)) = (state.connected_since, &state.status.connection) {
-        let mut connection = connection.clone();
-        connection.elapsed_seconds = Some(since.elapsed().as_secs());
-        connection.observation_lost = false;
-        state.status.ended_connection = Some(EndedConnection {
-            id: uuid::Uuid::new_v4().simple().to_string(),
-            connection,
-            assistance: state.status.assistance,
-            ended_at: chrono::Utc::now().timestamp(),
-        });
+        state.status.ended_connection = Some(EndedConnection::new(
+            connection.clone(), since, state.status.assistance,
+        ));
     }
     for notice in &mut state.status.file_transfers {
         notice.interrupt();
@@ -100,15 +93,10 @@ pub(super) fn disconnect_session(state: &mut Ownership, expected: &str, managed:
         }
         return true;
     }
-    let Some(key) = state
-        .participants
-        .iter()
-        .find(|(_, p)| p.connection.session_id == expected)
-        .map(|(key, _)| *key)
-    else {
+    let Some(participant) = state.participants.disconnect(expected) else {
         return false;
     };
-    end_participant(state, key);
+    end_participant(state, participant);
     true
 }
 
@@ -131,20 +119,8 @@ pub(super) fn block_control(state: &mut Ownership, expected: &str, blocked: bool
         state.remote_blocks.push_back((expected.to_owned(), blocked));
         return true;
     }
-    let Some(participant) = state
-        .participants
-        .values_mut()
-        .find(|p| p.connection.session_id == expected)
-    else {
+    if !state.participants.block_control(expected, blocked) {
         return false;
-    };
-    if participant.control.blocked != blocked {
-        participant.control.blocked = blocked;
-        tracing::info!(
-            participant = participant.connection.participant,
-            blocked,
-            "host owner changed the control permission of a participant"
-        );
     }
     refresh_connections(state);
     super::super::participants::touch();
@@ -152,34 +128,18 @@ pub(super) fn block_control(state: &mut Ownership, expected: &str, blocked: bool
 }
 
 /// End one participant; the others keep their sessions.
-pub(super) fn end_participant(state: &mut Ownership, key: u64) {
-    let Some(mut participant) = state.participants.remove(&key) else {
-        return;
-    };
+pub(super) fn end_participant(state: &mut Ownership, participant: Participant<LocalParticipant>) {
     if participant.connected {
         state.last_controlled = Some(std::time::Instant::now());
     }
-    if participant.connection.assistance
-        && participant.connected_since.is_some()
-        && !state.participants.values().any(|p| p.connection.assistance)
-    {
-        state.visit_ended = true;
-    }
-    if participant.connected_since.is_some()
-        && let Some(report) = std::mem::take(&mut participant.record).finish()
-    {
-        crate::account::records::submit(crate::account::records::Item::Report(report));
-    }
     if let Some(since) = participant.connected_since {
-        let mut connection = participant.connection.clone();
-        connection.elapsed_seconds = Some(since.elapsed().as_secs());
-        connection.observation_lost = false;
-        state.status.ended_connection = Some(EndedConnection {
-            id: uuid::Uuid::new_v4().simple().to_string(),
-            assistance: connection.assistance,
-            connection,
-            ended_at: chrono::Utc::now().timestamp(),
-        });
+        if let Some(report) = participant.local.record.finish() {
+            crate::account::records::submit(crate::account::records::Item::Report(report));
+        }
+        let assistance = participant.connection.assistance;
+        state.status.ended_connection = Some(EndedConnection::new(
+            participant.connection, since, assistance,
+        ));
     }
     if state.participants.is_empty() {
         clear_session(state);
@@ -191,17 +151,8 @@ pub(super) fn end_participant(state: &mut Ownership, key: u64) {
 
 /// Derive the single-connection status from the participants.
 pub(super) fn refresh_connections(state: &mut Ownership) {
-    state.status.connections = state
-        .participants
-        .values()
-        .map(|p| {
-            let mut connection = p.connection.clone();
-            connection.elapsed_seconds = p.connected_since.map(|at| at.elapsed().as_secs());
-            connection.control_blocked = p.control.blocked;
-            connection
-        })
-        .collect();
-    let primary = state.participants.values().next();
+    state.status.connections = state.participants.connections();
+    let primary = state.participants.primary();
     state.status.connection = primary.map(|p| p.connection.clone());
     state.connected_since = primary.and_then(|p| p.connected_since);
     state.status.assistance = primary.is_some_and(|p| p.connection.assistance);
@@ -232,5 +183,4 @@ pub(super) fn clear_session(state: &mut Ownership) {
     state.status.audio = Default::default();
     state.status.microphone = Default::default();
     state.status.streams.clear();
-    state.stream_generations.clear();
 }

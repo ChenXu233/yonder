@@ -3,10 +3,7 @@ use super::{PresenceEvent, PresenceState};
 use crate::account::{api::RealtimeTicket, client::AuthenticatedClient};
 use crate::session::host_client::HostClient;
 use anyhow::Result;
-use farwing_client_core::session::{
-    presence::{self, Participants},
-    signal::{SignalSession, router::Router},
-};
+use farwing_client_core::session::{host::Session, presence, signal::router::Router};
 use farwing_protocol::realtime::{Envelope, types};
 use std::sync::{Arc, mpsc::Sender};
 use tokio_util::sync::CancellationToken;
@@ -32,16 +29,10 @@ pub(super) async fn run(
     let router = Router::new();
     let direct =
         crate::transport::direct::host::Supervisor::start(client.clone(), Arc::clone(&router));
-    let mut host = LocalHost {
-        session: crate::session::host::Session::new(client.clone()),
-        local: SignalSession::offline(Arc::clone(&router)),
-        router,
-    };
+    let mut host = Session::new(client.clone(), router, client.host.power.bind());
     let result = if offline {
         let _ = events.send(PresenceEvent::State(PresenceState::Offline));
-        host.session
-            .run(&mut host.local, task_cancel.cancelled())
-            .await
+        host.serve_offline(&task_cancel).await
     } else {
         let direct_enabled = crate::transport::nat::settings::current().direct;
         crate::transport::signal::PROFILE
@@ -49,46 +40,11 @@ pub(super) async fn run(
             .await
     };
     tracing::info!("host presence closing: host session");
-    host.session.close().await;
-    tracing::info!("host presence closing: local signalling");
-    let _ = host.local.close().await;
+    host.close().await;
     tracing::info!("host presence closing: direct endpoint");
     drop(direct);
     tracing::info!("host presence closed");
     result
-}
-
-struct LocalHost {
-    session: crate::session::host::Session,
-    local: SignalSession,
-    router: Arc<Router>,
-}
-
-impl Participants for LocalHost {
-    async fn while_connecting<F: Future<Output: Send> + Send>(
-        &mut self,
-        until: F,
-    ) -> Result<F::Output> {
-        self.session.run(&mut self.local, until).await
-    }
-
-    fn attach(&mut self, signal: &mut SignalSession) {
-        signal.attach_router(Arc::clone(&self.router));
-        self.session.server_connected();
-    }
-
-    async fn run(
-        &mut self,
-        signal: &mut SignalSession,
-        watch: impl Future<Output = ()> + Send,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let result = self.session.run(signal, watch).await;
-        if !cancel.is_cancelled() {
-            self.session.retain_direct(&mut self.local).await;
-        }
-        result
-    }
 }
 
 impl presence::Endpoint for HostClient {

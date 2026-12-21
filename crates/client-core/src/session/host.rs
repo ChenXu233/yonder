@@ -1,4 +1,9 @@
 //! Host-side admission, participant permissions and authenticated signalling.
+mod backend;
+mod driver;
+pub use backend::{Access, Backend, LocalEvents, MediaPeer, Preparation};
+pub use driver::Session;
+
 use super::signal::{identity, router::Router};
 use crate::account::api::{ClientIdentity, validate_device_id};
 use crate::features::host::participants::Profile;
@@ -445,7 +450,7 @@ mod tests {
     use farwing_protocol::crypto::{DeviceKey, local_device_id};
     use uuid::Uuid;
 
-    fn device() -> ClientIdentity {
+    pub(super) fn device() -> ClientIdentity {
         let key = DeviceKey::generate();
         ClientIdentity::new(
             Uuid::new_v4().to_string(),
@@ -455,7 +460,7 @@ mod tests {
         .unwrap()
     }
 
-    fn request(purpose: Purpose, relation: Relation) -> SessionIncoming {
+    pub(super) fn request(purpose: Purpose, relation: Relation) -> SessionIncoming {
         let controller = device();
         SessionIncoming {
             participant_id: "participant".into(),

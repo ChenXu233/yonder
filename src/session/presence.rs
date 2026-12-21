@@ -14,7 +14,7 @@ pub(crate) use farwing_client_core::session::presence::{
     ActivePresence, PresenceEvent, PresenceState,
 };
 #[cfg(feature = "host")]
-pub(super) use farwing_client_core::session::presence::{note_device_push, refuse_incoming};
+pub(super) use farwing_client_core::session::presence::note_device_push;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PresenceMode {

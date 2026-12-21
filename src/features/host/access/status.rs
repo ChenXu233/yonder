@@ -54,42 +54,7 @@ impl Status {
     }
 }
 
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ConnectionInfo {
-    #[serde(default)]
-    pub session_id: String,
-    pub device_id: String,
-    pub client_id: String,
-    pub elapsed_seconds: Option<u64>,
-    pub observation_lost: bool,
-    /// Remote assistance rather than an account or friend session.
-    #[serde(default)]
-    pub assistance: bool,
-    /// The participant's key within this host (`participants`).
-    #[serde(default)]
-    pub participant: u64,
-    #[serde(default)]
-    pub nickname: String,
-    #[serde(default)]
-    pub device_name: String,
-    /// `own`, `friend`, `assist` or `paired`.
-    #[serde(default)]
-    pub relation: String,
-    /// The host owner withdrew `control` from this participant.
-    #[serde(default)]
-    pub control_blocked: bool,
-    /// The participant's device key (empty when unknown).
-    #[serde(default)]
-    pub public_key: String,
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct EndedConnection {
-    pub id: String,
-    pub connection: ConnectionInfo,
-    pub assistance: bool,
-    pub ended_at: i64,
-}
+pub(crate) use farwing_client_core::features::host::access::{ConnectionInfo, EndedConnection};
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StreamStatus {
