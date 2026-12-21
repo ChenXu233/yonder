@@ -3,7 +3,7 @@
 
 use std::sync::Mutex;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use farwing_client_core::account::client::{AccountClient, AccountDevice, AccountSession};
 use tokio_util::sync::CancellationToken;
 
@@ -153,8 +153,7 @@ impl AuthenticatedClient {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .task
-            .take();
+            .take_task();
         if let Some(task) = publication {
             task.abort();
             let _ = task.await;
@@ -173,7 +172,7 @@ impl AuthenticatedClient {
     #[cfg(feature = "host")]
     pub(crate) async fn refresh_friend_access(&self) -> Result<()> {
         if self.is_guest() {
-            bail!("{}", t().common.signed_out);
+            anyhow::bail!("{}", t().common.signed_out);
         }
         let list = self
             .request_waiting(|api| async move { api.friend_access().await })

@@ -32,6 +32,7 @@ impl std::error::Error for NoSavedSession {}
 
 #[cfg(feature = "controller")]
 mod assist;
+pub mod publication;
 
 /// Per-profile operations. The owner supplies the registration process
 /// and stores. A restored account only publishes after validation.
