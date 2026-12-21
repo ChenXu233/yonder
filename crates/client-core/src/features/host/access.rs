@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
+mod registry;
+pub mod runtime;
+pub use registry::{ConnectionInfo, EndedConnection, Participant, Registry};
+
 /// The session ends as closed by the host, not as a media failure.
 #[derive(Debug)]
 pub struct ParticipantLimit;
@@ -95,6 +99,20 @@ impl Authority {
 
     pub fn requested(&self) -> bool {
         self.active && self.allowed && !self.power_executing
+    }
+
+    pub fn power_permitted(&self, guest: bool, enabled: bool) -> bool {
+        !guest && self.active && self.allowed && enabled && !self.updating
+    }
+
+    /// A host process leaving can come back. Revoking access ends this visit.
+    pub fn end_reason(&self) -> &'static str {
+        use farwing_protocol::realtime::reason;
+        if self.active {
+            reason::REVOKED
+        } else {
+            reason::HOST_CLOSED
+        }
     }
 
     /// Called with the host's participant registry locked, after checking the
@@ -256,6 +274,10 @@ impl Grants {
         self.contains(cap)
     }
 
+    pub fn display(&self, control: impl FnOnce() -> Control) -> bool {
+        self.contains(caps::DISPLAY) && self.granted(caps::CONTROL, control)
+    }
+
     fn contains(&self, cap: &str) -> bool {
         self.bound.as_ref().is_some_and(|bound| {
             bound
@@ -264,6 +286,36 @@ impl Grants {
                 .iter()
                 .any(|value| value == cap)
         })
+    }
+}
+
+/// Capability checks for one operation, using the current lease and local settings.
+/// A guest host can still grant access to explicitly enabled cameras and audio.
+pub struct Permissions<'a> {
+    pub current: bool,
+    pub guest: bool,
+    pub grants: &'a Grants,
+}
+
+impl Permissions<'_> {
+    pub fn files(&self, enabled: bool) -> bool {
+        self.current && !self.guest && enabled && self.grants.contains(caps::FILES)
+    }
+
+    pub fn ports(&self, enabled: bool) -> bool {
+        self.current && !self.guest && enabled && self.grants.contains(caps::PORTS)
+    }
+
+    pub fn camera(&self, enabled: bool) -> bool {
+        self.current && enabled && self.grants.contains(caps::CAMERA)
+    }
+
+    pub fn listen(&self, enabled: bool) -> bool {
+        self.current && enabled && self.grants.contains(caps::LISTEN)
+    }
+
+    pub fn diagnostics(&self) -> bool {
+        self.current && !self.guest && self.grants.contains(caps::DIAGNOSTICS)
     }
 }
 
@@ -406,5 +458,51 @@ mod tests {
                 .for_participant(&copy, || blocked, false, None)
                 .enabled
         );
+    }
+
+    #[test]
+    fn feature_access_observes_revocation_owner_settings_and_guest_rules() {
+        let mut grants = Grants::default();
+        grants.bind(&caps::all());
+        let mut policy = Permissions {
+            current: true,
+            guest: false,
+            grants: &grants,
+        };
+        assert!(policy.files(true) && policy.ports(true) && policy.diagnostics());
+        assert!(policy.camera(true) && policy.listen(true));
+        assert!(!policy.files(false) && !policy.ports(false));
+        assert!(!policy.camera(false) && !policy.listen(false));
+        policy.guest = true;
+        assert!(!policy.files(true) && !policy.ports(true) && !policy.diagnostics());
+        assert!(policy.camera(true) && policy.listen(true));
+        policy.guest = false;
+        policy.current = false;
+        assert!(!policy.files(true) && !policy.ports(true) && !policy.diagnostics());
+        assert!(!policy.camera(true) && !policy.listen(true));
+        policy.current = true;
+        grants.replace(&[caps::VIEW.into(), caps::LISTEN.into()]);
+        assert!(!policy.files(true) && !policy.ports(true) && !policy.diagnostics());
+        assert!(!policy.camera(true) && policy.listen(true));
+    }
+
+    #[test]
+    fn retirement_and_updating_restrict_power_and_preserve_the_end_reason() {
+        use farwing_protocol::realtime::reason;
+        let mut host = Authority::default();
+        assert!(!host.power_permitted(false, true));
+        host.set_allowed(true);
+        assert!(host.power_permitted(false, true));
+        assert!(!host.power_permitted(true, true));
+        assert!(!host.power_permitted(false, false));
+        host.updating = true;
+        assert!(!host.power_permitted(false, true));
+        host.updating = false;
+        host.set_allowed(false);
+        assert_eq!(host.end_reason(), reason::REVOKED);
+        host.set_allowed(true);
+        host.retire();
+        assert!(!host.power_permitted(false, true));
+        assert_eq!(host.end_reason(), reason::HOST_CLOSED);
     }
 }

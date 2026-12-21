@@ -223,7 +223,7 @@ pub async fn host(
             if client.host.power_allowed() { "是" } else { "否（在设备中心连接设置中开启）" }
         );
         println!("正在准备本机采集与编码能力……");
-        let mut probe = crate::session::startup::Probe::start(&client.host);
+        let mut probe = crate::session::startup::start(&client.host);
         let mut presence = None::<ActivePresence>;
         let mut assist_id = String::new();
         let mut announced = false;
@@ -232,7 +232,7 @@ pub async fn host(
                 println!("警告：采集与编码能力预检失败：{error:#}");
             }
             if presence.is_none() && probe.online() {
-                presence = Some(ActivePresence::start_host(client.clone(), PresenceMode::current()));
+                presence = Some(crate::session::presence::start_host(client.clone(), PresenceMode::current()));
             }
             let assistance = client.host.assistance.snapshot();
             if assistance.connect_id != assist_id {
@@ -1081,9 +1081,9 @@ pub async fn dev_clipboard(
     pull_only: bool,
     options: crate::media::ConnectionMediaOptions,
 ) -> Result<()> {
-    use crate::features::clipboard::{self, Clipboard};
-    let exchange = Clipboard::memory(crate::transport::transfer::kind::CLIPBOARD);
-    clipboard::install_dev_exchange(exchange.clone());
+    use crate::features::clipboard::{self, MemoryClipboard};
+    let exchange = MemoryClipboard::new(crate::transport::transfer::kind::CLIPBOARD);
+    clipboard::install_dev_exchange(&exchange);
     with_client(|client| async move {
         let device = account_device(&client, device_id).await?;
         let policy = client.feature_catalog().policy_for(&device);
@@ -1113,7 +1113,7 @@ pub async fn dev_clipboard(
 }
 
 #[cfg(feature = "controller")]
-fn clipboard_pull_checks(exchange: &crate::features::clipboard::Clipboard) -> Result<()> {
+fn clipboard_pull_checks(exchange: &crate::features::clipboard::MemoryClipboard) -> Result<()> {
     use crate::features::clipboard::{system, wire::Format};
     let utf16 = |text: &str| -> Vec<u8> {
         text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
@@ -1151,7 +1151,7 @@ fn clipboard_pull_checks(exchange: &crate::features::clipboard::Clipboard) -> Re
 
 #[cfg(feature = "controller")]
 fn clipboard_checks(
-    exchange: &crate::features::clipboard::Clipboard,
+    exchange: &crate::features::clipboard::MemoryClipboard,
     scratch: &std::path::Path,
 ) -> Result<()> {
     use crate::features::clipboard::{system, wire::{FileItem, Format}};
@@ -1409,7 +1409,7 @@ fn direct_host() -> Result<(Option<String>, crate::transport::direct::managed::H
         let (account, state) = managed::query().context("无法读取后台服务的直连状态")?;
         Ok((Some(account), state))
     } else {
-        Ok((None, managed::HostDirect::current()))
+        Ok((None, managed::current()))
     }
 }
 
@@ -1554,13 +1554,13 @@ pub async fn dev_input(
     options: crate::media::ConnectionMediaOptions,
 ) -> Result<()> {
     use crate::application::dev_input::{self, Runner};
-    use crate::features::clipboard::{self, Clipboard};
+    use crate::features::clipboard::{self, MemoryClipboard};
     let text = std::fs::read_to_string(script)
         .with_context(|| format!("无法读取脚本 {}", script.display()))?;
     let steps = dev_input::parse_script(&text, allow_disruptive)?;
     anyhow::ensure!(!steps.is_empty(), "脚本没有任何步骤");
-    let exchange = Clipboard::memory(crate::transport::transfer::kind::CLIPBOARD);
-    clipboard::install_dev_exchange(exchange.clone());
+    let exchange = MemoryClipboard::new(crate::transport::transfer::kind::CLIPBOARD);
+    clipboard::install_dev_exchange(&exchange);
     let run = |connection: crate::session::controller::ControllerConnection| async move {
         println!("会话已建立，等待键鼠通道就绪");
         let runner_options = dev_input::Options {
@@ -1569,7 +1569,7 @@ pub async fn dev_input(
         };
         let result = async {
             let runner = Runner::start(
-                connection.stream_control_handle(),
+                connection.peer.stream_control_handle(),
                 exchange,
                 &runner_options,
             )
@@ -1853,11 +1853,15 @@ pub async fn dev_voice(
         }
         let start = std::time::Instant::now();
         let mut answered = false;
-        let mut pictures = false;
+        let mut video_started = false;
         let mut speaking = 0u32;
         let mut samples = 0u32;
         let mut connected_at = None;
         let mut input_peak = 0f32;
+        // The other process can hang up just before this report is built.
+        let mut heard = Vec::new();
+        let mut pictures = Vec::new();
+        let mut own = Vec::new();
         // `<id>:<quality>><quality>`: the share changes quality halfway.
         let mut requality: Option<(crate::features::chat::ShareTarget, crate::features::voice::uplink::Quality, bool)> =
             None;
@@ -1884,8 +1888,8 @@ pub async fn dev_voice(
                 connected_at = Some(start.elapsed().as_millis() as u64);
             }
             // Pictures once connected (a channel or a call): the camera, a screen share.
-            if !pictures && connected_at.is_some() && view.my_voice.is_some() {
-                pictures = true;
+            if !video_started && connected_at.is_some() && view.my_voice.is_some() {
+                video_started = true;
                 if camera {
                     chat.set_camera(true);
                 }
@@ -1944,20 +1948,32 @@ pub async fn dev_voice(
                 chat.watch(refs);
             }
             let (_, me_speaking, level) = chat.voice_activity();
+            let received = chat.voice_stats();
+            if !received.is_empty() {
+                heard = received;
+            }
+            let watched = chat.picture_stats();
+            if !watched.is_empty() {
+                pictures = watched;
+            }
+            if camera || screen.is_some() {
+                let sent: Vec<_> = [track::CAM_HI, track::SCREEN]
+                    .iter()
+                    .filter_map(|kind| {
+                        let p = chat.my_picture(kind)?;
+                        Some(serde_json::json!({"kind": kind, "width": p.width, "height": p.height, "fresh": p.fresh()}))
+                    })
+                    .collect();
+                if !sent.is_empty() {
+                    own = sent;
+                }
+            }
             input_peak = input_peak.max(level);
             speaking += u32::from(me_speaking);
             samples += 1;
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let view = chat.view();
-        // This device's own camera and share as it sends them.
-        let own: Vec<serde_json::Value> = [track::CAM_HI, track::SCREEN]
-            .iter()
-            .filter_map(|kind| {
-                let p = chat.my_picture(kind)?;
-                Some(serde_json::json!({"kind": kind, "width": p.width, "height": p.height, "fresh": p.fresh()}))
-            })
-            .collect();
         let report = serde_json::json!({
             "connected_after_ms": connected_at,
             "my_voice": view.my_voice.as_ref().map(|v| serde_json::json!({
@@ -1966,8 +1982,8 @@ pub async fn dev_voice(
             })),
             "speaking_share": f64::from(speaking) / f64::from(samples.max(1)),
             "input_peak": input_peak,
-            "heard": chat.voice_stats(),
-            "pictures": chat.picture_stats(),
+            "heard": heard,
+            "pictures": pictures,
             "own": own,
             "errors": view.errors,
         });

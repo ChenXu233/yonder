@@ -1,6 +1,15 @@
 //! Direct peer identity and the direct handshake independent of the listener and UI.
 #[cfg(feature = "controller")]
 pub mod client;
+#[cfg(feature = "host")]
+pub mod host;
+#[cfg(any(feature = "controller", feature = "host"))]
+pub mod lan;
+#[cfg(feature = "host")]
+pub mod listener;
+#[cfg(feature = "host")]
+pub mod managed;
+pub mod store;
 #[cfg(feature = "controller")]
 mod target;
 #[cfg(feature = "controller")]
@@ -14,6 +23,8 @@ use farwing_protocol::realtime::Envelope;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub const ROLE_HOST: &str = "host";
+#[cfg(any(feature = "controller", feature = "host"))]
+const ALPN: &[u8] = b"farwing-direct/2";
 pub const ROLE_CONTROLLER: &str = "controller";
 
 // ------------------------------------------------------------ local device

@@ -53,6 +53,7 @@ pub(crate) mod nvenc;
 pub(crate) mod participant_overlay;
 #[cfg(feature = "publish")]
 pub(crate) mod preprocess;
+#[cfg(any(feature = "controller", feature = "host"))]
 pub(crate) mod presence;
 #[cfg(any(feature = "host", feature = "plugins"))]
 pub(crate) mod process_job;

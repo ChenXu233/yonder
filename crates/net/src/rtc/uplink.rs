@@ -13,7 +13,39 @@ use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
 use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
+use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
+
+/// Host audio uses the same identifier for the track and its stream.
+pub fn opus_track(id: &str, fmtp: Option<&str>) -> Arc<TrackLocalStaticRTP> {
+    Arc::new(TrackLocalStaticRTP::new(
+        RTCRtpCodecCapability {
+            mime_type: "audio/opus".into(),
+            clock_rate: 48_000,
+            channels: 2,
+            sdp_fmtp_line: fmtp.unwrap_or(farwing_rtc_wire::OPUS_FMTP).to_owned(),
+            ..Default::default()
+        },
+        id.to_owned(),
+        id.to_owned(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use webrtc::track::track_local::TrackLocal;
+
+    #[test]
+    fn opus_tracks_keep_their_stream_and_requested_parameters() {
+        let track = opus_track("audio_0", None);
+        assert_eq!((track.id(), track.stream_id()), ("audio_0", "audio_0"));
+        assert_eq!(track.codec().sdp_fmtp_line, farwing_rtc_wire::OPUS_FMTP);
+        let track = opus_track("desktop", Some("stereo=1"));
+        assert_eq!(track.codec().sdp_fmtp_line, "stereo=1");
+    }
+}
 
 pub fn sender_media(
     transport: &Transport,

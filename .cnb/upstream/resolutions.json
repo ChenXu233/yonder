@@ -28,27 +28,6 @@
       "ours": "068d03829fcd907c81a2bd701171c0c5e3e127ea",
       "theirs": "18254e6f4db238ba460bafdd4508a5499a352ac3",
       "resolution": "release-linux-README.md"
-    },
-    {
-      "path": "src/main.rs",
-      "base": "27de2ba5e7e89cbd51eace586e6f1d5fbb52bafb",
-      "ours": "042dabd3ed644c51f35148faa00d2231f045bbae",
-      "theirs": "6bdcc6216bacdf351610f7f7cc15966281eae32e",
-      "resolution": "main.rs"
-    },
-    {
-      "path": "src/application/viewer_shortcuts.rs",
-      "base": "a0dc4efa73a0f8cbb4cd1a43d5ce3b49d74edbd7",
-      "ours": "a86d3d4b4034d53836dc0a6912b89b3072835329",
-      "theirs": "e7b296a257fac62c0ffe685ecddef096afc3946e",
-      "resolution": "viewer_shortcuts.rs"
-    },
-    {
-      "path": "src/ui/controls/viewer_caption.rs",
-      "base": "c802516c2a75d2a9cadcb7bb0dfc0b4338c91819",
-      "ours": "7efb6128cfb1d909ab5ac6d97b52f8cb63668d84",
-      "theirs": "5d68965bdd451879d8289e94d04f3b0c116a6328",
-      "resolution": "viewer_caption.rs"
     }
   ]
 }

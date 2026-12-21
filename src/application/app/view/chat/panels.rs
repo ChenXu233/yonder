@@ -7,10 +7,8 @@ use crate::features::chat::state::{Answer, ChatState};
 use crate::i18n::t;
 use crate::ui::theme::{HOVER, LINE, MUTED, TEXT};
 use egui::{Rect, RichText, Sense, Stroke, vec2};
-#[cfg(windows)]
-use farwing_protocol::chat::Id;
-use farwing_protocol::chat::{Channel, GroupState, Member, Message, Notify, Status};
-use reqwest::Method;
+use farwing_protocol::chat::{Channel, GroupState, Id, Member, Message, Notify, Status};
+use crate::features::chat::service::{Search, SearchScope, VoiceModeration};
 
 pub(crate) fn bytes(n: u64) -> String {
     let n = n as f64;
@@ -169,7 +167,7 @@ pub(super) fn pins(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, cha
         return;
     }
     if !state.answers.contains_key(&key) {
-        chat.ask(&key, Method::GET, format!("/api/v2/chat/channels/{channel}/pins"), None);
+        chat.load_pins(channel);
     }
     let group = state.channel(channel).and_then(|(_, g, _)| g.cloned());
     egui::ScrollArea::vertical().id_salt(("chat-pins", channel)).show(ui, |ui| {
@@ -239,24 +237,17 @@ pub(super) fn search(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, c
     });
     ui.painter().hline(ui.max_rect().x_range(), ui.cursor().min.y, Stroke::new(1.0, LINE));
     if run && (!chat_ui.search_query.trim().is_empty() || chat_ui.search_files) {
-        let mut q = format!("q={}", crate::features::chat::service::urlencode(chat_ui.search_query.trim()));
-        if chat_ui.search_files {
-            q.push_str("&has=attachment");
-        }
-        match chat_ui.search_scope {
-            0 => q.push_str(&format!("&channel={channel}")),
-            1 => {
-                if let Some(g) = &group {
-                    q.push_str(&format!("&group={}", g.group.id));
-                }
-            }
-            _ => {}
-        }
-        chat.ask("search", Method::GET, format!("/api/v2/chat/search?{q}"), None);
+        let scope = match chat_ui.search_scope {
+            0 => SearchScope::Channel(channel),
+            1 => group.as_ref().map_or(SearchScope::All, |g| SearchScope::Group(g.group.id)),
+            _ => SearchScope::All,
+        };
+        let search = Search::new(&chat_ui.search_query, chat_ui.search_files, scope);
+        chat.search_messages(&search, None);
         chat.forget("search_more");
         chat_ui.search_more.clear();
         chat_ui.search_more_left = false;
-        chat_ui.search_sent = q;
+        chat_ui.search_sent = search;
     }
     // A further page joins the list.
     if let Some(Ok((list, next))) = messages_of(state, "search_more") {
@@ -292,8 +283,7 @@ pub(super) fn search(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, c
                     && let Some(last) = list.iter().chain(&extra).last()
                     && ui.button(c.more_results).clicked()
                 {
-                    let q = format!("{}&before={}", chat_ui.search_sent, last.id);
-                    chat.ask("search_more", Method::GET, format!("/api/v2/chat/search?{q}"), None);
+                    chat.search_messages(&chat_ui.search_sent, Some(last.id));
                 }
             }
         });
@@ -347,7 +337,7 @@ pub(super) fn user_card(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState
                 if !me && known.as_ref().is_some_and(|u| !u.gone) {
                     ui.add_space(6.0);
                     if ui.button(t().chat.send_dm).clicked() {
-                        chat.ask("open_dm", Method::POST, "/api/v2/chat/dm".into(), Some(serde_json::json!({"user": user})));
+                        chat.open_dm(&user, false);
                     }
                 }
             });
@@ -430,11 +420,11 @@ pub(super) fn voice_card(ui: &mut egui::Ui, chat: &ChatService, state: &ChatStat
                     ui.horizontal_wrapped(|ui| {
                         let label = if p.server_muted { v.server_unmute } else { v.server_mute };
                         if ui.button(label).clicked() {
-                            chat.moderate_voice(channel, participant, serde_json::json!({"server_muted": !p.server_muted}));
+                            chat.moderate_voice(channel, participant, VoiceModeration::Mute(!p.server_muted));
                         }
                         let label = if p.server_deafened { v.server_undeafen } else { v.server_deafen };
                         if ui.button(label).clicked() {
-                            chat.moderate_voice(channel, participant, serde_json::json!({"server_deafened": !p.server_deafened}));
+                            chat.moderate_voice(channel, participant, VoiceModeration::Deafen(!p.server_deafened));
                         }
                         if !me && ui.button(RichText::new(v.kick).color(crate::ui::theme::RED)).clicked() {
                             chat.disconnect_voice(channel, participant);
@@ -457,7 +447,7 @@ pub(super) fn voice_card(ui: &mut egui::Ui, chat: &ChatService, state: &ChatStat
                         ui.menu_button(v.move_to, |ui| {
                             for (id, name) in others {
                                 if ui.button(name).clicked() {
-                                    chat.moderate_voice(channel, participant, serde_json::json!({"move_to": id}));
+                                    chat.moderate_voice(channel, participant, VoiceModeration::Move(id));
                                     chat_ui.voice_card = None;
                                     ui.close();
                                 }

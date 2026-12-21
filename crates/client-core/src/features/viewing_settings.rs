@@ -1,4 +1,6 @@
 //! Per-publisher choices and the serialized profile shared by controllers.
+pub mod store;
+
 use super::stream_control::{MAX_CUSTOM_BITRATE_MBPS, controller::StreamControlSettings};
 use crate::i18n::t;
 use anyhow::Result;

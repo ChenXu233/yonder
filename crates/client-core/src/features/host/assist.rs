@@ -1,4 +1,7 @@
 //! Assistance permissions, code policy and stored settings.
+mod service;
+pub use service::{Action, Attempt, Client, Confirmation, Decision, Handle, Running, Snapshot};
+
 use crate::i18n::t;
 use anyhow::{Result, ensure};
 use farwing_protocol::crypto;

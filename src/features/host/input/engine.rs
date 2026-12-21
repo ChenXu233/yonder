@@ -1,82 +1,18 @@
+//! Windows desktop switching and native injection for the shared input state.
 use super::{
-    locks,
-    pointers::Pointers,
-    wire::{Command, Event, PenPhase, PenSample, TouchContact, TouchPhase},
+    Geometry,
+    pointers::Devices,
+    wire::{Command, Event},
 };
 use crate::i18n::t;
-use crate::platform::windows::input::{hid, keyboard, system};
+use crate::platform::windows::input::{hid, keyboard, pointer, system};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
-use windows::Win32::{
-    Foundation::RECT,
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
-};
+use farwing_client_core::features::host::input::engine::{Injector, State};
+use std::time::{Duration, Instant};
+use windows::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Screen {
-    pub id: i32,
-    pub left: i32,
-    pub top: i32,
-    pub width: u32,
-    pub height: u32,
-}
-impl Screen {
-    pub fn rect(&self) -> Result<RECT> {
-        ensure!(
-            self.width > 0 && self.height > 0 && self.width <= 65536 && self.height <= 65536,
-            "{}",
-            t().features.input_screen_size_invalid
-        );
-        Ok(RECT {
-            left: self.left,
-            top: self.top,
-            right: self.left.checked_add(self.width as i32).ok_or_else(|| {
-                anyhow::anyhow!("{}", t().features.input_screen_coordinates_overflow)
-            })?,
-            bottom: self.top.checked_add(self.height as i32).ok_or_else(|| {
-                anyhow::anyhow!("{}", t().features.input_screen_coordinates_overflow)
-            })?,
-        })
-    }
-}
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Geometry {
-    pub current: i32,
-    pub screens: Vec<Screen>,
-}
-impl Geometry {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.screens.len() <= 32,
-            "{}",
-            t().features.input_screen_count_invalid
-        );
-        let mut ids = std::collections::BTreeSet::new();
-        for screen in &self.screens {
-            screen.rect()?;
-            ensure!(
-                ids.insert(screen.id),
-                "{}",
-                t().features.input_screen_duplicate
-            );
-        }
-        Ok(())
-    }
-    pub fn screen(&self, id: Option<i32>) -> Result<&Screen> {
-        self.screens
-            .iter()
-            .find(|s| s.id == id.unwrap_or(self.current))
-            .ok_or_else(|| anyhow::anyhow!("{}", t().features.input_screen_gone))
-    }
-}
 #[derive(Clone, Copy)]
 enum KeyRoute {
-    /// SendInput by scan code.
-    System,
     Hid(u8),
     Consumer(u8),
 }
@@ -86,40 +22,20 @@ enum MouseRoute {
     Hid,
 }
 #[derive(Clone, Copy)]
-struct HeldKey {
-    route: KeyRoute,
-    asserted: bool,
-}
-#[derive(Clone, Copy)]
 enum MouseMode {
     Relative,
     Absolute,
 }
 
-/// Keyboard Backspace; a stalled stream releases it early.
-const BACKSPACE: u32 = keyboard::KEYBOARD | 0x2a;
-/// Lower bound of the held-key timeout (§7).
-pub(crate) const MIN_HOLD: Duration = Duration::from_millis(150);
-
 pub(crate) struct Engine {
+    state: State<Windows, Devices>,
+    desktop: system::Desktop,
+}
+
+struct Windows {
     device: Option<hid::Device>,
-    /// Held keys by HID usage.
-    keys: BTreeMap<u32, HeldKey>,
-    buttons: u8,
     mouse_route: Option<MouseRoute>,
     mouse_mode: MouseMode,
-    geometry: Geometry,
-    desktop: system::Desktop,
-    last_heartbeat: Instant,
-    last_input: Instant,
-    last_key: Instant,
-    interruptible: bool,
-    interrupted: bool,
-    backspace: bool,
-    /// Held keys are released after this long without any INPUT frame.
-    threshold: Duration,
-    lock_target: Option<locks::Target>,
-    last_lock: Option<Instant>,
     sas: bool,
     hardware: bool,
     probe_at: Instant,
@@ -128,103 +44,74 @@ pub(crate) struct Engine {
     hid_failed: bool,
     route_diagnostics: u16,
     privileged: bool,
-    /// Touch contacts and the pen (synthetic pointers).
-    pointers: Pointers,
-    /// The contact driving the left button when touch falls back to the
-    /// mouse (no synthetic pointers, or aimed at the originating viewer).
-    touch_mouse: Option<u8>,
-    /// The button the pen holds when it falls back to the mouse.
-    pen_mouse: Option<u8>,
 }
 impl Engine {
     pub fn new(hardware: bool, origin: u32, privileged: bool) -> Result<Self> {
         let now = Instant::now();
         Ok(Self {
-            device: None,
-            keys: BTreeMap::new(),
-            buttons: 0,
-            mouse_route: None,
-            mouse_mode: MouseMode::Absolute,
-            geometry: Default::default(),
+            state: State::new(
+                Windows {
+                    device: None,
+                    mouse_route: None,
+                    mouse_mode: MouseMode::Absolute,
+                    sas: false,
+                    hardware,
+                    probe_at: now,
+                    probes: 0,
+                    origin,
+                    hid_failed: false,
+                    route_diagnostics: 0,
+                    privileged,
+                },
+                Devices::default(),
+            ),
             desktop: system::Desktop::new()?,
-            last_heartbeat: now,
-            last_input: now,
-            last_key: now,
-            interruptible: false,
-            interrupted: false,
-            backspace: false,
-            threshold: MIN_HOLD,
-            lock_target: None,
-            last_lock: None,
-            sas: false,
-            hardware,
-            probe_at: now,
-            probes: 0,
-            origin,
-            hid_failed: false,
-            route_diagnostics: 0,
-            privileged,
-            pointers: Pointers::new(),
-            touch_mouse: None,
-            pen_mouse: None,
         })
     }
     pub fn backend(&self) -> &'static str {
-        if self.device.is_some() {
+        if self.state.native.device.is_some() {
             "Farwing HID"
-        } else if self.privileged {
+        } else if self.state.native.privileged {
             t().features.input_backend_service
         } else {
             t().features.input_backend_user
         }
     }
     pub fn take_sas(&mut self) -> bool {
-        std::mem::take(&mut self.sas)
+        std::mem::take(&mut self.state.native.sas)
     }
-    /// The current owner's held-key timeout, derived from its RTT.
     pub fn hold_timeout(&mut self, timeout: Duration) {
-        self.threshold = timeout.clamp(MIN_HOLD, Duration::from_secs(10));
-    }
-    fn hid_allowed(&self) -> bool {
-        // Input aimed back at its originating UI uses marked system events, so
-        // it cannot be captured and retransmitted by the same viewer indefinitely.
-        let mut foreground = 0;
-        unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground));
-        }
-        self.device.is_some() && foreground != self.origin
+        self.state.hold_timeout(timeout);
     }
     pub fn synchronize(&mut self, geometry: Geometry) -> Result<()> {
-        if geometry != self.geometry {
-            self.release()?;
-            self.geometry = geometry;
-        }
+        self.state.synchronize(geometry)?;
         if let Some((desktop, name)) = self.desktop.changed()? {
             let release = self.release();
             // Synthetic devices are rebuilt on the new desktop when used.
-            self.pointers.close_devices();
+            self.state.close_pointers();
             self.desktop.switch(desktop, name)?;
             if release.is_err() {
                 self.release()?;
             }
             // HID stays off on secure desktops. The service's native path owns
             // those desktops; switching occurs only after old holds are released.
-            self.device.take();
-            self.probes = 0;
-            self.probe_at = Instant::now();
+            self.state.native.device.take();
+            self.state.native.probes = 0;
+            self.state.native.probe_at = Instant::now();
         }
-        if self.hardware
+        let idle = self.state.idle();
+        let native = &mut self.state.native;
+        if native.hardware
             && self.desktop.ordinary()
-            && self.device.is_none()
-            && self.probes < 5
-            && Instant::now() >= self.probe_at
-            && self.keys.is_empty()
-            && self.buttons == 0
+            && native.device.is_none()
+            && native.probes < 5
+            && Instant::now() >= native.probe_at
+            && idle
         {
-            self.probes += 1;
-            self.probe_at = Instant::now() + Duration::from_secs(1u64 << (self.probes - 1));
+            native.probes += 1;
+            native.probe_at = Instant::now() + Duration::from_secs(1u64 << (native.probes - 1));
             match hid::Device::open() {
-                Ok(device) => self.device = device,
+                Ok(device) => native.device = device,
                 Err(error) => {
                     tracing::warn!(%error,"host HID preparation failed; system input retained")
                 }
@@ -233,134 +120,54 @@ impl Engine {
         // Every input request passes here, including absolute/system mouse
         // events and remote heartbeats. A busy broker may never become idle or
         // receive Request::Alive; HID ownership must not depend on either.
-        if let Some(device) = &mut self.device
+        if let Some(device) = &mut native.device
             && let Err(error) = device.tick()
         {
             tracing::warn!(%error,"host HID lease ended; releasing old input state");
-            self.recover_hid()?;
+            self.state.recover()?;
         }
         Ok(())
     }
-    fn keyboard_report(&mut self, consumer: bool) -> Result<()> {
-        if consumer {
-            let mut report = [6, 0];
-            for key in self.keys.values().filter(|k| k.asserted) {
-                if let KeyRoute::Consumer(bit) = key.route {
-                    report[1] |= 1 << bit;
-                }
-            }
-            self.hid_report(&report)?;
-            return Ok(());
+
+    pub fn apply(
+        &mut self,
+        event: Event,
+        geometry: Geometry,
+        permitted: impl Fn() -> bool,
+    ) -> Result<()> {
+        let result = self.apply_inner(event, geometry, &permitted);
+        if self.state.native.hid_failed {
+            self.state.recover()?;
         }
-        let mut report = [0u8; 33];
-        report[0] = 1;
-        for key in self.keys.values().filter(|k| k.asserted) {
-            if let KeyRoute::Hid(usage) = key.route {
-                report[1 + usize::from(usage) / 8] |= 1 << (usage % 8);
-            }
-        }
-        self.hid_report(&report)?;
-        Ok(())
+        result
     }
-    fn key_route(&self, usage: u32) -> Result<KeyRoute> {
-        if self.hid_allowed() {
-            if let Some(bit) = hid::consumer(usage) {
-                return Ok(KeyRoute::Consumer(bit));
-            }
-            if let Some(id) = hid::keyboard(usage) {
-                return Ok(KeyRoute::Hid(id));
-            }
-        }
-        ensure!(
-            keyboard::scan(usage).is_some(),
-            "{}",
-            t().features.input_key_invalid
-        );
-        Ok(KeyRoute::System)
+    fn apply_inner(
+        &mut self,
+        event: Event,
+        geometry: Geometry,
+        permitted: &impl Fn() -> bool,
+    ) -> Result<()> {
+        ensure!(permitted(), "{}", t().features.input_permission_revoked);
+        self.synchronize(geometry)?;
+        self.state.apply(event, permitted)
     }
-    fn system_key(usage: u32, down: bool) -> Result<()> {
-        let scan = keyboard::scan(usage)
-            .ok_or_else(|| anyhow::anyhow!("{}", t().features.input_key_invalid))?;
-        system::key(scan, down)
+    pub fn tick(&mut self) -> Result<()> {
+        self.synchronize(self.state.geometry().clone())?;
+        self.state.tick()
     }
-    fn key(&mut self, usage: u32, down: bool) -> Result<()> {
-        if keyboard::lock_index(usage).is_some() {
-            self.last_lock = Some(Instant::now());
-        }
-        if down {
-            let route = match self.keys.get(&usage) {
-                Some(held) => held.route,
-                None => self.key_route(usage)?,
-            };
-            if matches!(route, KeyRoute::System) {
-                Self::system_key(usage, true)?;
-                self.keys.insert(
-                    usage,
-                    HeldKey {
-                        route,
-                        asserted: true,
-                    },
-                );
-            } else {
-                let old = self.keys.insert(
-                    usage,
-                    HeldKey {
-                        route,
-                        asserted: true,
-                    },
-                );
-                if let Err(error) = self.keyboard_report(matches!(route, KeyRoute::Consumer(_))) {
-                    if let Some(old) = old {
-                        self.keys.insert(usage, old);
-                    }
-                    // A timed-out driver request may already have delivered its
-                    // report. Keep the new down's release obligation for recovery.
-                    return Err(error);
-                }
-            }
-        } else if let Some(held) = self.keys.get(&usage).copied() {
-            if !held.asserted {
-                self.keys.remove(&usage);
-                return Ok(());
-            }
-            if matches!(held.route, KeyRoute::System) {
-                Self::system_key(usage, false)?;
-                self.keys.remove(&usage);
-            } else {
-                self.keys.remove(&usage);
-                if let Err(error) =
-                    self.keyboard_report(matches!(held.route, KeyRoute::Consumer(_)))
-                {
-                    self.keys.insert(usage, held);
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
+    pub fn release(&mut self) -> Result<()> {
+        self.state.release()
     }
-    /// Apply a pending `LockState` once this participant's own lock presses
-    /// have settled; one attempt per `LockState`.
-    fn reconcile_locks(&mut self, permitted: &impl Fn() -> bool) -> Result<()> {
-        let Some(target) = self.lock_target else {
-            return Ok(());
-        };
-        let held = keyboard::LOCKS
-            .iter()
-            .any(|lock| self.keys.contains_key(lock));
-        match target.due(Instant::now(), self.last_lock, held) {
-            locks::Due::Wait => return Ok(()),
-            locks::Due::Expired => {
-                self.lock_target = None;
-                return Ok(());
-            }
-            locks::Due::Now => self.lock_target = None,
+}
+impl Windows {
+    fn hid_allowed(&self) -> bool {
+        // Input aimed back at its originating UI uses marked system events, so
+        // it cannot be captured and retransmitted by the same viewer indefinitely.
+        let mut foreground = 0;
+        unsafe {
+            GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground));
         }
-        for usage in target.corrections(system::locks()) {
-            ensure!(permitted(), "{}", t().features.input_permission_revoked);
-            self.key(usage, true)?;
-            self.key(usage, false)?;
-        }
-        Ok(())
+        self.device.is_some() && foreground != self.origin
     }
     /// Host shortcuts by virtual key, independent of the host's layout.
     fn shortcut(keys: &[u16], permitted: &impl Fn() -> bool) -> Result<()> {
@@ -377,8 +184,15 @@ impl Engine {
         }
         result
     }
-    fn mouse_report(&mut self, x: i16, y: i16, wheel: i16, horizontal: i16) -> Result<()> {
-        let mut r = vec![5, self.buttons];
+    fn mouse_report(
+        &mut self,
+        buttons: u8,
+        x: i16,
+        y: i16,
+        wheel: i16,
+        horizontal: i16,
+    ) -> Result<()> {
+        let mut r = vec![5, buttons];
         for n in [x, y, wheel, horizontal] {
             r.extend(n.to_le_bytes());
         }
@@ -392,72 +206,6 @@ impl Engine {
             .report(report);
         self.hid_failed |= result.is_err();
         result
-    }
-    fn recover_hid(&mut self) -> Result<()> {
-        // Closing the old file triggers driver neutralization. Also discharge
-        // owned Win32 key/button state; never repeat a down or a pointer movement.
-        self.device.take();
-        for held in self.keys.values_mut() {
-            if !matches!(held.route, KeyRoute::System) {
-                held.route = KeyRoute::System;
-            }
-        }
-        if self.mouse_route == Some(MouseRoute::Hid) {
-            self.mouse_route = Some(MouseRoute::System);
-        }
-        self.hid_failed = false;
-        self.probes = 0;
-        self.probe_at = Instant::now() + Duration::from_secs(1);
-        self.release()
-    }
-    fn button(&mut self, button: u8, down: bool) -> Result<()> {
-        let bit = match button {
-            1 => 1,
-            2 => 2,
-            16 => 4,
-            32 => 8,
-            64 => 16,
-            _ => anyhow::bail!("{}", t().features.input_mouse_button_invalid),
-        };
-        if !down && self.buttons & bit == 0 {
-            return Ok(());
-        }
-        let route = self.mouse_route();
-        if down {
-            // Record each route/coordinate/keyboard combination only once per
-            // session. No key codes, text or foreground application names.
-            let signature = u32::from(route == MouseRoute::Hid)
-                | (u32::from(matches!(self.mouse_mode, MouseMode::Relative)) << 1)
-                | (u32::from(!self.keys.is_empty()) << 2)
-                | (u32::from(button == 1) << 3);
-            let bit = 1u16 << signature;
-            if self.route_diagnostics & bit == 0 {
-                self.route_diagnostics |= bit;
-                tracing::debug!(
-                    hid = route == MouseRoute::Hid,
-                    relative = matches!(self.mouse_mode, MouseMode::Relative),
-                    keyboard_held = !self.keys.is_empty(),
-                    primary = button == 1,
-                    "host mouse button injection route"
-                );
-            }
-        }
-        let previous = self.buttons;
-        if down {
-            self.buttons |= bit
-        } else {
-            self.buttons &= !bit
-        }
-        let result = match route {
-            MouseRoute::System => system::button(button, down),
-            MouseRoute::Hid => self.mouse_report(0, 0, 0, 0),
-        };
-        if let Err(e) = result {
-            self.buttons = previous;
-            return Err(e);
-        }
-        self.mouse_route = if self.buttons == 0 { None } else { Some(route) };
-        Ok(())
     }
     fn mouse_route(&self) -> MouseRoute {
         self.mouse_route.unwrap_or(
@@ -474,13 +222,88 @@ impl Engine {
             },
         )
     }
-    fn relative(&mut self, mut x: i32, mut y: i32, permitted: &impl Fn() -> bool) -> Result<()> {
-        ensure!(
-            x.unsigned_abs() <= 1_000_000 && y.unsigned_abs() <= 1_000_000,
-            "{}",
-            t().features.input_relative_too_large
-        );
-        if self.buttons == 0 {
+}
+
+impl Injector for Windows {
+    type ReportKey = KeyRoute;
+    fn report_key(&self, usage: u32) -> Option<KeyRoute> {
+        if !self.hid_allowed() {
+            return None;
+        }
+        hid::consumer(usage)
+            .map(KeyRoute::Consumer)
+            .or_else(|| hid::keyboard(usage).map(KeyRoute::Hid))
+    }
+    fn keyboard_report(
+        &mut self,
+        changed: KeyRoute,
+        pressed: impl Iterator<Item = KeyRoute>,
+    ) -> Result<()> {
+        if matches!(changed, KeyRoute::Consumer(_)) {
+            let mut report = [6, 0];
+            for key in pressed {
+                if let KeyRoute::Consumer(bit) = key {
+                    report[1] |= 1 << bit;
+                }
+            }
+            self.hid_report(&report)?;
+            return Ok(());
+        }
+        let mut report = [0u8; 33];
+        report[0] = 1;
+        for key in pressed {
+            if let KeyRoute::Hid(usage) = key {
+                report[1 + usize::from(usage) / 8] |= 1 << (usage % 8);
+            }
+        }
+        self.hid_report(&report)?;
+        Ok(())
+    }
+    fn key(&mut self, usage: u32, down: bool) -> Result<()> {
+        let scan = keyboard::scan(usage)
+            .ok_or_else(|| anyhow::anyhow!("{}", t().features.input_key_invalid))?;
+        system::key(scan, down)
+    }
+    fn locks(&self) -> [bool; 3] {
+        system::locks()
+    }
+    fn button(&mut self, button: u8, down: bool, buttons: u8, keys_held: bool) -> Result<()> {
+        let route = self.mouse_route();
+        if down {
+            // Record each route/coordinate/keyboard combination only once per
+            // session. No key codes, text or foreground application names.
+            let signature = u32::from(route == MouseRoute::Hid)
+                | (u32::from(matches!(self.mouse_mode, MouseMode::Relative)) << 1)
+                | (u32::from(keys_held) << 2)
+                | (u32::from(button == 1) << 3);
+            let bit = 1u16 << signature;
+            if self.route_diagnostics & bit == 0 {
+                self.route_diagnostics |= bit;
+                tracing::debug!(
+                    hid = route == MouseRoute::Hid,
+                    relative = matches!(self.mouse_mode, MouseMode::Relative),
+                    keyboard_held = keys_held,
+                    primary = button == 1,
+                    "host mouse button injection route"
+                );
+            }
+        }
+        match route {
+            MouseRoute::System => system::button(button, down)?,
+            MouseRoute::Hid => self.mouse_report(buttons, 0, 0, 0, 0)?,
+        }
+        self.mouse_route = if buttons == 0 { None } else { Some(route) };
+        Ok(())
+    }
+
+    fn relative(
+        &mut self,
+        mut x: i32,
+        mut y: i32,
+        buttons: u8,
+        permitted: &impl Fn() -> bool,
+    ) -> Result<()> {
+        if buttons == 0 {
             self.mouse_mode = MouseMode::Relative;
         }
         // A drag stays on the collection that accepted its initial button down.
@@ -493,14 +316,13 @@ impl Engine {
             ensure!(permitted(), "{}", t().features.input_cancelled);
             let dx = x.clamp(-32767, 32767) as i16;
             let dy = y.clamp(-32767, 32767) as i16;
-            self.mouse_report(dx, dy, 0, 0)?;
+            self.mouse_report(buttons, dx, dy, 0, 0)?;
             x -= i32::from(dx);
             y -= i32::from(dy);
         }
         Ok(())
     }
-    fn absolute(&mut self, screen: Option<i32>, x: f64, y: f64) -> Result<()> {
-        let r = self.geometry.screen(screen)?.rect()?;
+    fn absolute(&mut self, (px, py): (i32, i32), buttons: u8) -> Result<()> {
         let (left, top, w, h) = unsafe {
             (
                 GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -514,23 +336,77 @@ impl Engine {
             "{}",
             t().features.input_desktop_bounds_invalid
         );
-        let (px, py) = super::pointers::pixel(r, x, y);
         system::mouse(
             ((f64::from(px) - left as f64) * 65535.0 / (w - 1) as f64).round() as i32,
             ((f64::from(py) - top as f64) * 65535.0 / (h - 1) as f64).round() as i32,
             0,
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         )?;
-        if self.buttons == 0 {
+        if buttons == 0 {
             self.mouse_mode = MouseMode::Absolute;
         }
         Ok(())
     }
+    fn wheel(&mut self, x: i32, y: i32, buttons: u8) -> Result<()> {
+        // HID wheel units are detents. Preserve fine wheel input through
+        // the system path; never round a touchpad increment into a notch.
+        let detents = |delta: i32| {
+            (delta % 120 == 0)
+                .then(|| i16::try_from(delta / 120).ok())
+                .flatten()
+        };
+        if self.mouse_route() == MouseRoute::Hid
+            && matches!(self.mouse_mode, MouseMode::Relative)
+            && let (Some(vertical), Some(horizontal)) = (detents(y), detents(x))
+        {
+            if x != 0 || y != 0 {
+                self.mouse_report(buttons, 0, 0, vertical, horizontal)?;
+            }
+        } else {
+            if y != 0 {
+                system::mouse(0, 0, y as u32, MOUSEEVENTF_WHEEL)?;
+            }
+            if x != 0 {
+                system::mouse(0, 0, x as u32, MOUSEEVENTF_HWHEEL)?;
+            }
+        }
+        Ok(())
+    }
+    fn command(
+        &mut self,
+        command: Command,
+        keys_clear: bool,
+        permitted: &impl Fn() -> bool,
+    ) -> Result<()> {
+        match command {
+            // The virtual keyboard this engine holds (ordinary
+            // desktops) sends it when Windows doesn't let the
+            // service; otherwise the service does, after this request.
+            Command::SecureAttention => match &mut self.device {
+                Some(device)
+                    if keys_clear
+                        && !crate::platform::windows::host_service::service::sas_policy() =>
+                {
+                    hid::ctrl_alt_del(device)?
+                }
+                _ => self.sas = true,
+            },
+            Command::Lock => unsafe {
+                windows::Win32::System::Shutdown::LockWorkStation()?;
+            },
+            Command::Desktop => Self::shortcut(&[0x5b, 0x44], permitted)?,
+            Command::TaskView => Self::shortcut(&[0x5b, 0x09], permitted)?,
+            Command::TaskManager => Self::shortcut(&[0x11, 0x10, 0x1b], permitted)?,
+        }
+        Ok(())
+    }
+    fn pointers_available(&self) -> bool {
+        pointer::available()
+    }
     /// The window under a desktop point belongs to the process that started
     /// this control (a viewer of this host): synthetic pointers there would
     /// be captured and sent again.
-    fn origin_at(&self, rect: RECT, x: f64, y: f64) -> bool {
-        let (px, py) = super::pointers::pixel(rect, x, y);
+    fn origin_at(&self, (px, py): (i32, i32)) -> bool {
         let mut pid = 0;
         unsafe {
             let window = WindowFromPoint(windows::Win32::Foundation::POINT { x: px, y: py });
@@ -538,291 +414,18 @@ impl Engine {
         }
         pid != 0 && pid == self.origin
     }
-    fn touch(&mut self, screen: i32, contacts: &[TouchContact]) -> Result<()> {
-        let rect = self.geometry.screen(Some(screen))?.rect()?;
-        let synthetic = self.touch_mouse.is_none()
-            && Pointers::available()
-            && (self.pointers.active()
-                || contacts
-                    .iter()
-                    .find(|c| c.phase == TouchPhase::Down)
-                    .is_none_or(|c| !self.origin_at(rect, c.x, c.y)));
-        tracing::debug!(synthetic, contacts = contacts.len(), "host touch frame");
-        if synthetic {
-            return self.pointers.touch(rect, contacts);
-        }
-        // Mouse fallback: the first contact drives the left button.
-        if contacts.is_empty() {
-            if self.touch_mouse.take().is_some() {
-                self.button(1, false)?;
-            }
-            return Ok(());
-        }
-        match self.touch_mouse {
-            None => {
-                if let Some(c) = contacts.iter().find(|c| c.phase == TouchPhase::Down) {
-                    self.absolute(Some(screen), c.x, c.y)?;
-                    self.button(1, true)?;
-                    self.touch_mouse = Some(c.id);
-                }
-            }
-            Some(id) => match contacts.iter().find(|c| c.id == id) {
-                None => {
-                    self.touch_mouse = None;
-                    self.button(1, false)?;
-                }
-                Some(c) => {
-                    self.absolute(Some(screen), c.x, c.y)?;
-                    if matches!(c.phase, TouchPhase::Up | TouchPhase::Cancel) {
-                        self.touch_mouse = None;
-                        self.button(1, false)?;
-                    }
-                }
-            },
-        }
-        Ok(())
+    fn failed(&self) -> bool {
+        self.hid_failed
     }
-    fn pen(&mut self, screen: i32, samples: &[PenSample]) -> Result<()> {
-        let rect = self.geometry.screen(Some(screen))?.rect()?;
-        let synthetic = self.pen_mouse.is_none()
-            && Pointers::available()
-            && (self.pointers.active()
-                || samples
-                    .first()
-                    .is_none_or(|s| !self.origin_at(rect, s.x, s.y)));
-        tracing::debug!(synthetic, samples = samples.len(), "host pen frame");
-        if synthetic {
-            return self.pointers.pen(rect, samples);
+    fn reset_device(&mut self) {
+        // Closing the old file triggers driver neutralization. Also discharge
+        // owned Win32 key/button state; never repeat a down or a pointer movement.
+        self.device.take();
+        if self.mouse_route == Some(MouseRoute::Hid) {
+            self.mouse_route = Some(MouseRoute::System);
         }
-        // Mouse fallback: tip = left button, barrel = right, hover = move.
-        for s in samples {
-            match s.phase {
-                PenPhase::Hover | PenPhase::Move => self.absolute(Some(screen), s.x, s.y)?,
-                PenPhase::Down => {
-                    self.absolute(Some(screen), s.x, s.y)?;
-                    if self.pen_mouse.is_none() {
-                        let button = if s.barrel { 2 } else { 1 };
-                        self.button(button, true)?;
-                        self.pen_mouse = Some(button);
-                    }
-                }
-                PenPhase::Up | PenPhase::Leave | PenPhase::Cancel => {
-                    if s.phase == PenPhase::Up {
-                        self.absolute(Some(screen), s.x, s.y)?;
-                    }
-                    if let Some(button) = self.pen_mouse.take() {
-                        self.button(button, false)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-    pub fn apply(
-        &mut self,
-        event: Event,
-        geometry: Geometry,
-        permitted: impl Fn() -> bool,
-    ) -> Result<()> {
-        let result = self.apply_inner(event, geometry, &permitted);
-        if self.hid_failed {
-            self.recover_hid()?;
-        }
-        result
-    }
-    fn apply_inner(
-        &mut self,
-        event: Event,
-        geometry: Geometry,
-        permitted: &impl Fn() -> bool,
-    ) -> Result<()> {
-        ensure!(permitted(), "{}", t().features.input_permission_revoked);
-        self.synchronize(geometry)?;
-        ensure!(permitted(), "{}", t().features.input_permission_revoked);
-        if matches!(event, Event::Heartbeat) {
-            self.last_heartbeat = Instant::now();
-            return Ok(());
-        }
-        self.last_input = Instant::now();
-        match event {
-            Event::Command(command) => {
-                self.release()?;
-                ensure!(permitted(), "{}", t().features.input_permission_revoked);
-                match command {
-                    // The virtual keyboard this engine holds (ordinary
-                    // desktops) sends it when Windows doesn't let the
-                    // service; otherwise the service does, after this request.
-                    Command::SecureAttention => match &mut self.device {
-                        Some(device)
-                            if self.keys.is_empty()
-                                && !crate::platform::windows::host_service::service::sas_policy() =>
-                        {
-                            hid::ctrl_alt_del(device)?
-                        }
-                        _ => self.sas = true,
-                    },
-                    Command::Lock => unsafe {
-                        windows::Win32::System::Shutdown::LockWorkStation()?;
-                    },
-                    Command::Desktop => Self::shortcut(&[0x5b, 0x44], permitted)?,
-                    Command::TaskView => Self::shortcut(&[0x5b, 0x09], permitted)?,
-                    Command::TaskManager => Self::shortcut(&[0x11, 0x10, 0x1b], permitted)?,
-                }
-            }
-            Event::Heartbeat => {}
-            Event::Key {
-                usage,
-                down,
-                repeat,
-            } => {
-                self.last_key = self.last_input;
-                self.interruptible = true;
-                self.interrupted = false;
-                self.backspace = usage == BACKSPACE && down;
-                if down
-                    && !repeat
-                    && let Some(target) = &mut self.lock_target
-                {
-                    target.pressed(usage);
-                }
-                // The host's own HID stack repeats a held HID key; SendInput
-                // keys repeat by injecting another down.
-                let hid = self
-                    .keys
-                    .get(&usage)
-                    .is_some_and(|held| held.asserted && !matches!(held.route, KeyRoute::System));
-                if !(repeat && hid) {
-                    self.key(usage, down)?;
-                }
-            }
-            Event::LockState {
-                caps, num, scroll, ..
-            } => {
-                self.lock_target = Some(locks::Target::new([caps, num, scroll], Instant::now()));
-                self.reconcile_locks(permitted)?;
-            }
-            Event::Button { button, down } => self.button(button, down)?,
-            Event::Relative { x, y } => self.relative(x, y, &permitted)?,
-            Event::Absolute { screen, x, y } => self.absolute(screen, x, y)?,
-            Event::Touch { screen, contacts } => self.touch(screen, &contacts)?,
-            Event::Pen { screen, samples } => self.pen(screen, &samples)?,
-            Event::PointerCancel => self.cancel_pointers()?,
-            Event::Wheel { x, y } => {
-                // HID wheel units are detents. Preserve fine wheel input through
-                // the system path; never round a touchpad increment into a notch.
-                let detents = |delta: i32| {
-                    (delta % 120 == 0)
-                        .then(|| i16::try_from(delta / 120).ok())
-                        .flatten()
-                };
-                if self.mouse_route() == MouseRoute::Hid
-                    && matches!(self.mouse_mode, MouseMode::Relative)
-                    && let (Some(vertical), Some(horizontal)) = (detents(y), detents(x))
-                {
-                    if x != 0 || y != 0 {
-                        self.mouse_report(0, 0, vertical, horizontal)?;
-                    }
-                } else {
-                    if y != 0 {
-                        system::mouse(0, 0, y as u32, MOUSEEVENTF_WHEEL)?;
-                    }
-                    if x != 0 {
-                        system::mouse(0, 0, x as u32, MOUSEEVENTF_HWHEEL)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-    /// Lift every contact and the pen, synthetic or mouse fallback.
-    fn cancel_pointers(&mut self) -> Result<()> {
-        let synthetic = self.pointers.cancel();
-        if self.touch_mouse.take().is_some() {
-            self.button(1, false)?;
-        }
-        if let Some(button) = self.pen_mouse.take() {
-            self.button(button, false)?;
-        }
-        synthetic
-    }
-    pub fn tick(&mut self) -> Result<()> {
-        self.synchronize(self.geometry.clone())?;
-        // Contacts time out regardless of the keyboard-interrupt setting.
-        let quiet = self.last_heartbeat.max(self.last_input).elapsed();
-        self.pointers.tick(quiet, self.threshold)?;
-        if self.interruptible && !self.interrupted && !self.keys.is_empty() {
-            // Heartbeats and every other INPUT frame keep held keys alive.
-            let quiet = self.last_heartbeat.max(self.last_input).elapsed();
-            if quiet > self.threshold
-                || (self.backspace
-                    && quiet > Duration::from_millis(100)
-                    && self.last_key.elapsed() > Duration::from_millis(100))
-            {
-                self.neutral_keys(self.backspace)?;
-                self.interrupted = true;
-            }
-        }
-        self.reconcile_locks(&|| true)
-    }
-    pub fn release(&mut self) -> Result<()> {
-        if self.hid_failed {
-            return self.recover_hid();
-        }
-        let mut failure = None;
-        if let Err(e) = self.pointers.cancel() {
-            failure = Some(e);
-        }
-        self.touch_mouse = None;
-        self.pen_mouse = None;
-        if let Err(e) = self.neutral_keys(true) {
-            failure = Some(e);
-        }
-        for (bit, button) in [(1, 1), (2, 2), (4, 16), (8, 32), (16, 64)] {
-            if self.buttons & bit != 0 {
-                if let Err(e) = self.button(button, false) {
-                    failure = Some(e);
-                }
-            }
-        }
-        if self.buttons == 0 {
-            self.mouse_route = None;
-        }
-        // A pending lock correction belongs to the owner being released.
-        self.lock_target = None;
-        self.interruptible = false;
-        self.backspace = false;
-        if let Some(e) = failure {
-            Err(e)
-        } else {
-            Ok(())
-        }
-    }
-    fn neutral_keys(&mut self, clear: bool) -> Result<()> {
-        let mut failure = None;
-        for (key, held) in self.keys.clone() {
-            match self.key(key, false) {
-                Ok(()) if !clear => {
-                    self.keys.insert(
-                        key,
-                        HeldKey {
-                            asserted: false,
-                            ..held
-                        },
-                    );
-                }
-                Ok(()) => {}
-                Err(e) => failure = Some(e),
-            }
-        }
-        if let Some(e) = failure {
-            Err(e)
-        } else {
-            Ok(())
-        }
-    }
-}
-impl Drop for Engine {
-    fn drop(&mut self) {
-        let _ = self.release();
+        self.hid_failed = false;
+        self.probes = 0;
+        self.probe_at = Instant::now() + Duration::from_secs(1);
     }
 }

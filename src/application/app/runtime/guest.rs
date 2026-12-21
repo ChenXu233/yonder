@@ -67,8 +67,8 @@ impl Guest {
                     // Unlike a signed-in host, this one goes online at once:
                     // its short number is on the login page, and a visitor
                     // reads the access code from the screen before connecting.
-                    self.probe = Some(crate::session::startup::Probe::start(&client.host));
-                    self.presence = Some(ActivePresence::start_host(client.clone(), mode));
+                    self.probe = Some(crate::session::startup::start(&client.host));
+                    self.presence = Some(crate::session::presence::start_host(client.clone(), mode));
                     self.client = Some(client);
                 }
                 Err(error) => {

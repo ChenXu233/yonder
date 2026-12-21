@@ -2,6 +2,7 @@
 pub mod handshake;
 pub mod requests;
 pub mod viewer;
+pub mod handle;
 
 use super::MAX_CUSTOM_BITRATE_MBPS;
 use crate::features::remote_input::MouseMode;

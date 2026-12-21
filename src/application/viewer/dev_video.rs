@@ -55,7 +55,7 @@ impl HeadlessDecoder {
             decoder_manager(
                 decoder,
                 source,
-                Arc::new(Mutex::new(super::PresentQueue::default())),
+                Arc::new(Mutex::new(super::present_queue::new())),
                 FrameWake::default(),
                 config.performance,
                 thread_shutdown,

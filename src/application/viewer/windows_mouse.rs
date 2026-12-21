@@ -6,22 +6,26 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::UI::Input::Pointer::{
+    POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
+    POINTER_FLAG_UP, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RAWMOUSE, RID_HEADER, RID_INPUT,
     RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, MSG, PostMessageW, WM_INPUT, WM_INPUT_DEVICE_CHANGE,
-    WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDBLCLK,
-    WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WM_MOUSEMOVE, WM_NULL, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Cursor, CursorGrabMode, CursorIcon, CustomCursor, Window};
 
-use super::windows_presenter::video_rect;
 use super::windows_presenter::title_bar_height_pixels;
+use crate::features::remote_input::pointer::{self, MouseTarget, PenPoint, TouchIds, TouchPoint};
+use crate::media::geometry::video_rect;
 type VideoSize = Arc<Mutex<Option<(u32, u32)>>>;
 use crate::features::remote_input::{BUTTONS, MouseMode, RemoteInput};
 use crate::features::stream_control::StreamControlHandle;
@@ -113,51 +117,35 @@ impl Target {
             )
             .is_ok()
     }
-    pub(super) fn position(&self, mut point: POINT, dragging: bool) -> Option<(i32, f64, f64)> {
-        let (width, height) =
-            (*self.video_size.lock().unwrap_or_else(|p| p.into_inner()))?;
+    pub(super) fn position(&self, mut point: POINT, dragging: bool) -> Option<pointer::Position> {
+        let frame = (*self.video_size.lock().unwrap_or_else(|p| p.into_inner()))?;
         if !unsafe { ScreenToClient(HWND(self.hwnd as _), &mut point).as_bool() } {
             return None;
         }
-        let ppp = self.context.pixels_per_point();
-        let logical = egui::pos2(point.x as f32 / ppp, point.y as f32 / ppp);
-        if !dragging && self.resize_edges {
-            let size = egui::vec2(self.output[0] as f32 / ppp, self.output[1] as f32 / ppp);
-            if logical.x < 6.0
-                || logical.x >= size.x - 6.0
-                || logical.y >= size.y - 6.0
-                || (logical.y >= size.y - 12.0 && (logical.x < 12.0 || logical.x >= size.x - 12.0))
-            {
-                return None;
-            }
-        }
+        let point = [point.x, point.y];
         if !dragging
-            && self
-                .context
-                .layer_id_at(logical)
-                .is_some_and(|layer| layer.order != egui::Order::Background)
+            && pointer::hits_ui(
+                point,
+                self.output,
+                self.context.pixels_per_point(),
+                self.resize_edges,
+                |[x, y]| {
+                    self.context
+                        .layer_id_at(egui::pos2(x, y))
+                        .is_some_and(|layer| layer.order != egui::Order::Background)
+                },
+            )
         {
             return None;
         }
         let rect = video_rect(
-            self.control.presentation_size(self.track, (width, height)),
+            self.control.presentation_size(self.track, frame),
             (self.output[0], self.output[1]),
             self.top,
         );
-        let x = point.x - rect.left;
-        let y = point.y - rect.top;
-        let w = rect.right - rect.left;
-        let h = rect.bottom - rect.top;
-        if w <= 0 || h <= 0 || (!dragging && (x < 0 || y < 0 || x >= w || y >= h)) {
-            return None;
-        }
-        let (screen, remote_w, remote_h) = self.control.mouse_screen(self.track)?;
-        // The host rounds ratio*screen_size, so stop at its last physical pixel.
-        let x = (f64::from(x.clamp(0, w - 1)) / f64::from(w))
-            .min(1.0 - 1.0 / f64::from(remote_w.max(1)));
-        let y = (f64::from(y.clamp(0, h - 1)) / f64::from(h))
-            .min(1.0 - 1.0 / f64::from(remote_h.max(1)));
-        Some((screen, x, y))
+        pointer::position(rect, point, dragging, || {
+            self.control.mouse_screen(self.track)
+        })
     }
 }
 
@@ -168,22 +156,6 @@ pub(super) struct RawRouter(
     std::sync::atomic::AtomicBool,
     Mutex<TouchIds>,
 );
-
-/// Windows pointer IDs of forwarded touch contacts → wire IDs 1..=255.
-#[derive(Default)]
-struct TouchIds(std::collections::BTreeMap<u32, u8>);
-
-impl TouchIds {
-    fn assign(&mut self, pointer: u32) -> Option<u8> {
-        if let Some(id) = self.0.get(&pointer) {
-            return Some(*id);
-        }
-        let used: std::collections::BTreeSet<u8> = self.0.values().copied().collect();
-        let id = (1..=255u8).find(|id| !used.contains(id))?;
-        self.0.insert(pointer, id);
-        Some(id)
-    }
-}
 
 /// `GetMessageExtraInfo` / raw input signature of mouse input Windows makes
 /// from touch (bit 0x80 set) and pen (`MI_WP_SIGNATURE`).
@@ -228,17 +200,18 @@ impl RawRouter {
         {
             return false;
         }
-        let Some((width, height)) =
-            *target.video_size.lock().unwrap_or_else(|p| p.into_inner())
+        let Some((width, height)) = *target.video_size.lock().unwrap_or_else(|p| p.into_inner())
         else {
             return false;
         };
         let rect = video_rect(
-            target.control.presentation_size(target.track, (width, height)),
+            target
+                .control
+                .presentation_size(target.track, (width, height)),
             (target.output[0], target.output[1]),
             target.top,
         );
-        point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+        pointer::in_picture(rect, [point.x, point.y])
     }
     fn wheel(&self, owner: u64, delta: winit::event::MouseScrollDelta) {
         let Some(target) = self.0.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
@@ -250,7 +223,10 @@ impl RawRouter {
         }
         // Windows winit emits LineDelta from signed WM_MOUSE[H]WHEEL / 120,
         // and reverses horizontal direction. Recover native units, including 1.
-        let Some([x, y]) = wheel_units(delta) else {
+        let winit::event::MouseScrollDelta::LineDelta(x, y) = delta else {
+            return;
+        };
+        let Some(units) = pointer::wheel_units(-x, y) else {
             return;
         };
         let input = target.control.mouse();
@@ -264,14 +240,10 @@ impl RawRouter {
         if unsafe { GetCursorPos(&mut point) }.is_err() {
             return;
         }
-        if !input.relative_mode() {
-            let Some((screen, x, y)) = target.position(point, input.owner_holds_buttons(owner))
-            else {
-                return;
-            };
-            input.absolute(owner, screen, x, y);
-        }
-        input.wheel(owner, x, y);
+        MouseTarget::resolve(input.relative_mode(), || {
+            target.position(point, input.owner_holds_buttons(owner))
+        })
+        .wheel(input, owner, units);
     }
 
     fn install(&self, mut target: Target) {
@@ -449,17 +421,10 @@ impl RawRouter {
         if held && target.reverse_drag(msg.pt) {
             return false;
         }
-        let relative = input.relative_mode();
-        // Captured relative input is already accepted independently of pointer
-        // position. Avoid contending with egui/layout on every high-rate report.
-        let position = if relative {
-            None
-        } else {
-            target.position(msg.pt, held)
-        };
-        let accepted = relative || position.is_some();
+        let location =
+            MouseTarget::resolve(input.relative_mode(), || target.position(msg.pt, held));
         if !host_input
-            && accepted
+            && location.accepted()
             && mouse.usFlags.0 & 1 == 0
             && (mouse.lLastX != 0 || mouse.lLastY != 0)
         {
@@ -472,22 +437,13 @@ impl RawRouter {
                 input.warn_high_polling(hz);
             }
         }
-        if !relative {
-            if let Some((screen, x, y)) = position {
-                input.absolute(target.owner(), screen, x, y);
-            }
-        } else if mouse.usFlags.0 & 1 == 0 {
-            input.relative(target.owner(), mouse.lLastX, mouse.lLastY);
-        }
-        for (button, down) in button_edges(flags) {
-            #[cfg(feature = "plugins")]
-            plugin_button(target.owner(), button, down);
-            // UP is routed even outside the video, but the shared owner ledger
-            // rejects releases for keys this window did not press.
-            if !down || accepted {
-                input.button(target.owner(), button, down);
-            }
-        }
+        let delta = (mouse.usFlags.0 & 1 == 0).then_some([mouse.lLastX, mouse.lLastY]);
+        location.report(
+            input,
+            target.owner(),
+            delta,
+            button_edges(target.owner(), flags),
+        );
         // Do not also forward raw wheel flags: WM_MOUSE[H]WHEEL is the sole
         // wheel source.
         false
@@ -499,15 +455,9 @@ impl RawRouter {
     fn pointer_message(&self, msg: &MSG) {
         use crate::protocol::peer::feature;
         use windows::Win32::UI::Input::Pointer::{
-            GetPointerFrameTouchInfo, GetPointerPenInfoHistory, GetPointerType, POINTER_FLAG_CANCELED,
-            POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP,
-            POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+            GetPointerFrameTouchInfo, GetPointerPenInfoHistory, GetPointerType,
         };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
-            PEN_MASK_TILT_X, PEN_MASK_TILT_Y, POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, TOUCH_MASK_ORIENTATION,
-            TOUCH_MASK_PRESSURE,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::{POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH};
         let Some(target) = self.0.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
             return;
         };
@@ -527,132 +477,45 @@ impl RawRouter {
         if kind == PT_TOUCH && target.control.peer_supports(feature::TOUCH) {
             let mut frame = [POINTER_TOUCH_INFO::default(); 10];
             let mut count = frame.len() as u32;
-            if unsafe { GetPointerFrameTouchInfo(id, &mut count, Some(frame.as_mut_ptr())) }.is_err() {
+            if unsafe { GetPointerFrameTouchInfo(id, &mut count, Some(frame.as_mut_ptr())) }
+                .is_err()
+            {
                 return;
             }
-            let mut ids = self.3.lock().unwrap_or_else(|p| p.into_inner());
-            let mut screen = None;
-            let mut contacts = Vec::new();
-            for info in &frame[..(count as usize).min(frame.len())] {
-                let pointer = info.pointerInfo.pointerId;
-                let flags = info.pointerInfo.pointerFlags;
-                use crate::protocol::pointer::TouchPhase;
-                let phase = if flags.contains(POINTER_FLAG_CANCELED) {
-                    TouchPhase::Cancel
-                } else if flags.contains(POINTER_FLAG_UP) {
-                    TouchPhase::Up
-                } else if flags.contains(POINTER_FLAG_DOWN) {
-                    TouchPhase::Down
-                } else if flags.contains(POINTER_FLAG_INCONTACT) {
-                    TouchPhase::Move
-                } else {
-                    continue;
-                };
-                // Contacts starting outside the picture stay local.
-                let down = phase == TouchPhase::Down;
-                if !down && !ids.0.contains_key(&pointer) {
-                    continue;
-                }
-                let Some((s, x, y)) = target.position(info.pointerInfo.ptPixelLocation, !down) else {
-                    continue;
-                };
-                if screen.is_some_and(|screen| screen != s) {
-                    continue;
-                }
-                screen = Some(s);
-                let Some(wire) = ids.assign(pointer) else {
-                    continue;
-                };
-                if matches!(phase, TouchPhase::Up | TouchPhase::Cancel) {
-                    ids.0.remove(&pointer);
-                }
-                contacts.push(crate::protocol::pointer::Contact {
-                    id: u32::from(wire),
-                    phase: phase as i32,
-                    x: x as f32,
-                    y: y as f32,
-                    pressure: if info.touchMask & TOUCH_MASK_PRESSURE != 0 {
-                        (info.pressure.min(1024) as f32 / 1024.0).max(0.0)
-                    } else {
-                        0.0
-                    },
-                    width: 0.0,
-                    height: 0.0,
-                    orientation: if info.touchMask & TOUCH_MASK_ORIENTATION != 0 {
-                        info.orientation % 360
-                    } else {
-                        0
-                    },
-                });
-            }
-            drop(ids);
-            if let Some(screen) = screen {
+            let points = frame[..(count as usize).min(frame.len())]
+                .iter()
+                .filter_map(touch_point);
+            let frame = self
+                .3
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .frame(points, |point, dragging| target.position(point, dragging));
+            if let Some((screen, contacts)) = frame {
                 input.touch(target.owner(), screen, contacts);
             }
         } else if kind == PT_PEN && target.control.peer_supports(feature::PEN) {
             let mut history = [POINTER_PEN_INFO::default(); 16];
             let mut count = history.len() as u32;
-            if unsafe { GetPointerPenInfoHistory(id, &mut count, Some(history.as_mut_ptr())) }.is_err() {
+            if unsafe { GetPointerPenInfoHistory(id, &mut count, Some(history.as_mut_ptr())) }
+                .is_err()
+            {
                 return;
             }
-            let mut screen = None;
-            let mut samples = Vec::new();
-            // Newest first in the history: send oldest first.
-            for info in history[..(count as usize).min(history.len())].iter().rev() {
-                use crate::protocol::pointer::PenPhase;
-                let flags = info.pointerInfo.pointerFlags;
-                let contact = flags.contains(POINTER_FLAG_INCONTACT);
-                let phase = if flags.contains(POINTER_FLAG_CANCELED) {
-                    PenPhase::Cancel
-                } else if flags.contains(POINTER_FLAG_UP) {
-                    PenPhase::Up
-                } else if flags.contains(POINTER_FLAG_DOWN) {
-                    PenPhase::Down
-                } else if contact {
-                    PenPhase::Move
-                } else if flags.contains(POINTER_FLAG_INRANGE) && msg.message != WM_POINTERLEAVE {
-                    PenPhase::Hover
-                } else {
-                    PenPhase::Leave
-                };
-                let position = target.position(info.pointerInfo.ptPixelLocation, contact || phase == PenPhase::Up);
-                let (s, x, y) = match (position, phase) {
-                    (Some(p), _) => p,
-                    // Hovering out of the picture: out of range for the host.
-                    (None, PenPhase::Hover | PenPhase::Leave) => match screen {
-                        Some(s) => (s, 0.0, 0.0),
-                        None => match target.control.mouse_screen(target.track) {
-                            Some((s, _, _)) => (s, 0.0, 0.0),
-                            None => continue,
-                        },
-                    },
-                    (None, _) => continue,
-                };
-                let phase = if position.is_none() { PenPhase::Leave } else { phase };
-                screen = Some(s);
-                let mask = info.penMask;
-                samples.push(crate::protocol::pointer::PenSample {
-                    phase: phase as i32,
-                    x: x as f32,
-                    y: y as f32,
-                    pressure: if mask & PEN_MASK_PRESSURE != 0 {
-                        info.pressure.min(1024) as f32 / 1024.0
-                    } else if contact {
-                        0.5
-                    } else {
-                        0.0
-                    },
-                    tilt_x: if mask & PEN_MASK_TILT_X != 0 { info.tiltX.clamp(-90, 90) } else { 0 },
-                    tilt_y: if mask & PEN_MASK_TILT_Y != 0 { info.tiltY.clamp(-90, 90) } else { 0 },
-                    twist: if mask & PEN_MASK_ROTATION != 0 { info.rotation % 360 } else { 0 },
-                    buttons: u32::from(info.penFlags & PEN_FLAG_BARREL != 0)
-                        | (u32::from(info.penFlags & (PEN_FLAG_INVERTED | PEN_FLAG_ERASER) != 0) << 1),
-                    age_us: 0,
-                });
-            }
-            if let Some(screen) = screen
-                && !samples.is_empty()
-            {
+            // Windows provides the most recent sample first.
+            let points = history[..(count as usize).min(history.len())]
+                .iter()
+                .rev()
+                .map(|info| pen_point(info, msg.message == WM_POINTERLEAVE));
+            if let Some((screen, samples)) = pointer::pen_history(
+                points,
+                |point, captured| target.position(point, captured),
+                || {
+                    target
+                        .control
+                        .mouse_screen(target.track)
+                        .map(|(screen, _, _)| screen)
+                },
+            ) {
                 input.pen(target.owner(), screen, samples);
             }
         }
@@ -688,22 +551,93 @@ impl RawRouter {
         if target.reverse_drag(msg.pt) {
             return;
         }
-        let relative = input.relative_mode();
-        let position = if relative {
-            None
+        let owner = target.owner();
+        MouseTarget::resolve(input.relative_mode(), || {
+            target.position(msg.pt, input.owner_holds_buttons(owner))
+        })
+        .report(input, owner, None, button_edges(owner, flags));
+    }
+}
+
+fn touch_point(info: &POINTER_TOUCH_INFO) -> Option<TouchPoint<POINT>> {
+    use crate::protocol::pointer::TouchPhase;
+    use windows::Win32::UI::WindowsAndMessaging::{TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE};
+    let flags = info.pointerInfo.pointerFlags;
+    let phase = if flags.contains(POINTER_FLAG_CANCELED) {
+        TouchPhase::Cancel
+    } else if flags.contains(POINTER_FLAG_UP) {
+        TouchPhase::Up
+    } else if flags.contains(POINTER_FLAG_DOWN) {
+        TouchPhase::Down
+    } else if flags.contains(POINTER_FLAG_INCONTACT) {
+        TouchPhase::Move
+    } else {
+        return None;
+    };
+    Some(TouchPoint {
+        id: u64::from(info.pointerInfo.pointerId),
+        phase,
+        point: info.pointerInfo.ptPixelLocation,
+        pressure: if info.touchMask & TOUCH_MASK_PRESSURE != 0 {
+            info.pressure.min(1024) as f32 / 1024.0
         } else {
-            target.position(msg.pt, input.owner_holds_buttons(target.owner()))
-        };
-        if let Some((screen, x, y)) = position {
-            input.absolute(target.owner(), screen, x, y);
-        }
-        for (button, down) in button_edges(flags) {
-            #[cfg(feature = "plugins")]
-            plugin_button(target.owner(), button, down);
-            if !down || relative || position.is_some() {
-                input.button(target.owner(), button, down);
-            }
-        }
+            0.0
+        },
+        orientation: if info.touchMask & TOUCH_MASK_ORIENTATION != 0 {
+            info.orientation % 360
+        } else {
+            0
+        },
+    })
+}
+
+fn pen_point(info: &POINTER_PEN_INFO, leaving: bool) -> PenPoint<POINT> {
+    use crate::protocol::pointer::PenPhase;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
+        PEN_MASK_TILT_X, PEN_MASK_TILT_Y,
+    };
+    let flags = info.pointerInfo.pointerFlags;
+    let contact = flags.contains(POINTER_FLAG_INCONTACT);
+    let phase = if flags.contains(POINTER_FLAG_CANCELED) {
+        PenPhase::Cancel
+    } else if flags.contains(POINTER_FLAG_UP) {
+        PenPhase::Up
+    } else if flags.contains(POINTER_FLAG_DOWN) {
+        PenPhase::Down
+    } else if contact {
+        PenPhase::Move
+    } else if flags.contains(POINTER_FLAG_INRANGE) && !leaving {
+        PenPhase::Hover
+    } else {
+        PenPhase::Leave
+    };
+    let mask = info.penMask;
+    PenPoint {
+        phase,
+        point: info.pointerInfo.ptPixelLocation,
+        contact,
+        pressure: (mask & PEN_MASK_PRESSURE != 0)
+            .then_some(info.pressure.min(1024) as f32 / 1024.0),
+        tilt: [
+            if mask & PEN_MASK_TILT_X != 0 {
+                info.tiltX
+            } else {
+                0
+            },
+            if mask & PEN_MASK_TILT_Y != 0 {
+                info.tiltY
+            } else {
+                0
+            },
+        ],
+        twist: if mask & PEN_MASK_ROTATION != 0 {
+            info.rotation
+        } else {
+            0
+        },
+        buttons: u32::from(info.penFlags & PEN_FLAG_BARREL != 0)
+            | (u32::from(info.penFlags & (PEN_FLAG_INVERTED | PEN_FLAG_ERASER) != 0) << 1),
     }
 }
 
@@ -740,16 +674,8 @@ fn host_button_flags(msg: &MSG) -> Option<u16> {
     })
 }
 
-fn wheel_units(delta: winit::event::MouseScrollDelta) -> Option<[i32; 2]> {
-    let winit::event::MouseScrollDelta::LineDelta(x, y) = delta else {
-        return None;
-    };
-    (x.is_finite() && y.is_finite())
-        .then(|| [(-x * 120.0).round() as i32, (y * 120.0).round() as i32])
-}
-
-fn button_edges(flags: u16) -> impl Iterator<Item = (u32, bool)> {
-    BUTTONS
+fn button_edges(_owner: u64, flags: u16) -> impl Iterator<Item = (u32, bool)> {
+    let edges = BUTTONS
         .into_iter()
         .enumerate()
         .flat_map(move |(index, button)| {
@@ -759,7 +685,10 @@ fn button_edges(flags: u16) -> impl Iterator<Item = (u32, bool)> {
                 .into_iter()
                 .filter(|(_, _, present)| *present)
                 .map(|(button, down, _)| (button, down))
-        })
+        });
+    #[cfg(feature = "plugins")]
+    let edges = edges.inspect(move |&(button, down)| plugin_button(_owner, button, down));
+    edges
 }
 
 pub(super) struct WindowMouse {
@@ -786,7 +715,9 @@ impl WindowMouse {
         // winit registers windows for WM_TOUCH where a digitizer exists; touch
         // must arrive as WM_POINTER to be read with its frame and pressure.
         if owner != 0 {
-            let _ = unsafe { windows::Win32::UI::Input::Touch::UnregisterTouchWindow(HWND(owner as _)) };
+            let _ = unsafe {
+                windows::Win32::UI::Input::Touch::UnregisterTouchWindow(HWND(owner as _))
+            };
         }
         let ctx = context.clone();
         Self {
@@ -863,20 +794,15 @@ impl WindowMouse {
         track: i32,
         video_size: &VideoSize,
         intercept_shortcuts: bool,
-        menu_open: bool,
+        attentive: bool,
         event_loop: &ActiveEventLoop,
     ) {
         let mode = self.input.mode();
         let relative = self.input.relative_mode();
         let frame_size = *video_size.lock().unwrap_or_else(|p| p.into_inner());
-        if !window.has_focus()
-            || window.is_minimized().unwrap_or(false)
+        if !attentive
             || mode == MouseMode::View
             || control.drag_drop().interactive()
-            || menu_open
-            || context.any_popup_open()
-            || context.memory(|m| m.top_modal_layer().is_some())
-            || context.text_edit_focused()
             || frame_size.is_none()
         {
             self.release(window);
@@ -893,14 +819,8 @@ impl WindowMouse {
                     (size.width, size.height),
                     title_bar_height_pixels(window),
                 );
-                remote_position = Some(winit::dpi::PhysicalPosition::new(
-                    f64::from(rect.left)
-                        + (point[0] * f64::from(rect.right - rect.left))
-                            .min(f64::from((rect.right - rect.left - 1).max(0))),
-                    f64::from(rect.top)
-                        + (point[1] * f64::from(rect.bottom - rect.top))
-                            .min(f64::from((rect.bottom - rect.top - 1).max(0))),
-                ));
+                let [x, y] = pointer::restore_position(rect, point);
+                remote_position = Some(winit::dpi::PhysicalPosition::new(x, y));
             }
             // Smart cursor transitions change pointer presentation, not the
             // user's held-button state. Explicit pause/exit uses release().
@@ -949,7 +869,8 @@ impl WindowMouse {
                 y: local_center.y,
             };
             if !unsafe { ClientToScreen(HWND(self.owner as _), &mut center).as_bool() } {
-                self.input.fail(t().viewer.mouse_capture_area_unknown.into());
+                self.input
+                    .fail(t().viewer.mouse_capture_area_unknown.into());
                 self.release(window);
                 return;
             }
@@ -994,22 +915,13 @@ impl WindowMouse {
                     .as_ref()
                     .is_none_or(|shape| !Arc::ptr_eq(shape, &remote.image));
                 let scale = match (frame_size, control.mouse_screen(track)) {
-                    (Some((width, height)), Some((_, remote_w, remote_h)))
-                        if remote_w > 0 && remote_h > 0 =>
-                    {
+                    (Some((width, height)), Some((_, remote_w, remote_h))) => {
                         let rect = video_rect(
                             control.presentation_size(track, (width, height)),
                             (size.width, size.height),
                             target.top,
                         );
-                        // Scale by physical display area / peer
-                        // screen area, not encoded resolution, with a 50% floor.
-                        // inner_size is already physical: do not apply DPI twice.
-                        (f64::from((rect.right - rect.left).max(1))
-                            * f64::from((rect.bottom - rect.top).max(1))
-                            / (f64::from(remote_w) * f64::from(remote_h)))
-                        .sqrt()
-                        .max(0.5)
+                        pointer::cursor_scale(rect, [remote_w, remote_h])
                     }
                     _ => 1.0,
                 };
@@ -1035,7 +947,8 @@ impl WindowMouse {
                     .map_or([remote.image.width, remote.image.height], |source| {
                         source.size
                     });
-                let dimensions = cursor_dimensions(source_size, scale);
+                let dimensions =
+                    pointer::cursor_dimensions(source_size, scale, winit::window::MAX_CURSOR_SIZE);
                 if changed || self.cursor_size != dimensions {
                     self.system_cursor = None;
                     self.cursor = make_cursor(
@@ -1136,12 +1049,6 @@ fn decode_cursor(
         "cursor dimensions mismatch"
     );
     Ok(Some(image))
-}
-
-fn cursor_dimensions(size: [u32; 2], scale: f64) -> [u32; 2] {
-    let limit = f64::from(winit::window::MAX_CURSOR_SIZE);
-    let scale = scale.min(limit / f64::from(size[0].max(size[1]).max(1)));
-    size.map(|n| (f64::from(n) * scale).floor().max(1.0) as u32)
 }
 
 fn scaled_cursor_pixels(image: &image::RgbaImage, dimensions: [u32; 2]) -> Vec<u8> {

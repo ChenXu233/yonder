@@ -2,8 +2,9 @@
 //! COM callbacks may pump the calling thread's messages;
 //! no RefCell borrow or application mutex is held across a call into OLE/network.
 use super::formats::{self, Format};
-use farwing_client_core::features::clipboard::exchange::safe_name;
 use super::*;
+use farwing_client_core::features::clipboard::exchange::safe_name;
+use farwing_client_core::features::drag_drop::{FileOfferStatus, file_summary};
 use std::{
     cell::{Cell, RefCell},
     io::{Read, Seek, SeekFrom},
@@ -53,17 +54,25 @@ fn clipboard_retry<T>(
 const REMOTE_MARKER: &str = "Farwing.Clipboard.Remote";
 const WAKE: u32 = WM_APP + 73;
 pub(super) enum Command {
-    Activate(Weak<Inner>),
+    Activate(Weak<Session>),
     Remove(u64),
     /// The peer's offer: epoch, offer number, formats, and whether it
     /// answers our `Pull` (applied even without automatic sync).
-    Offer(Weak<Inner>, u64, u32, Vec<wire::Format>, bool),
+    /// An isolated drag delivers files to its own receiver without using OLE's clipboard.
+    Offer(
+        Weak<Session>,
+        u64,
+        u32,
+        Vec<wire::Format>,
+        bool,
+        Option<mpsc::Sender<FileOffer>>,
+    ),
     /// A peer request: epoch, request ID, body.
-    Request(Weak<Inner>, u64, u32, Body),
+    Request(Weak<Session>, u64, u32, Body),
     /// The peer stopped reading the files of our offer (session, offer).
     Release(u64, u32),
     PublishFiles(
-        Weak<Inner>,
+        Weak<Session>,
         u64,
         PreparedFiles,
         tokio::sync::oneshot::Sender<Result<(), String>>,
@@ -89,7 +98,7 @@ impl Drop for Writing {
 }
 struct State {
     receiver: Receiver<Command>,
-    sessions: HashMap<u64, Weak<Inner>>,
+    sessions: HashMap<u64, Weak<Session>>,
     /// Our current offer per session: source, formats, offer number.
     published: HashMap<u64, (Arc<LocalSource>, Vec<Format>, u32)>,
     /// File lists the peer is reading, by session and offer.
@@ -224,8 +233,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_CLOSE => {
             for s in sessions() {
-                s.active.store(false, Ordering::Release);
-                s.cancel_pending();
+                s.shutdown();
             }
             retire_owner(true);
             unsafe { PostQuitMessage(0) };
@@ -256,7 +264,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         unsafe { DefWindowProcW(hwnd, msg, w, l) }
     }
 }
-fn sessions() -> Vec<Arc<Inner>> {
+fn sessions() -> Vec<Arc<Session>> {
     STATE.with(|s| {
         s.borrow()
             .as_ref()
@@ -264,14 +272,14 @@ fn sessions() -> Vec<Arc<Inner>> {
                 s.sessions
                     .values()
                     .filter_map(Weak::upgrade)
-                    .filter(|s| s.valid(s.epoch.load(Ordering::Acquire)))
+                    .filter(|s| s.valid(s.epoch()))
                     .collect()
             })
             .unwrap_or_default()
     })
 }
 fn set_error_all(error: String) {
-    for s in sessions().into_iter().filter(|s| s.file_offers.is_none()) {
+    for s in sessions().into_iter().filter(|s| !s.files_only()) {
         s.fail(error.clone());
     }
 }
@@ -373,7 +381,7 @@ fn process(command: Command) {
                 let offer = s.offer(epoch, links.iter().map(|v| v.wire.clone()).collect())?;
                 STATE.with(|slot| {
                     if let Some(state) = slot.borrow_mut().as_mut() {
-                        state.published.insert(s.id, (source, links, offer));
+                        state.published.insert(s.id(), (source, links, offer));
                     }
                 });
                 Ok(())
@@ -384,7 +392,7 @@ fn process(command: Command) {
             if let Some(s) = weak.upgrade() {
                 STATE.with(|v| {
                     if let Some(v) = v.borrow_mut().as_mut() {
-                        v.sessions.insert(s.id, Arc::downgrade(&s));
+                        v.sessions.insert(s.id(), Arc::downgrade(&s));
                     }
                 });
             }
@@ -398,7 +406,7 @@ fn process(command: Command) {
                 v.sessions.remove(&id);
                 v.published.remove(&id);
                 v.tasks.retain(|(s, _), _| *s != id);
-                v.owner.as_ref().is_some_and(|(_, o)| o.session.id == id)
+                v.owner.as_ref().is_some_and(|(_, o)| o.session.id() == id)
             });
             if clear {
                 retire_owner(true);
@@ -409,12 +417,12 @@ fn process(command: Command) {
                 v.tasks.remove(&(session, offer));
             }
         }),
-        Command::Offer(weak, epoch, offer, formats, pulled) => {
+        Command::Offer(weak, epoch, offer, formats, pulled, file_offers) => {
             if let Some(s) = weak
                 .upgrade()
-                .filter(|s| s.valid(epoch) && (pulled || s.auto.load(Ordering::Acquire)))
+                .filter(|s| s.valid(epoch) && (pulled || s.auto()))
             {
-                if let Err(e) = set_offer(s.clone(), epoch, offer, formats) {
+                if let Err(e) = set_offer(s.clone(), epoch, offer, formats, file_offers) {
                     s.fail(e.to_string());
                 }
             }
@@ -442,9 +450,15 @@ fn process(command: Command) {
         }
     }
 }
-fn set_offer(s: Arc<Inner>, epoch: u64, offer: u32, formats: Vec<wire::Format>) -> Result<()> {
+fn set_offer(
+    s: Arc<Session>,
+    epoch: u64,
+    offer: u32,
+    formats: Vec<wire::Format>,
+    file_offers: Option<mpsc::Sender<FileOffer>>,
+) -> Result<()> {
     ensure!(
-        s.file_offers.is_none() || !formats.is_empty(),
+        !s.files_only() || !formats.is_empty(),
         "{}",
         t().features.clipboard_empty_file_offer
     );
@@ -452,7 +466,7 @@ fn set_offer(s: Arc<Inner>, epoch: u64, offer: u32, formats: Vec<wire::Format>) 
         retire_owner(false);
         let _writing = Writing::new();
         clipboard_retry(|| unsafe { OleSetClipboard(None::<&IDataObject>) })?;
-        *lock(&s.error) = None;
+        s.clear_error();
         STATE.with(|v| {
             if let Some(v) = v.borrow_mut().as_mut() {
                 v.sequence = unsafe { GetClipboardSequenceNumber() };
@@ -479,10 +493,10 @@ fn set_offer(s: Arc<Inner>, epoch: u64, offer: u32, formats: Vec<wire::Format>) 
         }
     }
     if links.is_empty() {
-        ensure!(s.file_offers.is_none(), "{}", t().features.clipboard_no_file_format);
+        ensure!(!s.files_only(), "{}", t().features.clipboard_no_file_format);
         return Ok(());
     }
-    if s.file_offers.is_some() {
+    if s.files_only() {
         ensure!(
             is_files
                 && s.file_allowed()
@@ -496,7 +510,7 @@ fn set_offer(s: Arc<Inner>, epoch: u64, offer: u32, formats: Vec<wire::Format>) 
         retire_owner(false);
     }
     let offer = Arc::new(RemoteOffer {
-        file_operation: s.file_offers.is_some(),
+        file_operation: s.files_only(),
         failure: Mutex::new(None),
         session: s,
         epoch,
@@ -516,16 +530,16 @@ fn set_offer(s: Arc<Inner>, epoch: u64, offer: u32, formats: Vec<wire::Format>) 
         async_result: AtomicI32::new(0),
         bytes_read: AtomicU64::new(0),
     });
-    if let Some(sender) = &offer.session.file_offers {
+    if let Some(sender) = file_offers {
         sender
-            .try_send(FileOffer(offer.clone()))
+            .try_send(FileOffer(offer))
             .map_err(|_| anyhow!("{}", t().features.clipboard_offer_receiver_busy))?;
         return Ok(());
     }
     let object = data_object(offer.clone());
     let _writing = Writing::new();
     clipboard_retry(|| unsafe { OleSetClipboard(&object) })?;
-    *lock(&offer.session.error) = None;
+    offer.session.clear_error();
     STATE.with(|s| {
         if let Some(s) = s.borrow_mut().as_mut() {
             s.owner = Some((object, offer));
@@ -549,7 +563,7 @@ fn local_change() -> Result<()> {
     // copy the host clipboard on demand (`Pull`).
     let sessions = sessions()
         .into_iter()
-        .filter(|s| s.file_offers.is_none() && s.auto.load(Ordering::Acquire))
+        .filter(|s| !s.files_only() && s.auto())
         .collect::<Vec<_>>();
     if sessions.is_empty() {
         return Ok(());
@@ -597,22 +611,22 @@ fn local_change() -> Result<()> {
         if links.is_empty() && !ids.is_empty() {
             STATE.with(|v| {
                 if let Some(v) = v.borrow_mut().as_mut() {
-                    v.published.remove(&session.id);
+                    v.published.remove(&session.id());
                 }
             });
             continue;
         }
         let offer = session.offer(
-            session.epoch.load(Ordering::Acquire),
+            session.epoch(),
             links.iter().map(|f| f.wire.clone()).collect(),
         )?;
         STATE.with(|v| {
             if let Some(v) = v.borrow_mut().as_mut() {
                 v.published
-                    .insert(session.id, (source.clone(), links, offer));
+                    .insert(session.id(), (source.clone(), links, offer));
             }
         });
-        *lock(&session.error) = None;
+        session.clear_error();
     }
     Ok(())
 }
@@ -662,7 +676,7 @@ fn describe(object: IDataObject) -> Result<(Arc<LocalSource>, Vec<(u32, String)>
 /// Answer `Pull`: offer the current system clipboard to this session now,
 /// whatever its automatic-sync state. Contents the source excluded from
 /// monitoring are refused.
-fn pull(s: &Arc<Inner>, epoch: u64, id: u32) -> Result<()> {
+fn pull(s: &Arc<Session>, epoch: u64, id: u32) -> Result<()> {
     use farwing_protocol::peer::error_code;
     let object = clipboard_retry(|| unsafe { OleGetClipboard() })?;
     if excluded(&object) {
@@ -674,7 +688,7 @@ fn pull(s: &Arc<Inner>, epoch: u64, id: u32) -> Result<()> {
     let offer = s.next_offer();
     STATE.with(|v| {
         if let Some(v) = v.borrow_mut().as_mut() {
-            v.published.insert(s.id, (source, links.clone(), offer));
+            v.published.insert(s.id(), (source, links.clone(), offer));
         }
     });
     tracing::info!(formats = links.len(), "host clipboard pulled by a participant");
@@ -893,12 +907,6 @@ pub(super) struct PreparedFiles {
     items: Vec<LocalFile>,
     summary: FileSummary,
 }
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct FileSummary {
-    pub count: u32,
-    pub bytes: u64,
-    pub first_name: String,
-}
 impl PreparedFiles {
     pub fn summary(&self) -> FileSummary {
         self.summary.clone()
@@ -930,30 +938,6 @@ pub(super) fn prepare_files(
     }
     let summary = file_summary(items.iter().map(|v| &v.desc))?;
     Ok(PreparedFiles { items, summary })
-}
-fn file_summary<'a>(items: impl Iterator<Item = &'a FileItem>) -> Result<FileSummary> {
-    let mut summary = FileSummary {
-        count: 0,
-        bytes: 0,
-        first_name: String::new(),
-    };
-    for item in items {
-        if summary.first_name.is_empty() {
-            summary.first_name = item.path.clone();
-        }
-        ensure!(safe_name(&item.path), "{}", t().features.clipboard_unsafe_name);
-        summary.count += 1;
-        summary.bytes = summary
-            .bytes
-            .checked_add(item.size)
-            .ok_or_else(|| anyhow!("{}", t().features.clipboard_total_size_overflow))?;
-    }
-    ensure!(
-        summary.count > 0 && summary.count as usize <= MAX_FILES,
-        "{}",
-        t().features.clipboard_file_list_size
-    );
-    Ok(summary)
 }
 struct LocalFiles {
     items: Vec<LocalFile>,
@@ -1093,12 +1077,12 @@ impl LocalFiles {
     }
 }
 /// Answer a peer request from our current offer (on the clipboard STA).
-fn serve(s: &Arc<Inner>, epoch: u64, id: u32, body: Body) -> Result<()> {
+fn serve(s: &Arc<Session>, epoch: u64, id: u32, body: Body) -> Result<()> {
     use farwing_protocol::peer::error_code;
     let published = STATE.with(|v| {
         v.borrow()
             .as_ref()
-            .and_then(|v| v.published.get(&s.id).cloned())
+            .and_then(|v| v.published.get(&s.id()).cloned())
     });
     match body {
         Body::Fetch(fetch) => {
@@ -1136,7 +1120,7 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: u32, body: Body) -> Result<()> {
                 let existing = STATE.with(|v| {
                     v.borrow()
                         .as_ref()
-                        .and_then(|v| v.tasks.get(&(s.id, list.offer)).cloned())
+                        .and_then(|v| v.tasks.get(&(s.id(), list.offer)).cloned())
                 });
                 if let Some(files) = existing {
                     return Ok(files);
@@ -1152,7 +1136,7 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: u32, body: Body) -> Result<()> {
                     if v.tasks.len() >= 32 {
                         return false;
                     }
-                    v.tasks.insert((s.id, list.offer), files.clone());
+                    v.tasks.insert((s.id(), list.offer), files.clone());
                     true
                 });
                 ensure!(inserted, "{}", t().features.clipboard_too_many_reads);
@@ -1178,7 +1162,7 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: u32, body: Body) -> Result<()> {
             let files = STATE.with(|v| {
                 v.borrow()
                     .as_ref()
-                    .and_then(|v| v.tasks.get(&(s.id, read.offer)).cloned())
+                    .and_then(|v| v.tasks.get(&(s.id(), read.offer)).cloned())
             });
             let result = if s.file_allowed() {
                 files
@@ -1254,7 +1238,7 @@ fn descriptor_bytes(items: &[FileItem]) -> Result<Vec<u8>> {
 pub(super) struct RemoteOffer {
     file_operation: bool,
     failure: Mutex<Option<String>>,
-    pub(super) session: Arc<Inner>,
+    pub(super) session: Arc<Session>,
     pub(super) epoch: u64,
     /// The peer's offer number.
     offer: u32,
@@ -1276,30 +1260,29 @@ pub(super) struct RemoteOffer {
 }
 #[derive(Clone)]
 pub(crate) struct FileOffer(pub(super) Arc<RemoteOffer>);
-pub(crate) struct FileOfferStatus {
-    pub bytes_read: u64,
-    pub completed: Option<Result<(), String>>,
-}
 impl FileOffer {
-    pub fn prepare(&self) -> Result<FileSummary> {
-        file_summary(self.0.list()?.iter())
-    }
     pub fn object(&self) -> Result<IDataObject> {
         self.0.valid()?;
         Ok(data_object(self.0.clone()))
     }
-    pub fn dragging(&self, value: bool) {
+}
+
+impl farwing_client_core::features::drag_drop::FileOffer for FileOffer {
+    fn prepare(&self) -> Result<FileSummary> {
+        file_summary(self.0.list()?.iter())
+    }
+    fn dragging(&self, value: bool) {
         self.0.dragging.store(value, Ordering::Release);
     }
-    pub fn cancel(&self) {
+    fn cancel(&self) {
         self.0.cancel();
         self.0.session.cancel_pending();
     }
-    pub fn status(&self) -> FileOfferStatus {
+    fn status(&self) -> FileOfferStatus {
         let error = if self.0.file_operation {
             lock(&self.0.failure).clone()
         } else {
-            lock(&self.0.session.error).clone()
+            self.0.session.error()
         };
         let completed = if let Some(error) = error {
             Some(Err(error))

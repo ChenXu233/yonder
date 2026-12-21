@@ -12,13 +12,12 @@ use crate::media::{
 use crate::session::presence::PresenceState;
 use anyhow::{Context, Result};
 use assist::{AssistOperation, AssistUi};
+use farwing_client_core::account::device_sync::catalog;
 use messages::{DeviceMutation, GuiCommand, GuiEvent, MutationOutcome};
 use login_form::{LoginForm, LoginStep};
 use runtime::GuiWorker;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
-use tokio::task::JoinHandle;
 use view::{CenterUi, configure_visuals};
 
 mod assist;
@@ -27,7 +26,6 @@ pub(crate) mod friends;
 mod notices;
 mod recents;
 mod records;
-mod catalog;
 mod controlled_caption;
 mod device_status;
 mod device_sync;

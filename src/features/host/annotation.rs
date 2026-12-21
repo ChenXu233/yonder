@@ -1,286 +1,66 @@
-//! Session-owned Draw execution. Network callbacks never paint or query Windows.
-pub(crate) mod agent;
-mod model;
-
-use crate::media::capture::Screen;
-use crate::protocol::annotation::{self as protocol, Op, reason};
+//! The session worker paints on the current user's interactive desktop.
+use crate::platform::windows::{
+    annotation::Overlay,
+    host_service::{activity, process},
+};
+pub(crate) use annotation::{Context, Receiver};
 use anyhow::Result;
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use farwing_client_core::features::host::annotation::{self, Model, Outcome, Refusal};
 use tokio_util::sync::CancellationToken;
-use farwing_net::channel::{Channel, WeakChannel};
 
-#[derive(Clone, Default)]
-pub(crate) struct Context {
-    pub allowed: bool,
-    pub current: i32,
-    pub screens: Vec<Screen>,
-}
-
-/// Why a request was not applied.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
-    SignedOut,
-    Locked,
-    NotAllowed,
-    Off,
-    Invalid,
-    Failed,
-}
-
-impl Refusal {
-    fn reason(self) -> (&'static str, &'static str) {
-        match self {
-            Self::SignedOut => reason::SIGNED_OUT,
-            Self::Locked => reason::LOCKED,
-            Self::NotAllowed => reason::NOT_ALLOWED,
-            Self::Off => reason::OFF,
-            Self::Invalid => reason::INVALID,
-            Self::Failed => reason::FAILED,
-        }
-    }
-}
-
-pub(crate) type Outcome = std::result::Result<(), Refusal>;
-
-/// Requests that may wait for the renderer: as many as a controller keeps
-/// in flight (`stream_control::annotation::MAX_PENDING`).
-pub(crate) const QUEUE: usize = 512;
-/// A request that waited this long for the renderer is refused (the
-/// controller gives up on an answer after 10 s).
-const STALE: Duration = Duration::from_secs(5);
-
-struct Work {
-    generation: u64,
-    submitted: std::time::Instant,
-    op: Op,
-    reply: tokio::sync::oneshot::Sender<Outcome>,
-}
-struct Binding {
-    generation: u64,
-    channel: WeakChannel,
+pub(super) fn start(
     viewing: bool,
-    /// The overlay was dropped while the controller could not hear it.
-    reset: bool,
+    context: impl Fn() -> Context + Send + 'static,
+    cancel: CancellationToken,
+) -> (Receiver, tokio::task::JoinHandle<()>) {
+    Receiver::start::<Overlay>(viewing, context, cancel, activity::Work::new())
 }
-#[derive(Clone)]
-pub(crate) struct Receiver {
-    binding: Arc<Mutex<Binding>>,
-    input: mpsc::SyncSender<Work>,
-}
-impl Receiver {
-    pub fn start(
-        viewing: bool,
-        context: impl Fn() -> Context + Send + 'static,
-        cancel: CancellationToken,
-    ) -> (Self, tokio::task::JoinHandle<()>) {
-        let binding = Arc::new(Mutex::new(Binding {
-            generation: 0,
-            channel: WeakChannel::default(),
-            viewing,
-            reset: false,
-        }));
-        let (input, incoming) = mpsc::sync_channel::<Work>(QUEUE);
-        let state = binding.clone();
-        let activity = crate::platform::windows::host_service::activity::Work::new();
-        let worker = tokio::task::spawn_blocking(move || {
-            let _activity = activity;
-            let mut backend = agent::Backend::default();
-            let mut generation = 0;
-            // Requests that came while a run of `Draw`s was taken.
-            let mut waiting: std::collections::VecDeque<Work> = std::collections::VecDeque::new();
-            while !cancel.is_cancelled() {
-                let first = match waiting.pop_front() {
-                    Some(work) => Some(work),
-                    None => match incoming.recv_timeout(Duration::from_millis(50)) {
-                        Ok(work) => Some(work),
-                        Err(mpsc::RecvTimeoutError::Timeout) => None,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    },
-                };
-                // Points that queued up while drawing are drawn together:
-                // one drawing for the run, however long the scene.
-                let mut batch: Vec<Work> = first.into_iter().collect();
-                if batch.first().is_some_and(|w| matches!(w.op, Op::Draw(_))) {
-                    while let Some(next) = waiting.pop_front().or_else(|| incoming.try_recv().ok()) {
-                        if matches!(next.op, Op::Draw(_)) && batch.len() < 256 {
-                            batch.push(next);
-                        } else {
-                            waiting.push_front(next);
-                            break;
-                        }
-                    }
-                }
-                let mut context = context();
-                let current = {
-                    let b = super::lock(&state);
-                    context.allowed &= b.viewing && b.channel.upgrade().is_some();
-                    b.generation
-                };
-                if generation != current || !context.allowed {
-                    backend = agent::Backend::default();
-                    generation = current;
-                }
-                let refused: Vec<Option<Refusal>> = batch
-                    .iter()
-                    .map(|w| {
-                        if !context.allowed {
-                            Some(Refusal::NotAllowed)
-                        } else if w.generation != current {
-                            Some(Refusal::Off)
-                        } else if w.reply.is_closed() || w.submitted.elapsed() >= STALE {
-                            Some(Refusal::Failed)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                let ops: Vec<&Op> = batch
-                    .iter()
-                    .zip(&refused)
-                    .filter(|(_, refused)| refused.is_none())
-                    .map(|(w, _)| &w.op)
-                    .collect();
-                let mut outcomes = match backend.exchange(context, &ops, &cancel) {
-                    Ok(outcomes) => outcomes.into_iter(),
-                    Err(error) => {
-                        tracing::warn!(%error, "host annotation renderer failed; overlay cleared");
-                        backend = agent::Backend::default();
-                        vec![Err(Refusal::Failed); ops.len()].into_iter()
-                    }
-                };
-                let stale = |work: &Work| work.generation != super::lock(&state).generation || cancel.is_cancelled();
-                for (work, refused) in batch.into_iter().zip(refused) {
-                    let reply = match refused {
-                        Some(refusal) => Err(refusal),
-                        None => {
-                            let outcome = outcomes.next().unwrap_or(Err(Refusal::Failed));
-                            if stale(&work) { Err(Refusal::Off) } else { outcome }
-                        }
-                    };
-                    let _ = work.reply.send(reply);
-                }
-            }
-            // Session-owned native windows die before this worker completes.
-        });
-        (Self { binding, input }, worker)
+
+impl annotation::Overlay for Overlay {
+    type Session = u32;
+
+    fn session() -> Result<Option<u32>> {
+        // Keep UIAccess on the interactive resident. Never paint on Session 0.
+        let session = process::session(std::process::id())?;
+        Ok((session != 0 && session == process::active_session()).then_some(session))
     }
-    pub fn bind(&self, channel: &Channel) {
-        let mut b = super::lock(&self.binding);
-        b.generation = b.generation.wrapping_add(1);
-        b.channel = channel.downgrade();
-        b.reset = false;
+
+    fn open(session: u32) -> Result<Option<Self>> {
+        process::logged_on(session).then(Self::new).transpose()
     }
-    pub fn close(&self, channel: &Channel) {
-        let mut b = super::lock(&self.binding);
-        if b.channel.ptr_eq(&channel.downgrade()) {
-            b.generation = b.generation.wrapping_add(1);
-            b.channel = WeakChannel::default();
+
+    fn desktop(&self) -> Outcome {
+        if !process::logged_on(process::active_session()) {
+            Err(Refusal::SignedOut)
+        } else if !crate::platform::desktop_state::desktop_available() {
+            Err(Refusal::Locked)
+        } else {
+            Ok(())
         }
     }
-    /// Drop the overlay (the transport is gone); [`Self::notify_reset`]
-    /// tells the controller once it is back.
-    pub fn invalidate(&self) {
-        let mut b = super::lock(&self.binding);
-        b.generation = b.generation.wrapping_add(1);
-        b.reset = true;
+
+    fn pump(&self) {
+        Overlay::pump(self)
     }
-    /// Push `Reset` if the overlay was dropped since the controller last
-    /// heard.
-    pub async fn notify_reset(&self) {
-        let channel = {
-            let mut b = super::lock(&self.binding);
-            if !std::mem::take(&mut b.reset) {
-                return;
-            }
-            b.channel.upgrade()
-        };
-        if let Some(channel) = channel {
-            let _ = crate::transport::outbox::send(&channel, bytes::Bytes::from(protocol::reset())).await;
-        }
+    fn hide(&self) {
+        Overlay::hide(self)
     }
-    /// Whether this participant views the screens; the overlay goes when
-    /// it stops. Returns whether that dropped it.
-    pub fn viewing(&self, enabled: bool) -> bool {
-        let mut b = super::lock(&self.binding);
-        if b.viewing == enabled {
-            return false;
-        }
-        b.viewing = enabled;
-        b.generation = b.generation.wrapping_add(1);
-        b.reset |= !enabled;
-        !enabled
+    fn needs_refresh(&self) -> bool {
+        Overlay::needs_refresh(self)
     }
-    /// An `ANNOTATION` frame on `channel`; a request is answered once applied.
-    /// Takes one request, in order. Its answer goes when the renderer has
-    /// it: the next request does not wait, so strokes that queued up are
-    /// drawn together.
-    pub async fn receive(&self, channel: &Channel, bytes: &[u8]) -> Result<bool> {
-        let Some(received) = protocol::decode(bytes)? else {
-            return Ok(false);
-        };
-        let id = received.request_id;
-        anyhow::ensure!(id != 0 && !received.response, "annotation frame that is not a request");
-        let generation = {
-            let b = super::lock(&self.binding);
-            if !b.channel.ptr_eq(&channel.downgrade()) {
-                return Ok(true);
-            }
-            b.generation
-        };
-        let op = match received.body.ok().and_then(|message| message.op) {
-            Some(op) if model::valid(&op) => op,
-            _ => return self.answer(channel, id, Err(Refusal::Invalid)).await.map(|()| true),
-        };
-        let show = match op {
-            Op::Show(on) => Some(on),
-            _ => None,
-        };
-        let (reply, result) = tokio::sync::oneshot::channel();
-        if self
-            .input
-            .try_send(Work {
-                generation,
-                submitted: std::time::Instant::now(),
-                op,
-                reply,
-            })
-            .is_err()
-        {
-            tracing::warn!("annotation renderer queue full; request refused");
-            return self.answer(channel, id, Err(Refusal::Failed)).await.map(|()| true);
-        }
-        let this = self.clone();
-        let channel = channel.clone();
-        tokio::spawn(async move {
-            let outcome = result.await.unwrap_or(Err(Refusal::Failed));
-            if let Some(enabled) = show {
-                tracing::info!(enabled, ?outcome, "host annotation toggle completed");
-            }
-            if let Err(error) = this.answer(&channel, id, outcome).await {
-                tracing::debug!(%error, "annotation answer not sent");
-            }
-        });
-        Ok(true)
+    fn maintain_visibility(&mut self) -> Result<()> {
+        Overlay::maintain_visibility(self)
     }
-    /// Refuses a request that found no room (its answer still goes).
-    pub async fn refuse(&self, channel: &Channel, bytes: &[u8]) -> Result<()> {
-        if let Some(received) = protocol::decode(bytes)?
-            && received.request_id != 0
-            && !received.response
-        {
-            self.answer(channel, received.request_id, Err(Refusal::Failed)).await?;
-        }
-        Ok(())
-    }
-    async fn answer(&self, channel: &Channel, id: u32, outcome: Outcome) -> Result<()> {
-        if super::lock(&self.binding).channel.ptr_eq(&channel.downgrade()) {
-            crate::transport::outbox::send(
-                channel,
-                bytes::Bytes::from(protocol::response(id, outcome.map_err(Refusal::reason))),
-            )
-            .await?;
-        }
-        Ok(())
+
+    fn render(&mut self, context: &Context, model: &Model, selected: Option<i32>) -> Result<()> {
+        Overlay::render(
+            self,
+            &context.screens,
+            &model.strokes,
+            &model.boards,
+            &model.dirty,
+            &model.appended,
+            selected,
+        )
     }
 }

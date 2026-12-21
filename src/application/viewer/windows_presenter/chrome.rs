@@ -5,6 +5,7 @@ use crate::application::viewer::StreamControlUi;
 use crate::application::viewer_shortcuts::Action as ViewerShortcut;
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::StreamControlHandle;
+use crate::media::geometry::{PixelRect, WindowAspect};
 use crate::platform::graphics::window_hwnd;
 use crate::ui::chrome::{
     WindowMoveState, WindowResizeState, handle_title_drag, paint_brand_logo,
@@ -14,7 +15,6 @@ use crate::ui::chrome::{
 use crate::ui::controls::{
     ViewerCaptionIcon as TitleIcon, viewer_caption_button as title_icon_button,
 };
-use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
@@ -441,7 +441,7 @@ pub(in crate::application::viewer) struct PlayerChromeAction {
     pub(in crate::application::viewer) drag_window: bool,
 }
 
-pub(in crate::application::viewer) fn monitor_work_area(window: &Window) -> Option<RECT> {
+pub(in crate::application::viewer) fn monitor_work_area(window: &Window) -> Option<PixelRect> {
     let hwnd = window_hwnd(window).ok()?;
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     if monitor.0.is_null() {
@@ -453,7 +453,29 @@ pub(in crate::application::viewer) fn monitor_work_area(window: &Window) -> Opti
     };
     unsafe { GetMonitorInfoW(monitor, &mut info) }
         .as_bool()
-        .then_some(info.rcWork)
+        .then_some(PixelRect {
+            left: info.rcWork.left,
+            top: info.rcWork.top,
+            right: info.rcWork.right,
+            bottom: info.rcWork.bottom,
+        })
+}
+
+fn window_aspect(window: &Window, video: (u32, u32)) -> WindowAspect {
+    WindowAspect {
+        video,
+        title_height: title_bar_height_pixels(window),
+    }
+}
+
+fn request_aspect_size(
+    window: &Window,
+    pending: &mut Option<PhysicalSize<u32>>,
+    (width, height): (u32, u32),
+) {
+    let size = PhysicalSize::new(width, height);
+    *pending = Some(size);
+    let _ = window.request_inner_size(size);
 }
 
 pub(in crate::application::viewer) fn constrain_window_aspect(
@@ -473,100 +495,45 @@ pub(in crate::application::viewer) fn constrain_window_aspect(
         *last_window_size = size;
         return;
     }
-    let Some((video_width, video_height)) = video_size else {
-        *last_window_size = size;
-        return;
-    };
-    let title_height = title_bar_height_pixels(window);
-    let width_changed = size.width.abs_diff(last_window_size.width);
-    let height_changed = size.height.abs_diff(last_window_size.height);
-    let desired = if width_changed >= height_changed {
-        PhysicalSize::new(
-            size.width,
-            ((u64::from(size.width) * u64::from(video_height) + u64::from(video_width) / 2)
-                / u64::from(video_width)) as u32
-                + title_height,
-        )
-    } else {
-        let content_height = size.height.saturating_sub(title_height).max(1);
-        PhysicalSize::new(
-            ((u64::from(content_height) * u64::from(video_width) + u64::from(video_height) / 2)
-                / u64::from(video_height)) as u32,
-            size.height,
-        )
-    };
+    let last = *last_window_size;
     *last_window_size = size;
-    if desired.width.abs_diff(size.width) > 1 || desired.height.abs_diff(size.height) > 1 {
-        *pending_aspect_size = Some(desired);
-        let _ = window.request_inner_size(desired);
+    if let Some(video) = video_size
+        && let Some(desired) = window_aspect(window, video)
+            .constrain_resize((size.width, size.height), (last.width, last.height))
+    {
+        request_aspect_size(window, pending_aspect_size, desired);
     }
 }
 
 pub(in crate::application::viewer) fn fit_window_to_aspect(
     window: &Window,
-    (video_width, video_height): (u32, u32),
+    video: (u32, u32),
     pending_aspect_size: &mut Option<PhysicalSize<u32>>,
 ) {
     if window.is_maximized() || window.fullscreen().is_some() {
         return;
     }
-    let current = window.inner_size();
-    let title_height = title_bar_height_pixels(window);
-    let mut desired = PhysicalSize::new(
-        current.width,
-        ((u64::from(current.width) * u64::from(video_height) + u64::from(video_width) / 2)
-            / u64::from(video_width)) as u32
-            + title_height,
-    );
-    if let Some(work) = monitor_work_area(window) {
-        let max_width = (work.right - work.left).max(1) as u32;
-        let max_height = (work.bottom - work.top).max(1) as u32;
-        if desired.width > max_width || desired.height > max_height {
-            let content_height = max_height.saturating_sub(title_height).max(1);
-            desired = PhysicalSize::new(
-                ((u64::from(content_height) * u64::from(video_width) + u64::from(video_height) / 2)
-                    / u64::from(video_height)) as u32,
-                max_height,
-            );
-        }
-    }
-    *pending_aspect_size = Some(desired);
-    let _ = window.request_inner_size(desired);
+    let width = window.inner_size().width;
+    let desired = window_aspect(window, video).fit_to_work_area(width, monitor_work_area(window));
+    request_aspect_size(window, pending_aspect_size, desired);
 }
 
 pub(in crate::application::viewer) fn resize_window_one_to_one(
     window: &Window,
-    (video_width, video_height): (u32, u32),
+    video: (u32, u32),
     pending_aspect_size: &mut Option<PhysicalSize<u32>>,
 ) {
-    let title_height = title_bar_height_pixels(window);
+    let aspect = window_aspect(window, video);
     let size = window.inner_size();
-    let (max_width, max_height) = match (monitor_work_area(window), window.outer_position()) {
+    let client = (size.width, size.height);
+    let available = match (monitor_work_area(window), window.outer_position()) {
         (Some(work), Ok(origin)) => {
             let outer = window.outer_size();
-            // Only grow to the right/bottom from the existing outer origin.
-            // Reserve non-client pixels as well; never move the window to fit.
-            (
-                (work.right.saturating_sub(origin.x).max(1) as u32)
-                    .saturating_sub(outer.width.saturating_sub(size.width))
-                    .max(1),
-                (work.bottom.saturating_sub(origin.y).max(1) as u32)
-                    .saturating_sub(outer.height.saturating_sub(size.height))
-                    .max(1),
-            )
+            work.available_client_size((origin.x, origin.y), (outer.width, outer.height), client)
         }
-        _ => (size.width.max(1), size.height.max(1)),
+        _ => client,
     };
-    let max_content_height = max_height.saturating_sub(title_height).max(1);
-    let scale = 1.0_f64
-        .min(max_width as f64 / video_width.max(1) as f64)
-        .min(max_content_height as f64 / video_height.max(1) as f64);
-    let target = PhysicalSize::new(
-        (video_width as f64 * scale).round().max(1.0) as u32,
-        (video_height as f64 * scale).round().max(1.0) as u32 + title_height,
-    );
-    *pending_aspect_size = Some(target);
-    let _ = window.request_inner_size(target);
+    request_aspect_size(window, pending_aspect_size, aspect.one_to_one(available));
 }
 
 pub(in crate::application::viewer) fn borderless_resize(

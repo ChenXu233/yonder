@@ -5,11 +5,19 @@
 mod control;
 #[path = "support/host.rs"]
 mod host;
+#[path = "support/viewer.rs"]
+mod viewer;
 
 use anyhow::{Context, Result, bail};
-use farwing_client_core::account::auth::NativeIdentity;
+use farwing_client_core::account::{auth::NativeIdentity, feature_ability::FeaturePolicy};
 use farwing_client_core::features::network_control::NetworkControl;
-use farwing_client_core::media::{audio::encoder::Config as AudioConfig, desktop_tracks};
+use farwing_client_core::media::{
+    ConnectionMediaOptions, VideoCodec,
+    audio::{AudioSettings, encoder::Config as AudioConfig},
+    desktop_tracks,
+};
+use farwing_client_core::protocol::peer::feature;
+use farwing_client_core::session::controller::connection::{ConnectionPeer, ControllerConnection};
 use farwing_client_core::session::signal::{
     ControlSessionInfo, SignalSession,
     driver::{ControllerEndpoint, NetworkEvents},
@@ -20,7 +28,7 @@ use farwing_client_core::session::signal::{
 use farwing_net::{
     fct::ControlReceiver,
     rtc::{
-        ConnectionCore, SessionWorkers,
+        ConnectionCore, EncodedVideoFrame, SessionWorkers, VideoFrameSink,
         controller::{ControllerPeer, PeerState},
         negotiation, receive,
     },
@@ -33,72 +41,73 @@ use farwing_protocol::realtime::{
     Envelope, PeerIdentity, RtcCandidate, RtcDescription, SessionStart, SessionStarted, network,
     types,
 };
-use farwing_protocol::session::{Codec, ConnectOptions, Decoder};
+use farwing_protocol::session::ConnectOptions;
 use std::{sync::Arc, time::Duration};
 use tokio::io::{duplex, split};
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use viewer::LoopbackPeer;
+
+fn signal_pair() -> Result<(SignalSession, Local, DirectStream)> {
+    let mut viewer = Local::new(NativeIdentity::generate()?.client_identity()?);
+    viewer.identity.device_id = local_device_id(&viewer.identity.public_key()).unwrap();
+    let (a, b) = duplex(64 * 1024);
+    let (reader, writer) = split(a);
+    let signal = SignalSession::direct(reader, writer, std::net::Ipv4Addr::LOCALHOST.into());
+    let (reader, writer) = split(b);
+    Ok((signal, viewer, DirectStream::new(reader, writer)))
+}
+
+async fn acknowledge(viewer: &Local, remote: &mut DirectStream) -> Result<Binding> {
+    let request = remote.next().await?.context("missing session.start")?;
+    assert_eq!(request.kind, types::SESSION_START);
+    let start = request.body::<SessionStart>()?;
+    assert_eq!(start.purpose, Some(ControlPurpose::Viewing.wire()));
+    assert_eq!(start.options.decoders, [viewer::h264()]);
+    let binding = Binding {
+        local: Local::new(NativeIdentity::generate()?.client_identity()?),
+        role: Role::Host,
+        peer_device: viewer.identity.device_id.clone(),
+        peer_key: viewer.identity.public_key(),
+        session_id: uuid::Uuid::new_v4().to_string(),
+        attempt_id: start.attempt_id,
+    };
+    let public_key = binding.local.identity.public_key();
+    remote.send(Envelope::ack(
+        request.id.as_deref().unwrap(),
+        SessionStarted {
+            session_id: binding.session_id.clone(),
+            participant_id: "viewer".into(),
+            host: PeerIdentity {
+                device_id: local_device_id(&public_key).unwrap(),
+                public_key,
+            },
+            relation: Relation::Own,
+            grants: vec![farwing_protocol::caps::VIEW.into()],
+            ice_servers: vec![],
+            relay: Default::default(),
+            force_relay: false,
+        },
+    ))?;
+    Ok(binding)
+}
 
 async fn start_session() -> Result<(SignalSession, ControlSessionInfo, DirectStream, Binding)> {
-    let viewer = NativeIdentity::generate()?.client_identity()?;
-    let host = NativeIdentity::generate()?.client_identity()?;
-    let mut viewer = Local::new(viewer);
-    viewer.identity.device_id = local_device_id(&viewer.identity.public_key()).unwrap();
+    let (mut signal, viewer, mut remote) = signal_pair()?;
     let start = build_session_start(
         &viewer.identity.device_id,
         ConnectOptions {
-            decoders: vec![Decoder {
-                codec: Codec::H264,
-                chroma444: false,
-                bit10: false,
-                width: 1280,
-                height: 720,
-                hardware: false,
-                av1_visible_size: true,
-            }],
+            decoders: vec![viewer::h264()],
             ..Default::default()
         },
         ControlPurpose::Viewing,
         "",
     )?;
-    let (a, b) = duplex(64 * 1024);
-    let (reader, writer) = split(a);
-    let mut signal = SignalSession::direct(reader, writer, std::net::Ipv4Addr::LOCALHOST.into());
-    let (reader, writer) = split(b);
-    let mut remote = DirectStream::new(reader, writer);
-    let binding = Binding {
-        local: Local::new(host),
-        role: Role::Host,
-        peer_device: viewer.identity.device_id.clone(),
-        peer_key: viewer.identity.public_key(),
-        session_id: uuid::Uuid::new_v4().to_string(),
-        attempt_id: start.attempt_id.clone(),
-    };
-    let acknowledge = async {
-        let request = remote.next().await?.context("missing session.start")?;
-        assert_eq!(request.kind, types::SESSION_START);
-        assert_eq!(
-            request.body::<SessionStart>()?.attempt_id,
-            binding.attempt_id
-        );
-        let public_key = binding.local.identity.public_key();
-        remote.send(Envelope::ack(
-            request.id.as_deref().unwrap(),
-            SessionStarted {
-                session_id: binding.session_id.clone(),
-                participant_id: "viewer".into(),
-                host: PeerIdentity {
-                    device_id: local_device_id(&public_key).unwrap(),
-                    public_key,
-                },
-                relation: Relation::Own,
-                grants: vec![farwing_protocol::caps::VIEW.into()],
-                ice_servers: vec![],
-                relay: Default::default(),
-                force_relay: false,
-            },
-        ))
-    };
-    let (info, ()) = tokio::try_join!(signal.start_controller(viewer, start), acknowledge)?;
+    let (info, binding) = tokio::try_join!(
+        signal.start_controller(viewer.clone(), start),
+        acknowledge(&viewer, &mut remote)
+    )?;
+    assert_eq!(info.attempt_id, binding.attempt_id);
     Ok((signal, info, remote, binding))
 }
 
@@ -137,6 +146,7 @@ async fn answer_offers(
     binding: Binding,
     host: &ConnectionCore,
     receiver: ControlReceiver,
+    expected_generations: u64,
 ) -> Result<()> {
     let (tx, mut candidates) = mpsc::unbounded_channel();
     host.on_local_candidate(move |candidate| {
@@ -179,7 +189,7 @@ async fn answer_offers(
         }
     }
     remote.close(Duration::from_secs(1)).await;
-    assert_eq!(generation, 2);
+    assert_eq!(generation, expected_generations);
     Ok(())
 }
 
@@ -221,11 +231,21 @@ impl NetworkEvents for Network {
     }
 }
 
+async fn decode_first_frame(frames: &mut mpsc::UnboundedReceiver<EncodedVideoFrame>) -> Result<()> {
+    let mut decoder = farwing_codec::decoder::Decoder::new(farwing_codec::Codec::H264, &[])?;
+    let first = frames.recv().await.context("no video frame")?;
+    assert!(first.keyframe);
+    let output = decoder.push(&first.data, first.frame_id)?;
+    assert_eq!((output[0].width, output[0].height), (64, 64));
+    first.completion.complete(VideoDecodeResult::Decoded);
+    Ok(())
+}
+
 async fn watch() -> Result<()> {
     let (mut signal, info, remote, binding) = start_session().await?;
     let (host, track) = host::prepare().await?;
     let host_io = control::host_channels(&host);
-    let host_signaling = answer_offers(remote, binding, &host, host_io.receiver.clone());
+    let host_signaling = answer_offers(remote, binding, &host, host_io.receiver.clone(), 2);
 
     let peer = ControllerPeer::loopback().await?;
     let _audio = receive::add_tracks(
@@ -261,13 +281,7 @@ async fn watch() -> Result<()> {
         let playback = async {
             control::start_viewing(viewer_io, host_io).await?;
             let check = async {
-                let mut decoder =
-                    farwing_codec::decoder::Decoder::new(farwing_codec::Codec::H264, &[])?;
-                let first = frames.recv().await.context("no video frame")?;
-                assert!(first.keyframe);
-                let output = decoder.push(&first.data, first.frame_id)?;
-                assert_eq!((output[0].width, output[0].height), (64, 64));
-                first.completion.complete(VideoDecodeResult::Decoded);
+                decode_first_frame(&mut frames).await?;
                 resume.notify_one();
                 viewer.answer.notified().await;
                 end.send(()).unwrap();
@@ -291,4 +305,82 @@ async fn watch() -> Result<()> {
 #[tokio::test]
 async fn controller_receives_video_restarts_ice_and_closes_without_native_devices() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(30), watch()).await?
+}
+
+async fn watch_shared() -> Result<()> {
+    let (signal, viewer, mut remote) = signal_pair()?;
+    let (host, track) = host::prepare().await?;
+    let host_io = control::host_channels(&host);
+    let receiver = host_io.receiver.clone();
+    let host_signaling = async {
+        let binding = acknowledge(&viewer, &mut remote).await?;
+        answer_offers(remote, binding, &host, receiver, 1).await
+    };
+    let controller = async {
+        let options = ConnectionMediaOptions::default();
+        let mut profile = options.resolve(LoopbackPeer::local_display()?)?;
+        profile.headless = true;
+        let mut connection = ControllerConnection::<LoopbackPeer>::establish_on(
+            signal,
+            viewer.clone(),
+            profile,
+            FeaturePolicy::direct(),
+            options.transport,
+            None,
+            AudioSettings {
+                volume: 0,
+                muted: true,
+            },
+            None,
+            &CancellationToken::new(),
+            ControlPurpose::Viewing,
+            "",
+        )
+        .await?;
+        let peer = Arc::clone(&connection.peer);
+        let session = peer.as_ref().as_ref();
+        assert_eq!(session.rtc.connection_state(), PeerState::Connected);
+        let playback = async {
+            connection.wait_file_transfer_ready().await?;
+            assert!(!connection.port_mapping_transport().ready());
+            let control = connection.stream_control_handle();
+            assert!(control.handshake_status().ready());
+            assert!(control.file_transfer().supported());
+            let input = connection.prepare_video().await?;
+            assert_eq!((input.codec, input.index), (VideoCodec::H264, 0));
+            let (tx, mut frames) = mpsc::unbounded_channel();
+            connection
+                .start_video(input.track.ssrc, VideoFrameSink::Async(tx), None)
+                .await?;
+            decode_first_frame(&mut frames).await
+        };
+        let mut host_session = None;
+        let publish = async {
+            host_session = Some(control::accept_viewing(host_io, &[feature::FILES]).await?);
+            host::send_video(track).await
+        };
+        tokio::select! {
+            result = playback => result,
+            result = publish => result,
+        }?;
+        let diagnostics = connection.stream_control_handle().diagnostics().clone();
+        host_session
+            .context("missing publisher")?
+            .check_diagnostics(&diagnostics)
+            .await?;
+        connection.close().await?;
+        assert_eq!(session.rtc.connection_state(), PeerState::Closed);
+        assert!(!session.stream_control().file_transfer().supported());
+        assert!(diagnostics.is_closed());
+        Ok(())
+    };
+    let result = tokio::try_join!(controller, host_signaling);
+    host.close().await?;
+    result?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_connection_negotiates_files_and_plays_video_without_native_devices() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), watch_shared()).await?
 }

@@ -1,4 +1,7 @@
-//! Verified sender geometry rules, independent of capture/renderer APIs.
+//! Capture and presentation geometry independent of native APIs.
+mod viewer;
+pub use viewer::{PixelRect, WindowAspect, fit_rect, video_rect};
+
 /// Local presentation only. Never feeds capture settings or physical modes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DisplayAspect {

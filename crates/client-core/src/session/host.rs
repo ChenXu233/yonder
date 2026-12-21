@@ -1,5 +1,17 @@
 //! Host-side admission, participant permissions and authenticated signalling.
-use super::signal::{identity, router::Router};
+mod backend;
+mod driver;
+pub mod hosting;
+pub mod identity;
+pub mod observer;
+pub mod peer;
+pub mod preparation;
+pub mod resident;
+pub mod startup;
+pub use backend::{Access, Backend, LocalEvents, MediaPeer, Preparation};
+pub use driver::Session;
+
+use super::signal::{identity as signal_identity, router::Router};
 use crate::account::api::{ClientIdentity, validate_device_id};
 use crate::features::host::participants::Profile;
 use anyhow::{Context, Result, ensure};
@@ -86,12 +98,12 @@ impl Admissions {
         let (sid, message) = parse_incoming(envelope, occupied)?;
         let pake = self.admission_key(sid, &message, router, take_admission)?;
         let controller = message.controller;
-        let binding = identity::Binding {
-            local: identity::Local {
+        let binding = signal_identity::Binding {
+            local: signal_identity::Local {
                 identity: identity()?,
                 pake,
             },
-            role: identity::Role::Host,
+            role: signal_identity::Role::Host,
             peer_device: controller.device_id.clone(),
             peer_key: controller.public_key.clone(),
             session_id: sid.to_owned(),
@@ -277,7 +289,7 @@ pub struct Attempt {
     pub relation: Relation,
     pub purpose: Purpose,
     pub force_relay: bool,
-    binding: identity::Binding,
+    binding: signal_identity::Binding,
     limit: Option<Vec<String>>,
     generation: u64,
     early: Vec<Envelope>,
@@ -445,7 +457,7 @@ mod tests {
     use farwing_protocol::crypto::{DeviceKey, local_device_id};
     use uuid::Uuid;
 
-    fn device() -> ClientIdentity {
+    pub(super) fn device() -> ClientIdentity {
         let key = DeviceKey::generate();
         ClientIdentity::new(
             Uuid::new_v4().to_string(),
@@ -455,7 +467,7 @@ mod tests {
         .unwrap()
     }
 
-    fn request(purpose: Purpose, relation: Relation) -> SessionIncoming {
+    pub(super) fn request(purpose: Purpose, relation: Relation) -> SessionIncoming {
         let controller = device();
         SessionIncoming {
             participant_id: "participant".into(),
@@ -511,9 +523,9 @@ mod tests {
         request.controller.device_id = remote.device_id.clone();
         request.controller.public_key = remote.public_key();
         let attempt = open(request, false)?.attempt;
-        let controller = identity::Binding {
-            local: identity::Local::new(remote),
-            role: identity::Role::Controller,
+        let controller = signal_identity::Binding {
+            local: signal_identity::Local::new(remote),
+            role: signal_identity::Role::Controller,
             peer_device: attempt.binding.local.identity.device_id.clone(),
             peer_key: attempt.binding.local.identity.public_key(),
             session_id: attempt.session_id().to_owned(),
@@ -638,7 +650,7 @@ mod tests {
         let mut message = request(Purpose::Desktop, Relation::Own);
         message.controller.public_key = device().public_key();
         let error = open(message, false).err().unwrap();
-        assert!(error.is::<identity::IdentityMismatch>());
+        assert!(error.is::<signal_identity::IdentityMismatch>());
 
         let mut message = request(Purpose::Camera, Relation::Own);
         message.controller.caps_limit = Some(vec![caps::VIEW.into(), caps::LISTEN.into()]);
@@ -682,12 +694,12 @@ mod tests {
         message.controller.device_id = remote.device_id.clone();
         message.controller.public_key = remote.public_key();
         let key = [7; 32];
-        let controller = identity::Binding {
-            local: identity::Local {
+        let controller = signal_identity::Binding {
+            local: signal_identity::Local {
                 identity: remote,
                 pake: Some(key),
             },
-            role: identity::Role::Controller,
+            role: signal_identity::Role::Controller,
             peer_device: host.device_id.clone(),
             peer_key: host.public_key(),
             session_id: sid.clone(),

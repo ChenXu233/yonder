@@ -1,7 +1,8 @@
 //! Read-only physical IPv4 inventory and interface-bound WoL UDP.
 #[cfg(feature = "host")]
 pub(crate) mod setup;
-use crate::features::wol::{LanInfo, mask, valid_ip};
+pub(crate) use farwing_client_core::features::wol::Interface;
+use farwing_client_core::features::wol::{Sent, valid_ip};
 use anyhow::{Context, Result, ensure};
 use crate::i18n::t;
 use std::{
@@ -13,30 +14,6 @@ use windows::Win32::{
     NetworkManagement::{IpHelper::*, Ndis::*},
     Networking::WinSock::*,
 };
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Interface {
-    pub index: u32,
-    pub luid: u64,
-    pub name: String,
-    pub mac: [u8; 6],
-    pub ip: Ipv4Addr,
-    pub prefix: u8,
-    pub default_metric: Option<u64>,
-}
-impl Interface {
-    pub fn registration(&self) -> LanInfo {
-        LanInfo {
-            mac: self
-                .mac
-                .iter()
-                .map(|v| format!("{v:02X}"))
-                .collect::<Vec<_>>()
-                .join(":"),
-            inner_ip: self.ip.to_string(),
-            subnet_mask: mask(self.prefix).to_string(),
-        }
-    }
-}
 pub(crate) fn inventory() -> Result<Vec<Interface>> {
     unsafe {
         let mut routes = std::ptr::null_mut();
@@ -91,7 +68,6 @@ pub(crate) fn inventory() -> Result<Vec<Interface>> {
                     continue;
                 }
                 let index = row.InterfaceIndex;
-                let luid = a.Luid.Value;
                 let mac: [u8; 6] = a.PhysicalAddress[..6].try_into().unwrap();
                 if mac == [0; 6] || mac[0] & 1 != 0 {
                     continue;
@@ -127,7 +103,6 @@ pub(crate) fn inventory() -> Result<Vec<Interface>> {
                     }
                     result.push(Interface {
                         index,
-                        luid,
                         name: name.clone(),
                         mac,
                         ip,
@@ -141,11 +116,6 @@ pub(crate) fn inventory() -> Result<Vec<Interface>> {
         }
     }
     anyhow::bail!("{}", t().system.profile_adapter_list_changing)
-}
-#[derive(Default)]
-pub(crate) struct Sent {
-    pub attempted: u32,
-    pub sent: u32,
 }
 pub(crate) fn send(
     interface: &Interface,

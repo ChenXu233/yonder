@@ -3,8 +3,8 @@
 
 use std::sync::Mutex;
 
-use anyhow::{Context, Result, bail};
-use farwing_client_core::account::client::{AccountDevice, AccountSession};
+use anyhow::{Context, Result};
+use farwing_client_core::account::client::{AccountClient, AccountDevice, AccountSession};
 use tokio_util::sync::CancellationToken;
 
 use crate::account::api::{DeviceList, DevicePolicy, ServerApi};
@@ -83,6 +83,14 @@ pub struct AuthenticatedClient {
     owned_device: tokio::sync::Mutex<Option<DeviceRuntime>>,
 }
 
+impl AccountClient for AuthenticatedClient {
+    type Device = ProfileDevice;
+
+    fn account(&self) -> &AccountSession<ProfileDevice> {
+        &self.account
+    }
+}
+
 impl std::ops::Deref for AuthenticatedClient {
     type Target = AccountSession<ProfileDevice>;
 
@@ -132,32 +140,6 @@ impl AuthenticatedClient {
         Ok(client)
     }
 
-    #[cfg(feature = "controller")]
-    pub(crate) fn viewing_settings_store(
-        &self,
-        publisher_id: &str,
-    ) -> Result<crate::features::viewing_settings::ViewingSettingsStore> {
-        crate::features::viewing_settings::ViewingSettingsStore::new(
-            self.user_id(),
-            publisher_id,
-        )
-    }
-    #[cfg(feature = "controller")]
-    pub(crate) fn port_mapping_store(
-        &self,
-        publisher_id: &str,
-    ) -> Result<crate::features::port_mapping::store::Store> {
-        crate::features::port_mapping::store::Store::new(self.user_id(), publisher_id)
-    }
-    #[cfg(feature = "controller")]
-    #[cfg(windows)]
-    pub(crate) fn file_transfer_store(
-        &self,
-        publisher_id: &str,
-    ) -> Result<crate::features::file_transfer::Store> {
-        crate::features::file_transfer::Store::new(self.user_id(), publisher_id)
-    }
-
     pub(crate) async fn close_device_owner(&self) {
         if let Some(runtime) = self.owned_device.lock().await.take() {
             runtime.close().await;
@@ -171,8 +153,7 @@ impl AuthenticatedClient {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .task
-            .take();
+            .take_task();
         if let Some(task) = publication {
             task.abort();
             let _ = task.await;
@@ -191,7 +172,7 @@ impl AuthenticatedClient {
     #[cfg(feature = "host")]
     pub(crate) async fn refresh_friend_access(&self) -> Result<()> {
         if self.is_guest() {
-            bail!("{}", t().common.signed_out);
+            anyhow::bail!("{}", t().common.signed_out);
         }
         let list = self
             .request_waiting(|api| async move { api.friend_access().await })

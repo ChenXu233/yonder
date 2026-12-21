@@ -2,7 +2,7 @@
 //! Keys are tracked by virtual key locally and forwarded by the HID usage of
 //! their scan code, so the host's layout and IME interpret them.
 use crate::i18n::t;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread::JoinHandle;
 
@@ -18,8 +18,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
+use crate::features::remote_input::key_route::{
+    Edge, KeyRoute, MAX_PENDING_KEYS, Route, WindowAction,
+};
 use crate::features::remote_input::{MouseMode, RemoteInput};
 use crate::platform::windows::input::keyboard;
+use farwing_client_core::features::viewer_shortcuts::modifiers;
 
 /// Winit registers mouse AND keyboard raw devices at event-loop creation.
 /// This client uses only RAWMOUSE; keyboard uses a hook plus window state events.
@@ -46,120 +50,21 @@ struct Target {
     intercept_shortcuts: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Route {
-    Local,
-    Window(u64),
-    Hook(u64),
+fn usage(edge: Edge) -> Option<u32> {
+    keyboard::observed(u16::from(edge.key), edge.code.unwrap_or_default())
 }
-
-/// Latest native observation. GUI snapshots/dispatch never rewrite this table.
-/// Scope identifies the acquisition of control, not merely a reusable HWND.
-#[derive(Clone, Copy)]
-struct NativeKey {
-    down: bool,
-    route: Route,
-    scope: u64,
-    time: u32,
-    seen: bool,
-    window_owner: Option<u64>,
-    own: bool,
-}
-impl Default for NativeKey {
-    fn default() -> Self {
-        Self {
-            down: false,
-            route: Route::Local,
-            scope: 0,
-            time: 0,
-            seen: false,
-            window_owner: None,
-            own: false,
-        }
-    }
-}
-struct NativeKeys([NativeKey; 256]);
-impl Default for NativeKeys {
-    fn default() -> Self {
-        Self([NativeKey::default(); 256])
-    }
-}
-impl NativeKeys {
-    fn held(&self) -> [bool; 256] {
-        self.0.map(|key| key.down)
-    }
-    fn older(&self, edge: KeyEdge) -> bool {
-        let key = self.0[usize::from(edge.key)];
-        key.seen && (edge.time.wrapping_sub(key.time) as i32) < 0
-    }
-    fn observe(&mut self, edge: KeyEdge, route: Route, scope: u64) {
-        self.0[usize::from(edge.key)] = NativeKey {
-            down: edge.down,
-            route: if edge.down { route } else { Route::Local },
-            scope,
-            time: edge.time,
-            seen: true,
-            own: edge.own,
-            window_owner: match route {
-                Route::Window(owner) => Some(owner),
-                _ => None,
-            },
-        };
-    }
-}
-
-#[derive(Clone, Copy)]
-struct KeyEdge {
-    key: u16,
-    /// Reported scan code, `0xE0xx` for extended keys; 0 when unknown.
-    scan: u16,
-    down: bool,
-    injected: bool,
-    time: u32,
-    fresh: bool,
-    coalesced: bool,
-    own: bool,
-}
-
-impl KeyEdge {
-    fn usage(&self) -> Option<u32> {
-        keyboard::observed(self.key, self.scan)
-    }
-}
-
-struct PendingKey {
-    edge: KeyEdge,
-    route: Route,
-    owner: u64,
-    ready: bool,
-    scope: u64,
-}
-
-const MAX_PENDING_KEYS: usize = 512;
 
 struct Router {
     installed: bool,
     shortcut: Option<(u64, super::windows_presenter::ViewerShortcut)>,
     target: Option<Target>,
-    // Ordered consumer state, seeded on acquisition; not physical-device truth.
-    dispatch_down: [bool; 256],
-    // DOWN inherited from an activation snapshot, not from our event stream.
-    sampled: [bool; 256],
-    // An old intercepted ordinary key has no authoritative async state. Keep
-    // it quarantined until UP, without making it a global activation barrier.
-    isolated: [bool; 256],
-    blocked: [bool; 256],
-    consumed: [bool; 256],
+    keys: KeyRoute,
     /// Viewer windows whose IME is suspended for control, and whether their
     /// default input context must be restored.
     ime: BTreeMap<u64, bool>,
     diagnostic_seen: u64,
     neutral_wait_since: std::time::Instant,
     configuration: u64,
-    native: NativeKeys,
-    scope: u64,
-    scope_started: u32,
-    pending: VecDeque<PendingKey>,
     windows: BTreeMap<u64, crate::features::stream_control::StreamControlHandle>,
 }
 
@@ -169,19 +74,11 @@ impl Default for Router {
             installed: false,
             shortcut: None,
             target: None,
-            dispatch_down: [false; 256],
-            sampled: [false; 256],
-            isolated: [false; 256],
-            blocked: [false; 256],
-            consumed: [false; 256],
+            keys: KeyRoute::new(unsafe { GetTickCount64() } as u32),
             ime: BTreeMap::new(),
             diagnostic_seen: 0,
             neutral_wait_since: std::time::Instant::now(),
             configuration: crate::application::viewer_shortcuts::revision(),
-            native: NativeKeys::default(),
-            scope: 1,
-            scope_started: unsafe { GetTickCount64() } as u32,
-            pending: VecDeque::new(),
             windows: BTreeMap::new(),
         }
     }
@@ -199,10 +96,10 @@ fn with_router<T>(f: impl FnOnce(&mut Router) -> T) -> T {
     f(&mut router())
 }
 
-fn blocked_modifiers(blocked: &[bool; 256]) -> bool {
+fn blocked_modifiers(keys: &KeyRoute) -> bool {
     [91, 92, 160, 161, 162, 163, 164, 165]
         .into_iter()
-        .any(|key| blocked[key])
+        .any(|key| keys.key(key).blocked)
 }
 
 fn activation_modifier(key: u16) -> bool {
@@ -224,20 +121,24 @@ fn keyboard_key(key: u16) -> bool {
         0xe6 | 0xe9..=0xfb | 0xfd..=0xfe)
 }
 
-fn intercept_key(key: u16, held: &[bool; 256], intercept_shortcuts: bool) -> bool {
+fn intercept_key(key: u8, keys: &KeyRoute, intercept_shortcuts: bool) -> bool {
     // Capture ordinary keys before local RegisterHotKey/IME handling can take
     // them away from the viewer. A list of known system chords misses arbitrary
     // application hotkeys (including single-key bindings such as PrintScreen).
     // Let Ctrl/Shift/Alt and lock keys update Windows state;
     // their window events remain ordered before the intercepted primary key.
-    if crate::application::viewer_shortcuts::suspended() || windows_state_key(key) {
+    if crate::application::viewer_shortcuts::suspended() || windows_state_key(key.into()) {
         return false;
     }
-    let modifiers = u8::from(held[162] || held[163])
-        | (u8::from(held[160] || held[161]) << 1)
-        | (u8::from(held[164] || held[165]) << 2)
-        | (u8::from(held[91] || held[92]) << 3);
-    intercept_shortcuts || crate::application::viewer_shortcuts::match_key(key, modifiers).is_some()
+    let held = |slot| slot == key || keys.key(slot).held();
+    let mask = modifiers(
+        held(162) || held(163),
+        held(160) || held(161),
+        held(164) || held(165),
+        held(91) || held(92),
+    );
+    intercept_shortcuts
+        || crate::application::viewer_shortcuts::match_key(key.into(), mask).is_some()
 }
 
 pub(super) struct SessionNotifications {
@@ -347,16 +248,12 @@ pub(super) fn message(pointer: *const std::ffi::c_void) -> bool {
         if scan == 0 && matches!(virtual_key, 16..=18) {
             // SendInput without a scan code can leave a generic modifier in
             // WM_KEY*. Its associated hook edge still identifies the side.
-            let left = 160 + 2 * (virtual_key as u16 - 16);
-            if let Some(pending) = r.pending.iter().find(|p| {
-                p.owner == msg.hwnd.0 as u64
-                    && p.scope == r.scope
-                    && !p.ready
-                    && p.edge.time == msg.time
-                    && p.edge.down == down
-                    && (p.edge.key == left || p.edge.key == left + 1)
-            }) {
-                key = pending.edge.key;
+            let left = 160 + 2 * (virtual_key as u8 - 16);
+            if let Some(side) =
+                r.keys
+                    .pending_side(msg.hwnd.0 as u64, msg.time, down, left, left + 1)
+            {
+                key = side.into();
             }
         }
         if !keyboard_key(key) {
@@ -371,16 +268,16 @@ pub(super) fn message(pointer: *const std::ffi::c_void) -> bool {
         for repeat in 0..count {
             consumed |= r.window_edge(
                 msg.hwnd.0 as u64,
-                KeyEdge {
-                    key,
-                    scan: code,
+                Edge {
+                    key: key as u8,
+                    code: (scan != 0).then_some(code),
                     down,
                     injected: false,
                     time: msg.time,
-                    fresh: down && flags & (1 << 30) == 0 && repeat == 0,
-                    coalesced: count > 1,
                     own,
                 },
+                down && flags & (1 << 30) == 0 && repeat == 0,
+                count > 1,
             );
         }
         consumed
@@ -491,20 +388,16 @@ impl Router {
             ignored += usize::from(sampled && !canonical);
             // An intercepted DOWN may never enter Windows' async state. Its
             // live hook route, not a stale local-consumption obligation, owns it.
-            let hook_held = canonical
-                && self.native.0[i].down
-                && matches!(self.native.0[i].route, Route::Hook(_));
+            let hook_held = self
+                .keys
+                .key_mut(i)
+                .sample(canonical && sampled, activation_modifier(i.into()));
             intercepted += usize::from(hook_held);
-            self.dispatch_down[i] = canonical && (sampled || hook_held);
-            self.sampled[i] = canonical && sampled && !hook_held;
-            self.isolated[i] = hook_held && !sampled && !activation_modifier(i as u16);
-            self.blocked[i] = self.dispatch_down[i];
         }
         for i in [1, 2, 4, 5, 6] {
-            self.dispatch_down[i] = down(i as u16);
-            self.sampled[i] = self.dispatch_down[i];
+            self.keys.key_mut(i).button(down(i.into()), true);
         }
-        let isolated = self.isolated.iter().filter(|held| **held).count();
+        let isolated = self.keys.isolated_count();
         if isolated != 0 {
             tracing::debug!(
                 isolated_keys = isolated,
@@ -514,27 +407,20 @@ impl Router {
         (ignored, intercepted)
     }
 
-    fn reconcile_sampled_keys(&mut self, mut down: impl FnMut(u16) -> bool) {
+    fn reconcile_sampled_keys(&mut self, down: impl FnMut(u8) -> bool) {
         // Called on the foreground GUI thread, never from the low-level hook
         // (whose callback precedes the async-state update). Do not overtake
         // ordered key edges, synthesize input, or clear a hook-owned hold.
-        if !self.pending.is_empty()
-            || !self
-                .target
-                .as_ref()
-                .is_some_and(|t| t.input.waiting_for_neutral())
+        if !self
+            .target
+            .as_ref()
+            .is_some_and(|t| t.input.waiting_for_neutral())
         {
             return;
         }
-        let mut released = 0;
-        for i in 0..256 {
-            if self.sampled[i] && !down(i as u16) {
-                self.sampled[i] = false;
-                self.dispatch_down[i] = false;
-                self.blocked[i] = false;
-                released += 1;
-            }
-        }
+        let Some(released) = self.keys.reconcile(down) else {
+            return;
+        };
         if released != 0 {
             tracing::debug!(
                 released_count = released,
@@ -553,12 +439,7 @@ impl Router {
         if !target.input.waiting_for_neutral() {
             return false;
         }
-        if !self
-            .dispatch_down
-            .iter()
-            .zip(self.isolated)
-            .any(|(down, isolated)| *down && !isolated)
-        {
+        if self.keys.neutral() {
             target.input.confirm_neutral(target.activation);
             if !target.input.waiting_for_neutral() {
                 tracing::info!(
@@ -581,12 +462,7 @@ impl Router {
             control.mouse().reconcile_keyboard_releases();
         }
         self.clear();
-        self.dispatch_down = [false; 256];
-        self.sampled = [false; 256];
-        self.isolated = [false; 256];
-        self.native = NativeKeys::default();
-        self.blocked = [false; 256];
-        self.consumed = [false; 256];
+        self.keys = KeyRoute::new(unsafe { GetTickCount64() } as u32);
         tracing::debug!("local desktop transition revoked remote input");
     }
     // One observation per stage/source/activation. No per-event keys or text.
@@ -601,15 +477,10 @@ impl Router {
         }
     }
     fn clear(&mut self) {
-        self.scope = self.scope.wrapping_add(1);
-        self.scope_started = unsafe { GetTickCount64() } as u32;
+        self.keys.deactivate(unsafe { GetTickCount64() } as u32);
         self.shortcut = None;
-        self.pending.clear();
         if let Some(target) = self.target.take() {
             target.input.pause_owner(target.owner);
-        }
-        for (blocked, down) in self.blocked.iter_mut().zip(self.dispatch_down) {
-            *blocked |= down;
         }
     }
 
@@ -618,23 +489,6 @@ impl Router {
             target.input.pause_for_recovery("键盘事件顺序中断");
         }
         self.clear();
-    }
-
-    fn push_edge(&mut self, edge: KeyEdge, route: Route) {
-        if self.pending.len() >= MAX_PENDING_KEYS {
-            self.stop_ordering();
-            return;
-        }
-        self.pending.push_back(PendingKey {
-            edge,
-            route,
-            owner: match route {
-                Route::Window(owner) | Route::Hook(owner) => owner,
-                Route::Local => self.target.as_ref().map_or(0, |t| t.owner),
-            },
-            ready: matches!(route, Route::Hook(_)),
-            scope: self.scope,
-        });
     }
 
     fn drain_keys(&mut self) {
@@ -648,211 +502,108 @@ impl Router {
             self.clear();
             return;
         }
-        while self.pending.front().is_some_and(|key| key.ready) {
-            let key = self.pending.pop_front().unwrap();
-            if key.scope != self.scope {
-                continue;
-            }
-            let edge = key.edge;
-            if key.route == Route::Local {
+        while let Some((route, edge)) = self.keys.pop_ready() {
+            if route == Route::Local {
                 #[cfg(feature = "plugins")]
-                crate::plugins::hotkeys::key_event(0, edge.key, edge.down);
-                let i = usize::from(edge.key);
-                self.dispatch_down[i] = edge.down;
-                self.sampled[i] = false;
-                self.blocked[i] = edge.down;
-                if !edge.down {
-                    self.consumed[i] = false;
-                    self.isolated[i] = false;
-                }
+                crate::plugins::hotkeys::key_event(0, edge.key.into(), edge.down);
+                let key = self.keys.key_mut(edge.key);
+                key.dispatch(edge.down);
+                key.blocked = edge.down;
                 self.finish_neutral();
             } else {
-                self.event(edge.key, edge.scan, edge.down, edge.injected);
+                self.event(edge);
             }
         }
     }
 
-    fn observe_hook(&mut self, edge: KeyEdge) -> bool {
+    fn observe_hook(&mut self, edge: Edge) -> bool {
         if self.filter_own_input(edge) {
             return false;
         }
-        let i = usize::from(edge.key);
-        self.sampled[i] = false;
-        let previous = self.native.0[i];
-        let continuing = previous.down
-            && (previous.scope == self.scope
-                || matches!(previous.route, Route::Hook(_))
-                || self.dispatch_down[i]);
-        let (route, scope) = if edge.down && !continuing {
-            let owner = self
-                .target
-                .as_ref()
-                .filter(|t| {
-                    self.installed
-                        && unsafe { GetForegroundWindow() } == HWND(t.owner as _)
-                        && t.input.mode() != MouseMode::View
-                        && super::windows_mouse::router().keyboard_allowed(t.owner)
-                })
-                .map(|t| t.owner);
-            let mut held = self.native.held();
-            for key in [91, 92, 160, 161, 162, 163, 164, 165] {
-                if self.sampled[key] {
-                    held[key] = self.dispatch_down[key];
-                }
-            }
-            held[i] = edge.down;
-            let route = if let Some(owner) = owner {
-                if self.target.as_ref().is_some_and(|t| {
-                    t.input.keyboard_supported()
-                        && intercept_key(edge.key, &held, t.intercept_shortcuts)
-                }) {
-                    Route::Hook(owner)
-                } else {
-                    Route::Window(owner)
-                }
+        let (route, same_scope) = self.keys.observe(edge, |keys| {
+            let Some(target) = self.target.as_ref().filter(|t| {
+                self.installed
+                    && unsafe { GetForegroundWindow() } == HWND(t.owner as _)
+                    && t.input.mode() != MouseMode::View
+                    && super::windows_mouse::router().keyboard_allowed(t.owner)
+            }) else {
+                return Route::Local;
+            };
+            if target.input.keyboard_supported()
+                && intercept_key(edge.key, keys, target.intercept_shortcuts)
+            {
+                Route::Captured(target.owner)
             } else {
-                Route::Local
-            };
-            (route, self.scope)
-        } else {
-            (previous.route, previous.scope)
-        };
-        self.native.observe(edge, route, scope);
-        let current = scope == self.scope
-            && match route {
-                Route::Local => self
-                    .target
-                    .as_ref()
-                    .is_some_and(|t| unsafe { GetForegroundWindow() } == HWND(t.owner as _)),
-                Route::Window(owner) | Route::Hook(owner) => {
-                    self.target.as_ref().is_some_and(|t| t.owner == owner)
-                }
-            };
-        if current {
-            self.push_edge(edge, route);
-            if let Route::Hook(owner) = route {
+                Route::Window(target.owner)
+            }
+        });
+        if same_scope
+            && let Some(target) = self.target.as_ref().filter(|target| match route {
+                Route::Local => unsafe { GetForegroundWindow() == HWND(target.owner as _) },
+                Route::Window(owner) | Route::Captured(owner) => target.owner == owner,
+            })
+        {
+            if !self.keys.enqueue(edge, route, target.owner) {
+                self.stop_ordering();
+            }
+            if let Route::Captured(owner) = route {
                 super::windows_mouse::router().wake_keyboard(owner);
             }
         } else if !edge.down {
-            // Observed release retires the old press even if its GUI owner was
-            // revoked. It must never be dispatched into the new acquisition.
-            self.retire_key(i);
+            // A release still retires the old press after the owner lost focus.
+            self.keys.key_mut(edge.key).retire();
             self.finish_neutral();
         }
-        matches!(route, Route::Hook(_))
+        matches!(route, Route::Captured(_))
     }
 
-    fn window_edge(&mut self, owner: u64, edge: KeyEdge) -> bool {
+    fn window_edge(&mut self, owner: u64, edge: Edge, fresh: bool, coalesced: bool) -> bool {
         if self.filter_own_input(edge) {
             return false;
         }
-        let i = usize::from(edge.key);
-        let position = self.pending.iter().position(|p| {
-            p.owner == owner
-                && !matches!(p.route, Route::Hook(_))
-                && !p.ready
-                && p.edge.key == edge.key
-                && p.edge.down == edge.down
-                && (p.edge.time == edge.time || edge.coalesced)
-                && p.scope == self.scope
+        let active = self.target.as_ref().is_some_and(|t| t.owner == owner);
+        let (action, mut owned) = self.keys.window(owner, edge, coalesced, active, |key| {
+            windows_state_key(key.into())
         });
-        let mut owned = self.native.0[i].window_owner == Some(owner);
-        if let Some(mut position) = position {
-            // A missing earlier window event cannot be bypassed by a later
-            // intercepted key, except an unclaimed ordinary key: interception
-            // is off (or was suspended) and a local hotkey/IME may consume it.
-            // A later window key message proves such a marker can be retired;
-            // don't guess from WM_NULL, which can precede queued input.
-            if self
-                .pending
-                .iter()
-                .take(position)
-                .any(|p| !p.ready && (p.route == Route::Local || windows_state_key(p.edge.key)))
-            {
-                self.stop_ordering();
-            } else {
-                for previous in (0..position).rev() {
-                    if !self.pending[previous].ready {
-                        self.pending.remove(previous);
-                        position -= 1;
-                    }
-                }
-                let hooked = self.pending[position].edge;
-                self.pending[position].edge = KeyEdge {
-                    injected: hooked.injected,
-                    // Keep the hook's scan code when the message lacks one.
-                    scan: if edge.scan & 0xff == 0 {
-                        hooked.scan
-                    } else {
-                        edge.scan
-                    },
-                    ..edge
-                };
-                self.pending[position].ready = true;
-                owned = matches!(self.pending[position].route, Route::Window(_));
-                self.drain_keys();
-            }
-        } else if self.native.older(edge) || (edge.time.wrapping_sub(self.scope_started) as i32) < 0
-        {
-            // A delayed window message must not overwrite a later hook edge.
-            return owned || matches!(self.native.0[i].route, Route::Hook(id) if id == owner);
-        } else if self.target.as_ref().is_some_and(|t| t.owner == owner) {
-            // Window input continues to work even if the hook wasn't called.
-            // No timer-based duplicate detection or duplicate fallback sends.
-            if self
-                .pending
-                .iter()
-                .any(|p| !p.ready || p.edge.key == edge.key)
-            {
-                // An unmatched window edge cannot be ordered against a queued
-                // hook edge of the same key. Revoke rather than release a newer
-                // press, or replay an old press after its release.
-                self.stop_ordering();
-            } else {
+        match action {
+            WindowAction::Stale => return owned,
+            WindowAction::Interrupt => self.stop_ordering(),
+            WindowAction::Drain => self.drain_keys(),
+            WindowAction::Release => owned |= self.keys.release_window(owner, edge),
+            WindowAction::Ignore => {}
+            WindowAction::Dispatch => {
                 self.drain_keys();
                 if !edge.down {
-                    owned |= self.release_window_route(owner, edge);
+                    owned |= self.keys.release_window(owner, edge);
                 }
-                let event_scope = self.scope;
-                if edge.down && edge.fresh {
-                    // WM_KEYDOWN bit 30 proves this is a new press, not an
-                    // inherited repeat. Retire an unbalanced old press first.
+                let scope = self.keys.scope();
+                if fresh {
+                    // WM_KEYDOWN bit 30 proves this is a new press, not an inherited repeat.
                     if let Some(target) = &self.target
-                        && let Some(usage) = edge.usage()
+                        && let Some(usage) = usage(edge)
                     {
                         target.input.key(owner, usage, false);
                     }
-                    self.retire_key(i);
+                    self.keys.key_mut(edge.key).retire();
                 }
-                owned |= self.event(edge.key, edge.scan, edge.down, edge.injected);
-                if edge.down
+                owned |= self.event(edge);
+                let route = if edge.down
                     && self.target.as_ref().is_some_and(|t| {
-                        edge.usage()
-                            .is_some_and(|usage| t.input.owner_holds_key(owner, usage))
-                            || self.consumed[i]
-                    })
-                {
-                    self.native.observe(edge, Route::Window(owner), event_scope);
+                        usage(edge).is_some_and(|usage| t.input.owner_holds_key(owner, usage))
+                            || self.keys.key(edge.key).consumed
+                    }) {
+                    Route::Window(owner)
                 } else {
-                    // Observation is independent of permission to forward. A
-                    // rejected native edge still supersedes an older record.
-                    self.native.observe(edge, Route::Local, event_scope);
-                }
-            }
-        } else if !edge.down && !self.pending.iter().any(|p| p.edge.key == edge.key) {
-            // UP can arrive after the viewer lost focus or closed its target.
-            // Retire only that window's old route, never another owner's hold.
-            owned |= self.release_window_route(owner, edge);
-        }
-        if !edge.down {
-            if !self.native.0[i].down && !self.native.older(edge) {
-                self.native.0[i].window_owner = None;
+                    Route::Local
+                };
+                self.keys.record_window(edge, route, scope);
             }
         }
-        owned && !matches!(edge.key, 16..=18 | 20 | 144..=145 | 160..=165)
+        self.keys.finish_window(edge);
+        owned && !windows_state_key(edge.key.into())
     }
 
-    fn filter_own_input(&mut self, edge: KeyEdge) -> bool {
+    fn filter_own_input(&mut self, edge: Edge) -> bool {
         if !edge.own
             || self
                 .target
@@ -861,84 +612,51 @@ impl Router {
         {
             return false;
         }
-        let i = usize::from(edge.key);
-        let previous = self.native.0[i];
-        if !edge.down && previous.own && previous.down && !self.native.older(edge) {
-            // Permission can change between an accepted injected DOWN and UP.
-            // Reject new injection, but keep the old release obligation intact.
-            if previous.scope == self.scope
+        if let Some(current) = self.keys.release_own(edge) {
+            // A press previously accepted for this owner still needs its release.
+            if current
                 && let Some(target) = &self.target
-                && let Some(usage) = edge.usage()
+                && let Some(usage) = usage(edge)
             {
                 target.input.key(target.owner, usage, false);
             }
-            self.native.observe(edge, previous.route, previous.scope);
-            self.retire_key(i);
             self.finish_neutral();
         }
         true
     }
 
-    fn retire_key(&mut self, i: usize) {
-        self.dispatch_down[i] = false;
-        self.sampled[i] = false;
-        self.isolated[i] = false;
-        self.blocked[i] = false;
-        self.consumed[i] = false;
-    }
-
-    fn release_window_route(&mut self, owner: u64, edge: KeyEdge) -> bool {
-        let i = usize::from(edge.key);
-        let route = self.native.0[i].route;
-        if self.native.older(edge)
-            || !matches!(route, Route::Hook(id) | Route::Window(id) if id == owner || self.native.0[i].scope != self.scope)
-        {
-            return false;
-        }
-        self.native.observe(edge, route, self.native.0[i].scope);
-        self.retire_key(i);
-        matches!(route, Route::Hook(_))
-    }
-
-    fn modifiers(&self) -> (bool, bool, bool, bool) {
-        let p = &self.dispatch_down;
-        (
-            p[17] || p[162] || p[163],
-            p[16] || p[160] || p[161],
-            p[18] || p[164] || p[165],
-            p[91] || p[92],
+    fn modifiers(&self) -> u8 {
+        let held = |slot| self.keys.key(slot).down();
+        modifiers(
+            held(17) || held(162) || held(163),
+            held(16) || held(160) || held(161),
+            held(18) || held(164) || held(165),
+            held(91) || held(92),
         )
     }
 
-    fn event(&mut self, vk: u16, scan: u16, down: bool, injected: bool) -> bool {
+    fn event(&mut self, edge: Edge) -> bool {
+        let Edge {
+            key,
+            down,
+            injected,
+            ..
+        } = edge;
+        let vk = u16::from(key);
         self.diagnostic(0, injected, "window_dispatch_received");
-        let index = usize::from(vk);
-        // VK_PACKET is committed Unicode input, not a physical VK event.
-        if !keyboard_key(vk) {
-            self.diagnostic(1, injected, "not_physical_key");
-            return false;
-        }
-        let previously_down = self.dispatch_down[index];
-        let was_isolated = self.isolated[index];
-        self.dispatch_down[index] = down;
-        self.sampled[index] = false;
-        let was_consumed = self.consumed[index];
-        if !down {
-            self.consumed[index] = false;
-            self.isolated[index] = false;
-        }
-        if was_isolated {
+        let prior = self.keys.key_mut(key).dispatch(down);
+        if prior.isolated {
             // Repeats inherited from the previous owner must not execute a
             // newly bound local shortcut/plugin either. UP only ends quarantine.
-            self.blocked[index] = down;
+            self.keys.key_mut(key).blocked = down;
             self.finish_neutral();
-            return was_consumed;
+            return prior.consumed;
         }
         let Some(target) = &mut self.target else {
             if !down {
-                self.blocked[index] = false;
+                self.keys.key_mut(key).blocked = false;
             }
-            return was_consumed;
+            return prior.consumed;
         };
         if unsafe { GetForegroundWindow() } != HWND(target.owner as _)
             || target.input.mode() == MouseMode::View
@@ -946,9 +664,9 @@ impl Router {
             self.diagnostic(2, injected, "inactive_owner");
             self.clear();
             if !down {
-                self.blocked[index] = false;
+                self.keys.key_mut(key).blocked = false;
             }
-            return was_consumed;
+            return prior.consumed;
         }
         let configuration = crate::application::viewer_shortcuts::revision();
         if configuration != self.configuration || crate::application::viewer_shortcuts::suspended()
@@ -956,76 +674,59 @@ impl Router {
             self.configuration = configuration;
             target.input.pause_owner(target.owner);
             target.generation = target.input.keyboard_generation();
-            for (blocked, physical) in self.blocked.iter_mut().zip(self.dispatch_down) {
-                *blocked |= physical;
-            }
-            if !previously_down {
-                self.blocked[index] = false;
-            }
+            self.keys.change_generation(key, &prior);
             if crate::application::viewer_shortcuts::suspended() {
-                self.blocked[index] = down;
-                return was_consumed;
+                self.keys.key_mut(key).blocked = down;
+                return prior.consumed;
             }
         }
         let generation = target.input.keyboard_generation();
         if generation != target.generation {
             target.generation = generation;
-            for (blocked, physical) in self.blocked.iter_mut().zip(self.dispatch_down) {
-                *blocked |= physical;
-            }
-            // This new edge belongs to the resumed owner, not to the old
-            // generation. Only keys already physically held are quarantined.
-            if !previously_down {
-                self.blocked[index] = false;
-            }
+            self.keys.change_generation(key, &prior);
         }
-        let (ctrl, shift, alt, win) = self.modifiers();
-        if let Some(action) = crate::application::viewer_shortcuts::match_key(
-            vk,
-            u8::from(ctrl) | (u8::from(shift) << 1) | (u8::from(alt) << 2) | (u8::from(win) << 3),
-        ) {
+        if let Some(action) = crate::application::viewer_shortcuts::match_key(vk, self.modifiers())
+        {
             // Forwarded keys are swallowed; use native modifier state rather
             // than reconstructing the chord from winit's partial key stream.
             if down {
                 if let Some(t) = &mut self.target {
                     t.input.pause_owner(t.owner);
                     t.generation = t.input.keyboard_generation();
-                    if !previously_down {
+                    if !prior.was_down {
                         self.shortcut = Some((t.owner, action));
                         super::windows_mouse::router().wake_keyboard(t.owner);
                     }
                 }
-                for (blocked, physical) in self.blocked.iter_mut().zip(self.dispatch_down) {
-                    *blocked |= physical;
-                }
-                self.consumed[index] = true;
+                self.keys.block_held();
+                self.keys.key_mut(key).consumed = true;
             } else {
-                self.blocked[index] = false;
+                self.keys.key_mut(key).blocked = false;
             }
             return true;
         }
         #[cfg(feature = "plugins")]
         if let Some(target) = &self.target {
             if crate::plugins::hotkeys::key_event(target.owner, vk, down) {
-                self.consumed[index] = down;
+                self.keys.key_mut(key).consumed = down;
                 return true;
             }
         }
         if self.finish_neutral() {
-            self.blocked[index] = down;
+            self.keys.key_mut(key).blocked = down;
             self.diagnostic(8, injected, "waiting_for_keyboard_mouse_neutral");
-            return was_consumed;
+            return prior.consumed;
         }
-        if self.blocked[index] {
+        if self.keys.key(key).blocked {
             self.diagnostic(3, injected, "quarantined_key");
             if !down {
-                self.blocked[index] = false;
+                self.keys.key_mut(key).blocked = false;
             }
-            return was_consumed;
+            return prior.consumed;
         }
         let target = self.target.as_mut().expect("checked target");
         let allowed = super::windows_mouse::router().keyboard_allowed(target.owner);
-        if down && (!allowed || blocked_modifiers(&self.blocked)) {
+        if down && (!allowed || blocked_modifiers(&self.keys)) {
             self.diagnostic(
                 if allowed { 4 } else { 5 },
                 injected,
@@ -1035,13 +736,13 @@ impl Router {
                     "outside_input_area"
                 },
             );
-            self.blocked[index] = true;
-            return was_consumed;
+            self.keys.key_mut(key).blocked = true;
+            return prior.consumed;
         }
-        let Some(usage) = keyboard::observed(vk, scan) else {
+        let Some(usage) = usage(edge) else {
             // No physical key (e.g. a hardware fake Shift): nothing to forward.
             self.diagnostic(9, injected, "no_physical_key");
-            return was_consumed;
+            return prior.consumed;
         };
         let target = self.target.as_mut().expect("checked target");
         let accepted = target.input.key(target.owner, usage, down);
@@ -1053,11 +754,11 @@ impl Router {
         );
         // Let Windows maintain modifier/lock state, including AltGr's injected
         // Ctrl. Ordinary accepted input must not also reach egui/local IME.
-        let consume = accepted && !matches!(vk, 16..=18 | 20 | 144..=145 | 160..=165);
+        let consume = accepted && !windows_state_key(vk);
         if down && consume {
-            self.consumed[index] = true;
+            self.keys.key_mut(key).consumed = true;
         }
-        consume || was_consumed
+        consume || prior.consumed
     }
 }
 
@@ -1083,13 +784,13 @@ pub(super) fn set_target(owner: u64, input: &RemoteInput, intercept_shortcuts: b
         let (ignored_snapshot_states, intercepted_keys) =
             r.snapshot_keys(|key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0);
         tracing::debug!(
-            quarantined_keys = (8..255).filter(|i| r.blocked[*i]).count(),
-            held_modifiers = blocked_modifiers(&r.blocked),
+            quarantined_keys = (8..255).filter(|i| r.keys.key(*i).blocked).count(),
+            held_modifiers = blocked_modifiers(&r.keys),
             ignored_snapshot_states,
             intercepted_keys,
             held_mouse_buttons = [1, 2, 4, 5, 6]
                 .into_iter()
-                .filter(|i| r.dispatch_down[*i])
+                .filter(|i| r.keys.key(*i).down())
                 .count(),
             "keyboard input owner activated"
         );
@@ -1111,12 +812,10 @@ pub(super) fn observe_mouse_buttons(owner: u64, flags: u16) -> bool {
         }
         for (index, key) in [1, 2, 4, 5, 6].into_iter().enumerate() {
             if flags & (1 << (2 * index)) != 0 {
-                r.dispatch_down[key] = true;
-                r.sampled[key] = false;
+                r.keys.key_mut(key).button(true, false);
             }
             if flags & (2 << (2 * index)) != 0 {
-                r.dispatch_down[key] = false;
-                r.sampled[key] = false;
+                r.keys.key_mut(key).button(false, false);
             }
         }
         r.finish_neutral()
@@ -1201,14 +900,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, message: WPARAM, data: LPARAM
                 };
             if keyboard_key(vk as u16)
                 && with_router(|r| {
-                    r.observe_hook(KeyEdge {
-                        key: vk as u16,
-                        scan,
+                    r.observe_hook(Edge {
+                        key: vk as u8,
+                        code: (scan != 0).then_some(scan),
                         down,
                         injected: event.flags.0 & 0x10 != 0,
                         time: event.time,
-                        fresh: false,
-                        coalesced: false,
                         own: event.dwExtraInfo
                             == crate::platform::windows::input::system::INPUT_MARKER,
                     })
@@ -1239,7 +936,7 @@ pub(super) fn finish_lock_releases(owner: u64) {
     with_router(|r| {
         if unsafe { GetForegroundWindow() } != HWND(owner as _)
             // A lock key still being dispatched has not reached the model yet.
-            || r.pending.iter().any(|p| matches!(p.edge.key, 20 | 144 | 145))
+            || r.keys.pending().any(|edge| matches!(edge.key, 20 | 144 | 145))
         {
             return;
         }

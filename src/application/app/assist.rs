@@ -1,8 +1,8 @@
 use super::*;
-use crate::i18n::t;
 use crate::account::assist::{
-    AssistRequest, SavedDevice, SavedKind, SavedLists, normalize_target,
+    AssistRequest, Preflight, SavedDevice, SavedKind, SavedLists, normalize_target,
 };
+use crate::i18n::t;
 
 #[derive(Default)]
 pub(super) struct AssistUi {
@@ -25,8 +25,6 @@ pub(super) struct AssistUi {
 }
 pub(super) struct PendingAssist {
     pub id: String,
-    /// A request opened by the preflight (confirmation mode, no code).
-    pub request: Option<farwing_protocol::api::AssistPending>,
     pub focus: bool,
     pub publisher_id: Option<String>,
 }
@@ -68,19 +66,7 @@ impl AssistOperation {
     }
 }
 pub(super) enum AssistResult {
-    /// Ready to connect: with a code, or with a request the host will
-    /// confirm.
-    Ready {
-        id: String,
-        code: String,
-        request: Option<farwing_protocol::api::AssistPending>,
-        publisher_id: Option<String>,
-    },
-    /// The host requires a code and none is saved.
-    NeedsCode {
-        id: String,
-        publisher_id: Option<String>,
-    },
+    Checked(Preflight),
     Updated(&'static str),
 }
 
@@ -115,15 +101,10 @@ pub(super) async fn execute(
         AssistOperation::QueryMode {
             id,
             code,
-            ask: true,
+            ask,
             publisher_id,
-        } if code.is_empty() => match client.assist_join(&id, Vec::new(), true).await {
-            Ok(request) => AssistResult::Ready {
-                id,
-                code,
-                request: Some(request),
-                publisher_id,
-            },
+        } => match client.assist_preflight(id, code, ask, publisher_id).await {
+            Ok(check) => AssistResult::Checked(check),
             Err(error)
                 if crate::account::api::failure_code(&error)
                     == Some(crate::account::api::ErrorCode::AssistUnavailable) =>
@@ -132,59 +113,6 @@ pub(super) async fn execute(
             }
             Err(error) => return Err(error),
         },
-        AssistOperation::QueryMode {
-            id,
-            code,
-            publisher_id,
-            ..
-        } => {
-            // Saved codes belong to an account.
-            let (code, publisher_id) = if client.is_guest() {
-                (code, publisher_id)
-            } else {
-                client
-                    .resolve_assist_code(id.clone(), code, publisher_id)
-                    .await?
-            };
-            if !code.is_empty() {
-                AssistResult::Ready {
-                    id,
-                    code,
-                    request: None,
-                    publisher_id,
-                }
-            } else {
-                // Without a code, ask the host directly: a host that trusts
-                // this device or only confirms answers with an open
-                // request; one that requires a code refuses with
-                // `assist_code_required`.
-                match client.assist_join(&id, Vec::new(), false).await {
-                    Ok(request) if request.trusted || !request.mode.needs_password() => AssistResult::Ready {
-                        id,
-                        code,
-                        request: Some(request),
-                        publisher_id,
-                    },
-                    Ok(request) => {
-                        let _ = client.assist_cancel(&request.request_id).await;
-                        AssistResult::NeedsCode { id, publisher_id }
-                    }
-                    Err(error)
-                        if crate::account::api::failure_code(&error)
-                            == Some(crate::account::api::ErrorCode::AssistCodeRequired) =>
-                    {
-                        AssistResult::NeedsCode { id, publisher_id }
-                    }
-                    Err(error)
-                        if crate::account::api::failure_code(&error)
-                            == Some(crate::account::api::ErrorCode::AssistUnavailable) =>
-                    {
-                        anyhow::bail!(t().app.assist_unavailable)
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        }
         AssistOperation::Save { id, remark, code } => {
             client.save_assist_favorite(&id, &remark, code).await?;
             AssistResult::Updated(t().app.favorite_updated)
@@ -244,7 +172,7 @@ impl DeviceCenterApp {
                     return;
                 }
                 self.request_assist_operation(AssistOperation::QueryMode {
-                    ask: ask && code.is_empty(),
+                    ask,
                     id,
                     code,
                     publisher_id,
@@ -300,27 +228,18 @@ impl DeviceCenterApp {
         self.assist.busy = false;
         self.assist.querying = false;
         match result {
-            Ok(AssistResult::Ready {
-                id,
-                code,
-                request,
-                publisher_id,
-            }) => {
+            Ok(AssistResult::Checked(Preflight::Ready(request))) => {
                 self.assist.message.clear();
-                let pending = PendingAssist {
-                    id,
-                    request,
-                    focus: true,
-                    publisher_id,
-                };
-                self.launch_assist(pending, code);
+                self.open_assist(request);
             }
-            Ok(AssistResult::NeedsCode { id, publisher_id }) => {
+            Ok(AssistResult::Checked(Preflight::NeedsCode {
+                target,
+                publisher_id,
+            })) => {
                 self.assist.message.clear();
                 self.assist.code.clear();
                 self.assist.password_prompt = Some(PendingAssist {
-                    id,
-                    request: None,
+                    id: target,
                     focus: true,
                     publisher_id,
                 });
@@ -336,9 +255,6 @@ impl DeviceCenterApp {
         }
     }
     pub(super) fn launch_assist(&mut self, pending: PendingAssist, code: String) {
-        if self.logout_pending || self.mutation_pending {
-            return;
-        }
         let mut request = match AssistRequest::new(&pending.id, code) {
             Ok(request) => request,
             Err(error) => {
@@ -346,19 +262,25 @@ impl DeviceCenterApp {
                 return;
             }
         };
-        request.pending = pending.request;
+        request.expected_publisher_id = pending.publisher_id;
+        self.open_assist(request);
+    }
+
+    fn open_assist(&mut self, request: AssistRequest) {
+        if self.logout_pending || self.mutation_pending {
+            return;
+        }
         let saved = self.assist.lists.as_ref().and_then(|lists| {
             lists
                 .favorites
                 .iter()
                 .chain(&lists.recent)
-                .find(|d| d.connect_id == pending.id)
+                .find(|d| d.connect_id == request.target)
         });
         let alias = saved
             .map(|d| d.title().to_owned())
-            .unwrap_or_else(|| crate::session::controller::assist_target_label(&pending.id));
-        let publisher_id = pending.publisher_id;
-        request.expected_publisher_id = publisher_id.clone();
+            .unwrap_or_else(|| crate::session::controller::assist_target_label(&request.target));
+        let publisher_id = request.expected_publisher_id.clone();
         self.spawn_viewer(alias, publisher_id, Some(request), false);
     }
 }

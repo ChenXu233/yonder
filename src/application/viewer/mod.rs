@@ -197,8 +197,6 @@ struct DecodedVideoFrame {
     rtp_timestamp: u32,
 }
 
-const DECODER_INFLIGHT_LIMIT: usize = 100;
-
 mod present_queue;
 use present_queue::{PresentQueue, catch_up_override};
 
@@ -306,7 +304,7 @@ impl NativeViewerSession {
             mut display,
         } = config;
         let (video_sink, video_source) = mpsc::unbounded_channel();
-        let frame_queue = Arc::new(Mutex::new(PresentQueue::default()));
+        let frame_queue = Arc::new(Mutex::new(present_queue::new()));
         let frame_wake = FrameWake::default();
         let shutdown = Arc::new(AtomicBool::new(false));
         let fatal_error = Arc::new(Mutex::new(None));
@@ -518,7 +516,7 @@ impl NativeViewerSession {
 impl Drop for NativeViewerSession {
     fn drop(&mut self) {
         let stats = self.performance.snapshot();
-        let content = mutex_lock(&self.frame_queue).content;
+        let content = mutex_lock(&self.frame_queue).content();
         tracing::info!(
             rendered_frames = stats.total_rendered_frames,
             key_frames_decoded = stats.total_key_frames_decoded,
@@ -584,10 +582,6 @@ impl Drop for NativeViewerSession {
         mutex_lock(&self.frame_queue).clear();
     }
 }
-
-const COMPACT_HUD_WIDTH: f32 = 140.0;
-const COMPACT_METER_WIDTH: f32 = 37.0;
-const COMPACT_COLUMN_GAP: f32 = 8.0;
 
 fn mutex_lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     lock.lock()

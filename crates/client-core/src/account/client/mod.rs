@@ -32,6 +32,7 @@ impl std::error::Error for NoSavedSession {}
 
 #[cfg(feature = "controller")]
 mod assist;
+pub mod publication;
 
 /// Per-profile operations. The owner supplies the registration process
 /// and stores. A restored account only publishes after validation.
@@ -62,6 +63,20 @@ pub enum RestorationStage {
     Device,
     Account,
     Ready,
+}
+
+/// An account owner can synchronize its devices without implementing a media peer.
+pub trait AccountClient: Send + Sync + 'static {
+    type Device: AccountDevice + 'static;
+    fn account(&self) -> &AccountSession<Self::Device>;
+}
+
+impl<D: AccountDevice + 'static> AccountClient for AccountSession<D> {
+    type Device = D;
+
+    fn account(&self) -> &Self {
+        self
+    }
 }
 
 pub struct AccountSession<D: AccountDevice> {

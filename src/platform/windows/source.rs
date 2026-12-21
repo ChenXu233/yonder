@@ -12,46 +12,20 @@ pub(crate) fn device_lost(device: &Device) -> bool {
     unsafe { device.GetDeviceRemovedReason() }.is_err()
 }
 
-/// A source of video frames as D3D11 textures on one device.
-pub(crate) trait FrameSource {
-    /// The device its frames are on.
-    fn device(&self) -> &Device;
-    /// Changes whenever the source was reopened (its device or format may
-    /// differ): the pipeline rebuilds what depends on them.
-    fn generation(&self) -> u64;
-    /// It shows a picture now (a locked or lost desktop does not).
-    fn available(&self) -> bool;
-    /// It can deliver HDR (FP16) frames now.
-    fn hdr_available(&self) -> bool;
-    /// For diagnostics: how it captures.
-    fn backend_name(&self) -> &'static str;
-    /// What it is now; may change while open (a display mode change).
-    fn descriptor(&self) -> Source;
-    /// The pointer, for sources that have one.
-    fn cursor(&self) -> Option<Snapshot> {
-        None
-    }
-    /// The next frame scaled for `tier` within `maximum`: `None` when no new
-    /// picture arrived within `timeout` ms.
-    fn next(
-        &mut self,
-        timeout: u32,
-        tier: crate::media::geometry::Tier,
-        cursor: bool,
-        hdr: bool,
-        maximum: (u32, u32),
-    ) -> Result<Option<Frame>>;
-}
+pub(crate) type FrameSource =
+    dyn crate::media::capture::FrameSource<Device = Device, Frame = Frame>;
 
 /// Open `source` for an encoder pipeline.
-pub(crate) fn open(source: &Source) -> Result<Box<dyn FrameSource>> {
+pub(crate) fn open(source: &Source) -> Result<Box<FrameSource>> {
     match source {
         Source::Screen(screen) => Ok(Box::new(Desktop::open_selected(screen)?)),
         Source::Camera(camera) => Ok(Box::new(super::camera::Capture::open(camera)?)),
     }
 }
 
-impl FrameSource for Desktop {
+impl crate::media::capture::FrameSource for Desktop {
+    type Device = Device;
+    type Frame = Frame;
     fn device(&self) -> &Device {
         &self.device
     }

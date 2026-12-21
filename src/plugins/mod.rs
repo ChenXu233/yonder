@@ -21,7 +21,8 @@ pub(crate) use manager::Manager;
 #[cfg(feature = "desktop")]
 pub(crate) use parameters::capturing as capturing_shortcut;
 pub(crate) use process::{Sample, Shared};
-pub(crate) use ui::paint_plugin_icon;
+#[cfg(feature = "desktop")]
+pub(crate) use farwing_ui::viewer::paint_plugin_icon;
 pub(crate) use video::{ChainShared, Graph, Tap};
 
 use crate::i18n::t;

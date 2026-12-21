@@ -1,8 +1,21 @@
 //! Session startup and recovery shared by windowed and headless controllers.
 pub mod assist;
+pub mod channels;
+pub mod connection;
+pub mod direct;
+mod record;
+pub mod resolve;
+pub mod screens;
+pub mod viewing;
+pub mod forward;
+pub mod forwarding;
+pub mod peer;
 pub mod progress;
+pub mod senders;
 pub mod shared;
+pub mod statistics;
 pub mod target;
+pub mod tracks;
 pub mod video;
 
 use self::progress::{ConnectionProgress, ConnectionProgressReporter, RetryNow};

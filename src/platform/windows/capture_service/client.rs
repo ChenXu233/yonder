@@ -215,7 +215,7 @@ impl Client {
                 captured: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
                 is_new: reply.is_new,
                 hdr_metadata: reply.metadata,
-                _storage: Some(storage.clone()),
+                storage: Some(storage.clone()),
             }));
         }
         // Keep the new handle pending across calls if the source changed again

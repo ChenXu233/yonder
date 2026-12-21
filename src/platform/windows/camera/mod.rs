@@ -365,7 +365,10 @@ impl Capture {
     }
 }
 
-impl super::source::FrameSource for Capture {
+impl crate::media::capture::FrameSource for Capture {
+    type Device = ID3D11Device;
+    type Frame = Frame;
+
     fn device(&self) -> &ID3D11Device {
         &self.device
     }
@@ -432,7 +435,7 @@ impl super::source::FrameSource for Capture {
             captured,
             is_new,
             hdr_metadata: None,
-            _storage: None,
+            storage: None,
         }))
     }
 }

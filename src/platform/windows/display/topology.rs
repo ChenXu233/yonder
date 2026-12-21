@@ -165,23 +165,8 @@ fn reuse<T: Clone>(
     Ok(value)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SavedTarget {
-    pub identity: String,
-    pub source_group: String,
-    pub left: i32,
-    pub top: i32,
-    pub width: u32,
-    pub height: u32,
-    pub rotation: i32,
-    pub refresh_numerator: u32,
-    pub refresh_denominator: u32,
-    pub scan_line_ordering: i32,
-}
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SavedTopology {
-    pub targets: Vec<SavedTarget>,
-}
+#[cfg(feature = "host")]
+pub(crate) use farwing_client_core::features::host::displays::{SavedTarget, SavedTopology};
 
 pub(crate) fn luid(value: LUID) -> u64 {
     (u64::from(value.HighPart as u32) << 32) | u64::from(value.LowPart)
@@ -232,6 +217,7 @@ impl Topology {
             .find_map(|p| target_identity(p).ok())
     }
 
+    #[cfg(feature = "host")]
     pub(crate) fn snapshot(&self) -> Result<SavedTopology> {
         let mut result = SavedTopology::default();
         for path in &self.paths {
@@ -580,13 +566,13 @@ fn target_identity(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String> {
 }
 
 #[cfg(feature = "host")]
-impl SavedTopology {
+impl Topology {
     /// Rebind saved monitor identities to current Windows IDs. Removed monitors
     /// are returned to the caller; their old integer target IDs are never reused.
-    pub(crate) fn apply(&self) -> Result<Vec<String>> {
+    pub(crate) fn apply(layout: &SavedTopology) -> Result<Vec<String>> {
         use std::collections::{HashMap, HashSet};
         ensure!(
-            !self.targets.is_empty() && self.targets.len() <= 64,
+            !layout.targets.is_empty() && layout.targets.len() <= 64,
             "{}",
             t().system.display_layout_invalid
         );
@@ -606,7 +592,7 @@ impl SavedTopology {
         let mut used_sources = HashSet::new();
         let mut seen_targets = HashSet::new();
         let mut missing = Vec::new();
-        for saved in &self.targets {
+        for saved in &layout.targets {
             ensure!(
                 seen_targets.insert(&saved.identity),
                 "{}",
@@ -718,7 +704,7 @@ impl SavedTopology {
         // Windows refuses display changes from a desktop that isn't shown:
         // the background host has its service make them there.
         if status == windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32
-            && super::secure::delegate(super::secure::Job::Layout(self.clone()))?
+            && super::secure::delegate(super::secure::Job::Layout(layout.clone()))?
         {
             return Ok(missing);
         }

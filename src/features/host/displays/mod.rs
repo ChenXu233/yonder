@@ -11,7 +11,7 @@ pub(crate) fn transfer_preferences(to_service: bool) -> anyhow::Result<()> {
 use super::{Lease, capture, lock};
 use crate::platform::display::{
     self,
-    topology::{SavedTarget, SavedTopology, Target, Topology},
+    topology::{SavedTopology, Target, Topology},
     virtual_driver::Driver,
 };
 use anyhow::{Context, Result, ensure};
@@ -24,7 +24,9 @@ use std::{
     },
     time::Duration,
 };
-use store::{Journal, Preference, Virtual};
+use farwing_client_core::features::host::displays::{
+    self as policy, Cleanup, Journal, LayoutUsers, Preference, Virtual, validate_modes,
+};
 use crate::features::stream_control::wire::DisplayKind;
 
 struct Heartbeat {
@@ -94,8 +96,7 @@ struct State {
 pub(crate) struct Session {
     lease: Lease,
     state: Arc<Mutex<State>>,
-    closed: Arc<AtomicBool>,
-    users: std::sync::atomic::AtomicUsize,
+    users: Arc<LayoutUsers>,
     /// The screen the first preparation selected.
     prepared: Mutex<Option<capture::Screen>>,
 }
@@ -127,27 +128,11 @@ impl Session {
         fallback::start_background();
         Ok(Arc::new(Self {
             lease,
-            closed: Arc::new(AtomicBool::new(false)),
-            users: std::sync::atomic::AtomicUsize::new(1),
+            users: Arc::new(LayoutUsers::default()),
             prepared: Mutex::new(None),
             state: Arc::new(Mutex::new(State {
                 path: root.join("recovery").join(format!("{token}.json")),
-                journal: Journal {
-                    mode_changes: Vec::new(),
-                    owner_pid: std::process::id(),
-                    owner_birth: display::recovery::current_birth()?,
-                    retired: false,
-                    token,
-                    baseline: SavedTopology::default(),
-                    dpi: Vec::new(),
-                    owned: Vec::new(),
-                    super_baseline: None,
-                    super_dpi: Vec::new(),
-                    applied: None,
-                    desired: None,
-                    applied_dpi: Vec::new(),
-                    desired_dpi: Vec::new(),
-                },
+                journal: Journal::new(token, std::process::id(), display::recovery::current_birth()?),
                 preferences,
                 preference_path,
                 driver: None,
@@ -163,25 +148,25 @@ impl Session {
         action: impl FnOnce(&mut State, &Lease) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         ensure!(
-            !self.closed.load(Ordering::Acquire) && self.lease.requested(),
+            !self.users.closed() && self.lease.requested(),
             "{}",
             t().features.screen_operation_cancelled
         );
         let state = self.state.clone();
         let lease = self.lease.clone();
-        let closed = self.closed.clone();
+        let users = self.users.clone();
         let activity = crate::platform::windows::host_service::activity::Work::new();
         tokio::task::spawn_blocking(move || {
             let _activity = activity;
             let _serial = display::recovery::Serial::acquire()?;
             let mut state = lock(&state);
             ensure!(
-                lease.requested() && !closed.load(Ordering::Acquire),
+                lease.requested() && !users.closed(),
                 "{}",
                 t().features.screen_operation_cancelled
             );
             let result = action(&mut state, &lease);
-            if !lease.requested() || closed.load(Ordering::Acquire) {
+            if !lease.requested() || users.closed() {
                 if let Err(error) = state.cleanup() {
                     tracing::error!(%error,"cancelled display operation recovery failed");
                 }
@@ -199,19 +184,14 @@ impl Session {
         target: &mut Option<Target>,
     ) -> Result<DisplayKind> {
         let state = lock(&self.state);
-        let Some(owned) = state
-            .journal
-            .owned
-            .iter()
-            .find(|o| o.identity.as_ref() == screen.identity.as_ref() && o.identity.is_some())
-        else {
+        let Some(owned) = state.journal.owned_screen(screen) else {
             return Ok(match target.as_ref().and_then(|t| t.virtual_provider.as_ref()) {
                 None => DisplayKind::Physical,
                 Some(display::topology::VirtualProvider::Foreign) => DisplayKind::Foreign,
                 Some(display::topology::VirtualProvider::Farwing) => DisplayKind::Fallback,
             });
         };
-        screen.id = display::source_id(&format!("farwing-virtual/{}", owned.guid))?;
+        screen.id = display::source_id(&owned.source_key())?;
         screen.render_adapter = state.render_adapter;
         if let Some(target) = target {
             for &(width, height) in &owned.modes {
@@ -228,31 +208,14 @@ impl Session {
                 }
             }
         }
-        Ok(if owned.kind == 2 {
-            DisplayKind::Exclusive
-        } else {
-            DisplayKind::Virtual
-        })
+        Ok(owned.kind())
     }
     pub(crate) fn owns(&self, identity: &str) -> bool {
-        lock(&self.state)
-            .journal
-            .owned
-            .iter()
-            .any(|o| o.identity.as_deref() == Some(identity))
+        lock(&self.state).journal.owns(identity)
     }
     pub(crate) fn observe_layout(&self, current: &SavedTopology) -> Result<()> {
         let mut state = lock(&self.state);
-        let changes = &mut state.journal.mode_changes;
-        let before = changes.len();
-        changes.retain(|c| {
-            c.pending
-                || recovery::same_target(
-                    current.targets.iter().find(|t| t.identity == c.identity),
-                    c.after.as_ref(),
-                )
-        });
-        if changes.len() != before && state.dirty {
+        if state.journal.observe_layout(current) && state.dirty {
             tracing::info!("external display mode change released session restoration ownership");
             state.save()?;
         }
@@ -279,38 +242,14 @@ impl Session {
                 return Err(refuse(error_code::BUSY, display_reason::EXCLUSIVE));
             }
             let screens = capture::screens()?;
-            if screens.len() >= 5 || state.journal.owned.iter().filter(|o| o.kind == 1).count() >= 3 {
-                return Err(refuse(error_code::BUSY, display_reason::LIMIT));
-            }
-            let primary = screens.iter().find(|s| s.primary).or(screens.first());
-            let dpi = if scale > 0 {
-                scale
-            } else {
-                primary.and_then(|s| s.dpi_scale).unwrap_or(100)
-            };
-            let spec = Virtual {
-                guid: uuid::Uuid::new_v4().to_string(),
-                identity: None,
-                width: size.0,
-                height: size.1,
-                hz: 144,
-                dpi,
-                kind: 1,
-                modes: vec![size],
-                layout: None,
-            };
+            let spec = state.journal.manual_screen(&screens, size, scale)?;
             state.create(spec, lease, false)
         })
         .await
     }
     pub(crate) async fn remove(&self, identity: String) -> Result<()> {
         self.run(move |state, lease| {
-            let index = state.owned_index(&identity)?;
-            ensure!(
-                state.journal.owned[index].kind == 1,
-                "{}",
-                t().features.screen_remove_cannot_exit_super
-            );
+            let index = state.journal.removable_index(&identity)?;
             ensure!(
                 lease.requested(),
                 "{}",
@@ -318,10 +257,7 @@ impl Session {
             );
             state.save()?;
             let current = Topology::query(true)?.snapshot()?;
-            if current.targets.len() == 1
-                && current.targets[0].identity == identity
-                && !state.journal.baseline.targets.is_empty()
-            {
+            if state.journal.restore_before_removal(&current, &identity) {
                 state.restore_layout(&state.journal.baseline, &state.journal.dpi, false)?;
             }
             let guid = uuid::Uuid::parse_str(&state.journal.owned[index].guid)?;
@@ -341,7 +277,7 @@ impl Session {
         previous: capture::Screen,
     ) -> Result<Option<capture::Screen>> {
         self.run(move |state, lease| {
-            if state.journal.super_baseline.is_some() || !state.journal.owned.is_empty() {
+            if !state.journal.can_change_fallback() {
                 return Ok(None);
             }
             ensure!(
@@ -378,8 +314,7 @@ impl Session {
     }
     pub(crate) fn allows_fallback_retirement(&self) -> bool {
         let state = lock(&self.state);
-        state.journal.owned.is_empty()
-            && state.journal.super_baseline.is_none()
+        state.journal.can_change_fallback()
             && state.fallback_pin.as_ref().is_some_and(|driver| {
                 driver
                     .fallback_state()
@@ -388,20 +323,15 @@ impl Session {
     }
     pub(crate) async fn retire_fallback(&self, replacement: String) -> Result<bool> {
         self.run(move |state, _| {
-            if !state.journal.owned.is_empty() || state.journal.super_baseline.is_some() {
+            if !state.journal.can_change_fallback() {
                 return Ok(false);
             }
             let retiring = fallback::screen(state.fallback_driver()?)?.and_then(|s| s.identity);
             let removed = fallback::retire(state.fallback_driver()?, Some(&replacement))?;
             if removed {
-                // A session that changed modes must not later restore the
-                // fallback baseline after it has been deliberately retired.
                 let available = Topology::query(false)?.metadata()?;
-                state.journal.baseline.targets.retain(|old| {
-                    retiring.as_deref() != Some(old.identity.as_str())
-                        && available
-                            .iter()
-                            .any(|t| t.available && t.identity == old.identity)
+                state.journal.fallback_retired(retiring.as_deref(), |identity| {
+                    available.iter().any(|t| t.available && t.identity == identity)
                 });
                 if state.dirty {
                     state.save()?;
@@ -436,12 +366,7 @@ impl Session {
                 }
             }
             state.begin()?;
-            if state
-                .journal
-                .owned
-                .iter()
-                .any(|o| o.identity.as_deref() == Some(target.identity.as_str()))
-            {
+            if state.journal.owns(&target.identity) {
                 return state.resize_virtual(target.identity, width, height, 0, lease);
             }
             let previous = state.journal.mode_changes.clone();
@@ -482,22 +407,17 @@ impl Session {
     }
     /// Another participant starts using this layout.
     pub(crate) fn attach(self: &Arc<Self>) -> Option<Arc<Self>> {
-        if self.closed.load(Ordering::Acquire) {
-            return None;
-        }
-        self.users.fetch_add(1, Ordering::AcqRel);
-        Some(self.clone())
+        self.users.attach().then(|| self.clone())
     }
     /// Whether the session still serves participants.
     pub(crate) fn is_open(&self) -> bool {
-        !self.closed.load(Ordering::Acquire) && self.lease.requested()
+        !self.users.closed() && self.lease.requested()
     }
     /// One participant is done with the layout; the last one restores it.
     pub(crate) async fn close(&self) -> Result<()> {
-        if self.users.fetch_sub(1, Ordering::AcqRel) > 1 {
-            return Ok(());
-        }
-        if self.closed.swap(true, Ordering::AcqRel) {
+        let restore = self.users.release();
+        tracing::info!(restore, "host display layout released");
+        if !restore {
             return Ok(());
         }
         let state = self.state.clone();
@@ -518,7 +438,7 @@ impl Session {
     }
     pub(crate) async fn rollback_preparation(&self) -> Result<()> {
         // Other participants keep using a shared layout.
-        if self.users.load(Ordering::Acquire) > 1 {
+        if self.users.shared() {
             return Ok(());
         }
         self.run(|state, _| state.cleanup()).await
@@ -526,7 +446,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.closed.load(Ordering::Acquire) {
+        if self.users.closed() {
             return;
         }
         let state = self.state.clone();
@@ -548,18 +468,6 @@ impl Drop for Session {
     }
 }
 
-fn validate_modes(modes: &[(u32, u32)]) -> Result<()> {
-    ensure!(
-        !modes.is_empty()
-            && modes.len() <= 64
-            && modes
-                .iter()
-                .all(|(w, h)| (2..=16384).contains(w) && (2..=16384).contains(h)),
-        "{}",
-        t().features.screen_virtual_mode_invalid
-    );
-    Ok(())
-}
 fn remove_owned(driver: &Driver, guid: &str) -> Result<()> {
     match driver.remove(uuid::Uuid::parse_str(guid)?) {
         Ok(()) => Ok(()),
@@ -621,38 +529,19 @@ impl State {
     ) -> Result<capture::Screen> {
         let size = (width, height);
         validate_modes(&[size])?;
-        if let Some(owned) = self.journal.owned.iter().find(|o| o.kind == 2).cloned() {
-            return self.resize_virtual(
-                owned
-                    .identity
-                    .context(t().features.screen_super_not_ready)?,
-                size.0,
-                size.1,
-                dpi,
-                lease,
-            );
+        if let Some(identity) = self.journal.exclusive_target()? {
+            return self.resize_virtual(identity, size.0, size.1, dpi, lease);
         }
         self.begin()?;
         self.journal.super_baseline = Some(Topology::query(true)?.snapshot()?);
         self.journal.super_dpi = current_dpi()?;
         self.save()?;
-        let spec = Virtual {
-            guid: uuid::Uuid::new_v4().to_string(),
-            identity: None,
-            width: size.0,
-            height: size.1,
-            hz: 144,
-            dpi,
-            kind: 2,
-            modes: vec![size],
-            layout: None,
-        };
+        let spec = Virtual::exclusive(size, dpi);
         let screen = match self.create(spec, lease, true) {
             Ok(screen) => screen,
             Err(error) => {
-                if !self.journal.owned.iter().any(|o| o.kind == 2) {
-                    self.journal.super_baseline = None;
-                    self.journal.super_dpi.clear();
+                if self.journal.exclusive_outputs().next().is_none() {
+                    self.journal.finish_exclusive();
                     if let Err(save) = self.save() {
                         tracing::error!(%save,"failed to update display rollback record");
                     }
@@ -696,13 +585,7 @@ impl State {
         if self.restoring {
             return Ok(());
         }
-        self.preferences.manual = self
-            .journal
-            .owned
-            .iter()
-            .filter(|o| o.kind == 1)
-            .cloned()
-            .collect();
+        self.preferences = self.journal.preferences();
         self.save_preferences()
     }
     fn applied(&mut self) -> Result<()> {
@@ -718,68 +601,7 @@ impl State {
                 Err(_) => std::thread::sleep(Duration::from_millis(25)),
             }
         };
-        for owned in &mut self.journal.owned {
-            if let Some(target) = snapshot
-                .targets
-                .iter()
-                .find(|t| owned.identity.as_deref() == Some(t.identity.as_str()))
-            {
-                owned.layout = Some(target.clone());
-                owned.width = target.width;
-                owned.height = target.height;
-                if let Some((_, value)) = dpi
-                    .iter()
-                    .find(|(id, _)| owned.identity.as_deref() == Some(id.as_str()))
-                {
-                    owned.dpi = *value;
-                }
-            }
-        }
-        {
-            let changes = &mut self.journal.mode_changes;
-
-            for change in changes.iter_mut().filter(|c| c.pending) {
-                let observed = snapshot
-                    .targets
-                    .iter()
-                    .find(|t| t.identity == change.identity);
-                if let (Some(expected), Some(observed)) = (&change.after, observed) {
-                    if (
-                        expected.width,
-                        expected.height,
-                        expected.left,
-                        expected.top,
-                        expected.rotation,
-                    ) == (
-                        observed.width,
-                        observed.height,
-                        observed.left,
-                        observed.top,
-                        observed.rotation,
-                    ) {
-                        change.after = Some(observed.clone());
-                    }
-                }
-                change.pending = false;
-            }
-            changes.retain(|c| !recovery::same_target(c.before.as_ref(), c.after.as_ref()));
-        }
-        // Observation is not ownership: unrelated game/local changes must not
-        // become our expected modes merely because another operation completed.
-        if self.journal.desired.is_some() {
-            self.journal.applied = Some(snapshot);
-        }
-        for (id, expected) in &self.journal.desired_dpi {
-            if let Some(value) = dpi
-                .iter()
-                .find(|(key, value)| key == id && value == expected)
-            {
-                self.journal.applied_dpi.retain(|(key, _)| key != id);
-                self.journal.applied_dpi.push(value.clone());
-            }
-        }
-        self.journal.desired = None;
-        self.journal.desired_dpi.clear();
+        self.journal.applied(snapshot, &dpi);
         self.save()
     }
     fn driver(&mut self) -> Result<&Heartbeat> {
@@ -811,11 +633,7 @@ impl State {
                                     .identity_of(o.adapter, o.target)
                             })
                             .is_some_and(|identity| identity == target.identity)
-                        || self
-                            .journal
-                            .owned
-                            .iter()
-                            .any(|o| o.identity.as_deref() == Some(target.identity.as_str())),
+                        || self.journal.owns(&target.identity),
                     "{}",
                     t().features.screen_driver_in_use
                 );
@@ -835,13 +653,6 @@ impl State {
         }
         Ok(self.driver.as_ref().unwrap())
     }
-    fn owned_index(&self, identity: &str) -> Result<usize> {
-        self.journal
-            .owned
-            .iter()
-            .position(|o| o.identity.as_deref() == Some(identity))
-            .context(t().features.screen_not_owned)
-    }
     fn create(
         &mut self,
         spec: Virtual,
@@ -853,7 +664,7 @@ impl State {
         // Elsewhere the monitor would be added but never arranged (a black
         // screen beside the lock screen), so nothing is added.
         ensure!(
-            crate::features::host::clipboard::agent::desktop_available()
+            crate::platform::desktop_state::desktop_available()
                 || crate::platform::windows::host_service::resident::is_owner(),
             "{}",
             t().system.display_desktop_unavailable
@@ -869,7 +680,7 @@ impl State {
             let layout = if before.targets.is_empty() {
                 Ok(())
             } else {
-                before.apply().and_then(|_| restore_dpi(&dpi))
+                Topology::apply(&before).and_then(|_| restore_dpi(&dpi))
             };
             let removal = (|| -> Result<()> {
                 let driver = self.driver()?.driver.clone();
@@ -937,41 +748,8 @@ impl State {
         self.save()?;
         // A physical monitor may return while the IDD monitor is arriving.
         // Preserve its current layout instead of applying the earlier empty one.
-        let mut before = Topology::query(true)?.snapshot()?;
-        before.targets.retain(|t| t.identity != target.identity);
-        let default_left = before
-            .targets
-            .iter()
-            .map(|t| i64::from(t.left) + i64::from(t.width))
-            .max()
-            .unwrap_or(0);
-        let (left, top) = spec
-            .layout
-            .as_ref()
-            .filter(|layout| {
-                !before.targets.iter().any(|old| {
-                    i64::from(layout.left) < i64::from(old.left) + i64::from(old.width)
-                        && i64::from(old.left) < i64::from(layout.left) + i64::from(spec.width)
-                        && i64::from(layout.top) < i64::from(old.top) + i64::from(old.height)
-                        && i64::from(old.top) < i64::from(layout.top) + i64::from(spec.height)
-                })
-            })
-            .map_or((default_left, 0), |layout| {
-                (i64::from(layout.left), layout.top)
-            });
-        let mut desired = before;
-        desired.targets.push(SavedTarget {
-            identity: target.identity.clone(),
-            source_group: format!("virtual/{}", spec.guid),
-            left: i32::try_from(left)?,
-            top,
-            width: spec.width,
-            height: spec.height,
-            rotation: 1,
-            refresh_numerator: spec.hz,
-            refresh_denominator: 1,
-            scan_line_ordering: 1,
-        });
+        let mut desired = Topology::query(true)?.snapshot()?;
+        desired.place_virtual(&target.identity, &spec)?;
         ensure!(
             lease.requested(),
             "{}",
@@ -988,7 +766,7 @@ impl State {
                 "{}",
                 t().features.screen_operation_cancelled
             );
-            let missing = desired.apply()?;
+            let missing = Topology::apply(&desired)?;
             if !missing.contains(&target.identity) {
                 break;
             }
@@ -1027,29 +805,20 @@ impl State {
             target.set_dpi(spec.dpi, || lease.requested())?;
         }
         if super_screen {
-            let mut only = desired
-                .targets
-                .last()
-                .cloned()
-                .context(t().features.screen_super_layout_missing)?;
-            only.left = 0;
-            only.top = 0;
+            let layout = desired.into_exclusive()?;
             ensure!(
                 lease.requested(),
                 "{}",
                 t().features.screen_operation_cancelled
             );
-            let layout = SavedTopology {
-                targets: vec![only],
-            };
             self.intend_layout(&layout)?;
-            layout.apply()?;
+            Topology::apply(&layout)?;
         }
         self.applied()?;
         let mut screen = find_screen(&target.identity)?;
-        screen.id = display::source_id(&format!("farwing-virtual/{}", spec.guid))?;
+        screen.id = display::source_id(&spec.source_key())?;
         screen.render_adapter = self.render_adapter;
-        if spec.kind == 1 {
+        if spec.kind == Virtual::MANUAL {
             self.update_preferences()?;
         }
         Ok(screen)
@@ -1063,7 +832,7 @@ impl State {
         lease: &Lease,
     ) -> Result<capture::Screen> {
         validate_modes(&[(width, height)])?;
-        let index = self.owned_index(&identity)?;
+        let index = self.journal.owned_index(&identity)?;
         let original = self.journal.owned[index].clone();
         let before = Topology::query(true)?.snapshot()?;
         let before_dpi = current_dpi()?;
@@ -1086,7 +855,7 @@ impl State {
             self.applied()?;
             self.update_preferences()?;
             let mut screen = find_screen(&identity)?;
-            screen.id = display::source_id(&format!("farwing-virtual/{}", original.guid))?;
+            screen.id = display::source_id(&original.source_key())?;
             screen.render_adapter = self.render_adapter;
             return Ok(screen);
         }
@@ -1099,16 +868,7 @@ impl State {
             self.save()?;
             remove_owned(&lock(&self.driver()?.driver), &original.guid)?;
             self.journal.owned.remove(index);
-            let mut spec = original.clone();
-            spec.identity = None;
-            spec.width = width;
-            spec.height = height;
-            // A newly recreated monitor has a new recommended DPI range. No
-            // explicit DPI request means let Windows choose its valid scale.
-            spec.dpi = dpi;
-            if !spec.modes.contains(&(width, height)) {
-                spec.modes.push((width, height));
-            }
+            let spec = original.recreated(width, height, dpi);
             let screen = self.create(spec, lease, false)?;
             self.restore_recreated_layout(&before, &identity, &screen, width, height)?;
             self.applied()?;
@@ -1161,57 +921,26 @@ impl State {
             .identity
             .as_ref()
             .context(t().features.screen_new_target_identity_missing)?;
-        let mut layout = before.clone();
-        if let Some(target) = layout.targets.iter_mut().find(|t| t.identity == identity) {
-            target.identity = next.clone();
-            target.width = width;
-            target.height = height;
-        }
-        if let Some(saved) = self.journal.super_baseline.as_mut() {
-            for target in &mut saved.targets {
-                if target.identity == identity {
-                    target.identity = next.clone();
-                }
-            }
-        }
+        let layout = self.journal.recreated_layout(before, identity, next, width, height);
         self.intend_layout(&layout)?;
-        layout.apply()?;
+        Topology::apply(&layout)?;
         Ok(())
     }
     fn quit_super(&mut self) -> Result<()> {
         if let Some(layout) = self.journal.super_baseline.clone() {
             if !layout.targets.is_empty() {
                 let restored = self.restore_layout(&layout, &self.journal.super_dpi, true)?;
-                {
-            let changes = &mut self.journal.mode_changes;
-
-                    for change in changes
-                        .iter_mut()
-                        .filter(|c| restored.contains(&c.identity))
-                    {
-                        change.after = layout
-                            .targets
-                            .iter()
-                            .find(|t| t.identity == change.identity)
-                            .cloned();
-                        change.pending = false;
-                    }
-                    changes.retain(|c| !recovery::same_target(c.before.as_ref(), c.after.as_ref()));
-                }
+                self.journal.restored_exclusive(&layout, &restored);
             }
             let guids: Vec<_> = self
                 .journal
-                .owned
-                .iter()
-                .filter(|o| o.kind == 2)
+                .exclusive_outputs()
                 .map(|o| o.guid.clone())
                 .collect();
             for guid in &guids {
                 lock(&self.driver()?.driver).remove(uuid::Uuid::parse_str(guid)?)?;
             }
-            self.journal.owned.retain(|o| o.kind != 2);
-            self.journal.super_baseline = None;
-            self.journal.super_dpi.clear();
+            self.journal.finish_exclusive();
             self.applied()?;
         }
         Ok(())
@@ -1222,11 +951,15 @@ impl State {
             return Ok(());
         }
         let layout = self.restore_layout(&self.journal.baseline, &self.journal.dpi, false);
-        if layout.is_err() && !crate::features::host::clipboard::agent::desktop_available() {
-            // A lock or sign-in screen: Windows refuses the layout, but the
-            // virtual screens still go (Windows then shows the monitors left).
-            // The layout comes back once the desktop does: the record stays.
-            if !self.journal.owned.is_empty() {
+        match self.journal.cleanup_plan(
+            layout.is_ok(),
+            crate::platform::desktop_state::desktop_available,
+            self.fallback_pin.is_some(),
+        ) {
+            Cleanup::Retry => return layout.map(drop),
+            Cleanup::DetachAndRetry => {
+                // Windows can remove the virtual outputs at the lock screen
+                // even when it cannot yet restore the saved layout.
                 let driver = self.driver()?.driver.clone();
                 for owned in &self.journal.owned {
                     if let Err(error) = remove_owned(&lock(&driver), &owned.guid) {
@@ -1236,20 +969,12 @@ impl State {
                 self.journal.owned.clear();
                 self.journal.super_baseline = None;
                 self.save()?;
+                return layout.map(drop);
             }
-            return layout.map(|_| ());
-        }
-        layout?;
-        if !self.journal.owned.is_empty() && self.fallback_pin.is_some() {
-            let leaving: Vec<_> = self
-                .journal
-                .owned
-                .iter()
-                .filter_map(|o| o.identity.clone())
-                .collect();
-            // A manual/super screen may be the last output after the physical
-            // monitor was unplugged. Establish the persistent replacement first.
-            fallback::ensure(self.fallback_driver()?, 1920, 1080, &leaving, false)?;
+            Cleanup::EnsureFallback(leaving) => {
+                fallback::ensure(self.fallback_driver()?, 1920, 1080, &leaving, false)?;
+            }
+            Cleanup::Finish => {}
         }
         if !self.journal.owned.is_empty() {
             let driver = self.driver()?.driver.clone();
