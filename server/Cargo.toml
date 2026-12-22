@@ -1,6 +1,6 @@
 [package]
 name = "farwing-server"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 rust-version = "1.88"
 description = "Yonder Server: self-hosted signaling, account and TURN credential service based on Farwing"
