@@ -19,10 +19,23 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(target_os = "android")]
 mod android_input;
+mod annotation;
+mod annotation_ui;
+mod audio;
+mod capabilities;
 mod clipboard;
+mod clipboard_android;
+mod clipboard_formats;
+mod color_convert;
 mod control;
 mod deeplink;
+mod display_tools;
+mod display_ui;
 mod editor;
+mod file_saf;
+mod file_transfer;
+mod files_page;
+mod haptics;
 mod ime;
 mod intent;
 mod keyboard;
@@ -31,11 +44,16 @@ mod latched;
 mod media_codec;
 mod net;
 mod pages;
+mod picture_tools;
 mod prefs;
 mod session;
+mod session_actions;
+mod settings_extra;
+mod software_decode;
 mod ui;
 mod video_output;
 mod video_receive;
+mod video_tracks;
 mod yuv;
 
 use ui::devices::DeviceRow;
@@ -64,6 +82,10 @@ enum Screen {
     Device,
     /// The remote picture, full screen.
     Viewer,
+    Audio,
+    Screens,
+    DisplayTools,
+    Files,
     /// The viewing settings of the open device.
     ViewingSettings,
 }
@@ -182,6 +204,29 @@ struct ControllerApp {
     viewer: ui::viewer::ViewerState,
     /// Arrival-to-texture waits of the last second, for the latency log.
     latency: video_output::Latency,
+    audio: crate::audio::AudioDevices,
+    annotation: Option<crate::annotation::AnnotationTool>,
+    annotation_open: bool,
+    annotation_restore_control: bool,
+    display_ui: crate::display_ui::DisplayUiState,
+    files_return: Screen,
+    pending_open_files: bool,
+    screens_focus_camera: bool,
+    current_screen_override: Option<i32>,
+    pip_screen: Option<i32>,
+    file_manager: Option<crate::file_transfer::FileManager>,
+    files_page_state: crate::files_page::FilesPageState,
+    all_files_access: bool,
+    last_all_files_check: std::time::Instant,
+    videos: Option<crate::video_tracks::VideoTrackManager>,
+    pip_texture: Option<egui::TextureHandle>,
+    pip_size: egui::Vec2,
+    clipboard_note: String,
+    clipboard_dismissed: bool,
+    last_clipboard_offer: u32,
+    settings_category: crate::ui::settings::Category,
+    settings_subpage: Option<crate::ui::settings::Subpage>,
+    settings_notice: String,
 }
 
 impl ControllerApp {
@@ -194,6 +239,8 @@ impl ControllerApp {
     fn load(data_dir: Option<PathBuf>) -> Self {
         let store = data_dir.as_deref().map(prefs::Store::new);
         let preferences = store.as_ref().map(prefs::Store::load).unwrap_or_default();
+        let audio =
+            crate::audio::AudioDevices::new(preferences.audio_volume, preferences.audio_muted);
         Self {
             screen: Screen::SignIn,
             data_dir,
@@ -252,6 +299,29 @@ impl ControllerApp {
             chrome: ui::hud::Hud::showing(),
             viewer: ui::viewer::ViewerState::default(),
             latency: video_output::Latency::default(),
+            audio,
+            annotation: None,
+            annotation_open: false,
+            annotation_restore_control: false,
+            display_ui: crate::display_ui::DisplayUiState::default(),
+            files_return: Screen::Viewer,
+            pending_open_files: false,
+            screens_focus_camera: false,
+            current_screen_override: None,
+            pip_screen: None,
+            file_manager: None,
+            files_page_state: crate::files_page::FilesPageState::default(),
+            all_files_access: crate::file_saf::is_all_files_access(),
+            last_all_files_check: std::time::Instant::now(),
+            videos: None,
+            pip_texture: None,
+            pip_size: egui::Vec2::ZERO,
+            clipboard_note: String::new(),
+            clipboard_dismissed: false,
+            last_clipboard_offer: u32::MAX,
+            settings_category: crate::ui::settings::Category::default(),
+            settings_subpage: None,
+            settings_notice: String::new(),
         }
     }
 
@@ -313,14 +383,49 @@ impl ControllerApp {
         self.typing.take();
         self.input_error.clear();
         self.session_result = None;
-        self.transport = None;
+        self.annotation = None;
+        self.annotation_open = false;
+        self.annotation_restore_control = false;
+        self.pending_open_files = false;
+        self.current_screen_override = None;
+        self.pip_screen = None;
+        self.audio.suspend_playback();
+        self.audio.release_audio();
+        if let Some(manager) = self.file_manager.take() {
+            manager.shutdown();
+        }
+        if let Some(videos) = self.videos.take() {
+            videos.shutdown();
+        }
+        self.pip_texture = None;
+        self.pip_size = egui::Vec2::ZERO;
+        self.clipboard_note.clear();
+        self.clipboard_dismissed = false;
+        self.settings_subpage = None;
+        self.settings_notice.clear();
+        let transport = self.transport.take();
+        let graceful = transport.is_some();
+        if let Some(t) = transport {
+            t.close_gracefully();
+        }
         // Anything held stays held on the host otherwise: the fingers that
         // held it are gone with the session.
         if let Some(control) = self.control.take() {
             control.release();
         }
-        if let Some(task) = self.session_task.take() {
-            task.abort();
+        if let Some(mut task) = self.session_task.take() {
+            if graceful {
+                runtime().spawn(async move {
+                    if tokio::time::timeout(std::time::Duration::from_millis(1500), &mut task)
+                        .await
+                        .is_err()
+                    {
+                        task.abort();
+                    }
+                });
+            } else {
+                task.abort();
+            }
         }
         self.gesture.release();
         self.latched.clear();
@@ -452,9 +557,19 @@ impl ControllerApp {
         let data_dir = self.data_dir.clone();
         let display = self.display;
         self.session_display = display;
-        let stream = self.stream_for_open_device();
+        let stream = self.preferences.clean_stream(self.stream_for_open_device());
+        let opts = net::SessionStartOptions {
+            stream,
+            clipboard_sync: self.preferences.clipboard_sync,
+            clipboard_files: self.preferences.clipboard_files,
+            ten_bit: self.preferences.ten_bit,
+            lossless444: self.preferences.lossless444,
+        };
+        self.audio.set_volume(self.preferences.audio_volume);
+        self.audio.set_muted(self.preferences.audio_muted);
+        let audio = self.audio.clone();
         self.session_task = Some(runtime().spawn(net::controller_connect(
-            server, token, data_dir, device_id, display, stream, sender,
+            server, token, data_dir, device_id, display, opts, audio, sender,
         )));
     }
 
@@ -598,7 +713,19 @@ impl ControllerApp {
                     self.counters = Some(Arc::clone(&session.counters));
                     self.performance = Some(session.performance.clone());
                     self.transport = Some(Arc::clone(&session.transport));
+                    self.videos = Some(session.videos.clone());
                     self.control = session.control.take();
+                    self.annotation = Some(crate::annotation::AnnotationTool::new(
+                        session.transport.handle(),
+                    ));
+                    self.annotation_open = false;
+                    self.annotation_restore_control = false;
+                    self.audio.focus_audio();
+                    if self.pending_open_files {
+                        self.pending_open_files = false;
+                        self.files_return = Screen::Device;
+                        self.screen = Screen::Files;
+                    }
                     // The mode outlives the session: a viewer who works in
                     // 触控板 keeps working in it on the next device.
                     self.gesture
@@ -700,12 +827,18 @@ impl ControllerApp {
             // No device: the link only changes the default every device
             // starts at.
             if let Some(stream) = link.stream {
-                self.preferences.stream = stream;
+                if stream.quality == farwing_protocol::session::Quality::Lossless {
+                    self.preferences.lossless444 = true;
+                }
+                self.preferences.stream = self.preferences.clean_stream(stream);
                 self.save_preferences();
             }
             return;
         }
         if let Some(stream) = link.stream {
+            if stream.quality == farwing_protocol::session::Quality::Lossless {
+                self.preferences.lossless444 = true;
+            }
             self.preferences.set_stream_for(&link.device_id, stream);
             self.save_preferences();
         }
@@ -831,6 +964,16 @@ impl ControllerApp {
         }
         match self.screen {
             Screen::Viewer => {
+                if self.clipboard_overlay_active() {
+                    self.clipboard_dismissed = true;
+                    ctx.request_repaint();
+                    return;
+                }
+                if self.annotation_open {
+                    self.exit_annotation();
+                    ctx.request_repaint();
+                    return;
+                }
                 if self.video_texture.is_some() && self.viewer.back(&mut self.chrome) {
                     self.latched.clear();
                     self.gesture.release();
@@ -851,11 +994,41 @@ impl ControllerApp {
                     ctx.request_repaint();
                     return;
                 }
+                if self.settings_subpage.take().is_some() {
+                    ctx.request_repaint();
+                    return;
+                }
                 self.screen = if self.video.is_some() || self.connecting {
                     Screen::Viewer
                 } else {
                     Screen::Device
                 };
+            }
+            Screen::Audio | Screen::Screens | Screen::DisplayTools => {
+                if let Some(id) = ctx.memory(|memory| memory.focused()) {
+                    ctx.memory_mut(|memory| memory.surrender_focus(id));
+                    ctx.request_repaint();
+                    return;
+                }
+                self.stop_input();
+                self.screen = if self.video.is_some() || self.connecting {
+                    Screen::Viewer
+                } else {
+                    Screen::Device
+                };
+            }
+            Screen::Files => {
+                if let Some(id) = ctx.memory(|memory| memory.focused()) {
+                    ctx.memory_mut(|memory| memory.surrender_focus(id));
+                    ctx.request_repaint();
+                    return;
+                }
+                if self.files_return == Screen::Viewer && self.video.is_some() {
+                    self.screen = Screen::Viewer;
+                } else {
+                    self.close_session();
+                    self.screen = Screen::Device;
+                }
             }
             Screen::Device => {
                 self.pending_link = None;
@@ -871,6 +1044,15 @@ impl ControllerApp {
         self.chrome.show();
     }
 
+    fn exit_annotation(&mut self) {
+        if let Some(tool) = self.annotation.clone() {
+            let _ = tool.set_enabled(false);
+        }
+        self.annotation_open = false;
+        self.annotation_restore_control = true;
+        self.stop_input();
+    }
+
     fn needs_display_update(&self) -> bool {
         self.screen == Screen::Viewer
             && self.editor.is_none()
@@ -878,6 +1060,34 @@ impl ControllerApp {
             && !self.connecting
             && self.connection_notice.is_none()
             && turned_over(self.session_display, self.display)
+    }
+
+    fn pump_pip_video(&mut self, ctx: &egui::Context) {
+        let receiver = self
+            .videos
+            .as_ref()
+            .and_then(|videos| videos.pip_receiver());
+        let Some(receiver) = receiver else {
+            self.pip_texture = None;
+            self.pip_size = egui::Vec2::ZERO;
+            return;
+        };
+        let Some(latest) = receiver.upgrade() else {
+            return;
+        };
+        let Some(frame) = latest.take(ctx) else {
+            return;
+        };
+        self.pip_size = frame.image.source_size;
+        if let Some(texture) = &mut self.pip_texture {
+            texture.set(frame.image, egui::TextureOptions::LINEAR);
+        } else {
+            self.pip_texture = Some(ctx.load_texture(
+                "remote-video-pip",
+                frame.image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
     }
 
     fn pump_video(&mut self, ctx: &egui::Context) {
@@ -895,7 +1105,11 @@ impl ControllerApp {
         let Some(frame) = latest.take(ctx) else {
             return;
         };
-        let image = frame.image;
+        let mut image = frame.image;
+        let effects = self.picture_effects();
+        if effects.active() {
+            effects.apply(&mut image);
+        }
         let size = image.source_size;
         self.video_size = size;
         if let Some(texture) = &mut self.video_texture {
@@ -947,7 +1161,15 @@ impl ControllerApp {
             return;
         };
         let focus = input.focus;
-        if !matches!(self.screen, Screen::SignIn | Screen::ViewingSettings) {
+        if !matches!(
+            self.screen,
+            Screen::SignIn
+                | Screen::ViewingSettings
+                | Screen::Files
+                | Screen::Screens
+                | Screen::DisplayTools
+                | Screen::Audio
+        ) {
             self.field_input = None;
             self.field_input_release = Some(focus);
             return;
@@ -998,8 +1220,15 @@ impl ControllerApp {
         if self.field_input.is_some() || self.field_input_release.is_some() {
             return;
         }
-        if !matches!(self.screen, Screen::SignIn | Screen::ViewingSettings)
-            || !ctx.text_edit_focused()
+        if !matches!(
+            self.screen,
+            Screen::SignIn
+                | Screen::ViewingSettings
+                | Screen::Files
+                | Screen::Screens
+                | Screen::DisplayTools
+                | Screen::Audio
+        ) || !ctx.text_edit_focused()
         {
             return;
         }
@@ -1041,6 +1270,7 @@ impl eframe::App for ControllerApp {
         // Upload the newest frame before the viewer draws it, so the picture
         // on screen is this frame rather than the previous one.
         self.pump_video(ui.ctx());
+        self.pump_pip_video(ui.ctx());
         self.handle_back(ui.ctx());
         if ui.input(|i| i.pointer.any_down()) {
             self.chrome.hold();
@@ -1052,12 +1282,20 @@ impl eframe::App for ControllerApp {
             if let Some(control) = &self.control {
                 control.release_inputs();
             }
+            self.audio.release_audio();
+        }
+        if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            self.audio.focus_audio();
         }
         match self.screen {
             Screen::SignIn => self.sign_in_screen(ui),
             Screen::Devices => self.devices_screen(ui),
             Screen::Device => self.device_screen(ui),
             Screen::Viewer => self.viewer_screen(ui),
+            Screen::Audio => self.audio_screen(ui),
+            Screen::Screens => self.screens_screen(ui),
+            Screen::DisplayTools => self.display_tools_screen(ui),
+            Screen::Files => self.files_screen(ui),
             Screen::ViewingSettings => self.settings_screen(ui),
         }
         #[cfg(target_os = "android")]
@@ -1074,7 +1312,7 @@ impl eframe::App for ControllerApp {
             route.control = self
                 .control
                 .as_ref()
-                .filter(|_| active && self.video_texture.is_some())
+                .filter(|_| active && self.video_texture.is_some() && !self.annotation_open)
                 .map(Arc::downgrade)
                 .unwrap_or_default();
         }
@@ -1104,6 +1342,17 @@ impl eframe::App for ControllerApp {
 }
 
 #[cfg(target_os = "android")]
+fn init_ndk_context(app: &winit::platform::android::activity::AndroidApp) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        ndk_context::initialize_android_context(
+            app.vm_as_ptr().cast(),
+            app.activity_as_ptr().cast(),
+        );
+    });
+}
+
+#[cfg(target_os = "android")]
 fn init_keyring() {
     if let Err(error) = android_keyring::set_android_keyring_credential_builder() {
         log::warn!("Android Keystore initialization failed: {error:?}");
@@ -1122,6 +1371,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
             .with_tag(env!("ANDROID_LABEL")),
     );
     log::info!("{} Android controller starting", env!("ANDROID_LABEL"));
+    init_ndk_context(&app);
     init_keyring();
 
     // Watching a stream does not require periodic touches to stay awake.
@@ -1486,5 +1736,49 @@ mod tests {
         app.connection_notice = None;
         app.session_display = app.display;
         assert!(!app.needs_display_update());
+    }
+
+    #[test]
+    fn settings_subpage_back_closes_subpage_before_leaving_settings() {
+        let (mut app, ctx) = editable_settings();
+        let frame = settings_frame(&mut app, &ctx, vec![]);
+        settings_tap(&mut app, &ctx, text_center(&frame, "网络不佳时优先降低"));
+        assert_eq!(
+            app.settings_subpage,
+            Some(crate::ui::settings::Subpage::WeakNetwork)
+        );
+        let back = egui::Event::Key {
+            key: egui::Key::BrowserBack,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        settings_frame(&mut app, &ctx, vec![back.clone()]);
+        assert_eq!(app.settings_subpage, None);
+        assert_eq!(app.screen, Screen::ViewingSettings);
+        settings_frame(&mut app, &ctx, vec![back]);
+        assert_eq!(app.screen, Screen::Device);
+    }
+
+    #[test]
+    fn settings_codec_subpage_saves_choice_and_returns_to_list() {
+        let (mut app, ctx) = editable_settings();
+        let frame = settings_frame(&mut app, &ctx, vec![]);
+        settings_tap(&mut app, &ctx, text_center(&frame, "编码"));
+        let frame = settings_frame(&mut app, &ctx, vec![]);
+        settings_tap(&mut app, &ctx, text_center(&frame, "优先编码格式"));
+        assert_eq!(
+            app.settings_subpage,
+            Some(crate::ui::settings::Subpage::Codec)
+        );
+        let frame = settings_frame(&mut app, &ctx, vec![]);
+        settings_tap(&mut app, &ctx, text_center(&frame, "优先 H.264"));
+        assert_eq!(app.settings_subpage, None);
+        assert_eq!(app.screen, Screen::ViewingSettings);
+        assert_eq!(
+            app.stream_for_open_device().codec,
+            Some(farwing_protocol::session::Codec::H264)
+        );
     }
 }

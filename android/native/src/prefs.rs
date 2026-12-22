@@ -6,7 +6,7 @@
 //! offer cannot drift apart.
 
 use anyhow::{Context, Result};
-use farwing_protocol::session::{Codec, Quality, StreamSettings, WeakNetwork};
+use farwing_protocol::session::{Quality, StreamSettings, WeakNetwork};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -100,10 +100,38 @@ pub struct Preferences {
     /// pointer where it was and moves it by the finger's delta. Remembered
     /// across sessions, because it is a habit, not a per-device setting.
     pub trackpad: bool,
-    /// How the phone's keyboard gets text across: true types straight into
+    /// Smart two-finger recognition (pinch local zoom vs parallel scroll);
+    /// false keeps legacy two-finger drag = wheel and instant two-finger tap.
+    pub smart_gestures: bool,
+    /// Two-finger tap opens the remote right-click menu (after a short window
+    /// that lets a two-finger double tap zoom instead).
+    pub two_finger_right: bool,
+    /// Light phone haptics on pinch lock and drag arming.
+    pub gesture_haptics: bool,    /// How the phone's keyboard gets text across: true types straight into
     /// the remote caret, false collects a string in a field and sends it
     /// whole. Also a habit, so it is kept the same way.
     pub direct_typing: bool,
+    /// Playback volume in percent (0..=200, 100 = unity gain).
+    pub audio_volume: u8,
+    pub audio_muted: bool,
+    /// Automatic clipboard synchronisation (text and images).
+    pub clipboard_sync: bool,
+    /// Synchronise clipboard file lists where the host permits files.
+    pub clipboard_files: bool,
+    /// Offer the software H.264 4:4:4 decoder so the lossless / true-colour
+    /// picture can be requested. Off by default: software decoding costs CPU.
+    pub lossless444: bool,
+    /// Offer 10-bit HEVC decoders where MediaCodec reports Main10 support.
+    pub ten_bit: bool,
+    /// Prefer browsing public shared-storage directories directly when
+    /// MANAGE_EXTERNAL_STORAGE has been granted by the user.
+    pub storage_all: bool,
+    /// Built-in picture tools (the Android replacement for native plugins).
+    pub sharpen: bool,
+    pub color_filter: u8,
+    pub crosshair: bool,
+    pub grid: bool,
+    pub pip: bool,
 }
 
 /// The transport a phone starts at: automatic quality, the link decides the
@@ -130,7 +158,22 @@ impl Default for Preferences {
             stream: default_stream(),
             devices: BTreeMap::new(),
             trackpad: false,
+            smart_gestures: true,
+            two_finger_right: true,
+            gesture_haptics: true,
             direct_typing: true,
+            audio_volume: 100,
+            audio_muted: false,
+            clipboard_sync: true,
+            clipboard_files: true,
+            lossless444: false,
+            ten_bit: true,
+            storage_all: false,
+            sharpen: false,
+            color_filter: 0,
+            crosshair: false,
+            grid: false,
+            pip: false,
         }
     }
 }
@@ -144,7 +187,7 @@ impl Preferences {
     /// Remember a change for `device_id`, and return what the session should
     /// now ask for.
     pub fn set_stream_for(&mut self, device_id: &str, stream: StreamSettings) -> StreamSettings {
-        let stream = sane(stream);
+        let stream = self.clean_stream(stream);
         if stream == self.stream {
             self.devices.remove(device_id);
         } else {
@@ -167,6 +210,23 @@ impl Preferences {
 
     /// Record a successful sign-in. `keyring` says whether Keystore took the
     /// token, in which case the file keeps none.
+    /// Keep only what this device is allowed to offer: 4:4:4 and the lossless
+    /// tier are gated by the user's software-decoder switch, and lossless uses
+    /// full chroma.
+    pub fn clean_stream(&self, stream: StreamSettings) -> StreamSettings {
+        let mut stream = sane(stream);
+        if !self.lossless444 {
+            stream.chroma444 = false;
+            if stream.quality == Quality::Lossless {
+                stream.quality = Quality::Ultra;
+                stream.bitrate_kbps = 0;
+            }
+        } else if stream.quality == Quality::Lossless {
+            stream.chroma444 = true;
+        }
+        stream
+    }
+
     pub fn signed_in_with(&mut self, server: &str, username: &str, token: &str) -> SavedSession {
         let keyring = store_token(token).is_ok();
         if !keyring {
@@ -220,34 +280,12 @@ pub fn sane(stream: StreamSettings) -> StreamSettings {
         0 => 0,
         fps => fps.min(FOLLOW_SCREEN_FPS),
     };
-    if stream.quality == Quality::Lossless {
-        // This controller advertises no 4:4:4 / 10-bit decoder; the host
-        // would serve the original picture (Ultra) instead.
-        stream.quality = Quality::Ultra;
-    }
     if stream.quality == Quality::Custom {
         stream.bitrate_kbps = stream
             .bitrate_kbps
             .clamp(MIN_CUSTOM_KBPS, MAX_CUSTOM_MBPS * 1_000);
     } else {
         stream.bitrate_kbps = 0;
-    }
-    stream.chroma444 = false;
-    stream.hdr = false;
-    // The codec is the host's choice: the shared controller offers what the
-    // phone's MediaCodec decodes (H.264 always, H.265/AV1 where supported)
-    // and the host picks. The old fixed-codec default pinned H.264.
-    stream.codec = None;
-    stream
-}
-
-/// The settings as they go on the wire: stored settings may say 自动 (0 frames
-/// per second), which the host has no value for, so it becomes the protocol's
-/// maximum and the host clamps it to the display it encodes.
-pub fn for_host(stream: StreamSettings) -> StreamSettings {
-    let mut stream = sane(stream);
-    if stream.fps == 0 {
-        stream.fps = FOLLOW_SCREEN_FPS;
     }
     stream
 }
@@ -295,6 +333,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use farwing_protocol::session::Codec;
 
     fn in_memory() -> (Store, tempdir::Dir) {
         let dir = tempdir::Dir::new();
@@ -366,37 +405,50 @@ mod tests {
         assert_eq!(sane(stream).bitrate_kbps, 0);
     }
 
-    /// A stream saved by the old fixed-codec build (H.264) becomes the host's
-    /// codec choice, like a fresh one: the phone can decode more now.
+    /// Default is the host's codec choice, and an explicit codec choice is kept.
     #[test]
-    fn a_saved_h264_choice_becomes_the_hosts_codec_choice() {
-        let mut stream = default_stream();
-        stream.codec = Some(Codec::H264);
-        assert_eq!(sane(stream).codec, None);
+    fn codec_choice_defaults_to_auto_and_keeps_explicit_picks() {
+        assert_eq!(sane(default_stream()).codec, None);
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            let mut stream = default_stream();
+            stream.codec = Some(codec);
+            assert_eq!(sane(stream).codec, Some(codec));
+            assert_eq!(
+                Preferences::default().clean_stream(stream).codec,
+                Some(codec)
+            );
+        }
     }
 
-    /// Android cannot decode the lossless picture, so a saved lossless tier
-    /// falls back to the best tier this decoder can show.
+    /// 4:4:4 and the lossless tier are offered only when the software lossless
+    /// decoder switch is on; lossless implies full chroma.
     #[test]
-    fn a_lossless_tier_falls_back_to_the_original_picture() {
+    fn lossless_needs_the_software_444_switch() {
         let mut stream = default_stream();
         stream.quality = Quality::Lossless;
-        assert_eq!(sane(stream).quality, Quality::Ultra);
-        assert_eq!(sane(stream).bitrate_kbps, 0);
+        assert_eq!(sane(stream).quality, Quality::Lossless);
+        assert_eq!(
+            Preferences::default().clean_stream(stream).quality,
+            Quality::Ultra
+        );
+        let enabled = Preferences {
+            lossless444: true,
+            ..Default::default()
+        };
+        let clean = enabled.clean_stream(stream);
+        assert_eq!(clean.quality, Quality::Lossless);
+        assert!(clean.chroma444);
     }
 
-    /// 自动 is 0 frames per second on disk — it is what the page reads back as
-    /// "follow the screen" — and the protocol's maximum on the wire.
+    /// 自动 is 0 frames per second on disk — what the page reads back as
+    /// follow-screen — and values above the host's ceiling are clamped.
     #[test]
-    fn following_the_screen_is_zero_on_disk_and_the_maximum_on_the_wire() {
+    fn frame_rate_limits_keep_auto_zero() {
         let mut stream = default_stream();
         stream.fps = 0;
         assert_eq!(sane(stream).fps, 0, "the page reads 0 as 自动");
-        assert_eq!(for_host(stream).fps, FOLLOW_SCREEN_FPS);
-        // Anything else is clamped to the range the host takes.
         stream.fps = 1_000;
         assert_eq!(sane(stream).fps, FOLLOW_SCREEN_FPS);
-        assert_eq!(for_host(stream).fps, FOLLOW_SCREEN_FPS);
     }
 
     /// Signing out forgets the session, not the transport the user chose.
@@ -446,5 +498,18 @@ mod tempdir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod gesture_pref_tests {
+    use super::Preferences;
+
+    #[test]
+    fn gesture_preferences_default_on_and_backfill_missing_json() {
+        let p = Preferences::default();
+        assert!(p.smart_gestures && p.two_finger_right && p.gesture_haptics);
+        let old: Preferences = serde_json::from_str("{}").expect("defaults from empty json");
+        assert!(old.smart_gestures && old.two_finger_right && old.gesture_haptics);
     }
 }

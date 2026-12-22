@@ -150,7 +150,7 @@ fn tier(value: &str) -> Option<Quality> {
         "custom" | "自定义" => Some(Quality::Custom),
         // Lossless needs a 4:4:4 / 10-bit decoder this controller does not
         // offer; the host serves 原画 instead, so a shared link asks for that.
-        "lossless" | "无损" => Some(Quality::Ultra),
+        "lossless" | "无损" => Some(Quality::Lossless),
         _ => None,
     }
 }
@@ -203,7 +203,7 @@ pub fn format(device_id: &str, stream: StreamSettings) -> String {
         Quality::High => "high",
         Quality::Ultra => "ultra",
         Quality::Custom => "custom",
-        Quality::Lossless => "ultra",
+        Quality::Lossless => "lossless",
     };
     let weak = match stream.weak_network {
         WeakNetwork::FrameRate => "frame",
@@ -392,13 +392,14 @@ mod tests {
         assert_eq!(round.bitrate_kbps, 35_000);
     }
 
-    /// A shared lossless link lands on the best tier this controller decodes.
+    /// Lossless links survive both directions as 4:4:4 lossless.
     #[test]
-    fn a_lossless_link_asks_for_the_original_picture() {
+    fn a_lossless_link_round_trips_lossless() {
         let link = parse("farwing://watch/a2b3c4d5e6f7g2h3?quality=lossless").expect("a link");
-        assert_eq!(link.stream.expect("settings").quality, Quality::Ultra);
+        assert_eq!(link.stream.expect("settings").quality, Quality::Lossless);
         let mut stream = prefs::default_stream();
         stream.quality = Quality::Lossless;
-        assert!(format("a2b3c4d5e6f7g2h3", stream).contains("quality=ultra"));
+        stream.chroma444 = true;
+        assert!(format("a2b3c4d5e6f7g2h3", stream).contains("quality=lossless"));
     }
 }

@@ -9,7 +9,6 @@ use crate::ui::transport::{Model, Tier, Weak};
 use eframe::egui;
 use farwing_protocol::session::{Quality, StreamSettings};
 
-use crate::prefs;
 use crate::session::Picture;
 use crate::ui;
 
@@ -122,7 +121,14 @@ impl crate::ControllerApp {
                     self.start_connect(crate::SessionMode::Watch);
                 }
                 if page.settings {
+                    self.settings_subpage = None;
                     self.screen = crate::Screen::ViewingSettings;
+                }
+                if page.files {
+                    self.start_connect(crate::SessionMode::Watch);
+                    if self.connecting {
+                        self.pending_open_files = true;
+                    }
                 }
             });
     }
@@ -199,6 +205,7 @@ impl crate::ControllerApp {
                     held_by: token.as_ref().and_then(|control| control.held_by()),
                     mode: self.gesture.mode(),
                 };
+                let preview_zoom = self.viewer.viewport.zoom;
                 let cursor = (control.state == ui::viewer::ControlState::Holding
                     && control.mode == ui::gesture::Mode::Trackpad)
                     .then(|| self.gesture.cursor());
@@ -210,9 +217,28 @@ impl crate::ControllerApp {
                     .map(|counters| counters.hud(&self.latency))
                     .unwrap_or_default();
                 let latched = self.latched.usages();
+                let area = ui.available_rect_before_wrap();
+                if self.annotation.is_none()
+                    && let Some(handle) = self.stream_handle()
                 {
+                    self.annotation = Some(crate::annotation::AnnotationTool::new(handle));
+                }
+                if let Some(tool) = self.annotation.as_ref() {
+                    tool.tick();
+                }
+                let ast = self.annotation.as_ref().map(|t| t.snapshot());
+                let clipboard_card_open = self.clipboard_overlay_active();
+                let drawing_overlay = self.annotation_open
+                    && ast
+                        .as_ref()
+                        .is_some_and(|s| s.enabled || (s.toggling && s.supported));
+                {
+                    self.viewer.sync_screen(self.current_viewed_screen());
                     let mut send = |actions: &[ui::gesture::Action]| {
-                        if let Some(control) = token.as_ref() {
+                        if !drawing_overlay
+                            && !clipboard_card_open
+                            && let Some(control) = token.as_ref()
+                        {
                             control.send_actions(actions);
                         }
                     };
@@ -234,13 +260,160 @@ impl crate::ControllerApp {
                             alias,
                             control,
                             cursor,
+                            zoom: preview_zoom,
+                            smart_gestures: self.preferences.smart_gestures,
+                            two_finger_right: self.preferences.two_finger_right,
+                            haptics: self.preferences.gesture_haptics,
                             latched: &latched,
                         },
                         &mut action,
                         &mut tapped,
-                        Some(&mut self.gesture),
+                        if drawing_overlay || clipboard_card_open {
+                            None
+                        } else {
+                            Some(&mut self.gesture)
+                        },
                         &mut send,
                     );
+                }
+
+                for h in action.haptic_events.drain(..) {
+                    if !action.toggle_haptics {
+                        crate::haptics::perform(h);
+                    }
+                }
+                if action.toggle_smart_gestures {
+                    self.preferences.smart_gestures = !self.preferences.smart_gestures;
+                    self.save_preferences();
+                    self.chrome.hold();
+                }
+                if action.toggle_two_finger_right {
+                    self.preferences.two_finger_right = !self.preferences.two_finger_right;
+                    self.save_preferences();
+                    self.chrome.hold();
+                }
+                if action.toggle_haptics {
+                    self.preferences.gesture_haptics = !self.preferences.gesture_haptics;
+                    self.save_preferences();
+                    self.chrome.hold();
+                }
+
+                let target = self.viewer.viewport.full_rect(area, self.video_size);
+                if clipboard_card_open {
+                    self.paint_clipboard_card(ui, area);
+                    self.chrome.hold();
+                }
+                let screen_id = self.current_viewed_screen().unwrap_or(0);
+                if let Some(track_index) =
+                    self.videos.as_ref().and_then(|v| v.current_track_index())
+                    && let Some(transport) = self.transport.as_ref()
+                {
+                    transport.set_track_index(track_index);
+                }
+                if let Some(pip_texture) = self.pip_texture.as_ref()
+                    && self.pip_size.x > 0.0
+                    && self.pip_size.y > 0.0
+                {
+                    let max_w = (area.width() * 0.3).clamp(120.0, 360.0);
+                    let pip_w = max_w.min(area.width() * 0.5);
+                    let pip_h =
+                        (pip_w * self.pip_size.y / self.pip_size.x).min(area.height() * 0.4);
+                    let pip_rect = egui::Rect::from_min_size(
+                        egui::pos2(area.right() - pip_w - 12.0, area.top() + 64.0),
+                        egui::vec2(pip_w, pip_h),
+                    );
+                    if pip_rect.width() > 10.0 && pip_rect.height() > 10.0 {
+                        ui.painter()
+                            .rect_filled(pip_rect.expand(3.0), 6.0, egui::Color32::BLACK);
+                        ui.painter().image(
+                            pip_texture.id(),
+                            pip_rect,
+                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                        ui.painter().rect_stroke(
+                            pip_rect,
+                            4.0,
+                            egui::Stroke::new(1.0, ui::theme::ACCENT_LIGHT),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+                let effects = self.picture_effects();
+                if effects.crosshair
+                    || effects.grid
+                    || (ast.as_ref().is_some_and(|s| s.enabled) && !drawing_overlay)
+                {
+                    let tool_for_paint = self.annotation.clone();
+                    let draw_ink = ast.as_ref().is_some_and(|s| s.enabled) && !drawing_overlay;
+                    let _ = egui::Area::new(egui::Id::new("yonder-picture-overlays"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(target.min)
+                        .constrain(false)
+                        .movable(false)
+                        .interactable(false)
+                        .show(ui.ctx(), |ui| {
+                            ui.allocate_exact_size(target.size(), egui::Sense::hover());
+                            ui.shrink_clip_rect(area);
+                            if draw_ink && let Some(tool) = tool_for_paint.as_ref() {
+                                crate::annotation_ui::paint_strokes(ui, target, tool, screen_id);
+                            }
+                            effects.paint_overlays(ui.painter(), target);
+                        });
+                }
+
+                let mut exit_draw = false;
+                if drawing_overlay {
+                    if let Some(tool) = self.annotation.clone() {
+                        let _ = egui::Area::new(egui::Id::new("annotation-canvas"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(target.min)
+                            .movable(false)
+                            .constrain(false)
+                            .show(ui.ctx(), |ui| {
+                                ui.allocate_exact_size(target.size(), egui::Sense::hover());
+                                crate::annotation_ui::paint_strokes(ui, target, &tool, screen_id);
+                                crate::annotation_ui::handle_draw_area(
+                                    ui, target, &tool, screen_id,
+                                );
+                            });
+                        let _ = egui::Window::new("协作画笔")
+                            .id(egui::Id::new("yonder-annotation-toolbar"))
+                            .order(egui::Order::Foreground)
+                            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
+                            .movable(false)
+                            .resizable(false)
+                            .collapsible(false)
+                            .title_bar(false)
+                            .frame(
+                                egui::Frame::window(ui.style())
+                                    .fill(ui::theme::SURFACE)
+                                    .inner_margin(egui::Margin::symmetric(10, 8)),
+                            )
+                            .show(ui.ctx(), |ui| {
+                                exit_draw = crate::annotation_ui::paint_draw_toolbar(ui, &tool);
+                            });
+                        self.chrome.hold();
+                    }
+                }
+                if exit_draw {
+                    self.exit_annotation();
+                }
+                if self.annotation_restore_control {
+                    let still_transitioning = self
+                        .annotation
+                        .as_ref()
+                        .is_some_and(|t| t.snapshot().enabled || t.snapshot().toggling);
+                    if !still_transitioning {
+                        if self.screen == crate::Screen::Viewer
+                            && !self.annotation_open
+                            && self.session_mode == crate::SessionMode::Control
+                            && let Some(control) = token.as_ref()
+                        {
+                            let _ = control.take();
+                        }
+                        self.annotation_restore_control = false;
+                    }
                 }
                 // A tap on the picture shows the controls, or puts them away
                 // again: the HUD hides itself after a few seconds, and this is
@@ -262,9 +435,68 @@ impl crate::ControllerApp {
                     return;
                 }
                 if action.settings {
+                    if self.annotation_open {
+                        self.exit_annotation();
+                    }
                     self.stop_input();
+                    self.settings_subpage = None;
                     self.screen = crate::Screen::ViewingSettings;
                     return;
+                }
+                if action.audio {
+                    self.stop_input();
+                    self.screen = crate::Screen::Audio;
+                    return;
+                }
+                if action.screens {
+                    self.stop_input();
+                    self.screens_focus_camera = false;
+                    self.screen = crate::Screen::Screens;
+                    return;
+                }
+                if action.cameras {
+                    self.stop_input();
+                    self.screens_focus_camera = true;
+                    self.screen = crate::Screen::Screens;
+                    return;
+                }
+                if action.display_tools {
+                    self.stop_input();
+                    self.screen = crate::Screen::DisplayTools;
+                    return;
+                }
+                if action.files {
+                    self.stop_input();
+                    self.files_return = crate::Screen::Viewer;
+                    self.screen = crate::Screen::Files;
+                    return;
+                }
+                if action.annotate {
+                    if self.annotation.is_none() {
+                        self.annotation = self
+                            .stream_handle()
+                            .map(crate::annotation::AnnotationTool::new);
+                    }
+                    if let Some(tool) = self.annotation.clone() {
+                        if !tool.snapshot().supported {
+                            self.input_error =
+                                "当前主机不支持协作标注或尚未协商 annotation".to_owned();
+                        } else {
+                            self.stop_input();
+                            match tool.set_enabled(true) {
+                                Ok(()) => {
+                                    self.annotation_open = true;
+                                    self.annotation_restore_control = false;
+                                    ui.ctx().request_repaint();
+                                }
+                                Err(e) => {
+                                    self.input_error = e;
+                                    self.annotation_open = false;
+                                }
+                            }
+                        }
+                    }
+                    self.chrome.hold();
                 }
                 if let Some(style) = action.typing {
                     self.stop_input();
@@ -276,6 +508,7 @@ impl crate::ControllerApp {
                     && let Some(control) = token.as_ref()
                     && control.state() == crate::control::State::Holding
                 {
+                    self.clipboard_dismissed = true;
                     self.stop_input();
                     let typing = ui::panels::Typing::of(self.preferences.direct_typing);
                     self.editor = crate::editor::Editor::open(
@@ -320,7 +553,7 @@ impl crate::ControllerApp {
             });
     }
 
-    fn stop_input(&mut self) {
+    pub(crate) fn stop_input(&mut self) {
         self.editor = None;
         self.input_error.clear();
         self.latched.clear();
@@ -420,7 +653,7 @@ impl crate::ControllerApp {
         transport: &std::sync::Arc<crate::net::TransportChannel>,
         stream: StreamSettings,
     ) {
-        let stream = prefs::sane(stream);
+        let stream = self.preferences.clean_stream(stream);
         if !transport.request(stream) {
             log::warn!(
                 "the session has no transport channel; keeping the setting for the next connect"
@@ -445,19 +678,22 @@ impl crate::ControllerApp {
         egui::CentralPanel::default()
             .frame(ui::controls::page_frame(ui.available_width()))
             .show(ui, |ui| {
-                let action = ui::settings::header(ui, "观看设置");
                 let stream = self.preferences.stream_for(&device_id);
                 let mut model = model_of(stream);
-                let state = self
-                    .transport
-                    .as_ref()
-                    .and_then(|transport| transport.state());
+                let mut extra = crate::settings_extra::ExtraSettings::from_preferences(
+                    &self.preferences,
+                    stream,
+                );
+                let extra_ctx = crate::settings_extra::ExtraContext {
+                    in_session: self.transport.is_some(),
+                    all_files_access: crate::file_saf::is_all_files_access(),
+                };
+                let mut cinema_draft = stream.cinema;
+                let state = self.transport.as_ref().and_then(|t| t.state());
                 let effective = state
                     .as_ref()
                     .and_then(|state| state.effective_quality())
                     .map(tier_view)
-                    // The snapshot has no host-reported tier; "自动" is not a tier
-                    // to name in the note "被控端在做…".
                     .filter(|tier| *tier != Tier::Auto);
                 let effective_fps = state.as_ref().and_then(|state| state.effective_fps());
                 let error = self
@@ -471,35 +707,273 @@ impl crate::ControllerApp {
                     self.copy_note.clear();
                     self.last_copied_link.clear();
                 }
+
+                let subpage = self.settings_subpage;
+                let title = subpage.map(|s| s.title()).unwrap_or("观看设置");
+                let header_action = ui::settings::header(ui, title);
                 let mut copy_link = false;
-                ui::controls::page_scroll("viewing-settings").show(ui, |ui| {
-                    let action = ui::settings::body(
-                        ui,
-                        &mut model,
-                        &ui::settings::Context {
-                            device: &device,
-                            effective,
-                            effective_fps,
-                            max_mbps: crate::prefs::MAX_CUSTOM_MBPS,
-                            error: error.clone(),
-                            link: link.clone(),
-                            copy_note: self.copy_note.clone(),
-                        },
-                    );
-                    copy_link = action.copy_link;
-                });
-                let stream = prefs::sane(stream_of(model));
-                let before =
-                    prefs::sane(stream_of(model_of(self.preferences.stream_for(&device_id))));
-                if stream != before {
-                    self.copy_note.clear();
-                    self.last_copied_link.clear();
-                    if let Some(transport) = self.transport.clone() {
-                        self.apply_stream(&transport, stream);
-                    } else {
-                        self.preferences.set_stream_for(&device_id, stream);
-                        self.save_preferences();
+                let mut open_weak = false;
+                let mut pick_lossless = false;
+                let mut clear_lossless = false;
+                let mut subpage_done = false;
+                let mut ex_act = crate::settings_extra::ExtraSettingsAction::default();
+
+                if let Some(sub) = subpage {
+                    let sub_id: u8 = match sub {
+                        crate::ui::settings::Subpage::Codec => 0,
+                        crate::ui::settings::Subpage::WeakNetwork => 1,
+                    };
+                    ui::controls::page_scroll(("settings-subpage", sub_id)).show(ui, |ui| {
+                        match sub {
+                            crate::ui::settings::Subpage::Codec => {
+                                let options: [(Option<farwing_protocol::session::Codec>, &str, &str); 4] = [
+                                    (None, "自动", "被控端自选"),
+                                    (Some(farwing_protocol::session::Codec::H264), "优先 H.264", "兼容优先"),
+                                    (Some(farwing_protocol::session::Codec::Hevc), "优先 H.265", "码率更低"),
+                                    (Some(farwing_protocol::session::Codec::Av1), "优先 AV1", "高效压缩"),
+                                ];
+                                ui::controls::card().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    for (i, (value, label, detail)) in options.iter().enumerate() {
+                                        if i > 0 {
+                                            ui::settings::row_separator(ui);
+                                        }
+                                        if ui::settings::menu_row(
+                                            ui,
+                                            label,
+                                            detail,
+                                            Some(extra.codec == *value),
+                                            true,
+                                            false,
+                                        ).clicked() {
+                                            extra.codec = *value;
+                                            subpage_done = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new("默认「自动」由被控端在双方都能解码的格式里挑选；指定编码会在重连后优先协商该格式。")
+                                        .size(ui::theme::SMALL)
+                                        .color(ui::theme::MUTED),
+                                );
+                            }
+                            crate::ui::settings::Subpage::WeakNetwork => {
+                                let options = [
+                                    (ui::transport::Weak::Bitrate, "帧率优先"),
+                                    (ui::transport::Weak::FrameRate, "画质优先"),
+                                ];
+                                ui::controls::card().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    for (i, (value, detail)) in options.iter().enumerate() {
+                                        if i > 0 {
+                                            ui::settings::row_separator(ui);
+                                        }
+                                        if ui::settings::menu_row(
+                                            ui,
+                                            value.label(),
+                                            detail,
+                                            Some(model.weak == *value),
+                                            true,
+                                            false,
+                                        ).clicked() {
+                                            model.weak = *value;
+                                            subpage_done = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new("网络变差时：优先降低码率能保住流畅帧率，画面细节会波动；优先降低帧率能保住清晰度，动作流畅度会下降。")
+                                        .size(ui::theme::SMALL)
+                                        .color(ui::theme::MUTED),
+                                );
+                            }
+                        }
+                    });
+                    if subpage_done {
+                        self.settings_subpage = None;
                     }
+                } else {
+                    let mut category = self.settings_category;
+                    if ui::settings::category_bar(ui, &mut category) {
+                        self.settings_category = category;
+                    }
+                    ui::controls::page_scroll((
+                        "viewing-settings",
+                        self.settings_category.label(),
+                    ))
+                    .show(ui, |ui| {
+                        match self.settings_category {
+                            crate::ui::settings::Category::Quality => {
+                                let act = ui::settings::body(
+                                    ui,
+                                    &mut model,
+                                    &ui::settings::Context {
+                                        device: &device,
+                                        effective,
+                                        effective_fps,
+                                        max_mbps: crate::prefs::MAX_CUSTOM_MBPS,
+                                        error: error.clone(),
+                                        link: link.clone(),
+                                        copy_note: self.copy_note.clone(),
+                                        lossless_available: self.preferences.lossless444,
+                                        lossless_active: stream.quality == Quality::Lossless,
+                                    },
+                                );
+                                copy_link = act.copy_link;
+                                open_weak = act.open_weak;
+                                pick_lossless = act.pick_lossless;
+                                clear_lossless = act.clear_lossless;
+                            }
+                            crate::ui::settings::Category::Codec => {
+                                ex_act = crate::settings_extra::show_codec_category(
+                                    ui,
+                                    &mut extra,
+                                    &extra_ctx,
+                                );
+                            }
+                            crate::ui::settings::Category::Sound => {
+                                ex_act = crate::settings_extra::show_sound_category(
+                                    ui,
+                                    &mut extra,
+                                    &extra_ctx,
+                                );
+                                ui::controls::section(ui, "音画同步", "", |ui| {
+                                    ui::settings::switch_row(
+                                        ui,
+                                        "影院模式",
+                                        "音画同步平滑优先，端到端延迟略高；实时作用于当前播放",
+                                        &mut cinema_draft,
+                                        true,
+                                    );
+                                });
+                            }
+                            crate::ui::settings::Category::Extra => {
+                                ex_act = crate::settings_extra::show_extra_category(
+                                    ui,
+                                    &mut extra,
+                                    &extra_ctx,
+                                );
+                                if !self.settings_notice.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(&self.settings_notice)
+                                            .size(ui::theme::SMALL)
+                                            .color(ui::theme::MUTED),
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+
+                if open_weak {
+                    self.settings_subpage = Some(crate::ui::settings::Subpage::WeakNetwork);
+                }
+                if ex_act.open_codec {
+                    self.settings_subpage = Some(crate::ui::settings::Subpage::Codec);
+                }
+                if pick_lossless {
+                    extra.lossless444 = true;
+                    extra.quality_lossless = true;
+                    extra.chroma444 = true;
+                }
+                if clear_lossless {
+                    extra.quality_lossless = false;
+                }
+
+                // One value-diff merge for base model + extra draft: apply, save and
+                // push live in a single pass.
+                {
+                    let mut next_prefs = self.preferences.clone();
+                    let mut merged = stream;
+                    merged.quality = tier_of(model.tier);
+                    merged.bitrate_kbps = if model.tier == Tier::Custom {
+                        model.mbps.max(1) * 1_000
+                    } else {
+                        0
+                    };
+                    merged.fps = model.fps;
+                    merged.weak_network = match model.weak {
+                        ui::transport::Weak::Bitrate => {
+                            farwing_protocol::session::WeakNetwork::Bitrate
+                        }
+                        ui::transport::Weak::FrameRate => {
+                            farwing_protocol::session::WeakNetwork::FrameRate
+                        }
+                    };
+                    extra.apply_to(&mut next_prefs, &mut merged);
+                    merged.cinema = cinema_draft;
+                    merged = next_prefs.clean_stream(merged);
+
+                    let stream_changed = merged.quality != stream.quality
+                        || merged.bitrate_kbps != stream.bitrate_kbps
+                        || merged.fps != stream.fps
+                        || merged.weak_network != stream.weak_network
+                        || merged.hdr != stream.hdr
+                        || merged.chroma444 != stream.chroma444;
+                    let codec_changed = merged.codec != stream.codec;
+                    let cinema_changed = merged.cinema != stream.cinema;
+                    let caps_pref_changed = next_prefs.ten_bit != self.preferences.ten_bit
+                        || next_prefs.lossless444 != self.preferences.lossless444;
+                    let audio_changed = next_prefs.audio_volume != self.preferences.audio_volume
+                        || next_prefs.audio_muted != self.preferences.audio_muted;
+                    let clipboard_changed = next_prefs.clipboard_sync != self.preferences.clipboard_sync
+                        || next_prefs.clipboard_files != self.preferences.clipboard_files;
+                    let anything = stream_changed
+                        || codec_changed
+                        || cinema_changed
+                        || caps_pref_changed
+                        || audio_changed
+                        || clipboard_changed
+                        || next_prefs.storage_all != self.preferences.storage_all
+                        || next_prefs.sharpen != self.preferences.sharpen
+                        || next_prefs.color_filter != self.preferences.color_filter
+                        || next_prefs.crosshair != self.preferences.crosshair
+                        || next_prefs.grid != self.preferences.grid;
+
+                    if audio_changed {
+                        self.audio.set_volume(next_prefs.audio_volume);
+                        self.audio.set_muted(next_prefs.audio_muted);
+                    }
+                    if cinema_changed {
+                        self.audio.set_cinema(cinema_draft);
+                    }
+                    if clipboard_changed {
+                        if let Some(cb) = crate::net::clipboard() {
+                            cb.set_sync_enabled(next_prefs.clipboard_sync);
+                            cb.set_files_enabled(next_prefs.clipboard_files);
+                        }
+                    }
+                    if anything {
+                        self.preferences = next_prefs;
+                        self.preferences.set_stream_for(&device_id, merged);
+                        self.save_preferences();
+                        if stream_changed || codec_changed {
+                            self.copy_note.clear();
+                            self.last_copied_link.clear();
+                        }
+                        let live = self.transport.is_some() && (self.video.is_some() || self.connecting);
+                        if live && (codec_changed || caps_pref_changed) {
+                            let mode = self.session_mode;
+                            self.start_connect(mode);
+                            return;
+                        }
+                        if live
+                            && (stream_changed || cinema_changed)
+                            && let Some(transport) = self.transport.clone()
+                        {
+                            self.apply_stream(&transport, merged);
+                        }
+                    }
+                }
+
+                if ex_act.open_all_files_settings {
+                    self.request_all_files_access();
+                }
+                if ex_act.pull_clipboard {
+                    self.pull_clipboard_now();
+                    self.settings_notice = self.clipboard_note.clone();
                 }
                 if copy_link {
                     let link = crate::deeplink::format(
@@ -517,7 +991,9 @@ impl crate::ControllerApp {
                         "无法写入系统剪贴板，请重试。".to_owned()
                     };
                 }
-                if action.back {
+                if header_action.back {
+                    self.settings_subpage = None;
+                    self.settings_notice.clear();
                     self.screen = if self.video.is_some() || self.connecting {
                         crate::Screen::Viewer
                     } else {
@@ -525,6 +1001,236 @@ impl crate::ControllerApp {
                     };
                 }
             });
+    }
+
+    fn sub_page_back(&mut self) {
+        self.stop_input();
+        self.screen = if self.video.is_some() || self.connecting {
+            crate::Screen::Viewer
+        } else {
+            crate::Screen::Device
+        };
+    }
+
+    pub(crate) fn audio_screen(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default()
+            .frame(ui::controls::page_frame(ui.available_width()))
+            .show(ui, |ui| {
+                let back = ui::settings::header(ui, "声音与麦克风").back;
+                ui::controls::page_scroll("audio-controls").show(ui, |ui| {
+                    crate::ui::controls::card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.render_audio_controls(ui);
+                    });
+                });
+                if back {
+                    self.sub_page_back();
+                }
+            });
+    }
+
+    pub(crate) fn screens_screen(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default()
+            .frame(ui::controls::page_frame(ui.available_width()))
+            .show(ui, |ui| {
+                let back = ui::settings::header(ui, "屏幕与摄像头").back;
+                let Some(handle) = self.stream_handle() else {
+                    ui.label("当前未连接会话。");
+                    if back {
+                        self.sub_page_back();
+                    }
+                    return;
+                };
+                let current = self.current_viewed_screen();
+                let pip = self
+                    .videos
+                    .as_ref()
+                    .and_then(|v| v.pip_screen())
+                    .or(self.pip_screen);
+                let focus_camera = self.screens_focus_camera;
+                let mut picker_action = None;
+                let mut camera_action = None;
+                let display_ui = &mut self.display_ui;
+                ui::controls::page_scroll("screens-picker").show(ui, |ui| {
+                    let mut picker =
+                        |ui: &mut egui::Ui, display_ui: &mut crate::display_ui::DisplayUiState| {
+                            if let Some(a) = crate::display_ui::show_screen_picker(
+                                ui, &handle, display_ui, current, pip,
+                            ) {
+                                picker_action = Some(a);
+                            }
+                        };
+                    let mut cameras =
+                        |ui: &mut egui::Ui, display_ui: &mut crate::display_ui::DisplayUiState| {
+                            ui.add_space(8.0);
+                            if let Some(a) =
+                                crate::display_ui::show_camera_controls(ui, &handle, display_ui)
+                            {
+                                camera_action = Some(a);
+                            }
+                        };
+                    if focus_camera {
+                        cameras(ui, display_ui);
+                        picker(ui, display_ui);
+                    } else {
+                        picker(ui, display_ui);
+                        cameras(ui, display_ui);
+                    }
+                });
+                if back {
+                    self.sub_page_back();
+                    return;
+                }
+                match picker_action {
+                    Some(crate::display_ui::ScreenPickerAction::WatchScreen {
+                        screen_id,
+                        pip: false,
+                    }) => {
+                        self.switch_main_screen(screen_id);
+                        self.sub_page_back();
+                    }
+                    Some(crate::display_ui::ScreenPickerAction::WatchScreen {
+                        screen_id,
+                        pip: true,
+                    }) => {
+                        self.set_pip_screen(Some(screen_id));
+                        self.sub_page_back();
+                    }
+                    Some(crate::display_ui::ScreenPickerAction::TogglePipScreen(_)) => {
+                        self.set_pip_screen(None);
+                    }
+                    Some(crate::display_ui::ScreenPickerAction::StopScreen(screen_id)) => {
+                        if let Some(h) = self.stream_handle() {
+                            crate::runtime().spawn(async move {
+                                let _ = h.set_screen_capture(screen_id, false).await;
+                            });
+                        }
+                        if self.pip_screen == Some(screen_id) {
+                            self.set_pip_screen(None);
+                        }
+                    }
+                    Some(crate::display_ui::ScreenPickerAction::OpenCamera { camera_id }) => {
+                        self.open_camera_view(camera_id);
+                        self.sub_page_back();
+                    }
+                    None => {}
+                }
+                match camera_action {
+                    Some(crate::display_ui::CameraAction::Open(id)) => {
+                        self.open_camera_view(id);
+                        self.sub_page_back();
+                    }
+                    Some(crate::display_ui::CameraAction::SetParams { id, params }) => {
+                        if let Err(e) = handle.set_camera_params(id, params) {
+                            self.display_ui.notice = format!("{e:#}");
+                        }
+                    }
+                    Some(crate::display_ui::CameraAction::Adjust {
+                        id,
+                        control,
+                        value,
+                        auto,
+                    }) => {
+                        if let Err(e) = handle.adjust_camera(id, control, value, auto) {
+                            self.display_ui.notice = format!("{e:#}");
+                        }
+                    }
+                    None => {}
+                }
+            });
+    }
+
+    pub(crate) fn display_tools_screen(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default()
+            .frame(ui::controls::page_frame(ui.available_width()))
+            .show(ui, |ui| {
+                let back = ui::settings::header(ui, "显示与拓扑").back;
+                let Some(handle) = self.stream_handle() else {
+                    ui.label("当前未连接会话。");
+                    if back {
+                        self.sub_page_back();
+                    }
+                    return;
+                };
+                let mut action = None;
+                let display_ui = &mut self.display_ui;
+                ui::controls::page_scroll("display-tools").show(ui, |ui| {
+                    action = crate::display_ui::show_display_settings(ui, &handle, display_ui);
+                });
+                if let Some(action) = action
+                    && let Err(error) = crate::display_tools::apply_display_action(&handle, &action)
+                {
+                    self.display_ui.notice = error;
+                }
+                if back {
+                    self.sub_page_back();
+                }
+            });
+    }
+
+    pub(crate) fn files_screen(&mut self, ui: &mut egui::Ui) {
+        if self.file_manager.is_none() {
+            let Some(wire) = self.transport.as_ref().map(|t| t.file_transfer()) else {
+                egui::CentralPanel::default()
+                    .frame(ui::controls::page_frame(ui.available_width()))
+                    .show(ui, |ui| {
+                        if ui::settings::header(ui, "文件传输").back {
+                            self.handle_files_back();
+                        }
+                        ui.label("当前未连接会话，请先在设备页进入文件传输。");
+                    });
+                return;
+            };
+            let root = crate::file_saf::default_local_root()
+                .or_else(|| self.data_dir.clone())
+                .unwrap_or_else(std::env::temp_dir);
+            let allow_all = self.preferences.storage_all && crate::file_saf::is_all_files_access();
+            let manager = crate::file_transfer::FileManager::new(wire, root, allow_all);
+            manager.start();
+            self.file_manager = Some(manager);
+        }
+        if self.last_all_files_check.elapsed() >= std::time::Duration::from_secs(1) {
+            self.all_files_access = crate::file_saf::is_all_files_access();
+            self.last_all_files_check = std::time::Instant::now();
+        }
+        let manager = self
+            .file_manager
+            .clone()
+            .expect("file manager created above");
+        let all_files_access = self.all_files_access || crate::file_saf::is_all_files_access();
+        let storage_pref = self.preferences.storage_all;
+        let action = egui::CentralPanel::default()
+            .frame(ui::controls::page_frame(ui.available_width()))
+            .show(ui, |ui| {
+                crate::files_page::show(
+                    ui,
+                    &manager,
+                    &mut self.files_page_state,
+                    all_files_access,
+                    storage_pref,
+                )
+            })
+            .inner;
+        if action.back {
+            self.handle_files_back();
+        }
+        if action.open_all_files_settings {
+            self.request_all_files_access();
+        }
+        if let Some(pref) = action.storage_pref_changed {
+            self.preferences.storage_all = pref;
+            manager.set_allow_all_storage(pref && all_files_access);
+            self.save_preferences();
+        }
+    }
+
+    pub(crate) fn handle_files_back(&mut self) {
+        if self.files_return == crate::Screen::Viewer && self.video.is_some() {
+            self.screen = crate::Screen::Viewer;
+        } else {
+            self.close_session();
+            self.screen = crate::Screen::Device;
+        }
     }
 }
 
@@ -541,9 +1247,8 @@ pub(crate) fn model_of(stream: StreamSettings) -> Model {
     }
 }
 
-/// The saved stream a page's choices ask for. H.264 is the only codec this
-/// controller decodes, so it is stated here rather than in the page. `fps` 0 is
-/// 自动 and is kept as 0: it is what the page reads back as "follow the screen".
+/// The base stream fields edited by the quality controls; codec, HDR and
+/// chroma444 are filled by `ExtraSettings::apply_to`. `fps` 0 means follow screen.
 pub(crate) fn stream_of(model: Model) -> StreamSettings {
     StreamSettings {
         quality: tier_of(model.tier),

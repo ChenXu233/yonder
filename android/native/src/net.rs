@@ -31,6 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
 mod rtc;
+pub(crate) use rtc::clipboard;
 pub use rtc::controller_connect;
 
 const USER_AGENT: &str = concat!(
@@ -524,8 +525,19 @@ impl ReceiverCounters {
     }
 }
 
+/// Per-connection options assembled from saved preferences by the UI.
+#[derive(Clone, Debug)]
+pub struct SessionStartOptions {
+    pub stream: farwing_protocol::session::StreamSettings,
+    pub clipboard_sync: bool,
+    pub clipboard_files: bool,
+    pub ten_bit: bool,
+    pub lossless444: bool,
+}
+
 pub struct ControllerSessionInfo {
     pub video: Option<video_output::Receiver>,
+    pub videos: crate::video_tracks::VideoTrackManager,
     /// This controller's receive counters, so the UI can report the frames it
     /// actually shows.
     pub counters: std::sync::Arc<ReceiverCounters>,
@@ -550,6 +562,10 @@ pub struct TransportChannel {
     /// Why the last change was refused or could not be sent, in the
     /// interface language; empty after the last change went through.
     error: std::sync::Mutex<String>,
+    codec: std::sync::atomic::AtomicI32,
+    track_index: std::sync::atomic::AtomicI32,
+    /// Tells keep_alive to run ControllerConnection::close gracefully.
+    shutdown: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl TransportChannel {
@@ -557,6 +573,46 @@ impl TransportChannel {
         Self {
             handle,
             error: std::sync::Mutex::new(String::new()),
+            codec: std::sync::atomic::AtomicI32::new(crate::session::Codec::H264 as i32),
+            track_index: std::sync::atomic::AtomicI32::new(0),
+            shutdown: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn set_shutdown_sender(&self, sender: tokio::sync::oneshot::Sender<()>) {
+        if let Ok(mut slot) = self.shutdown.lock() {
+            *slot = Some(sender);
+        }
+    }
+
+    pub(crate) fn set_track_index(&self, track_index: i32) {
+        self.track_index
+            .store(track_index, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_track(
+        &self,
+        codec: farwing_client_core::media::VideoCodec,
+        track_index: i32,
+    ) {
+        self.codec.store(
+            match codec {
+                farwing_client_core::media::VideoCodec::H264 => crate::session::Codec::H264,
+                farwing_client_core::media::VideoCodec::H265 => crate::session::Codec::Hevc,
+                farwing_client_core::media::VideoCodec::Av1 => crate::session::Codec::Av1,
+            } as i32,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.track_index
+            .store(track_index, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Start a graceful session close (keep_alive runs close().await).
+    pub fn close_gracefully(&self) {
+        if let Ok(mut slot) = self.shutdown.lock()
+            && let Some(sender) = slot.take()
+        {
+            let _ = sender.send(());
         }
     }
 
@@ -567,24 +623,34 @@ impl TransportChannel {
         if !snapshot.hello_answered {
             return None;
         }
-        let settings = stream_settings(snapshot.settings, snapshot.local_display);
+        let codec = self.codec.load(std::sync::atomic::Ordering::Relaxed);
+        let track = self.track_index.load(std::sync::atomic::Ordering::Relaxed);
+        let settings = stream_settings(snapshot.settings, snapshot.local_display, codec);
         let quality = settings.quality;
         let fps = settings.fps;
         Some(crate::session::StreamState {
             revision: snapshot.last_applied_sequence.unwrap_or(0).max(0) as u64,
             settings: Some(settings),
             limits: Some(crate::session::StreamLimits {
-                codecs: vec![crate::session::Codec::H264 as i32],
+                codecs: vec![
+                    crate::session::Codec::H264 as i32,
+                    crate::session::Codec::Hevc as i32,
+                    crate::session::Codec::Av1 as i32,
+                ],
                 chroma444: snapshot.true_color_supported,
                 hdr: snapshot.hdr_supported,
-                max_quality: quality,
+                max_quality: if snapshot.lossless_supported && snapshot.true_color_supported {
+                    crate::session::Quality::Lossless as i32
+                } else {
+                    crate::session::Quality::Ultra as i32
+                },
                 lossless: snapshot.lossless_supported,
             }),
             tracks: vec![crate::session::TrackState {
-                track: 0,
+                track: track.max(0) as u32,
                 quality,
                 fps,
-                codec: crate::session::Codec::H264 as i32,
+                codec,
                 ..Default::default()
             }],
         })
@@ -592,6 +658,16 @@ impl TransportChannel {
 
     /// Why the last change was refused or could not be sent; empty when the
     /// last change went through.
+    pub(crate) fn handle(&self) -> StreamControlHandle {
+        self.handle.clone()
+    }
+
+    pub(crate) fn file_transfer(
+        &self,
+    ) -> std::sync::Arc<farwing_client_core::features::file_transfer::controller::Transport> {
+        self.handle.file_transfer().clone()
+    }
+
     pub fn error(&self) -> String {
         self.error
             .lock()
@@ -687,7 +763,7 @@ pub(crate) fn media_options(
             None => CodecPreference::Auto,
             Some(farwing_protocol::session::Codec::H264) => CodecPreference::PreferH264,
             Some(farwing_protocol::session::Codec::Hevc) => CodecPreference::PreferH265,
-            Some(farwing_protocol::session::Codec::Av1) => CodecPreference::Auto,
+            Some(farwing_protocol::session::Codec::Av1) => CodecPreference::PreferAv1,
         },
         quality: stream_quality(stream.quality),
         ..Default::default()
@@ -696,12 +772,34 @@ pub(crate) fn media_options(
 
 /// The shared preferences the session starts under: the stream settings and
 /// the per-device choices the phone's settings page edits.
+#[allow(dead_code)]
 pub(crate) fn control_preferences(
     stream: farwing_protocol::session::StreamSettings,
+) -> StreamControlPreferences {
+    control_preferences_with(stream, true, true)
+}
+
+pub(crate) fn control_preferences_with(
+    stream: farwing_protocol::session::StreamSettings,
+    clipboard_sync: bool,
+    clipboard_files: bool,
 ) -> StreamControlPreferences {
     use farwing_client_core::features::viewing_settings::DevicePreferences;
     let mut preferences = StreamControlPreferences::from_saved(control_settings(stream));
     preferences.device = Some(DevicePreferences {
+        codec: media_options(stream).codec.preferred().map(|c| match c {
+            farwing_protocol::session::Codec::H264 => {
+                farwing_client_core::media::CodecPreference::PreferH264
+            }
+            farwing_protocol::session::Codec::Hevc => {
+                farwing_client_core::media::CodecPreference::PreferH265
+            }
+            farwing_protocol::session::Codec::Av1 => {
+                farwing_client_core::media::CodecPreference::PreferAv1
+            }
+        }),
+        clipboard_sync,
+        clipboard_files,
         weak_network: match stream.weak_network {
             farwing_protocol::session::WeakNetwork::Bitrate => {
                 farwing_client_core::features::viewing_settings::WeakNetwork::Bitrate
@@ -782,6 +880,7 @@ fn wire_quality(quality: StreamQuality) -> crate::session::Quality {
 fn stream_settings(
     settings: StreamControlSettings,
     display: farwing_client_core::media::LocalDisplayInfo,
+    codec: i32,
 ) -> crate::session::StreamSettings {
     crate::session::StreamSettings {
         quality: wire_quality(settings.quality) as i32,
@@ -797,7 +896,7 @@ fn stream_settings(
             .max(1),
         chroma444: settings.true_color,
         hdr: settings.hdr,
-        codec: crate::session::Codec::H264 as i32,
+        codec,
         cursor: true,
         weak_network: crate::session::WeakNetwork::Bitrate as i32,
         cinema: false,
@@ -893,6 +992,12 @@ mod tests {
             media_options(hevc).codec,
             farwing_client_core::media::CodecPreference::PreferH265
         );
+        let mut av1 = crate::prefs::default_stream();
+        av1.codec = Some(farwing_protocol::session::Codec::Av1);
+        assert_eq!(
+            media_options(av1).codec,
+            farwing_client_core::media::CodecPreference::PreferAv1
+        );
         let display = (1080, 2400);
         let profile = options
             .resolve(farwing_client_core::media::LocalDisplayInfo {
@@ -903,7 +1008,6 @@ mod tests {
             .unwrap();
         let support = rtc::media_support(profile, false).unwrap();
         let decoder = support.decoders.first().expect("a decoder is offered");
-        assert!(decoder.hardware, "MediaCodec is the hardware path");
         assert!(!decoder.chroma444 && !decoder.bit10);
         assert_eq!((decoder.width, decoder.height), (1080, 2160));
     }

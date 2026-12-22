@@ -57,7 +57,7 @@ jobs:
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           accept-android-sdk-licenses: false
-          packages: platforms;android-35 build-tools;35.0.0 ndk;${{ env.NDK_VERSION }}
+          packages: platforms;android-35 build-tools;35.0.0 ndk;${{ env.NDK_VERSION }} cmake;3.31.5
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: android/native -> target
@@ -67,6 +67,9 @@ jobs:
           test -s "$ANDROID_HOME/platforms/android-35/android.jar"
           test -s "$ANDROID_HOME/build-tools/35.0.0/lib/d8.jar"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export PATH="$ANDROID_HOME/cmake/3.31.5/bin:$PATH"
+          export ANDROID_PLATFORM=android-28
+          export ANDROID_STL=c++_static
           bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           test -x "$bin/aarch64-linux-android28-clang"
           export CC_aarch64_linux_android="$bin/aarch64-linux-android28-clang"

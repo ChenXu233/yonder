@@ -327,6 +327,8 @@ pub struct DetailPage {
     pub control: bool,
     /// Open this device's viewing settings.
     pub settings: bool,
+    /// Open the in-session file manager for this device.
+    pub files: bool,
 }
 
 /// The detail page's fixed header: back on the left, where a thumb rests, and
@@ -413,6 +415,12 @@ pub fn detail_body(
         if controls::secondary_row(ui, "观看设置").clicked() {
             page.settings = true;
         }
+        ui.add_space(8.0);
+        ui.add_enabled_ui(blocked.is_none(), |ui| {
+            if controls::secondary_row(ui, "文件传输").clicked() {
+                page.files = true;
+            }
+        });
     }
     if !session_status.is_empty() && blocked != Some(session_status) {
         ui.add_space(10.0);

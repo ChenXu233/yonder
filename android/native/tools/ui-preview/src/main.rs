@@ -127,6 +127,17 @@ fn main() {
             s.open = Some("m4rf7w2qk6dt5nxe".into());
         }),
         // A watch-only session exposes display and connection controls.
+        ("17-viewer-zoomed", |s| {
+            s.control_shot(None);
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, screen());
+            s.viewer
+                .viewport
+                .set_zoom(2.5, area.center(), area, egui::vec2(1920.0, 1080.0));
+            s.viewer.trigger_zoom_hint();
+        }),
+        ("18-viewer-gesture-options", |s| {
+            s.control_shot(Some("操作"));
+        }),
         ("14-viewer-watch-operations", |s| {
             s.screen = Screen::Viewer;
             s.online = true;
@@ -447,6 +458,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                 mode: ui::gesture::Mode::Trackpad,
             };
             let cursor = state.controlling.then(|| egui::pos2(0.62, 0.44));
+            let preview_zoom = state.viewer.viewport.zoom;
             ui::viewer::picture(
                 ui,
                 &mut state.viewer,
@@ -462,13 +474,16 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                     summary: "超清 · 60 FPS",
                     limit: "上限 原画",
                     held: ui::transport::Tier::High,
-                    cursor_on: true,
                     typing: ui::panels::Typing::Direct,
                     error: "",
                     chrome: state.chrome,
                     alias,
                     control,
                     cursor,
+                    zoom: preview_zoom,
+                    smart_gestures: true,
+                    two_finger_right: true,
+                    haptics: true,
                     latched: &latched,
                 },
                 &mut action,
@@ -491,6 +506,8 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                 .unwrap_or_default();
             page(ui, |ui| {
                 ui::settings::header(ui, "观看设置");
+                let mut category = ui::settings::Category::Quality;
+                ui::settings::category_bar(ui, &mut category);
                 ui::controls::page_scroll("viewing-settings").show(ui, |ui| {
                     let mut stream = state.stream;
                     let _ = ui::settings::body(
@@ -504,6 +521,8 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                             error: String::new(),
                             link: format!("yonder://watch/m4rf7w2qk6dt5nxe?quality=custom&fps={}&weak=frame&cursor=1&bitrate={}", state.stream.fps, state.stream.mbps),
                             copy_note: String::new(),
+                            lossless_available: true,
+                            lossless_active: false,
                         },
                     );
                 });

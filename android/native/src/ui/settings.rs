@@ -1,19 +1,62 @@
 //! The viewing settings page: what this phone asks the host to send.
 //!
-//! The desktop's viewer menu (`src/features/stream_control/settings.rs`) is the
-//! reference — the same tiers, the same "what gives way on a weak network"
-//! choice and the same custom bitrate — laid out as a page instead of a menu so
-//! it fits a finger. The page edits the protocol's own [`StreamSettings`], the
-//! value the offer carries and the settings file keeps, so a change made here
-//! reaches the host in a `StreamRequest` without a translation step.
+//! Ergonomics follow the desktop settings and viewer stream menu
+//! (`src/application/app/view/settings.rs` and
+//! `src/application/viewer/stream_menu.rs`): grouped category navigation with
+//! its own scroll position per category, single-row choice lists with a
+//! checkmark, value rows that drill into a focused choice page (`›`), and
+//! right-aligned pill switches whose whole row is tappable. Rows that are not
+//! available stay visible, disabled, with the reason beside them.
+//!
+//! Pure egui over `ui::transport` types so `tools/ui-preview` renders the
+//! page off-device without the protocol crate.
 
-use egui::RichText;
+use egui::{Align, RichText, Stroke, vec2};
 
 use super::controls;
 use super::icons::Icon;
-use super::theme::{self, MUTED, SMALL, TEXT};
-use super::transport::{Model, Tier, Weak};
+use super::theme::{self, DISABLED, LINE, MUTED, SMALL, TEXT};
+use super::transport::{Model, Tier};
 use crate::prefs::FOLLOW_SCREEN_FPS;
+
+/// Top-level category tabs of the settings page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Category {
+    #[default]
+    Quality,
+    Codec,
+    Sound,
+    Extra,
+}
+
+impl Category {
+    pub const ALL: [Self; 4] = [Self::Quality, Self::Codec, Self::Sound, Self::Extra];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quality => "画质",
+            Self::Codec => "编码",
+            Self::Sound => "声音",
+            Self::Extra => "扩展",
+        }
+    }
+}
+
+/// Drill-down choice pages (the desktop `stream_menu` `Page` equivalents).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Subpage {
+    Codec,
+    WeakNetwork,
+}
+
+impl Subpage {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Codec => "优先编码格式",
+            Self::WeakNetwork => "弱网时优先降低",
+        }
+    }
+}
 
 /// What the page asked for.
 #[derive(Default, PartialEq, Eq)]
@@ -21,6 +64,11 @@ pub struct SettingsAction {
     pub back: bool,
     /// The link was asked for: the caller puts it on the clipboard.
     pub copy_link: bool,
+    /// Open the weak-network choice subpage.
+    pub open_weak: bool,
+    /// Select the lossless 4:4:4 quality tier.
+    pub pick_lossless: bool,
+    pub clear_lossless: bool,
 }
 
 /// Frame rate shortcuts. Only zero means "follow the screen".
@@ -42,69 +90,342 @@ pub fn header(ui: &mut egui::Ui, title: &str) -> SettingsAction {
             if controls::back_button(ui, "返回").clicked() {
                 action.back = true;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(title).size(theme::SECTION).strong());
-            });
+            ui.add_space(10.0);
+            ui.label(RichText::new(title).size(theme::SECTION).strong());
         },
     );
     ui.add_space(4.0);
     action
 }
 
-/// One choice in a grid: the tap target, its fill and its label.
-fn choice_cell(ui: &mut egui::Ui, width: f32, label: &str, picked: bool) -> egui::Response {
+/// The four-category bar shown below the header: one row, never wrapping.
+pub fn category_bar(ui: &mut egui::Ui, current: &mut Category) -> bool {
+    let width = ui.available_width();
+    let gap = 6.0;
+    let segment = ((width - gap * 3.0) / 4.0).max(40.0);
+    let mut changed = false;
+    ui.allocate_ui_with_layout(
+        vec2(width, theme::CONTROL_HEIGHT),
+        egui::Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for category in Category::ALL {
+                let picked = *current == category;
+                let label = category.label();
+                let response = ui.add(
+                    egui::Button::new(RichText::new(label).size(theme::BODY).color(if picked {
+                        egui::Color32::WHITE
+                    } else {
+                        TEXT
+                    }))
+                    .min_size(vec2(segment, theme::CONTROL_HEIGHT))
+                    .fill(if picked {
+                        theme::ACCENT
+                    } else {
+                        theme::SURFACE
+                    })
+                    .stroke(Stroke::new(1.0, if picked { theme::ACCENT } else { LINE })),
+                );
+                if response.clicked() && !picked {
+                    *current = category;
+                    changed = true;
+                }
+            }
+        },
+    );
+    ui.add_space(8.0);
+    changed
+}
+
+fn draw_checkmark(painter: &egui::Painter, rect: egui::Rect) {
+    let origin = rect.left_center() + vec2(17.0, 0.0);
+    let stroke = Stroke::new(2.0, theme::ACCENT);
+    painter.line_segment([origin + vec2(-4.0, 0.0), origin + vec2(-0.5, 3.2)], stroke);
+    painter.line_segment([origin + vec2(-0.5, 3.2), origin + vec2(5.5, -3.8)], stroke);
+}
+
+fn draw_chevron(painter: &egui::Painter, rect: egui::Rect) {
+    let center = rect.right_center() - vec2(15.0, 0.0);
+    let stroke = Stroke::new(1.5, MUTED);
+    painter.line_segment([center + vec2(-2.5, -4.5), center + vec2(2.0, 0.0)], stroke);
+    painter.line_segment([center + vec2(2.0, 0.0), center + vec2(-2.5, 4.5)], stroke);
+}
+
+fn single_line_job(
+    text: &str,
+    size: f32,
+    color: egui::Color32,
+    max_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        egui::FontId::proportional(size),
+        color,
+    );
+    job.wrap.max_width = max_width.max(0.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job
+}
+
+/// Touch-sized port of the desktop viewer menu `menu_row`.
+///
+/// Left: label (with a 28pt gutter for a checkmark when `selected` is Some).
+/// Right: current value/detail in muted text capped at 45% of the row width,
+/// plus an optional chevron. Label and detail never overlap.
+pub fn menu_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    detail: &str,
+    selected: Option<bool>,
+    enabled: bool,
+    more: bool,
+) -> egui::Response {
+    let enabled = enabled && ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(width, theme::CONTROL_HEIGHT),
-        egui::Sense::click(),
+        vec2(ui.available_width(), 48.0),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
     );
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, picked, label)
+        egui::WidgetInfo::selected(
+            if selected.is_some() {
+                egui::WidgetType::RadioButton
+            } else {
+                egui::WidgetType::Button
+            },
+            enabled,
+            selected.unwrap_or(false),
+            label,
+        )
     });
     if ui.is_rect_visible(rect) {
-        let fill = if picked {
-            theme::ACCENT
-        } else if response.hovered() || response.is_pointer_button_down_on() {
-            theme::HOVER
+        if selected == Some(true) || (response.hovered() && enabled) {
+            ui.painter().rect_filled(
+                rect,
+                theme::CONTROL_RADIUS,
+                if selected == Some(true) {
+                    theme::SELECTION
+                } else {
+                    theme::HOVER
+                },
+            );
+        }
+        let color = if enabled { TEXT } else { DISABLED };
+        if selected == Some(true) {
+            draw_checkmark(ui.painter(), rect);
+        }
+        let label_left = rect.left() + if selected.is_some() { 36.0 } else { 12.0 };
+        let right_margin = if more { 32.0 } else { 12.0 };
+        let detail_galley = ui.painter().layout_job(single_line_job(
+            detail,
+            SMALL,
+            if enabled { MUTED } else { DISABLED },
+            rect.width() * 0.45,
+        ));
+        let detail_width = if detail.is_empty() {
+            0.0
         } else {
-            theme::SURFACE
+            detail_galley.size().x
         };
-        ui.painter().rect_filled(rect, theme::CONTROL_RADIUS, fill);
-        ui.painter().rect_stroke(
-            rect,
-            theme::CONTROL_RADIUS,
-            egui::Stroke::new(1.0, if picked { theme::ACCENT } else { theme::LINE }),
-            egui::StrokeKind::Inside,
-        );
-        let color = if picked { egui::Color32::WHITE } else { TEXT };
-        let galley = ui.painter().layout_no_wrap(
-            label.to_owned(),
-            egui::FontId::proportional(theme::BODY),
+        let label_max = (rect.right() - right_margin - label_left - detail_width - 14.0).max(24.0);
+        let label_galley =
+            ui.painter()
+                .layout_job(single_line_job(label, theme::BODY, color, label_max));
+        ui.painter().galley(
+            egui::pos2(label_left, rect.center().y - label_galley.size().y / 2.0),
+            label_galley,
             color,
         );
-        ui.painter()
-            .galley(rect.center() - galley.size() / 2.0, galley, color);
+        if detail_width > 0.0 {
+            ui.painter().galley(
+                egui::pos2(
+                    rect.right() - right_margin - detail_width,
+                    rect.center().y - detail_galley.size().y / 2.0,
+                ),
+                detail_galley,
+                if enabled { MUTED } else { DISABLED },
+            );
+        }
+        if more {
+            draw_chevron(ui.painter(), rect);
+        }
     }
     response
 }
 
-/// Two choices per row, so a six-tier list is three thumb-reachable rows.
-fn grid<T: Copy + PartialEq>(ui: &mut egui::Ui, options: &[(T, &str)], chosen: T) -> Option<T> {
-    let mut tapped = None;
-    let gap = ui.spacing().item_spacing.x;
-    let width = (ui.available_width() - gap) / 2.0;
-    ui.horizontal_wrapped(|ui| {
-        for (value, label) in options {
-            if choice_cell(ui, width, label, *value == chosen).clicked() && *value != chosen {
-                tapped = Some(*value);
-            }
-        }
+/// Hairline separator inset from the card edges between list rows.
+pub fn row_separator(ui: &mut egui::Ui) {
+    // Draw directly without a widget rect: a 1pt hover rect inherits the theme's
+    // 46pt minimum interact height and inflates every list row by ~50pt.
+    let cursor = ui.cursor();
+    let y = cursor.top();
+    ui.painter().line_segment(
+        [
+            egui::pos2(cursor.left() + 12.0, y),
+            egui::pos2(cursor.right() - 12.0, y),
+        ],
+        Stroke::new(1.0, LINE),
+    );
+    ui.add_space(2.0);
+}
+
+/// Compact grouped list card: rows stack edge-to-edge with hairline separators
+/// instead of each row carrying an 8pt gap and heavy card padding.
+pub fn settings_group(
+    ui: &mut egui::Ui,
+    title: &str,
+    note: &str,
+    content: impl FnOnce(&mut egui::Ui),
+) {
+    controls::section_header(ui, title, note);
+    controls::card()
+        .inner_margin(egui::Margin::symmetric(4, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            content(ui);
+        });
+    ui.add_space(10.0);
+}
+/// Touch-sized port of the desktop `switch_row`: the whole row toggles the
+/// switch, label and hint sit on the left, the pill switch on the right.
+pub fn switch_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    hint: &str,
+    value: &mut bool,
+    enabled: bool,
+) -> egui::Response {
+    let enabled = enabled && ui.is_enabled();
+    let width = ui.available_width();
+    let track_size = vec2(42.0, 25.0);
+    let text_width = (width - track_size.x - 32.0).max(80.0);
+    let label_galley = ui.painter().layout(
+        label.to_owned(),
+        egui::FontId::proportional(theme::BODY),
+        if enabled { TEXT } else { DISABLED },
+        text_width,
+    );
+    let hint_galley = if hint.is_empty() {
+        None
+    } else {
+        Some(ui.painter().layout(
+            hint.to_owned(),
+            egui::FontId::proportional(SMALL),
+            if enabled { MUTED } else { DISABLED },
+            text_width,
+        ))
+    };
+    let mut text_h = label_galley.size().y;
+    if let Some(hg) = &hint_galley {
+        text_h += 4.0 + hg.size().y;
+    }
+    let row_height = (text_h + 14.0).max(50.0);
+    let (rect, mut response) = ui.allocate_exact_size(
+        vec2(width, row_height),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    if enabled && response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, label)
     });
-    tapped
+    if ui.is_rect_visible(rect) {
+        if enabled && response.hovered() {
+            ui.painter()
+                .rect_filled(rect, theme::CONTROL_RADIUS, theme::HOVER);
+        }
+        let top = rect.top() + 10.0;
+        let label_h = label_galley.size().y;
+        ui.painter().galley(
+            egui::pos2(rect.left() + 12.0, top),
+            label_galley,
+            if enabled { TEXT } else { DISABLED },
+        );
+        if let Some(hg) = hint_galley {
+            ui.painter().galley(
+                egui::pos2(rect.left() + 12.0, top + label_h + 4.0),
+                hg,
+                if enabled { MUTED } else { DISABLED },
+            );
+        }
+        let track = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 14.0 - track_size.x / 2.0, rect.center().y),
+            track_size,
+        );
+        let track_color = if !enabled {
+            theme::LINE
+        } else if *value {
+            theme::ACCENT
+        } else {
+            theme::HOVER
+        };
+        ui.painter().rect_filled(track, 12.0, track_color);
+        ui.painter().rect_stroke(
+            track,
+            12.0,
+            Stroke::new(1.0, LINE),
+            egui::StrokeKind::Inside,
+        );
+        let center = egui::pos2(
+            if *value {
+                track.right() - 12.5
+            } else {
+                track.left() + 12.5
+            },
+            track.center().y,
+        );
+        ui.painter().circle_filled(
+            center,
+            9.0,
+            if enabled || *value {
+                egui::Color32::WHITE
+            } else {
+                theme::MUTED
+            },
+        );
+    }
+    response
+}
+
+/// Desktop-style form row: label and hint on the left, right-aligned control.
+pub fn form_row(ui: &mut egui::Ui, label: &str, hint: &str, content: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(48.0);
+        let label_width = (ui.available_width() * 0.52).max(110.0);
+        ui.allocate_ui_with_layout(
+            vec2(label_width, 48.0),
+            egui::Layout::top_down(Align::Min),
+            |ui| {
+                ui.spacing_mut().interact_size.y = 0.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(
+                    RichText::new(label)
+                        .size(theme::BODY)
+                        .color(if ui.is_enabled() { TEXT } else { DISABLED }),
+                );
+                if !hint.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(hint).size(SMALL).color(MUTED)).wrap());
+                }
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), content);
+    });
 }
 
 /// A tap opens the editor, leaving swipes to the surrounding scroll area.
 /// Only committed changes are saved and sent to the host.
-fn rate_editor(
+pub(crate) fn rate_editor(
     ui: &mut egui::Ui,
     value: &mut u32,
     range: std::ops::RangeInclusive<u32>,
@@ -118,7 +439,7 @@ fn rate_editor(
         let step = |label: &'static str| egui::Button::new(label).min_size(egui::Vec2::splat(side));
         let less = ui.add_enabled(*value > min, step("−")).clicked();
 
-        let id = ui.make_persistent_id(unit);
+        let id = ui.make_persistent_id(("settings-rate", unit));
         let label = if min == 0 && *value == 0 {
             "跟随屏幕".to_owned()
         } else {
@@ -155,7 +476,7 @@ fn rate_editor(
 fn rate_presets(ui: &mut egui::Ui, value: &mut u32, choices: &[u32], max: u32) {
     ui.horizontal_wrapped(|ui| {
         let gap = 6.0;
-        ui.spacing_mut().item_spacing.x = gap;
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
         let available = ui.available_width() + gap;
         let columns = if available >= choices.len() as f32 * (theme::CONTROL_HEIGHT + gap) {
             choices.len()
@@ -171,16 +492,42 @@ fn rate_presets(ui: &mut egui::Ui, value: &mut u32, choices: &[u32], max: u32) {
             } else {
                 preset.to_string()
             };
-            if choice_cell(ui, width, &label, preset == *value).clicked() {
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(width, theme::CONTROL_HEIGHT), egui::Sense::click());
+            let picked = preset == *value;
+            if ui.is_rect_visible(rect) {
+                ui.painter().rect_filled(
+                    rect,
+                    theme::CONTROL_RADIUS,
+                    if picked {
+                        theme::ACCENT
+                    } else {
+                        theme::SURFACE
+                    },
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    theme::CONTROL_RADIUS,
+                    Stroke::new(1.0, if picked { theme::ACCENT } else { LINE }),
+                    egui::StrokeKind::Inside,
+                );
+                let color = if picked { egui::Color32::WHITE } else { TEXT };
+                let galley = ui.painter().layout_no_wrap(
+                    label.clone(),
+                    egui::FontId::proportional(SMALL.max(13.0)),
+                    color,
+                );
+                ui.painter()
+                    .galley(rect.center() - galley.size() / 2.0, galley, color);
+            }
+            if response.clicked() {
                 *value = preset;
             }
         }
     });
 }
 
-/// What the page shows that it does not edit: the device the choices are saved
-/// for, what the host reports it is actually sending, and the link this setup
-/// becomes.
+/// What the page shows that it does not edit directly.
 #[derive(Default)]
 pub struct Context<'a> {
     pub device: &'a str,
@@ -196,98 +543,167 @@ pub struct Context<'a> {
     pub link: String,
     /// What the last copy did, or why it could not; empty before the first.
     pub copy_note: String,
+    /// Whether the phone's software 4:4:4 decoding switch allows Lossless.
+    pub lossless_available: bool,
+    /// Whether the currently stored stream uses Lossless.
+    pub lossless_active: bool,
 }
 
-/// The page's body. `model` is edited in place.
-///
-/// Every section is a heading, an optional one-line readout beside it, and the
-/// choices. Nothing explains itself in a paragraph: on a phone the words under
-/// a card cost more room than the controls above them, and the same facts are
-/// either evident from the label or live from the host.
+/// The Quality category body, modelled on the desktop viewer stream menu:
+/// single-row quality tiers with checkmarks, inline custom bitrate and frame
+/// rate steppers, a chevron row for weak-network preference, and the link.
 pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> SettingsAction {
     let mut action = SettingsAction::default();
-    let Context {
-        device,
-        effective,
-        effective_fps,
-        max_mbps,
-        error,
-        link,
-        copy_note,
-    } = view;
-    let (effective, effective_fps, max_mbps) = (*effective, *effective_fps, (*max_mbps).max(1));
-    if !error.is_empty() {
-        controls::banner(ui, Icon::Alert, error, theme::RED);
-        ui.add_space(10.0);
+    let (effective, effective_fps, max_mbps) =
+        (view.effective, view.effective_fps, view.max_mbps.max(1));
+    if !view.error.is_empty() {
+        controls::banner(ui, Icon::Alert, &view.error, theme::RED);
+        ui.add_space(8.0);
     }
-    ui.add(egui::Label::new(RichText::new(*device).size(SMALL).color(MUTED)).truncate());
-    ui.add_space(10.0);
 
-    // What the host reports it is encoding, when it is not the plain choice:
-    // that is the one thing a tier's name cannot say for itself.
-    let quality_note = match (model.tier, effective) {
-        (Tier::Auto, Some(effective)) => format!("被控端在做「{}」", effective.label()),
+    let quality_note = match (view.lossless_active, model.tier, effective) {
+        (true, _, _) => "无损 4:4:4 已选".to_owned(),
+        (false, Tier::Auto, Some(effective)) => format!("被控端在做「{}」", effective.label()),
         _ => String::new(),
     };
-    controls::section(ui, "画质", &quality_note, |ui| {
-        let options: Vec<_> = Tier::ALL
-            .into_iter()
-            .map(|tier| (tier, tier.label()))
-            .collect();
-        if let Some(tier) = grid(ui, &options, model.tier) {
-            model.tier = tier;
-            // A custom tier needs a bitrate; leaving it drops the old one, or
-            // the host keeps a ceiling the user did not ask for.
-            model.mbps = if tier == Tier::Custom {
-                model.mbps.max(20).min(max_mbps)
+    settings_group(ui, "画质档位", &quality_note, |ui| {
+        for (index, tier) in Tier::ALL.into_iter().enumerate() {
+            if index > 0 {
+                row_separator(ui);
+            }
+            let detail = if tier == Tier::Custom {
+                format!("{} Mbps", model.mbps.max(1).min(max_mbps))
+            } else if tier == Tier::Auto {
+                "自动协商".to_owned()
             } else {
-                0
+                String::new()
             };
+            let selected = !view.lossless_active && model.tier == tier;
+            if menu_row(
+                ui,
+                tier.label(),
+                &detail,
+                Some(selected),
+                true,
+                tier == Tier::Custom,
+            )
+            .clicked()
+            {
+                if view.lossless_active {
+                    action.clear_lossless = true;
+                }
+                if model.tier != tier {
+                    model.tier = tier;
+                    model.mbps = if tier == Tier::Custom {
+                        model.mbps.max(20).min(max_mbps)
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
+        row_separator(ui);
+        let lossless_detail = if view.lossless_available {
+            "4:4:4 真彩"
+        } else {
+            "需在编码页开启"
+        };
+        if menu_row(
+            ui,
+            "无损",
+            lossless_detail,
+            Some(view.lossless_active),
+            view.lossless_available,
+            false,
+        )
+        .clicked()
+            && !view.lossless_active
+        {
+            action.pick_lossless = true;
+        }
+        if !view.lossless_available {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("开启「编码」页的 4:4:4 软解后可选无损")
+                    .size(theme::TINY)
+                    .color(MUTED),
+            );
         }
     });
 
     if model.tier == Tier::Custom {
-        let title = format!("码率上限 · {} Mbps", model.mbps);
-        let bitrate_note = format!("最高 {max_mbps} Mbps");
-        controls::section(ui, &title, &bitrate_note, |ui| {
-            rate_editor(ui, &mut model.mbps, 1..=max_mbps, " Mbps");
-            rate_presets(ui, &mut model.mbps, &bitrate_shortlist(), max_mbps);
-        });
+        settings_group(
+            ui,
+            &format!("码率上限 · {} Mbps", model.mbps),
+            &format!("最高 {max_mbps} Mbps"),
+            |ui| {
+                ui.add_space(4.0);
+                rate_editor(ui, &mut model.mbps, 1..=max_mbps, " Mbps");
+                ui.add_space(4.0);
+                rate_presets(ui, &mut model.mbps, &bitrate_shortlist(), max_mbps);
+                ui.add_space(4.0);
+            },
+        );
     }
 
+    let fps_note = effective_fps
+        .map(|fps| format!("被控端在发 {fps} FPS"))
+        .unwrap_or_default();
     let fps_title = if model.fps == 0 {
         "帧率 · 自动".to_owned()
     } else {
         format!("帧率 · {} FPS", model.fps)
     };
-    let fps_note = effective_fps
-        .map(|fps| format!("被控端在发 {fps} FPS"))
-        .unwrap_or_default();
-    controls::section(ui, &fps_title, &fps_note, |ui| {
+    settings_group(ui, &fps_title, &fps_note, |ui| {
+        ui.add_space(4.0);
         rate_editor(ui, &mut model.fps, 0..=FOLLOW_SCREEN_FPS, " FPS");
+        ui.add_space(4.0);
         rate_presets(ui, &mut model.fps, &FRAME_RATES, FOLLOW_SCREEN_FPS);
+        ui.add_space(4.0);
     });
 
-    controls::section(ui, "弱网时优先保证", "", |ui| {
-        let options = [
-            (Weak::FrameRate, Weak::FrameRate.label()),
-            (Weak::Bitrate, Weak::Bitrate.label()),
-        ];
-        if let Some(weak) = grid(ui, &options, model.weak) {
-            model.weak = weak;
+    settings_group(ui, "弱网策略", "", |ui| {
+        if menu_row(
+            ui,
+            "网络不佳时优先降低",
+            model.weak.label(),
+            None,
+            true,
+            true,
+        )
+        .clicked()
+        {
+            action.open_weak = true;
         }
     });
 
-    controls::section(ui, "链接", "", |ui| {
-        ui.add(egui::Label::new(RichText::new(link).size(SMALL).monospace().color(TEXT)).wrap());
+    settings_group(ui, "分享当前设置", view.device, |ui| {
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(&view.link)
+                    .size(SMALL)
+                    .monospace()
+                    .color(TEXT),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0);
         if controls::secondary_row(ui, "复制链接").clicked() {
             action.copy_link = true;
         }
-        if !copy_note.is_empty() {
+        if !view.copy_note.is_empty() {
+            ui.add_space(4.0);
             ui.add(
-                egui::Label::new(RichText::new(copy_note.as_str()).size(SMALL).color(MUTED)).wrap(),
+                egui::Label::new(
+                    RichText::new(view.copy_note.as_str())
+                        .size(SMALL)
+                        .color(MUTED),
+                )
+                .wrap(),
             );
         }
+        ui.add_space(6.0);
     });
 
     action
@@ -297,6 +713,7 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
 mod tests {
     use super::*;
     use crate::prefs::MAX_CUSTOM_MBPS;
+    use crate::ui::transport::Weak;
 
     /// The shortlist is inside the range the page states as its ceiling.
     #[test]
@@ -325,6 +742,176 @@ mod tests {
         assert!(FRAME_RATES.contains(&60));
         assert!(FRAME_RATES.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(FRAME_RATES.iter().all(|fps| *fps <= FOLLOW_SCREEN_FPS));
+    }
+
+    fn collect_text_rects(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.push((t.galley.text().to_owned(), t.visual_bounding_rect()));
+            }
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_text_rects(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn run_form_frame(
+        input: egui::RawInput,
+        mut build: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut out = ctx.run_ui(input, |ui| build(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    fn run_clean(ctx: &egui::Context, input: egui::RawInput, mut build: impl FnMut(&mut egui::Ui)) {
+        let mut out = ctx.run_ui(input, |ui| build(ui));
+        out.textures_delta.clear();
+    }
+
+    fn phone_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(360.0, 780.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn menu_row_label_and_value_never_overlap_on_a_narrow_phone() {
+        let mut out_texts = Vec::new();
+        let frame = run_form_frame(phone_input(), |ui| {
+            menu_row(
+                ui,
+                "这是一个很长的设置项名称用来验证窄屏不重叠",
+                "被控端正在使用的非常长的编码名称",
+                Some(true),
+                true,
+                true,
+            );
+        });
+        for clipped in &frame.shapes {
+            collect_text_rects(&clipped.shape, &mut out_texts);
+        }
+        let label = out_texts
+            .iter()
+            .find(|(s, _)| s.starts_with("这是一个很长"))
+            .unwrap();
+        let detail = out_texts
+            .iter()
+            .find(|(s, _)| s.starts_with("被控端正在使用"))
+            .unwrap();
+        assert!(
+            label.1.right() <= detail.1.left(),
+            "{label:?} vs {detail:?}"
+        );
+    }
+
+    #[test]
+    fn category_bar_is_one_row_and_switches_category_on_tap() {
+        let mut cat = Category::Quality;
+        let frame = run_form_frame(phone_input(), |ui| {
+            category_bar(ui, &mut cat);
+        });
+        let mut texts = Vec::new();
+        for clipped in &frame.shapes {
+            collect_text_rects(&clipped.shape, &mut texts);
+        }
+        let y0 = texts
+            .iter()
+            .find(|(s, _)| s == "画质")
+            .unwrap()
+            .1
+            .center()
+            .y;
+        for name in ["画质", "编码", "声音", "扩展"] {
+            let r = texts.iter().find(|(s, _)| s == name).unwrap().1;
+            assert!(
+                (r.center().y - y0).abs() < 1.0,
+                "tab {name} wrapped to another row"
+            );
+        }
+        let pos = texts.iter().find(|(s, _)| s == "编码").unwrap().1.center();
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mk = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(360.0, 780.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        run_clean(&ctx, mk(vec![]), |ui| {
+            category_bar(ui, &mut cat);
+        });
+        let press = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let release = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run_clean(&ctx, mk(vec![press]), |ui| {
+            category_bar(ui, &mut cat);
+        });
+        run_clean(&ctx, mk(vec![release]), |ui| {
+            category_bar(ui, &mut cat);
+        });
+        assert_eq!(cat, Category::Codec);
+    }
+    #[test]
+    fn switch_row_toggles_only_when_enabled() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut value = false;
+        let mut texts = Vec::new();
+        // Render once to gather positions on this context:
+        let mut f = ctx.run_ui(phone_input(), |ui| {
+            switch_row(ui, "测试开关", "说明文字", &mut value, true);
+        });
+        for clipped in &f.shapes {
+            collect_text_rects(&clipped.shape, &mut texts);
+        }
+        f.textures_delta.clear();
+        let pos = texts
+            .iter()
+            .find(|(s, _)| s == "测试开关")
+            .unwrap()
+            .1
+            .center();
+        let mk = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(360.0, 780.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        for (pressed, enabled) in [(true, true), (false, true), (true, false), (false, false)] {
+            let ev = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            run_clean(&ctx, mk(vec![ev]), |ui| {
+                switch_row(ui, "测试开关", "说明文字", &mut value, enabled);
+            });
+        }
+        assert!(value, "enabled click toggles on, disabled click ignored");
     }
 }
 

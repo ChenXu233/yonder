@@ -7,7 +7,7 @@
 
 ## 平台职责
 
-Android 只提供主控。协议与会话策略遵循[公共库边界](client-core-plan.md)。NativeActivity 负责生命周期；Rust 界面负责设备、观看和输入状态。H.264 输出交给 MediaCodec 和 SurfaceTexture，应用通过 GLES 外部纹理呈现。IME、Keystore、设备旋转和应用私有目录不进入共享网络库。
+Android 只提供主控。协议与会话策略遵循[公共库边界](client-core-plan.md)。NativeActivity 负责生命周期；Rust 界面负责设备、观看和输入状态。解码、多轨与画面呈现路径见 [Android 主控说明](../../android/README.md#传输与解码)。IME、Keystore、设备旋转和应用私有目录不进入共享网络库。
 
 系统输入法和外接键盘是两条独立输入来源。只有进入控制模式并取得控制权后才转发输入。退出、失焦或失去控制权时要清除按下状态；仅观看时不因打开面板、旋转或重连而取得控制权。具体操作与限制见[输入说明](../../android/README.md#键鼠控制)。
 

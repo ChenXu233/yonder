@@ -30,11 +30,24 @@ const OWNER: u64 = 1;
 pub struct ControlChannel {
     handle: StreamControlHandle,
     clipboard: crate::clipboard::Clipboard,
+    /// Screen this viewer is currently looking at: pointer coordinates go to
+    /// this screen immediately even before the host's active display list
+    /// catches up. Negative means follow the shared snapshot.
+    viewed_screen: std::sync::atomic::AtomicI32,
 }
 
 impl ControlChannel {
     pub fn new(handle: StreamControlHandle, clipboard: crate::clipboard::Clipboard) -> Self {
-        Self { handle, clipboard }
+        Self {
+            handle,
+            clipboard,
+            viewed_screen: std::sync::atomic::AtomicI32::new(-1),
+        }
+    }
+
+    pub fn set_viewed_screen(&self, screen_id: i32) {
+        self.viewed_screen
+            .store(screen_id, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// What the viewer paints: the shared handle's mouse mode says whether
@@ -198,15 +211,23 @@ impl ControlChannel {
             return;
         }
         let mouse = self.handle.mouse();
-        let screen = self
-            .handle
-            .snapshot()
-            .remote_display
-            .map(|display| display.screen_id)
-            .unwrap_or(0);
+        let preferred = self
+            .viewed_screen
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let screen = if preferred >= 0 {
+            preferred
+        } else {
+            self.handle
+                .snapshot()
+                .remote_display
+                .map(|display| display.screen_id)
+                .unwrap_or(0)
+        };
         for action in actions {
             match *action {
-                crate::ui::gesture::Action::Move { x, y } => mouse.absolute(OWNER, screen, x, y),
+                crate::ui::gesture::Action::Move { x, y } => {
+                    mouse.absolute(OWNER, screen, wire_unit(x), wire_unit(y))
+                }
                 crate::ui::gesture::Action::Button { button, down } => {
                     mouse.button(OWNER, button, down)
                 }
@@ -237,5 +258,23 @@ impl ControlChannel {
         for modifier in modifiers.iter().rev() {
             mouse.key(OWNER, *modifier, false);
         }
+    }
+}
+
+fn wire_unit(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.0, 0.999_999)
+    } else {
+        0.5
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn edge_coordinates_stay_inside_the_open_unit_interval() {
+        assert_eq!(super::wire_unit(1.0), 0.999_999);
+        assert_eq!(super::wire_unit(-0.5), 0.0);
+        assert_eq!(super::wire_unit(f64::NAN), 0.5);
     }
 }
