@@ -8,7 +8,7 @@ use std::{
 
 fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
-    println!("cargo:rerun-if-changed=java/RemoteEditor.java");
+    println!("cargo:rerun-if-changed=java");
     let manifest = toml_edit::Document::parse(include_str!("Cargo.toml")).expect("Cargo.toml");
     let metadata = &manifest["package"]["metadata"]["android"];
     let package = metadata["package"].as_str().expect("Android package");
@@ -38,12 +38,19 @@ fn main() {
             .unwrap_or_else(|| tool.into());
         Command::new(bin)
     };
+    let mut java_sources: Vec<PathBuf> = std::fs::read_dir("java")
+        .expect("read java directory")
+        .map(|entry| entry.expect("java entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "java"))
+        .collect();
+    java_sources.sort();
+    assert!(!java_sources.is_empty(), "no Java sources");
     let status = java("javac")
         .args(["-encoding", "UTF-8", "--release", "8", "-classpath"])
         .arg(&android)
         .arg("-d")
         .arg(&out)
-        .arg("java/RemoteEditor.java")
+        .args(&java_sources)
         .status()
         .expect("run javac");
     assert!(

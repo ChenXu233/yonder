@@ -5,11 +5,14 @@ Yonder 是基于 Farwing 的独立发行版，由 ChenXu233 维护，详见[发�
 相互隔离。首次使用需单独登录并注册设备。
 
 Rust + eframe/glow 的 Android 主控支持设备注册、账号登录、设备列表、设备页、全屏观看和观看设置。
-可观看 Windows 被控端的画面（H.264，以及手机 MediaCodec 支持的 H.265 / AV1），控制连接支持触摸、实体键鼠、快捷键和手机输入法。
-文字剪贴板双向同步已经接入；声音、文件传输、远端屏幕旋转、小窗、按键映射和剪贴板文件同步尚未实现，操作面板仅展示可用功能。
+可观看被控端画面（H.264，以及手机 MediaCodec 探测支持的 H.265 / AV1、HEVC 10-bit 硬解与 H.264 4:4:4 软解无损），
+支持双向声音（播放被控声音、监听被控麦克风、手机麦克风上行）、多屏切换与画中画、显示设置与虚拟屏拓扑、查看被控摄像头、
+文件传输、文字/图片/文件列表剪贴板、协同画笔标注和内置画面工具；控制连接支持触摸、实体键鼠、快捷键和手机输入法。
+手机摄像头推给被控桌面不提供：会话协议 `SessionBody` 没有主控到被控的摄像头视频上行消息类型。外部原生插件也不提供：
+桌面 `src/plugins/` 是 Windows DLL 与子进程 ABI 宿主，Android 10 起禁止从应用数据目录执行原生二进制，故画面增强以纯本机模块实现。
 Android 当前只提供主控。
 
-登录信息存储在 Android Keystore，重开可恢复登录。设备页提供「观看」「控制」与「观看设置」。
+登录信息存储在 Android Keystore，重开可恢复登录。设备页提供「观看」「控制」「观看设置」与「文件传输」（点「文件传输」建立观看会话后自动打开文件页）。
 服务器连接正常且目标设备在线时，两个连接入口才可用，无法连接时会显示原因。服务器断线后，
 列表保留上次同步状态，标记为「上次在线」或「上次离线」。观看设置支持离线修改。
 
@@ -27,23 +30,29 @@ Android 当前只提供主控。
 
 - **控制与输入** 提供直接触控、触控板、直输与整段输入，选中的方式以高亮表示。
 - **显示** 提供画质档位和观看设置。
+- **设备与工具** 提供声音、屏幕/小窗、摄像头、显示/拓扑、画笔标注、文件传输六个入口。
 - **会话** 提供重新连接和断开连接。
 
-只观看的连接提供显示与会话两块。键盘和快捷键通过侧栏打开，快捷键包含修饰键和三行按键。
+只观看的连接不显示输入方式与打字方式切换，其余提供显示、设备与工具和会话（具体能力受被控端权限与协议协商约束）。键盘和快捷键通过侧栏打开，快捷键包含修饰键和三行按键。
 
 - 点面板外关闭面板，这次点击由面板消耗，远端不会收到点击。
 - 点「收起」立即收起工具，没有打开面板且未操作时，工具栏 4 秒后收成贴边小箭头。
 - 观看时点画面切换工具栏。控制时点画面操作远端，用小箭头或黑边找回工具栏。
-- 系统返回先关闭键盘，再关闭面板、收起工具栏，最后返回设备页并断开会话。连接中可直接返回取消。
-- 设置页编辑数值时，系统返回先结束编辑并保存，再次返回离开设置。
+- 系统返回在观看页依次关闭剪贴板文件卡片、退出画笔标注（并恢复鼠标控制）、关闭面板、收起工具栏，最后返回设备页并断开会话。连接中可直接返回取消。
+- 声音、屏幕/摄像头、显示与拓扑、文件传输子页面先返回其来源页；从设备页单独进入的文件页返回时会结束这次仅用于文件传输的会话。
+- 设置页和文件页的文本输入框编辑时，系统返回先结束编辑并保存，再次返回离开页面。
 - 触控板指针显示在画面内。失去控制权时快捷键面板关闭。
 - 屏幕旋转和外接键盘变化由 Activity 接管，观看中横竖屏互换会按新尺寸发起重连。
 
-观看设置提供画质、帧率、弱网策略和链接。自定义码率与帧率展示真实数值，也可手动输入。
+观看设置提供画质、帧率、弱网策略、链接以及扩展设置区。自定义码率与帧率展示真实数值，也可手动输入。
 码率使用 Mbps，帧率设为 0 表示自动。数值在确认或失焦后生效。
 
 画质默认为 `auto`（由被控端按带宽决定档位），每台设备可单独保存覆盖值，
 观看中修改会立刻以 `StreamRequest` 发给被控端，被控端回 `StreamState` 报告实际档位。
+
+扩展设置区提供：编码偏好（自动 / H.264 / H.265 / AV1）、10-bit 解码与 4:4:4 软解许可开关、无损档位与色度 4:4:4 开关、HDR 开关、
+播放音量与静音、剪贴板同步与剪贴板文件列表开关及手动拉取、锐化与色彩滤镜/准星/网格、所有文件访问权限入口。
+编码偏好、10-bit 或 4:4:4 许可在会话进行中修改时会保存后自动重连，以更新 HELLO 解码器声明；普通画质、帧率、HDR、4:4:4 色度、音量与静音可即时生效。
 
 ## 键鼠控制
 
@@ -99,21 +108,44 @@ Android 当前只提供主控。
 
 ## 剪贴板
 
-文字通过共享剪贴板交换双向同步（CF_UNICODETEXT，UTF-16LE、CRLF）：拿到控制权且被控端协商了 `clipboard`
-时自动进行。手机在前台时约每 0.4 秒读一次系统剪贴板，变化的内容会作为新的 offer 发给被控端；被控端复制
-的文字会写进手机剪贴板。进入会话时已有的剪贴板内容不算变化，不会覆盖被控端。Android 10 起后台应用读不到
-剪贴板，所以在别的应用里复制后要回到本应用才会被感知。图片、文件列表等其它格式不交换。
+剪贴板使用共享剪贴板交换（协商 `clipboard`；文件列表另协商 `clipboard.files` 并受权限约束）：
+- **文字**：CF_UNICODETEXT（UTF-16LE、CRLF）。拿到控制权且开启「同步剪贴板」时自动双向同步。手机在前台约每 0.4 秒读一次系统剪贴板；进入会话时的初始内容不会主动覆盖被控端。Android 10 起后台应用读不到剪贴板，在别的应用里复制后要回到本应用才会被感知。
+- **图片**：本机提供注册格式 `PNG` 与 `CF_DIB`（id 8）；接收被控端图片优先选 `PNG`，其次 `CF_DIBV5`（17）/ `CF_DIB`（8），解码后编码 PNG 写入手机 `MediaStore.Images`，再以 `content://` Uri 写进系统剪贴板（记录自写入 Uri 防止回环重复同步）。
+- **文件列表**：本机剪贴板含本地文件 Uri 时复制到临时缓存并作为 `FileGroupDescriptorW` offer 提供，对端 `ListFiles` 返回条目描述、按分块（`FILE_BLOCK`）应答 `ReadFile`。收到被控端文件列表 offer 时画面弹出剪贴板卡片，点「下载到手机」后台拉取到本机存储并显示进度，完成后 `Release`，文件名自动去重避免覆盖。卡片显示期间暂停向桌面发送触控，关闭卡片即恢复；系统返回键也会先关闭卡片。
 
+## 声音与麦克风
+
+- **被控声音播放**：`AudioDevices` 把 `farwing-audio` 播放端点接入 `ControlEndpoints::audio`，共享 `PlaybackOutput` 自动把 `audio_0` 送进播放并做音画同步；支持 0–200% 音量、静音与影院模式（音画同步平滑优先）。手机退后台或失焦时释放音频焦点，回前台恢复焦点。
+- **收听被控麦克风**：在「声音」页开关调用 `StreamControlHandle::set_listening`，接收被控端麦克风轨（`audio_1`，由 `PlaybackOutput` 路由进语音播放）。
+- **手机麦克风上行**：在「声音」页开启后先做 Android `RECORD_AUDIO` 运行时权限检查（未授权则请求弹窗，授权后需再点一次开关），再调 `set_microphone_enabled` 上行；需被控端协商了麦克风编码参数（界面显示麦克风配置状态）。
+
+## 多屏、摄像头、显示与拓扑
+
+- **多屏与画中画**：`VideoTrackManager` 管理主画面与画中画两路解码桥，共享主画面接收器与统计计数器。「屏幕/小窗」页列出屏幕与摄像头：主画面切换开启目标屏幕采集、等轨道就绪后换接解码 sink 并请求关键帧，不再观看的旧主屏停止本端采集请求；鼠标绝对坐标立即指向正在看的那块屏。画中画可另选一块屏幕在画面右上方小窗显示，点「屏幕/小窗」里对应项可关闭小窗。
+- **摄像头**：列出被控端摄像头并打开画面（`open_camera`），支持调节亮度、对比度等参数（`set_camera_params` / `adjust_camera`）。仅把被控端摄像头作为画面观看，不推送手机摄像头。
+- **显示与拓扑**：可设置分辨率或 DPI（协议 `apply_display_change` 不接受分辨率与 DPI 同发，界面分开应用）；不在当前屏幕支持列表里的分辨率可经超级屏拓扑应用。可新建虚拟屏幕、二次确认移除虚拟屏幕、进入超级屏与调整超级屏缩放。
+
+## 文件传输
+
+直接复用当前会话的 `FILE v2` 通道（`StreamControlHandle::file_transfer()` 共享传输实例，不另建连接）：双栏浏览本机与远端目录、上传与下载队列（最多 3 个并发任务）、暂停/继续/取消/清除、新建目录、重命名与删除。
+
+默认在本机根目录下浏览。开启存储开关后可在系统设置授予 `MANAGE_EXTERNAL_STORAGE` 以浏览整机公共存储；也可把本地文件导出到系统 `Download` 目录。权限状态每秒自动刷新，从系统设置返回后自动生效。后台传输由 `FileManager` 监督运行，仅在关闭或结束会话时停止。
+
+## 协作标注与画面工具
+
+- **画笔标注**：走共享 `StreamControlHandle` 的 `annotation` 状态机（被控端 HELLO 声明 `annotation` 且会话就绪时可用），支持画笔、直线、方框、椭圆、橡皮、颜色/粗细、撤销/重做/清空。开启时共享层挂起键鼠控制；画布用 `Order::Foreground` 的 `egui::Area` 盖在画面上截获触控（按层序放过下方背景层、排除同层工具栏窗口），退出标注后待 `toggling` 结束时恢复键鼠控制。
+- **内置画面工具**（纯本机显示层处理，不发送额外协议帧）：锐化（3×3 卷积）、色彩滤镜（标准/鲜艳/夜间/黑白/暖色）、准星与三分网格。锐化和滤镜在纹理上传前作用于像素，准星和网格直接叠加绘制。
 ## 主机测试
 
 在仓库根目录运行 `cargo test --locked --manifest-path android/native/Cargo.toml --features host-preview --lib`。
 使用 Rust stable、系统 C/C++ 构建工具和 NASM（x86-64）；Linux 还需 `pkg-config`、Wayland 与 xkbcommon 开发包。
-测试不需要 Android SDK、图形会话或账号；共享主控的回环覆盖（HELLO、单屏捕获和取权）在 client-core 的测试里。
+测试不需要 Android SDK、图形会话或账号（`farwing-audio` 仅在 Android target 下链接，宿主测试使用跨平台音频镜像层）；共享主控的回环覆盖（HELLO、单屏捕获和取权）在 client-core 的测试里。
 
 ## 工具链
 
-- Android SDK：`D:\programming\androidSDK`（Platform 35 和带 D8 的 Build Tools；构建脚本将原生编辑框编进 APK，无需 Gradle）
+- Android SDK：`D:\programming\androidSDK`（Platform 35 和带 D8 的 Build Tools；构建脚本将输入法编辑框与音频桥 Java 类编进 DEX，无需 Gradle）
 - NDK：`D:\programming\androidSDK\ndk\27.0.12077973`
+- Android SDK CMake（含 `cmake.exe` 与 `ninja.exe`，如 `cmake/3.31.5`）：`farwing-audio` 的 libopus 与 C++ NetEQ 需要 CMake 和 Ninja 在 `PATH`
 - JDK 21；构建 x86_64 目标还需要 NASM
 - cargo-apk 0.10
 - Rust targets：`aarch64-linux-android`、`armv7-linux-androideabi`、`x86_64-linux-android`
@@ -123,20 +155,27 @@ Android 当前只提供主控。
 ```powershell
 $env:ANDROID_HOME = 'D:\programming\androidSDK'
 $env:ANDROID_NDK_HOME = 'D:\programming\androidSDK\ndk\27.0.12077973'
+# 把本机实际安装的 SDK CMake 目录加入 PATH（提供 cmake 与 ninja 给 opusic-sys）
+$env:PATH = "$env:ANDROID_HOME\cmake\3.31.5\bin;" + $env:PATH
+$env:ANDROID_PLATFORM = 'android-28'
+$env:ANDROID_STL = 'c++_static'
 Set-Location android/native
-cargo apk build --lib
+cargo apk build --lib --target aarch64-linux-android
 ```
 
-默认构建包含 ARM64 和 x86_64 的 `target/debug/apk/Yonder.apk`。单独构建或运行模拟器版本时添加目标参数。
+`cargo-apk`（经 `ndk-build`）会配置 NDK 链接器和 `CC`/`CFLAGS`/`CXX`/`CXXFLAGS`。不要绕过 `cargo apk` 裸跑 `cargo build --target aarch64-linux-android` 而不设置 NDK `CC`/`CXX`，否则 C++ 构建脚本会误用桌面 `clang++` 而找不到 Android sysroot 头文件。
+
+经过验证的真机构建目标为 `aarch64-linux-android`（真机 ARM64），输出 `target/debug/apk/Yonder.apk`。单独指定目标或安装运行到手机：
 
 ```powershell
-cargo apk build --lib --target x86_64-linux-android
-cargo apk run --lib --target x86_64-linux-android
+cargo apk build --lib --target aarch64-linux-android
+cargo apk run --lib --target aarch64-linux-android
 ```
 
+`Cargo.toml` 的默认 `build_targets` 还列有 `x86_64-linux-android`，但不带 `--target` 的默认双目标构建会在 x86_64 链接阶段失败：上游 `farwing-av1` 内核的 x86_64 AV1 汇编符号（如 `dav1d_mc_subpel_filters`）以非 PIC 重定位链接进共享库，链接器报 `recompile with -fPIC`。上游修复该汇编的 PIC 属性之前，x86_64 模拟器包不可直接构建；CI `android-arm64` 也只构建 `aarch64-linux-android`。
+
 应用名、包名和链接入口由 [cargo-apk 元数据](native/Cargo.toml) 定义。Rust crate 为 `farwing-android`，
-NativeActivity 加载 `libfarwing_android.so`。[构建脚本](native/build.rs) 将 `cool.cnb.yonder.RemoteEditor`
-编译为 DEX 并嵌入原生库，供系统输入法使用。启动图标沿用 [Yonder 矢量图形](../assets/brand/yonder-mark.svg)。
+NativeActivity 加载 `libfarwing_android.so`。[构建脚本](native/build.rs) 将 `native/java/` 下全部 Java 源（`cool.cnb.yonder.RemoteEditor` 输入法编辑框与 `AudioBridge` 音频焦点辅助）编译并合并为 `classes.dex` 嵌入原生库，通过 DEX 加载器按需加载。启动图标沿用 [Yonder 矢量图形](../assets/brand/yonder-mark.svg)。
 
 设备种子由 Android Keystore 加密保存；`identity.json` 只保留 `keyring: true` 和设备元数据。Keystore 不可用时才回退到应用私有文件，并在 logcat 里告警。
 
@@ -146,7 +185,7 @@ NativeActivity 加载 `libfarwing_android.so`。[构建脚本](native/build.rs) 
 
 ```powershell
 adb reverse tcp:8443 tcp:8443
-cargo apk build --lib --target x86_64-linux-android --features local-test-tls
+cargo apk build --lib --target aarch64-linux-android --features local-test-tls
 ```
 
 服务器地址填 `https://127.0.0.1:8443`。`local-test-tls` 只为回环地址自动探测并临时信任联调服务器的证书指纹，不能证明服务端身份；发布 APK 不得启用。
@@ -159,8 +198,8 @@ cargo apk build --lib --target x86_64-linux-android --features local-test-tls
 yonder://watch/<device-id>?quality=custom&fps=30&weak=frame&cursor=1&bitrate=20
 ```
 
-- `quality`：`auto` / `low` / `standard` / `high` / `ultra` / `custom`（也接受「自动」「流畅」「高清」「超清」「原画」「自定义」）；
-  共享来的 `lossless`（「无损」）按 `ultra` 处理（Android 不声明 4:4:4 / 10-bit 解码能力）
+- `quality`：`auto` / `low` / `standard` / `high` / `ultra` / `lossless` / `custom`（也接受「自动」「流畅」「高清」「超清」「原画」「无损」「自定义」）；
+  `lossless` 请求无损档位并自动开启本机 4:4:4 软解许可与 `chroma444`
 - `fps`：`0`（或不写）表示跟随屏幕刷新率，最高 240。存储值是 0，发给被控端时换成
   协议上限（被控端按所编码显示器的刷新率收窄）
 - `weak`：`frame`（优先降帧率）或 `bitrate`（优先降码率）
@@ -177,17 +216,22 @@ yonder://watch/<device-id>?quality=custom&fps=30&weak=frame&cursor=1&bitrate=20
 - 通道：`HELLO` 与 `INPUT` 走 `farwing.control.v2` 协商的 FCT；`ControlTurn` 请求、`PERMISSIONS` 与 `PARTICIPANTS`
   都在 `farwing.session.v2` 上收发。
 - 这些都是共享主控（[client-core 的 controller](../crates/client-core/src/session/controller/mod.rs)）的实现：
-  手机只提供解码器、触摸键鼠和系统剪贴板设备。HELLO 只声明 `clipboard`（文字，不声明文件能力）。
+  手机提供解码器、音频播放与麦克风、触摸键鼠、剪贴板和本端能力回调（`AndroidLocal`）端点。
+  HELLO 声明 `clipboard`（开启文件列表开关时附 `clipboard.files`）、`display.config`、`display.virtual` 和 `files`：
+  后三项对应显示设置/虚拟屏拓扑和会话内文件传输。
 - 取权之后才开始发 `INPUT`（被控端会丢弃非持有者的输入，但手机没必要对空气说话）。
 
 ## 传输与解码
 
 Android 使用 [client-core](../crates/client-core/src/lib.rs) 的共享主控：`ControllerConnection` 建立会话
 （一条 `SignalSession`、`ConnectionPeer` 和 `SessionPeer`），由它协商 HELLO、请求屏幕捕获、下发画质
-设置并投递输入；[平台接入](native/src/net/rtc.rs)只实现 `ConnectionPeer` 的静态钩子。解码器由
-`MediaCodecList` 探测：H.264 始终声明，H.265 / AV1 在 MediaCodec 报告能解码当前画面尺寸时声明
-（8-bit 4:2:0，硬件解码器优先；软件解码器也可以）。轨道布局与桌面主控相同（`SessionPeer` 的音频和视频
-transceiver），`prepare_video` 选中一个视频轨，`start_video` 把它的访问单元送进手机的解码队列。
+设置并投递输入；[平台接入](native/src/net/rtc.rs)只实现 `ConnectionPeer` 的静态钩子。解码器声明由
+[capabilities.rs](native/src/capabilities.rs) 按 `MediaCodecList` 实际探测结果组装：H.264 4:2:0 8-bit 始终声明，H.265 / AV1
+在 MediaCodec 报告能解码当前画面尺寸时声明（硬件优先、软件兜底），HEVC Main10 10-bit 硬解在探测到硬件 Main10 且开启 10-bit 开关时声明，
+H.264 4:4:4 软解在开启 4:4:4 软解开关时声明；再按会话编码偏好过滤。HDR 显示能力读取屏幕 `HdrCapabilities`（HDR10/HLG）。
+初始视频轨由 `VideoTrackManager` 接管解码桥，再把它 `initial_frame_sink()` 传给 `start_video`（保留转发启动、音频启动与关键帧请求）；
+之后切屏与画中画通过 `peer.video_tracks()` 订阅各自 `track_index` 并在同一管理器内挂接 sink。10-bit HEVC 由 MediaCodec 以 P010 输出，
+在色彩转换时按 BT.2020 / PQ / HLG 映射到屏幕 RGB。
 
 H.264 的参数集取自 SDP；H.265 的 VPS/SPS/PPS 与 AV1 的 sequence header 从首个关键帧里取
 （共享的 `extract_parameter_sets`），经 `BUFFER_FLAG_CODEC_CONFIG` 交给 MediaCodec。没有指定编解码器时
@@ -198,7 +242,7 @@ H.264 的参数集取自 SDP；H.265 的 VPS/SPS/PPS 与 AV1 的 sequence header
 直接转换到纹理缓冲并唤醒界面；接收、解码、显示和丢帧统计每秒上报。
 
 Android 本地保留 Keystore、安装身份和首次注册（共享注册器要求 `NativeIdentity` 存储），
-以及 MediaCodec、触摸键鼠与输入法适配。应用不申请网络状态权限，重连由共享驱动按 ICE 和信令状态处理。
+以及 MediaCodec 编解码、音频播放/采集、触摸键鼠、剪贴板与文件 SAF/MediaStore 适配。应用不申请网络状态权限，重连由共享驱动按 ICE 和信令状态处理。
 
 左上角的 `P2P` / `TURN` 来自实际选中的 ICE 路径。`RTT` 是该路径的网络往返时间；「显示」为每秒提交的画面数，
 静止桌面可低于协商帧率。「本机」是组帧完成到提交纹理的耗时中位数，不含网络、远端采集编码及最终屏幕呈现，

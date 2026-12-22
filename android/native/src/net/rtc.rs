@@ -6,14 +6,16 @@
 //! surface) and the static hooks the shared controller needs.
 
 use super::{
-    ControllerSessionInfo, ReceiverCounters, TransportChannel, account, control_preferences,
-    decode_geometry, media_options,
+    ControllerSessionInfo, SessionStartOptions, TransportChannel, account,
+    control_preferences_with, decode_geometry, media_options,
 };
-use crate::{control::ControlChannel, video_receive};
+use crate::control::ControlChannel;
 use anyhow::{Context, Result};
 use farwing_client_core::{
     account::{api::RealtimeTicket, feature_ability::FeaturePolicy},
-    features::stream_control::controller::handle::{ControlEndpoints, StreamControlHandle},
+    features::stream_control::controller::handle::{
+        ControlEndpoints, StreamControlHandle, endpoints,
+    },
     media::{ConnectionMediaProfile, LocalDisplayInfo, TransportChoice},
     protocol::peer,
     session::{
@@ -29,14 +31,8 @@ use farwing_client_core::{
     },
     transport::nat::NetworkProfile,
 };
-use farwing_net::{
-    nat,
-    rtc::{ConnectionCore, VideoFrameSink},
-};
-use farwing_protocol::{
-    realtime::IceServer,
-    session::{Codec, Decoder},
-};
+use farwing_net::{nat, rtc::ConnectionCore};
+use farwing_protocol::{realtime::IceServer, session::Codec};
 use std::{
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex},
@@ -61,6 +57,18 @@ struct ClipboardSlot;
 impl Drop for ClipboardSlot {
     fn drop(&mut self) {
         if let Ok(mut slot) = CLIPBOARD.lock() {
+            *slot = None;
+        }
+    }
+}
+
+static AUDIO: Mutex<Option<crate::audio::AudioDevices>> = Mutex::new(None);
+
+struct AudioSlot;
+
+impl Drop for AudioSlot {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = AUDIO.lock() {
             *slot = None;
         }
     }
@@ -169,13 +177,30 @@ impl ConnectionPeer for AndroidPeer {
                     .ok()
                     .and_then(|slot| slot.clone())
                     .context("clipboard device not prepared")?;
+                let audio = AUDIO
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone())
+                    .context("audio device not prepared")?;
+                let mut hello_features = vec![
+                    peer::feature::CLIPBOARD,
+                    peer::feature::DISPLAY_CONFIG,
+                    peer::feature::DISPLAY_VIRTUAL,
+                    peer::feature::FILES,
+                ];
+                if clipboard.files_enabled() {
+                    hello_features.push(peer::feature::CLIPBOARD_FILES);
+                }
                 let mut endpoints = ControlEndpoints::watching();
                 endpoints.clipboard = Arc::new(clipboard);
+                endpoints.audio = audio.playback_endpoint();
+                endpoints.microphone = audio.microphone_endpoint();
+                endpoints.local = Arc::new(AndroidLocal);
                 let (control, messages, replies) = StreamControlHandle::new(
                     profile,
                     performance,
                     endpoints,
-                    peer::hello(&[peer::feature::CLIPBOARD]),
+                    peer::hello(&hello_features),
                 );
                 Ok(channels::bind(
                     core,
@@ -196,29 +221,73 @@ impl ConnectionPeer for AndroidPeer {
     }
 }
 
-/// The H.264 decoder this phone offers: MediaCodec in 4:2:0 8-bit, opened for
-/// the screen geometry the host is allowed to encode.
+static DECODE_OPTS: Mutex<(bool, bool)> = Mutex::new((true, false));
+static CODEC_PREF: Mutex<farwing_client_core::media::CodecPreference> =
+    Mutex::new(farwing_client_core::media::CodecPreference::Auto);
+
+/// Device hooks the shared stream controls query for codec/HDR/capability names.
+struct AndroidLocal;
+
+impl endpoints::Local for AndroidLocal {
+    fn any_hdr(&self) -> bool {
+        crate::capabilities::display_hdr()
+    }
+
+    fn codec_preference(&self) -> farwing_client_core::media::CodecPreference {
+        CODEC_PREF.lock().map(|v| *v).unwrap_or_default()
+    }
+
+    fn capability_label(&self, capability: &str) -> &'static str {
+        match capability {
+            "view" => "观看画面",
+            "audio" => "声音",
+            "control" => "键鼠控制",
+            "clipboard" => "剪贴板",
+            "files" => "文件传输",
+            "display" => "显示设置",
+            "microphone" => "麦克风",
+            "annotation" => "协作画笔",
+            "camera" => "摄像头",
+            "listen" => "收听被控麦克风",
+            _ => "此功能",
+        }
+    }
+
+    fn pointer_color(&self) -> u32 {
+        0
+    }
+}
+
+/// Decoders this phone actually implements, filtered by the session codec
+/// preference and the user's 10-bit / software-444 toggles.
+/// Clone of the session clipboard handle for live sync toggles and file offers.
+pub fn clipboard() -> Option<crate::clipboard::Clipboard> {
+    CLIPBOARD.lock().ok().and_then(|slot| slot.clone())
+}
+
 pub(crate) fn media_support(
     profile: ConnectionMediaProfile,
     _hdr_requested: bool,
 ) -> Result<MediaSupport> {
     let (width, height) =
         decode_geometry((profile.local_display.width, profile.local_display.height));
-    let mut decoders = vec![Decoder {
-        codec: Codec::H264,
-        chroma444: false,
-        bit10: false,
-        width,
-        height,
-        hardware: true,
-        av1_visible_size: false,
-    }];
-    // H.265 and AV1 where the phone's MediaCodec says it decodes this size.
-    #[cfg(target_os = "android")]
-    decoders.extend(crate::media_codec::extra_decoders(width, height));
+    let (allow_10bit, lossless444) = DECODE_OPTS.lock().map(|v| *v).unwrap_or((true, false));
+    let mut decoders = crate::capabilities::media_decoders(width, height, allow_10bit, lossless444);
+    decoders.retain(|d| {
+        let codec = match d.codec {
+            Codec::H264 => farwing_client_core::media::VideoCodec::H264,
+            Codec::Hevc => farwing_client_core::media::VideoCodec::H265,
+            Codec::Av1 => farwing_client_core::media::VideoCodec::Av1,
+        };
+        profile.codec.accepts(codec)
+    });
+    if decoders.is_empty() {
+        decoders = crate::capabilities::media_decoders(width, height, false, false);
+        decoders.retain(|d| d.codec == Codec::H264 && !d.chroma444 && !d.bit10);
+    }
     Ok(MediaSupport {
         decoders,
-        display_hdr: false,
+        display_hdr: crate::capabilities::display_hdr(),
     })
 }
 
@@ -230,7 +299,8 @@ pub async fn controller_connect(
     data_dir: Option<PathBuf>,
     target_device_id: String,
     display: (u32, u32),
-    stream: farwing_protocol::session::StreamSettings,
+    opts: SessionStartOptions,
+    audio: crate::audio::AudioDevices,
     sender: Report,
 ) {
     if let Err(error) = connect(
@@ -239,7 +309,8 @@ pub async fn controller_connect(
         data_dir,
         &target_device_id,
         display,
-        stream,
+        opts,
+        audio,
         &sender,
     )
     .await
@@ -256,9 +327,11 @@ async fn connect(
     data_dir: Option<PathBuf>,
     target: &str,
     display: (u32, u32),
-    stream: farwing_protocol::session::StreamSettings,
+    opts: SessionStartOptions,
+    audio: crate::audio::AudioDevices,
     sender: &Report,
 ) -> Result<()> {
+    let stream = opts.stream;
     let api = account(server, token, data_dir.as_deref()).await?;
     let identity = api.identity().context("设备尚未注册")?.clone();
     let purpose = ControlPurpose::Viewing;
@@ -274,17 +347,30 @@ async fn connect(
         *slot = data_dir.clone();
     }
     if let Ok(mut slot) = CLIPBOARD.lock() {
-        *slot = Some(crate::clipboard::Clipboard::new());
+        *slot = Some(crate::clipboard::Clipboard::with_options(
+            opts.clipboard_sync,
+            opts.clipboard_files,
+        ));
     }
     let _clipboard_slot = ClipboardSlot;
+    if let Ok(mut slot) = AUDIO.lock() {
+        *slot = Some(audio.clone());
+    }
+    let _audio_slot = AudioSlot;
 
     let options = media_options(stream);
+    if let Ok(mut slot) = DECODE_OPTS.lock() {
+        *slot = (opts.ten_bit, opts.lossless444);
+    }
+    if let Ok(mut slot) = CODEC_PREF.lock() {
+        *slot = options.codec;
+    }
     let profile = options.resolve(LocalDisplayInfo {
         width: display.0,
         height: display.1,
         refresh_hz: 60,
     })?;
-    let preferences = control_preferences(stream);
+    let preferences = control_preferences_with(stream, opts.clipboard_sync, opts.clipboard_files);
     let ticket = api
         .create_session(target, purpose.wire(), false, "")
         .await?
@@ -305,10 +391,7 @@ async fn connect(
         FeaturePolicy::direct(),
         options.transport,
         Some(preferences),
-        farwing_client_core::media::audio::AudioSettings {
-            volume: 0,
-            muted: true,
-        },
+        audio.settings(),
         None,
         &cancel,
         purpose,
@@ -324,7 +407,6 @@ async fn connect(
     handle.set_viewing_enabled(true);
     handle.set_screen_capture(screen, true).await?;
 
-    let counters = Arc::new(ReceiverCounters::default());
     let clipboard = CLIPBOARD
         .lock()
         .ok()
@@ -332,25 +414,33 @@ async fn connect(
         .context("clipboard device not prepared")?;
     let control = Arc::new(ControlChannel::new(handle.clone(), clipboard));
     let transport = Arc::new(TransportChannel::new(handle.clone()));
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    transport.set_shutdown_sender(shutdown_tx);
 
     let input = connection.prepare_video().await?;
-    let (frames, incoming) = tokio::sync::mpsc::unbounded_channel();
-    let rtc = connection.session_peer().rtc.core().connection.clone();
-    let video = video_receive::subscribe(
-        incoming,
-        rtc,
+    let (videos, initial_video) = crate::video_tracks::VideoTrackManager::new(
+        connection.session_peer(),
+        handle.clone(),
         display,
-        input.codec,
-        counters.clone(),
-        input.performance.clone(),
+        crate::video_tracks::InitialTrack {
+            ssrc: input.track.ssrc,
+            track_index: input.index,
+            codec: input.codec,
+            screen_id: screen,
+        },
+        opts.ten_bit,
+        opts.lossless444,
     );
     connection
-        .start_video(input.track.ssrc, VideoFrameSink::Async(frames), None)
+        .start_video(input.track.ssrc, videos.initial_frame_sink(), None)
         .await?;
+    transport.set_track(input.codec, input.index);
+    audio.focus_audio();
+    let counters = initial_video.counters.clone();
     // The HUD's live readout: the route actually in use, and the frames the
     // shared monitor says the UI shows.
     let hud_counters = counters.clone();
-    let hud_performance = input.performance.clone();
+    let hud_performance = initial_video.performance.clone();
     let hud_rtc = connection.session_peer().rtc.core().connection.clone();
     let hud_task = tokio::spawn(async move {
         use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
@@ -371,21 +461,23 @@ async fn connect(
             }
         }
     });
+    let videos_for_cleanup = videos.clone();
     let ui = ControllerSessionInfo {
-        video: Some(video),
+        video: Some(initial_video.video),
+        videos,
         counters,
         transport,
         control: Some(control),
-        performance: input.performance.clone(),
+        performance: initial_video.performance.clone(),
     };
     if sender.send(Ok(ui)).is_err() {
         hud_task.abort();
         connection.close().await?;
         return Ok(());
     }
-    let (_shutdown, shutdown) = oneshot::channel::<()>();
-    let result = connection.keep_alive(shutdown).await;
+    let result = connection.keep_alive(shutdown_rx).await;
     hud_task.abort();
+    videos_for_cleanup.shutdown();
     result?;
     Ok(())
 }

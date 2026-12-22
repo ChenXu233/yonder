@@ -55,6 +55,12 @@ pub enum Slot {
     Settings,
     Reconnect,
     Quality(Tier),
+    Audio,
+    Screens,
+    Cameras,
+    DisplayTools,
+    Annotate,
+    Files,
     Close,
 }
 
@@ -66,6 +72,12 @@ impl Slot {
             Self::Settings => "观看设置",
             Self::Reconnect => "重新连接",
             Self::Quality(tier) => tier.label(),
+            Self::Audio => "声音",
+            Self::Screens => "屏幕/小窗",
+            Self::Cameras => "摄像头",
+            Self::DisplayTools => "显示/拓扑",
+            Self::Annotate => "画笔标注",
+            Self::Files => "文件传输",
             Self::Close => "断开连接",
         }
     }
@@ -107,6 +119,15 @@ const DISPLAY: Section = Section {
     ],
 };
 
+const SESSION_TOOLS: Section = Section {
+    title: "设备与工具",
+    readout: Readout::None,
+    rows: &[
+        row(&[Slot::Audio, Slot::Screens, Slot::Cameras]),
+        row(&[Slot::DisplayTools, Slot::Annotate, Slot::Files]),
+    ],
+};
+
 const SESSION: Section = Section {
     title: "会话",
     readout: Readout::None,
@@ -126,10 +147,11 @@ pub const HOLDING: &[Section] = &[
         ],
     },
     DISPLAY,
+    SESSION_TOOLS,
     SESSION,
 ];
 
-pub const WATCHING: &[Section] = &[DISPLAY, SESSION];
+pub const WATCHING: &[Section] = &[DISPLAY, SESSION_TOOLS, SESSION];
 
 pub fn operations(holding: bool) -> &'static [Section] {
     if holding { HOLDING } else { WATCHING }

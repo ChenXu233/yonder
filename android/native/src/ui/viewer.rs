@@ -37,6 +37,12 @@ pub struct ViewerAction {
     pub toggle_modifier: Option<u32>,
     /// Open the phone’s keyboard, in the style the viewer is set to.
     pub keyboard: bool,
+    pub audio: bool,
+    pub screens: bool,
+    pub cameras: bool,
+    pub display_tools: bool,
+    pub annotate: bool,
+    pub files: bool,
     /// Keep the HUD timer alive while a control is in use.
     pub interacting: bool,
 }
@@ -832,6 +838,12 @@ fn section(ui: &mut egui::Ui, section: &Section, view: &Picture<'_>, action: &mu
                 Slot::Settings => action.settings = true,
                 Slot::Reconnect => action.reconnect = true,
                 Slot::Quality(tier) => action.quality = Some(tier),
+                Slot::Audio => action.audio = true,
+                Slot::Screens => action.screens = true,
+                Slot::Cameras => action.cameras = true,
+                Slot::DisplayTools => action.display_tools = true,
+                Slot::Annotate => action.annotate = true,
+                Slot::Files => action.files = true,
                 Slot::Close => action.close = true,
             }
         }
