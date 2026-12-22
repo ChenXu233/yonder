@@ -53,7 +53,6 @@ prost = "0.14"
 farwing-audio = { path = "../../crates/audio", default-features = false, features = ["controller"] }
 android_logger = "0.15"
 ndk = { version = "0.9", features = ["media", "audio", "api-level-28"] }
-ndk-context = "0.1"
 android-keyring = "0.2"
 keyring = "3"
 # Reading deep links from the launch Intent.

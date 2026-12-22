@@ -1342,17 +1342,6 @@ impl eframe::App for ControllerApp {
 }
 
 #[cfg(target_os = "android")]
-fn init_ndk_context(app: &winit::platform::android::activity::AndroidApp) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| unsafe {
-        ndk_context::initialize_android_context(
-            app.vm_as_ptr().cast(),
-            app.activity_as_ptr().cast(),
-        );
-    });
-}
-
-#[cfg(target_os = "android")]
 fn init_keyring() {
     if let Err(error) = android_keyring::set_android_keyring_credential_builder() {
         log::warn!("Android Keystore initialization failed: {error:?}");
@@ -1371,7 +1360,10 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
             .with_tag(env!("ANDROID_LABEL")),
     );
     log::info!("{} Android controller starting", env!("ANDROID_LABEL"));
-    init_ndk_context(&app);
+    // android-activity (winit's android-native-activity backend) already calls
+    // ndk_context::initialize_android_context with a global ref to the Application
+    // before android_main runs; initializing a second time panics in ndk-context.
+    // android-keyring only needs that Application context (Keystore + SharedPreferences).
     init_keyring();
 
     // Watching a stream does not require periodic touches to stay awake.

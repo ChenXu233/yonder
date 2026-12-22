@@ -1417,7 +1417,6 @@ dependencies = [
  "keyring",
  "log",
  "ndk",
- "ndk-context",
  "prost",
  "reqwest",
  "serde",
