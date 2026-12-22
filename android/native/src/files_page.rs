@@ -270,11 +270,12 @@ pub fn show(
                     let row_width = ui.available_width();
                     ui.horizontal_wrapped(|ui| {
                         let field_w = (row_width - 130.0).max(120.0).min(row_width);
-                        ui.add_sized(
+                        let field_response = ui.add_sized(
                             [field_w, theme::CONTROL_HEIGHT],
                             controls::field(&mut state.new_folder_name, "新文件夹名称")
                                 .id(egui::Id::new("file-transfer-new-folder")),
                         );
+                        crate::field_ime::note_response(ui.ctx(), &field_response);
                         let draft = state.new_folder_name.trim().to_owned();
                         let ok = is_safe_name(&draft)
                             && !draft.chars().any(|c| (c as u32) < 32)
@@ -298,11 +299,12 @@ pub fn show(
                         let row_width = ui.available_width();
                         ui.horizontal_wrapped(|ui| {
                             let field_w = (row_width - 220.0).max(120.0).min(row_width);
-                            ui.add_sized(
+                            let field_response = ui.add_sized(
                                 [field_w, theme::CONTROL_HEIGHT],
                                 controls::field(&mut state.rename_name, "新名称")
                                     .id(egui::Id::new("file-transfer-rename")),
                             );
+                            crate::field_ime::note_response(ui.ctx(), &field_response);
                             let draft = state.rename_name.trim().to_owned();
                             let ok = is_safe_name(&draft)
                                 && !draft.chars().any(|c| (c as u32) < 32)

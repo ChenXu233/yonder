@@ -23,7 +23,7 @@ pub struct Editor {
 
 #[cfg(target_os = "android")]
 impl Editor {
-    fn start(native: Native, clipboard: bool, direct: bool, local: bool) -> Option<Self> {
+    fn start(native: Native, clipboard: bool, direct: bool) -> Option<Self> {
         if native.vm.is_null() || native.activity.is_null() {
             return None;
         }
@@ -71,12 +71,11 @@ impl Editor {
                 let class = env.cast_local::<JClass>(class)?;
                 let editor = env.new_object(
                     &class,
-                    jni_sig!("(Landroid/app/Activity;ZZZ)V"),
+                    jni_sig!("(Landroid/app/Activity;ZZ)V"),
                     &[
                         JValue::Object(&activity),
                         JValue::Bool(clipboard.into()),
                         JValue::Bool(direct.into()),
-                        JValue::Bool(local.into()),
                     ],
                 )?;
                 env.new_global_ref(editor)
@@ -88,14 +87,7 @@ impl Editor {
 
     /// The remote controller's direct or whole-string editor.
     pub fn open(native: Native, clipboard: bool, direct: bool) -> Option<Self> {
-        Self::start(native, clipboard, direct, false)
-    }
-
-    /// A keyboard connection for an egui text field: the NativeActivity
-    /// window has no InputConnection of its own, so the field's text comes
-    /// from the dialog's editor.
-    pub fn open_local(native: Native) -> Option<Self> {
-        Self::start(native, false, true, true)
+        Self::start(native, clipboard, direct)
     }
 
     /// None: idle, empty: dismissed, otherwise text for the host. A whole
@@ -141,9 +133,6 @@ impl Drop for Editor {
 #[cfg(not(target_os = "android"))]
 impl Editor {
     pub fn open(_: Native, _: bool, _: bool) -> Option<Self> {
-        None
-    }
-    pub fn open_local(_: Native) -> Option<Self> {
         None
     }
     pub fn poll(&self) -> Option<String> {

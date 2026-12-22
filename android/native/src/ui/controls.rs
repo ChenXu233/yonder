@@ -47,6 +47,7 @@ pub fn password_row(
             [field_width, CONTROL_HEIGHT],
             password_field(value, hint, *reveal),
         );
+        crate::field_ime::note_response(ui.ctx(), &response);
         let (rect, toggle) =
             ui.allocate_exact_size(vec2(CONTROL_HEIGHT, CONTROL_HEIGHT), Sense::click());
         toggle.widget_info(|| {
@@ -84,6 +85,8 @@ pub fn password_row(
         }
         if toggle.clicked() {
             *reveal = !*reveal;
+            // Keep IME focus on the field so peeking the password does not dismiss it.
+            ui.memory_mut(|memory| memory.request_focus(response.id));
         }
         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             submitted = true;

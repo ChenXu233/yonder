@@ -41,16 +41,14 @@ public final class RemoteEditor implements Runnable {
     private final Activity activity;
     private final boolean clipboard;
     private final boolean direct;
-    private final boolean local;
     private final ConcurrentLinkedQueue<String> messages = new ConcurrentLinkedQueue<>();
     private Dialog dialog;
     private EditText field;
 
-    public RemoteEditor(Activity activity, boolean clipboard, boolean direct, boolean local) {
+    public RemoteEditor(Activity activity, boolean clipboard, boolean direct) {
         this.activity = activity;
         this.clipboard = clipboard;
         this.direct = direct;
-        this.local = local;
         activity.runOnUiThread(this);
     }
 
@@ -101,7 +99,7 @@ public final class RemoteEditor implements Runnable {
             out.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
             out.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN
                     | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-                    | (local ? EditorInfo.IME_ACTION_DONE : EditorInfo.IME_ACTION_NONE);
+                    | EditorInfo.IME_ACTION_NONE;
             return new Wrapper(base);
         }
 
@@ -118,13 +116,6 @@ public final class RemoteEditor implements Runnable {
             if (code == KeyEvent.KEYCODE_ENTER) {
                 if (event.getAction() == KeyEvent.ACTION_DOWN) messages.add("\n");
                 return true;
-            }
-            if (local && event.getAction() == KeyEvent.ACTION_DOWN) {
-                int unicode = event.getUnicodeChar(event.getMetaState());
-                if (unicode > 0) {
-                    messages.add(new String(Character.toChars(unicode)));
-                    return true;
-                }
             }
             return false;
         }
@@ -169,13 +160,6 @@ public final class RemoteEditor implements Runnable {
                     int code = event.getKeyCode();
                     if (code == KeyEvent.KEYCODE_DEL) { messages.add("\b"); return true; }
                     if (code == KeyEvent.KEYCODE_ENTER) { messages.add("\n"); return true; }
-                    if (local) {
-                        int unicode = event.getUnicodeChar(event.getMetaState());
-                        if (unicode > 0) {
-                            messages.add(new String(Character.toChars(unicode)));
-                            return true;
-                        }
-                    }
                 }
                 return true;
             }
@@ -188,13 +172,13 @@ public final class RemoteEditor implements Runnable {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackgroundColor(0xff131923);
         TextView note = new TextView(activity);
-        note.setText(local ? "输入中：键盘内容会填入输入框" : "直输中：按键直接送到远端");
+        note.setText("直输中：按键直接送到远端");
         note.setTextSize(14);
         note.setTextColor(0xff9ca7b8);
         note.setPadding(Math.round(14 * activity.getResources().getDisplayMetrics().density), 0, 0, 0);
         bar.addView(note, new LinearLayout.LayoutParams(0, -2, 1));
         button(bar, "退格", v -> messages.add("\b"));
-        if (!local) button(bar, "回车", v -> messages.add("\n"));
+        button(bar, "回车", v -> messages.add("\n"));
         button(bar, "完成", v -> dialog.dismiss());
         DirectField field = new DirectField();
         field.setAlpha(0f);
