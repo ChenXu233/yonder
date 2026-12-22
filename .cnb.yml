@@ -383,6 +383,13 @@ $:
           script:
             - apk add --no-cache openssh-client > /dev/null 2>&1
             - sh scripts/ci/deploy_server.sh
+        # 两个分开的 ARM 单架构正式签名 APK（arm64-v8a 与 armeabi-v7a），不混打 fat 包。
+        # 签名材料只在当前 stage 通过 imports 注入，不进入 Docker 等其他阶段。
+        - name: build android apks
+          timeout: 60m
+          image: rust:1.95-bookworm
+          imports: https://cnb.cool/ChenXu233/secrets/-/blob/main/yonder-android-signing.yml
+          script: sh scripts/ci/build_android_apks_linux_ci.sh
         - name: fetch windows artifact
           timeout: 100m
           image: python:3.12-bookworm
@@ -410,5 +417,6 @@ $:
               - release-assets/*.exe
               - release-assets/*.tar.gz
               - release-assets/*.zip
+              - release-assets/*.apk
               - release-assets/SHA256SUMS.txt
               - release-assets/release-notes.md

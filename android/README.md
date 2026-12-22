@@ -174,15 +174,40 @@ cargo apk build --lib --target aarch64-linux-android
 
 `cargo-apk`（经 `ndk-build`）会配置 NDK 链接器和 `CC`/`CFLAGS`/`CXX`/`CXXFLAGS`。不要绕过 `cargo apk` 裸跑 `cargo build --target aarch64-linux-android` 而不设置 NDK `CC`/`CXX`，否则 C++ 构建脚本会误用桌面 `clang++` 而找不到 Android sysroot 头文件。
 
-经过验证的真机构建目标为 `aarch64-linux-android`（真机 ARM64），输出 `target/debug/apk/Yonder.apk`。单独指定目标或安装运行到手机：
+默认 `build_targets` 为 `aarch64-linux-android`（真机 ARM64 64 位新设备），裸跑 `cargo apk build --lib` 即构建该目标；也可显式 `--target armv7-linux-androideabi` 构建 `armeabi-v7a`（32 位 ARM 老设备）。默认输出 `target/debug/apk/Yonder.apk`（debug 模式签名使用本机 debug keystore）。单独指定目标或安装运行到手机：
 
 ```powershell
 cargo apk build --lib --target aarch64-linux-android
+cargo apk build --lib --target armv7-linux-androideabi
 cargo apk run --lib --target aarch64-linux-android
 ```
 
-`Cargo.toml` 的默认 `build_targets` 还列有 `x86_64-linux-android`，但不带 `--target` 的默认双目标构建会在 x86_64 链接阶段失败：上游 `farwing-av1` 内核的 x86_64 AV1 汇编符号（如 `dav1d_mc_subpel_filters`）以非 PIC 重定位链接进共享库，链接器报 `recompile with -fPIC`。上游修复该汇编的 PIC 属性之前，x86_64 模拟器包不可直接构建；CI `android-arm64` 也只构建 `aarch64-linux-android`。
+上游 `farwing-av1` 内核的 x86_64 AV1 汇编符号（如 `dav1d_mc_subpel_filters`）以非 PIC 重定位链接进共享库，链接器报 `recompile with -fPIC`，因此未将 `x86_64-linux-android` 放入默认 `build_targets`；上游修复该汇编的 PIC 属性之前 x86_64 模拟器包不可直接构建。CI `android-arm64` 只构建 `aarch64-linux-android` 做交叉编译门控，正式 Release 流水线则直接产出下面的 arm64 与 arm32 APK。
 
+### 正式签名 release APK 与自动发版
+
+正式版 APK 按 ARM 位数拆成两个独立的单架构包（**不混打成 fat 包**，各自只含一个架构的 `.so`）：
+
+| Release 附件名 | Android ABI | Rust target | 适用设备 |
+| --- | --- | --- | --- |
+| `Yonder-vX.Y.Z-android-arm64.apk` | `arm64-v8a` | `aarch64-linux-android` | 64 位 ARM 新手机/平板 |
+| `Yonder-vX.Y.Z-android-arm32.apk` | `armeabi-v7a` | `armv7-linux-androideabi` | 32 位 ARM 老设备 |
+
+两个包均为 `--release` 优化构建（`CARGO_PROFILE_RELEASE_STRIP=debuginfo` 剥离 DWARF 调试信息），且绝不启用 `local-test-tls`。构建脚本 [scripts/ci/build_android_apks.py](../scripts/ci/build_android_apks.py) 在每编完一个架构后立即另存产物（避免 cargo-apk 共用的 `release/apk/Yonder.apk` 被下一次覆盖），并用 `zipfile` 强制校验包内 `.so` 只属于目标 ABI（混入其它架构即失败）；同时设置 `CARGO_NET_LOCKED=true` 等效锁死 `Cargo.lock`（`cargo-apk` 0.10 CLI 本身不接受 `--locked` 参数）。
+
+本地手动构建两个正式签名 release APK（在仓库根目录执行，需先设好 `ANDROID_HOME` 与 `ANDROID_NDK_HOME`）：
+
+```powershell
+# 方式一：直接给本机 keystore 文件路径与密码（cargo-apk 原生环境变量）
+$env:CARGO_APK_RELEASE_KEYSTORE = "D:\Android\yonder-release-keys\yonder-release.keystore"
+$env:CARGO_APK_RELEASE_KEYSTORE_PASSWORD = "<keystore 密码>"
+python scripts/ci/build_android_apks.py
+# 可选 --only arm64 或 --only arm32 只出其中一个；默认输出到 target/dist/
+```
+
+自动发版由 `.cnb.yml` 的 `v*` `tag_push` `release` 流水线完成：「build android apks」阶段通过 [scripts/ci/build_android_apks_linux_ci.sh](../scripts/ci/build_android_apks_linux_ci.sh) 在 CNB Linux runner 安装 JDK 17、Android SDK 35 / build-tools 35.0.0 / NDK 27.0.12077973 和 cargo-apk 0.10.0，并通过 stage 级 `imports` 从密钥仓库文件 `https://cnb.cool/ChenXu233/secrets/-/blob/main/yonder-android-signing.yml` 读取 `ANDROID_KEYSTORE_BASE64`（keystore 的 base64）与 `ANDROID_KEYSTORE_PASSWORD`（构建脚本解到临时文件，退出即删）。`package_release.sh` 把两个 APK 复制进 Release 附件并写入 `SHA256SUMS.txt`，CNB 附件上传包含 `release-assets/*.apk`。
+
+正式签名证书 SHA-256 指纹（公开校验信息，用于核对安装包确实由正式私钥签名）：`72:9E:63:97:4C:F1:A8:DD:C1:CD:C2:C4:37:C3:F5:C5:4C:91:C1:CF:A3:64:8A:32:6C:13:16:F2:92:FF:51:C9`（验证命令 `apksigner verify --print-certs <apk>`）。注意：早期开发测试包使用本机 debug keystore 签名，与本正式签名不同，首次换正式版需先卸载旧测试版；此后正式版之间可直接覆盖升级。keystore 本地备份与密码说明保存在构建机 `D:\Android\yonder-release-keys\`（仓库外，不入库）。
 应用名、包名和链接入口由 [cargo-apk 元数据](native/Cargo.toml) 定义。Rust crate 为 `farwing-android`，
 NativeActivity 加载 `libfarwing_android.so`。[构建脚本](native/build.rs) 将 `native/java/` 下全部 Java 源（`cool.cnb.yonder.RemoteEditor` 输入法编辑框与 `AudioBridge` 音频焦点辅助）编译并合并为 `classes.dex` 嵌入原生库，通过 DEX 加载器按需加载。启动图标沿用 [Yonder 矢量图形](../assets/brand/yonder-mark.svg)。
 

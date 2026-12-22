@@ -67,7 +67,10 @@ toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 package = "cool.cnb.yonder"
 apk_name = "Yonder"
 resources = "res"
-build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
+# Default bare `cargo apk build` targets arm64 only. x86_64 is omitted because upstream
+# farwing-av1 x86_64 assembly is non-PIC and cannot link into a shared library; arm32
+# (armv7-linux-androideabi) builds via explicit --target in build_android_apks.py.
+build_targets = ["aarch64-linux-android"]
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
 
