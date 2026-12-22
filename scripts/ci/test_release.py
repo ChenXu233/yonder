@@ -185,6 +185,65 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 windows.wait_run(datetime.now(timezone.utc))
         find_mock.assert_not_called()
+    def test_windows_dispatch_only_then_reused_without_second_dispatch(self):
+        from datetime import datetime
+        fake_time = datetime.fromisoformat("2026-12-22T13:00:00+00:00")
+        env = {
+            "GITHUB_TOKEN": "t", "CNB_COMMIT": "abc123",
+            "TAG": "v9.9.9", "WINDOWS_ARTIFACT_URL": "",
+        }
+        with (
+            patch.object(windows, "ROOT", self.root),
+            patch.dict(os.environ, env),
+            patch.object(windows, "dispatch") as dispatch_mock,
+            patch.object(windows, "wait_run", return_value={"id": 99}) as wait_mock,
+            patch.object(windows, "download", return_value=self.root / "a.zip") as dl_mock,
+            patch.object(windows, "install") as install_mock,
+        ):
+            with patch.object(windows, "datetime") as dt_mock:
+                dt_mock.now.return_value = fake_time
+                dt_mock.fromisoformat.side_effect = datetime.fromisoformat
+                self.assertEqual(windows.main(["--dispatch-only"]), 0)
+            dispatch_mock.assert_called_once()
+            wait_mock.assert_not_called()
+
+            dispatch_mock.reset_mock()
+            self.assertEqual(windows.main([]), 0)
+            dispatch_mock.assert_not_called()
+            wait_mock.assert_called_once_with(fake_time)
+            dl_mock.assert_called_once_with({"id": 99})
+            install_mock.assert_called_once()
+
+    def test_windows_fetch_falls_back_to_dispatch_when_state_missing_or_stale(self):
+        env = {
+            "GITHUB_TOKEN": "t", "CNB_COMMIT": "new-commit",
+            "TAG": "v9.9.9", "WINDOWS_ARTIFACT_URL": "",
+        }
+        state = self.root / "target" / "windows-dispatch.json"
+        with (
+            patch.object(windows, "ROOT", self.root),
+            patch.dict(os.environ, env),
+            patch.object(windows, "dispatch") as dispatch_mock,
+            patch.object(windows, "wait_run", return_value={"id": 5}) as wait_mock,
+            patch.object(windows, "download", return_value=self.root / "a.zip"),
+            patch.object(windows, "install"),
+        ):
+            # No state file: dispatches
+            self.assertEqual(windows.main([]), 0)
+            dispatch_mock.assert_called_once()
+            wait_mock.assert_called_once()
+
+            # Stale state for another commit: dispatches again
+            dispatch_mock.reset_mock()
+            wait_mock.reset_mock()
+            state.parent.mkdir(parents=True, exist_ok=True)
+            state.write_text(
+                '{"dispatched_at": "2026-12-22T12:00:00+00:00", "commit": "old-commit", "tag": "v9.9.9"}',
+                encoding="utf-8",
+            )
+            self.assertEqual(windows.main([]), 0)
+            dispatch_mock.assert_called_once()
+            wait_mock.assert_called_once()
     def test_version_bump_includes_launcher(self):
         for directory in ("", "server/", "packaging/", "android/native/"):
             for name in ("Cargo.toml", "Cargo.lock"):
