@@ -469,6 +469,7 @@ pub fn picture(
             && opened_now.is_none()
             && state.sheet.is_none();
         let pre_full = state.viewport.full_rect(area, view.size);
+        let cursor_before = g.cursor();
         let out = if can_drive {
             ui.input(|i| drive(&i.events, g, &mut state.mouse, area, pre_full, holding, &hud, pill_rect))
         } else {
@@ -496,7 +497,14 @@ pub fn picture(
                 ),
             }
         }
-        if holding && view.control.mode == gesture::Mode::Trackpad && state.viewport.is_zoomed() {
+        // Follow the trackpad cursor when the cursor itself moved (or while
+        // pinch-zooming around it), but never yank a double-tap smart zoom
+        // back away from the spot the user just aimed at.
+        if holding
+            && view.control.mode == gesture::Mode::Trackpad
+            && state.viewport.is_zoomed()
+            && (cursor_before != g.cursor() || had_local)
+        {
             state.viewport.keep_in_view(g.cursor(), area, view.size);
         }
         state.note_zoom_change(was_zoomed);
@@ -1863,4 +1871,22 @@ mod tests {
         assert_eq!(w.toggles, 0);
         w.tap(screen.center());
         assert_eq!(w.toggles, 1);
-    }}
+    }
+    #[test]
+    fn trackpad_double_tap_zoom_keeps_target_spot_until_cursor_moves() {
+        let screen = area(891.0, 411.0);
+        let mut h = Harness::new(screen, true);
+        h.gesture.set_mode(gesture::Mode::Trackpad);
+        h.control.mode = gesture::Mode::Trackpad;
+        h.gesture.set_cursor(pos2(0.5, 0.5));
+        // Two-finger double tap near left third of screen, far from center cursor.
+        let spot = pos2(screen.left() + 200.0, screen.center().y);
+        h.tap_two(pos2(spot.x - 20.0, spot.y), pos2(spot.x + 20.0, spot.y));
+        h.tap_two(pos2(spot.x - 20.0, spot.y), pos2(spot.x + 20.0, spot.y));
+        assert!(h.state.viewport.is_zoomed());
+        let center_after_zoom = h.state.viewport.center;
+        h.tick(vec![]);
+        h.tick(vec![]);
+        assert_eq!(h.state.viewport.center, center_after_zoom, "idle frames do not yank viewport away from double-tap spot");
+    }
+}

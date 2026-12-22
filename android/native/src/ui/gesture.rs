@@ -760,6 +760,10 @@ impl Gesture {
             self.press = Some(press);
             return Vec::new();
         }
+        // A completed contact that never became a two-finger gesture cannot
+        // be the second half of a two-finger double tap: drop any pending
+        // two-finger right click instead of firing it right after this click.
+        self.pending_tap = None;
         if press.panning || !self.holding {
             return Vec::new();
         }
@@ -1486,4 +1490,15 @@ mod tests {
         g.moved(1, point(-4000.0, -3000.0), SIZE, at(60));
         assert_eq!(g.cursor(), Pos2::new(0.0, 0.0));
     }
+    #[test]
+    fn interleaved_single_tap_cancels_pending_two_finger_right_click() {
+        let mut g = Gesture::default();
+        two_tap(&mut g, 0, point(120.0, 120.0));
+        // Single-finger tap lands and lifts 60ms later, well before 280ms.
+        g.down(7, point(250.0, 200.0), SIZE, at(110));
+        let out = g.up(7, point(250.0, 200.0), SIZE, at(130));
+        assert!(out.iter().any(|a| matches!(a, Action::Button { button: LEFT, down: true })));
+        assert!(g.tick(at(1000)).is_empty(), "no late right click after interleaved single tap");
+    }
+
 }
