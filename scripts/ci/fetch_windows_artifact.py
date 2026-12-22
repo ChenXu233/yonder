@@ -10,10 +10,15 @@ Environment:
   TARGET_DIR         repository root, default cwd
   WINDOWS_BUILD_TIMEOUT_MINUTES  max minutes to wait for GitHub run (default 120)
   WINDOWS_POLL_INTERVAL_SECONDS  seconds between run status polls (default 20)
+
+With --dispatch-only the script only dispatches the GitHub workflow and records
+its timestamp under target/windows-dispatch.json; a later default run reuses that
+record (when commit and tag match) instead of dispatching a second build.
 """
 
 from __future__ import annotations
 
+import argparse
 import http.client
 import json
 import os
@@ -276,17 +281,73 @@ def install(archive: Path) -> None:
     print(f"installed {target_server}", flush=True)
 
 
-def main() -> int:
+def state_path() -> Path:
+    return ROOT / "target" / "windows-dispatch.json"
+
+
+def load_saved_dispatch() -> datetime | None:
+    try:
+        data = json.loads(state_path().read_text(encoding="utf-8"))
+        if data.get("commit") != commit_sha() or data.get("tag") != tag():
+            return None
+        saved = datetime.fromisoformat(str(data.get("dispatched_at", "")))
+        if saved.tzinfo is None:
+            saved = saved.replace(tzinfo=timezone.utc)
+        return saved
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def dispatch_only() -> int:
+    dispatched_at = datetime.now(timezone.utc)
+    dispatch()
+    state_path().parent.mkdir(parents=True, exist_ok=True)
+    state_path().write_text(
+        json.dumps(
+            {
+                "dispatched_at": dispatched_at.isoformat(),
+                "commit": commit_sha(),
+                "tag": tag(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    print(f"recorded windows dispatch state -> {state_path()}", flush=True)
+    return 0
+
+
+def fetch() -> int:
     direct = os.environ.get("WINDOWS_ARTIFACT_URL", "").strip()
     if direct:
         archive = download_direct(direct)
     else:
-        dispatched_at = datetime.now(timezone.utc)
-        dispatch()
+        dispatched_at = load_saved_dispatch()
+        if dispatched_at is None:
+            dispatched_at = datetime.now(timezone.utc)
+            dispatch()
+        else:
+            print(
+                f"reusing windows build dispatched earlier for {commit_sha()} "
+                f"at {dispatched_at.isoformat()}",
+                flush=True,
+            )
         run = wait_run(dispatched_at)
         archive = download(run)
     install(archive)
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dispatch-only",
+        action="store_true",
+        help="dispatch GitHub workflow and record state without waiting",
+    )
+    args = parser.parse_args(argv)
+    if args.dispatch_only:
+        return dispatch_only()
+    return fetch()
 
 
 if __name__ == "__main__":

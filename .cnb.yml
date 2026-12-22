@@ -348,6 +348,12 @@ $:
             set -e
             python3 scripts/ci/check_version.py --tag "$CNB_BRANCH"
             python3 -m unittest discover -s scripts/ci
+        # 提前分派 GitHub Windows 构建，与后面的 Linux 服务端、安卓包编译并行跑，
+        # 末尾 fetch windows artifact 只等剩余部分，避免 8 核构建机末尾空等白烧核时。
+        - name: dispatch windows build
+          timeout: 10m
+          image: python:3.12-bookworm
+          script: python3 -u scripts/ci/fetch_windows_artifact.py --dispatch-only
         - name: build web console
           timeout: 20m
           image: node:22-bookworm
@@ -390,6 +396,7 @@ $:
           image: rust:1.95-bookworm
           imports: https://cnb.cool/ChenXu233/secrets/-/blob/main/yonder-android-signing.yml
           script: sh scripts/ci/build_android_apks_linux_ci.sh
+        # 等待开头已并行分派的 GitHub Windows 构建并下载（未提前分派时脚本自动兜底分派）。
         - name: fetch windows artifact
           timeout: 160m
           image: python:3.12-bookworm
