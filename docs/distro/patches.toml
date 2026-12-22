@@ -281,3 +281,56 @@ paths = [
 include = "在共享 farwing-ui 主题里保留 Yonder 青色品牌配色、主按钮填充与对比度测试；远程诊断包文件名使用运行时产品名。"
 exclude = "上游控件布局、交互行为与其他平台适配。"
 verify = "farwing-ui 的品牌配色对比度测试通过；诊断包文件名随产品名设置变化，未设置时回退 Farwing。"
+
+[[patch]]
+id = "YD-006"
+title = "Android 主控完整会话能力与内置画面工具"
+layer = "fork-core"
+status = "downstream-only"
+downstream_pr = "https://cnb.cool/ChenXu233/yonder/-/pulls/39"
+source_commits = ["a5871f1d6bd94a8221945560ebb0f61b85dd4be2"]
+depends_on = ["YD-004"]
+paths = [
+  "android/README.md",
+  "android/native/Cargo.lock",
+  "android/native/Cargo.toml",
+  "android/native/build.rs",
+  "android/native/java/AudioBridge.java",
+  "android/native/src/annotation.rs",
+  "android/native/src/annotation_ui.rs",
+  "android/native/src/audio.rs",
+  "android/native/src/capabilities.rs",
+  "android/native/src/clipboard.rs",
+  "android/native/src/clipboard_android.rs",
+  "android/native/src/clipboard_formats.rs",
+  "android/native/src/color_convert.rs",
+  "android/native/src/control.rs",
+  "android/native/src/deeplink.rs",
+  "android/native/src/display_tools.rs",
+  "android/native/src/display_ui.rs",
+  "android/native/src/file_saf.rs",
+  "android/native/src/file_transfer.rs",
+  "android/native/src/files_page.rs",
+  "android/native/src/lib.rs",
+  "android/native/src/media_codec.rs",
+  "android/native/src/net.rs",
+  "android/native/src/net/rtc.rs",
+  "android/native/src/pages.rs",
+  "android/native/src/picture_tools.rs",
+  "android/native/src/prefs.rs",
+  "android/native/src/session_actions.rs",
+  "android/native/src/settings_extra.rs",
+  "android/native/src/software_decode.rs",
+  "android/native/src/ui/devices.rs",
+  "android/native/src/ui/panels.rs",
+  "android/native/src/ui/viewer.rs",
+  "android/native/src/video_output.rs",
+  "android/native/src/video_receive.rs",
+  "android/native/src/video_tracks.rs",
+  "android/native/tools/ui-preview/src/main.rs",
+  "docs/dev/android-controller-plan.md",
+]
+include = "Android 被控声音播放与手机麦克风上行/被控麦克风监听、多屏与画中画/摄像头查看与参数/显示与虚拟屏及超级屏拓扑、FILE v2 双栏文件传输与 SAF/MediaStore 存储适配、图片与文件列表剪贴板、共享状态机驱动的协作画笔、内置锐化/滤镜/准星/网格模块、10-bit HEVC 与 4:4:4 无损解码声明和色彩映射、扩展设置与相关测试。"
+exclude = "手机摄像头推流给被控桌面（协议 SessionBody 无此上行消息类型）、Windows DLL 与子进程插件宿主及私有插件 ABI、共享 crates/ 与 src/ 通用逻辑修改、其他平台代码。"
+reason = "依赖 Android 生命周期、NDK MediaCodec 与 JNI/DEX 类加载、farwing-audio 原生播放与采集后端、MediaStore/SAF 及运行时权限等平台接口；上游 Farwing 不维护本仓库的 android/ 主控工程，按 ownership.md §1 第 2 类与 §3 归核心代码 fork-core（延续 YD-004）。"
+verify = "host-preview 全量 cargo test（213 项通过）与 cargo apk build --lib（arm64 与 x86_64）交叉编译链接通过；真机音频路由、外设键鼠、文件权限跳转、标注与多屏交互按 PR 验收清单核对。"
