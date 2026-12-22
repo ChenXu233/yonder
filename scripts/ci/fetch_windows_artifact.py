@@ -8,10 +8,13 @@ Environment:
   TAG                release tag, default CNB_BRANCH
   CNB_COMMIT         commit SHA for the tag, default git HEAD
   TARGET_DIR         repository root, default cwd
+  WINDOWS_BUILD_TIMEOUT_MINUTES  max minutes to wait for GitHub run (default 120)
+  WINDOWS_POLL_INTERVAL_SECONDS  seconds between run status polls (default 20)
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shutil
@@ -36,27 +39,63 @@ def token() -> str:
     return value
 
 
+# Backoff delays (seconds) between retries for transient TLS/socket resets.
+API_RETRY_DELAYS = (3, 6, 12, 20)
+DOWNLOAD_RETRY_DELAYS = (10, 20, 30)
+
+
 def api(method: str, path: str, body: dict | None = None) -> tuple[int, object]:
     data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(
-        API + path,
-        data=data,
-        method=method,
-        headers={
-            "Authorization": "Bearer " + token(),
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "yonder-release",
-            "Content-Type": "application/json",
-        },
-    )
+    for attempt in range(len(API_RETRY_DELAYS) + 1):
+        request = urllib.request.Request(
+            API + path,
+            data=data,
+            method=method,
+            headers={
+                "Authorization": "Bearer " + token(),
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "yonder-release",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                raw = response.read()
+                return response.status, json.loads(raw) if raw.strip() else None
+        except urllib.error.HTTPError as error:
+            # HTTP 4xx/5xx came from GitHub: permission or API errors must fail fast.
+            raw = error.read().decode("utf-8", "replace")
+            return error.code, raw
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
+            # Transport-level resets (SSL EOF, connection reset, read timeout) are
+            # routine from CN runners to api.github.com over a long poll window.
+            if attempt >= len(API_RETRY_DELAYS):
+                raise RuntimeError(
+                    f"GitHub API transport error after {attempt + 1} attempts "
+                    f"({method} {path}): {error}"
+                ) from error
+            wait = API_RETRY_DELAYS[attempt]
+            print(
+                f"GitHub API connection error ({error}); retrying in {wait}s "
+                f"({attempt + 1}/{len(API_RETRY_DELAYS)})",
+                flush=True,
+            )
+            time.sleep(wait)
+    raise RuntimeError("unreachable")
+
+
+def env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            raw = response.read()
-            return response.status, json.loads(raw) if raw.strip() else None
-    except urllib.error.HTTPError as error:
-        raw = error.read().decode("utf-8", "replace")
-        return error.code, raw
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a positive integer, got {raw!r}") from exc
+    if value < 1:
+        raise RuntimeError(f"{name} must be >= 1, got {value}")
+    return value
 
 
 def repo() -> str:
@@ -131,8 +170,13 @@ def find_run(dispatched_at: datetime) -> dict | None:
 
 
 def wait_run(dispatched_at: datetime) -> dict:
-    deadline = time.time() + 90 * 60
-    while time.time() < deadline:
+    timeout_seconds = env_positive_int("WINDOWS_BUILD_TIMEOUT_MINUTES", 120) * 60
+    poll_seconds = env_positive_int("WINDOWS_POLL_INTERVAL_SECONDS", 20)
+    deadline = time.time() + timeout_seconds
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
         run = find_run(dispatched_at)
         if run:
             status = run.get("status")
@@ -144,8 +188,10 @@ def wait_run(dispatched_at: datetime) -> dict:
             print(f"run {run.get('id')} status={status}", flush=True)
         else:
             print("waiting for GitHub run...", flush=True)
-        time.sleep(20)
-    raise RuntimeError("timed out waiting for GitHub run")
+        remaining = deadline - time.time()
+        if remaining > 0:
+            time.sleep(min(poll_seconds, remaining))
+    raise RuntimeError(f"timed out waiting for GitHub run after {timeout_seconds // 60} minutes")
 
 
 class StripAuthOnRedirect(urllib.request.HTTPRedirectHandler):
@@ -180,10 +226,21 @@ def download(run: dict) -> Path:
     )
     destination = Path(tempfile.mkdtemp(prefix="yonder-gh-")) / "artifact.zip"
     opener = urllib.request.build_opener(StripAuthOnRedirect())
-    with opener.open(request, timeout=600) as response, destination.open("wb") as output:
-        shutil.copyfileobj(response, output)
-    print(f"downloaded artifact {artifact['id']} -> {destination}", flush=True)
-    return destination
+    for attempt in range(len(DOWNLOAD_RETRY_DELAYS) + 1):
+        try:
+            with opener.open(request, timeout=600) as response, destination.open("wb") as output:
+                shutil.copyfileobj(response, output)
+            print(f"downloaded artifact {artifact['id']} -> {destination}", flush=True)
+            return destination
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
+            if attempt >= len(DOWNLOAD_RETRY_DELAYS):
+                raise RuntimeError(
+                    f"artifact download failed after {attempt + 1} attempts: {error}"
+                ) from error
+            wait = DOWNLOAD_RETRY_DELAYS[attempt]
+            print(f"artifact download interrupted ({error}); retrying in {wait}s", flush=True)
+            time.sleep(wait)
+    raise RuntimeError("unreachable")
 
 
 def download_direct(url: str) -> Path:

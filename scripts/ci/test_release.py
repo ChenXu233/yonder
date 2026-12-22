@@ -105,6 +105,86 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(files["aarch64/yonder-server"], b"aarch64")
         self.assertIn(b"ExecStart=/usr/local/bin/yonder-server", files["yonder-server.service"])
 
+    @staticmethod
+    def ok_response(body: bytes):
+        class Resp:
+            status = 200
+            def __enter__(self_inner):
+                return self_inner
+            def __exit__(self_inner, *args):
+                return False
+            def read(self_inner):
+                return body
+        return Resp()
+
+    def test_windows_api_retries_transient_tls_errors(self):
+        resp = self.ok_response(b'{"ok": true}')
+        calls = []
+        def fake_urlopen(req, timeout=60):
+            calls.append(req)
+            if len(calls) == 1:
+                raise windows.urllib.error.URLError("[SSL: UNEXPECTED_EOF_WHILE_READING]")
+            return resp
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(windows.urllib.request, "urlopen", side_effect=fake_urlopen),
+            patch.object(windows.time, "sleep") as sleep_mock,
+        ):
+            status, payload = windows.api("GET", "/repos/x/y")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sleep_mock.call_count, 1)
+
+    def test_windows_api_fails_fast_on_http_403(self):
+        err = windows.urllib.error.HTTPError(
+            "https://api.github.com/x", 403, "Forbidden", None, io.BytesIO(b'{"message":"Forbidden"}')
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "bad-token"}),
+            patch.object(windows.urllib.request, "urlopen", side_effect=err) as open_mock,
+            patch.object(windows.time, "sleep") as sleep_mock,
+        ):
+            status, raw = windows.api("POST", "/repos/x/y/dispatches", {})
+        self.assertEqual(status, 403)
+        self.assertIn("Forbidden", raw)
+        self.assertEqual(open_mock.call_count, 1)
+        sleep_mock.assert_not_called()
+
+    def test_windows_api_raises_after_exhausting_retries(self):
+        attempts = 1 + len(windows.API_RETRY_DELAYS)
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "t"}),
+            patch.object(windows.urllib.request, "urlopen", side_effect=TimeoutError("timed out")) as open_mock,
+            patch.object(windows.time, "sleep"),
+        ):
+            with self.assertRaises(RuntimeError):
+                windows.api("GET", "/repos/x/y")
+        self.assertEqual(open_mock.call_count, attempts)
+
+    def test_windows_wait_run_env_timeout_and_poll_interval(self):
+        from datetime import datetime, timezone
+        good = {"id": 7, "status": "completed", "conclusion": "success"}
+        with (
+            patch.dict(os.environ, {"WINDOWS_POLL_INTERVAL_SECONDS": "35", "WINDOWS_BUILD_TIMEOUT_MINUTES": "90"}),
+            patch.object(windows, "find_run", side_effect=[None, good]),
+            patch.object(windows.time, "sleep") as sleep_mock,
+        ):
+            run = windows.wait_run(datetime.now(timezone.utc))
+        self.assertEqual(run["id"], 7)
+        sleep_mock.assert_called_once()
+        self.assertEqual(sleep_mock.call_args[0][0], 35)
+
+    def test_windows_wait_run_times_out_at_configured_deadline(self):
+        from datetime import datetime, timezone
+        with (
+            patch.dict(os.environ, {"WINDOWS_BUILD_TIMEOUT_MINUTES": "1"}),
+            patch.object(windows.time, "time", side_effect=[0, 61]),
+            patch.object(windows, "find_run") as find_mock,
+        ):
+            with self.assertRaises(RuntimeError):
+                windows.wait_run(datetime.now(timezone.utc))
+        find_mock.assert_not_called()
     def test_version_bump_includes_launcher(self):
         for directory in ("", "server/", "packaging/", "android/native/"):
             for name in ("Cargo.toml", "Cargo.lock"):

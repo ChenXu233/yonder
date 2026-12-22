@@ -391,7 +391,7 @@ $:
           imports: https://cnb.cool/ChenXu233/secrets/-/blob/main/yonder-android-signing.yml
           script: sh scripts/ci/build_android_apks_linux_ci.sh
         - name: fetch windows artifact
-          timeout: 100m
+          timeout: 160m
           image: python:3.12-bookworm
           script: |
             apt-get update
