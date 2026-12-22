@@ -32,11 +32,21 @@ use webrtc::{
 };
 type Result<T> = std::result::Result<T, Error>;
 type Writer = Arc<dyn RTPWriter + Send + Sync>;
-const FORMAT_EPOCH_ATTRIBUTE: usize = 0x5555_484f_5354_4550;
+// Attributes stores `usize` values; split the u64 epoch into two 32-bit-safe keys
+// so 32-bit targets neither overflow nor truncate the epoch counter.
+const FORMAT_EPOCH_LO_KEY: usize = 0x5555_4550;
+const FORMAT_EPOCH_HI_KEY: usize = 0x5555_4548;
 fn format_attributes(epoch: u64) -> Attributes {
     let mut attributes = Attributes::new();
-    attributes.insert(FORMAT_EPOCH_ATTRIBUTE, epoch as usize);
+    attributes.insert(FORMAT_EPOCH_LO_KEY, (epoch & 0xffff_ffff) as usize);
+    attributes.insert(FORMAT_EPOCH_HI_KEY, (epoch >> 32) as usize);
     attributes
+}
+fn attribute_epoch(attributes: &Attributes) -> Option<u64> {
+    attributes.get(&FORMAT_EPOCH_LO_KEY).map(|lo| {
+        let hi = attributes.get(&FORMAT_EPOCH_HI_KEY).copied().unwrap_or(0) as u64;
+        (hi << 32) | u64::from(*lo as u32)
+    })
 }
 
 #[derive(Clone)]
@@ -897,9 +907,8 @@ impl Transport {
         if !self.active() {
             return Err(Error::ErrIoEOF);
         }
-        if attributes
-            .get(&FORMAT_EPOCH_ATTRIBUTE)
-            .is_some_and(|epoch| *epoch as u64 != self.0.format_epoch.load(Ordering::Acquire))
+        if attribute_epoch(attributes)
+            .is_some_and(|epoch| epoch != self.0.format_epoch.load(Ordering::Acquire))
         {
             return Ok(0);
         }
@@ -1909,6 +1918,21 @@ impl RTPWriter for AudioWriter {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn format_epoch_attribute_roundtrips_full_u64_without_truncation() {
+        for value in [
+            0_u64,
+            1,
+            u32::MAX as u64,
+            u32::MAX as u64 + 1,
+            1 << 40,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            assert_eq!(attribute_epoch(&format_attributes(value)), Some(value));
+        }
+        assert_eq!(attribute_epoch(&Attributes::new()), None);
+    }
     use super::*;
     use webrtc::interceptor::RTPWriterFn;
     use webrtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair;
