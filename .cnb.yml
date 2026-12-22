@@ -6,7 +6,7 @@
 #
 # CNB 是唯一主仓：每次 main 推送和每个 v* tag 都由 mirror-to-github 流水线
 # 自动镜像到 https://github.com/ChenXu233/yonder（凭据来自密钥仓库的
-# github-sync.yml）。Windows 构建的提交因此总能从 GitHub 取到。
+# yonder-github-sync.yml）。Windows 构建的提交因此总能从 GitHub 取到。
 
 main:
   push:
@@ -132,7 +132,7 @@ main:
       stages:
         - name: sync main to github
           image: tencentcom/git-sync
-          imports: https://cnb.cool/ChenXu233/secrets/-/blob/main/github-sync.yml
+          imports: https://cnb.cool/ChenXu233/secrets/-/blob/main/yonder-github-sync.yml
           settings:
             target_url: https://github.com/ChenXu233/yonder.git
             auth_type: https
@@ -320,7 +320,7 @@ $:
       stages:
         - name: sync tag to github
           image: python:3.12-bookworm
-          imports: https://cnb.cool/ChenXu233/secrets/-/blob/main/github-sync.yml
+          imports: https://cnb.cool/ChenXu233/secrets/-/blob/main/yonder-github-sync.yml
           script: |
             set -eu
             export GIT_TERMINAL_PROMPT=0
@@ -336,7 +336,7 @@ $:
         # This repository-scoped GitHub credential is shared with the sync and
         # tag-mirror jobs. The old workflow-token secret still whitelists the
         # pre-rename farwing slug and cannot be imported by yonder.
-        - https://cnb.cool/ChenXu233/secrets/-/blob/main/github-sync.yml
+        - https://cnb.cool/ChenXu233/secrets/-/blob/main/yonder-github-sync.yml
       env:
         GITHUB_REPO: ChenXu233/yonder
         GITHUB_WORKFLOW: windows-build.yml
