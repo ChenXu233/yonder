@@ -32,6 +32,7 @@ mod deeplink;
 mod display_tools;
 mod display_ui;
 mod editor;
+mod field_ime;
 mod file_saf;
 mod file_transfer;
 mod files_page;
@@ -108,15 +109,6 @@ enum Restored {
     Unreachable(String),
 }
 
-/// An open Android editor that feeds a focused egui text field. NativeActivity
-/// has no InputConnection for the soft keyboard, so the field's text arrives
-/// through the same small editor dialog the remote keyboard already uses.
-#[cfg(target_os = "android")]
-struct FieldInput {
-    editor: editor::Editor,
-    focus: egui::Id,
-}
-
 /// The controller: sign in once, then keep the device list up to date.
 struct ControllerApp {
     screen: Screen,
@@ -166,12 +158,8 @@ struct ControllerApp {
     /// Modifiers latched by the key bar: a chord is Alt, then Tab.
     latched: latched::Latched,
     editor: Option<editor::Editor>,
-    #[cfg(target_os = "android")]
-    field_input: Option<FieldInput>,
-    /// Give the field one last frame to receive its committed text before
-    /// the focus is surrendered at the end of that frame.
-    #[cfg(target_os = "android")]
-    field_input_release: Option<egui::Id>,
+    /// Local text fields talk to the system IME through field_ime (no dialog).
+    field_ime: field_ime::LocalIme,
     /// Text the direct style has taken from the keyboard and not sent yet: a
     /// word that needs a paste waits a moment so it leaves as one string.
     typing: ime::Coalesce,
@@ -275,10 +263,7 @@ impl ControllerApp {
             gesture: ui::gesture::Gesture::default(),
             latched: latched::Latched::default(),
             editor: None,
-            #[cfg(target_os = "android")]
-            field_input: None,
-            #[cfg(target_os = "android")]
-            field_input_release: None,
+            field_ime: field_ime::LocalIme::default(),
             typing: ime::Coalesce::new(),
             #[cfg(target_os = "android")]
             viewer_input: Default::default(),
@@ -958,8 +943,8 @@ impl ControllerApp {
         if !pressed || self.editor.is_some() {
             return;
         }
-        #[cfg(target_os = "android")]
-        if self.field_input.is_some() {
+        if self.field_ime.is_active() {
+            self.field_ime.cancel(self.native, ctx);
             return;
         }
         match self.screen {
@@ -1151,103 +1136,18 @@ impl ControllerApp {
     }
 }
 
-#[cfg(target_os = "android")]
 impl ControllerApp {
-    /// Take what the Android editor committed and hand it to the focused
-    /// egui text field as ordinary input events. NativeActivity's window has
-    /// no IME connection, so this dialog is the field's only soft keyboard.
-    fn poll_field_input(&mut self, ctx: &egui::Context) {
-        let Some(input) = self.field_input.as_ref() else {
-            return;
-        };
-        let focus = input.focus;
-        if !matches!(
-            self.screen,
-            Screen::SignIn
-                | Screen::ViewingSettings
-                | Screen::Files
-                | Screen::Screens
-                | Screen::DisplayTools
-                | Screen::Audio
-        ) {
-            self.field_input = None;
-            self.field_input_release = Some(focus);
-            return;
-        }
-        let mut close = false;
-        while let Some(message) = input.editor.poll() {
-            match ime::chunk(&message) {
-                ime::Chunk::Closed | ime::Chunk::Enter => {
-                    // Enter is the keyboard's done key for these single-line
-                    // fields: let the field see the preceding text, then
-                    // release its focus after the frame.
-                    close = true;
-                    break;
-                }
-                ime::Chunk::Backspace => ctx.input_mut(|i| {
-                    i.events.push(egui::Event::Key {
-                        key: egui::Key::Backspace,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                    });
-                }),
-                ime::Chunk::Text(text) => ctx.input_mut(|i| {
-                    i.events.push(egui::Event::Text(text));
-                }),
-            }
-        }
-        if close {
-            self.field_input = None;
-            self.field_input_release = Some(focus);
-        } else if self.field_input.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(25));
-        }
-    }
-
-    /// End field editing after the frame that received the final text.
-    fn finish_field_input(&mut self, ctx: &egui::Context) {
-        if let Some(focus) = self.field_input_release.take() {
-            ctx.memory_mut(|memory| memory.surrender_focus(focus));
-            ctx.request_repaint();
-        }
-    }
-
-    /// A tap on an egui text field opened the editor. `text_edit_focused`
-    /// excludes buttons and other focused widgets.
-    fn sync_field_input(&mut self, ctx: &egui::Context) {
-        if self.field_input.is_some() || self.field_input_release.is_some() {
-            return;
-        }
-        if !matches!(
-            self.screen,
-            Screen::SignIn
-                | Screen::ViewingSettings
-                | Screen::Files
-                | Screen::Screens
-                | Screen::DisplayTools
-                | Screen::Audio
-        ) || !ctx.text_edit_focused()
-        {
-            return;
-        }
-        let Some(focus) = ctx.memory(|memory| memory.focused()) else {
-            return;
-        };
-        match editor::Editor::open_local(self.native) {
-            Some(editor) => {
-                self.field_input = Some(FieldInput { editor, focus });
-                ctx.request_repaint();
-            }
-            None => {
-                log::warn!("could not open the Android text field editor");
-                ctx.memory_mut(|memory| memory.surrender_focus(focus));
-            }
-        }
+    /// Draw the active screen into the supplied UI area.
+    fn draw_active_screen(&mut self, ui: &mut egui::Ui) {
+        // When the soft keyboard overlays instead of resizing the window,
+        // keep the layout above it; field_ime reports 0 once window is resized.
+        let bottom_inset = self.field_ime.occlusion_points(ui.ctx());
+        let max_rect = field_ime::inset_bottom_rect(ui.max_rect(), bottom_inset);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(max_rect), |ui| {
+            self.draw_active_screen(ui);
+        });
     }
 }
-
 impl eframe::App for ControllerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Before the first frame the context still reports a placeholder rect on
@@ -1265,8 +1165,8 @@ impl eframe::App for ControllerApp {
             self.start_connect(mode);
         }
         self.poll();
-        #[cfg(target_os = "android")]
-        self.poll_field_input(ui.ctx());
+        self.field_ime
+            .poll_input(ui.ctx(), self.native, self.editor.is_some());
         // Upload the newest frame before the viewer draws it, so the picture
         // on screen is this frame rather than the previous one.
         self.pump_video(ui.ctx());
@@ -1298,11 +1198,8 @@ impl eframe::App for ControllerApp {
             Screen::Files => self.files_screen(ui),
             Screen::ViewingSettings => self.settings_screen(ui),
         }
-        #[cfg(target_os = "android")]
-        {
-            self.finish_field_input(ui.ctx());
-            self.sync_field_input(ui.ctx());
-        }
+        self.field_ime
+            .finish_frame(ui.ctx(), self.native, self.editor.is_some());
         #[cfg(target_os = "android")]
         {
             let mut route = self.viewer_input.borrow_mut();
@@ -1320,10 +1217,7 @@ impl eframe::App for ControllerApp {
         // without waiting for the next pointer event. A viewer repaints on
         // arrival instead, and its HUD asks for one frame at the moment it is
         // due to hide rather than for sixty a second until then.
-        #[cfg(target_os = "android")]
-        let typing_a_field = self.field_input.is_some();
-        #[cfg(not(target_os = "android"))]
-        let typing_a_field = false;
+        let typing_a_field = self.field_ime.is_active();
         let interval = if typing_a_field {
             std::time::Duration::from_millis(25)
         } else if self.screen == Screen::Viewer {

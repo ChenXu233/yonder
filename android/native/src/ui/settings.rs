@@ -450,6 +450,7 @@ pub(crate) fn rate_editor(
                 .id(id)
                 .horizontal_align(egui::Align::Center);
             let response = ui.add_sized([width, side], field);
+            crate::field_ime::note_response(ui.ctx(), &response);
             if ui.memory(|memory| memory.has_focus(id)) {
                 ui.data_mut(|data| data.insert_temp(id, draft));
             } else if response.lost_focus()

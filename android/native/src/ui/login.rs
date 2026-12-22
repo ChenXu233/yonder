@@ -160,13 +160,15 @@ pub fn form(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, error: &str) ->
 
     ui.add_enabled_ui(!busy, |ui| {
         field_label(ui, Icon::Server, "服务器地址");
-        ui.add_sized(
+        let server_field = ui.add_sized(
             [width, CONTROL_HEIGHT],
             field(&mut form.server, "例如 yonder.example.com:8443"),
         );
+        crate::field_ime::note_response(ui.ctx(), &server_field);
         ui.add_space(4.0);
         field_label(ui, Icon::User, "用户名");
-        ui.add_sized([width, CONTROL_HEIGHT], field(&mut form.username, "用户名"));
+        let user_field = ui.add_sized([width, CONTROL_HEIGHT], field(&mut form.username, "用户名"));
+        crate::field_ime::note_response(ui.ctx(), &user_field);
         ui.add_space(4.0);
         field_label(ui, Icon::Key, "密码");
         if controls::password_row(
