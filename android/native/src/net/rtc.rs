@@ -1,80 +1,87 @@
-//! Single-picture, video-only adapter for the portable controller.
+//! Android's `ConnectionPeer`: the shared controller on the phone.
+//!
+//! HELLO and feature negotiation, the capture request, stream requests, the
+//! control turn and input delivery all live in `farwing_client_core`. This
+//! module supplies the phone's devices (a MediaCodec H.264 decoder, the touch
+//! surface) and the static hooks the shared controller needs.
+
 use super::{
-    ControllerSessionInfo, ReceiverCounters, TransportChannel, account, offer_options,
-    receiver_stats_frame, selected_network,
+    ControllerSessionInfo, ReceiverCounters, TransportChannel, account, control_preferences,
+    decode_geometry, media_options,
 };
-use crate::{
-    control::ControlChannel,
-    session::{self, SessionBody},
-    video_receive,
-};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{control::ControlChannel, video_receive};
+use anyhow::{Context, Result};
 use farwing_client_core::{
-    features::{
-        network_control::{NetworkControl, relay_denied},
-        stream_control::controller::{
-            handshake::{HelloAttempt, HelloRetry},
-            viewer::ViewerControl,
+    account::{api::RealtimeTicket, feature_ability::FeaturePolicy},
+    features::stream_control::controller::handle::{ControlEndpoints, StreamControlHandle},
+    media::{ConnectionMediaProfile, LocalDisplayInfo, TransportChoice},
+    protocol::peer,
+    session::{
+        controller::{
+            channels,
+            connection::{ConnectionPeer, Connections, ControllerConnection, MediaSupport},
+            peer::SessionPeer,
+        },
+        signal::{
+            SignalRole, SignalSession, driver::NetworkEvents, ice::NetworkEvent, identity::Local,
+            negotiation::ControlPurpose,
         },
     },
-    media::desktop_tracks,
-    protocol::peer::{self, channel},
-    session::signal::{
-        SignalRole, SignalSession,
-        driver::{ControllerEndpoint, NetworkEvents},
-        ice::NetworkEvent,
-        identity::Local,
-        negotiation::{ControlPurpose, build_session_start},
-    },
+    transport::nat::NetworkProfile,
 };
 use farwing_net::{
-    channel::Channel,
-    fct::ControlReceiver,
     nat,
-    rtc::{
-        SessionWorkers,
-        controller::{ControllerPeer, IcePolicy, PeerState},
-    },
+    rtc::{ConnectionCore, VideoFrameSink},
 };
-use farwing_protocol::session::StreamSettings;
-use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::{mpsc, oneshot};
+use farwing_protocol::{
+    realtime::IceServer,
+    session::{Codec, Decoder},
+};
+use std::{
+    path::PathBuf,
+    sync::{Arc, LazyLock, Mutex},
+};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-struct Endpoint {
-    peer: ControllerPeer,
-    network: NetworkControl,
-    receiver: ControlReceiver,
-    workers: Arc<SessionWorkers>,
-}
+/// What the static `ConnectionPeer` hooks cannot take as arguments: the phone
+/// screen the session views, the server the ticket belongs to, and where the
+/// app keeps its data. A phone has one controller session open at a time.
+static DISPLAY: Mutex<(u32, u32)> = Mutex::new((0, 0));
+static SERVER: Mutex<Option<farwing_client_core::account::server::ServerConfig>> = Mutex::new(None);
+static DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// The clipboard device of the session being created: `create` binds it to the
+/// shared stream controls before `connect` hands it to the UI's adapter.
+static CLIPBOARD: Mutex<Option<crate::clipboard::Clipboard>> = Mutex::new(None);
 
-impl ControllerEndpoint for Endpoint {
-    fn rtc(&self) -> &ControllerPeer {
-        &self.peer
-    }
-    fn network_control(&self) -> NetworkControl {
-        self.network.clone()
-    }
-    fn control_receiver(&self) -> ControlReceiver {
-        self.receiver.clone()
-    }
-    async fn close(&self) -> Result<()> {
-        self.workers.close().await;
-        self.peer.core().close().await
-    }
-}
+/// Clears the clipboard device slot when `connect` ends, on every path: the
+/// clipboard watcher thread stops once no clone is left.
+struct ClipboardSlot;
 
-// The UI can cancel setup or viewing at any await, including before run_controller.
-impl Drop for Endpoint {
+impl Drop for ClipboardSlot {
     fn drop(&mut self) {
-        self.workers.shutdown.cancel();
+        if let Ok(mut slot) = CLIPBOARD.lock() {
+            *slot = None;
+        }
     }
 }
 
-// Android does not request ACCESS_NETWORK_STATE. The driver still follows
-// the ICE connection state and signaling reconnects without OS path hints.
-struct Network;
-impl NetworkEvents for Network {
+/// The shared controller peer, bound to the phone's own devices.
+pub struct AndroidPeer {
+    session: SessionPeer,
+}
+
+impl AsRef<SessionPeer> for AndroidPeer {
+    fn as_ref(&self) -> &SessionPeer {
+        &self.session
+    }
+}
+
+/// Android requests no `ACCESS_NETWORK_STATE`. The driver still follows the
+/// ICE connection state and the signalling reconnects without OS path hints.
+struct AndroidNetwork;
+
+impl NetworkEvents for AndroidNetwork {
     type Path = ();
     fn path(&self) {}
     async fn next(&mut self) -> NetworkEvent {
@@ -82,121 +89,137 @@ impl NetworkEvents for Network {
     }
 }
 
-fn ice_policy(force_relay: bool) -> IcePolicy {
-    if force_relay {
-        IcePolicy::Relay
-    } else {
-        IcePolicy::Auto
+fn nat_config() -> nat::Config {
+    nat::Config {
+        aggressive_punching: false,
+        port_mapping: false,
+        discovery: Arc::new(nat::Discovery::new(|| None)),
     }
 }
 
-// The common add_tracks helper includes a microphone and two Opus sections.
-// Negotiate only the streams Android actually consumes, with the exact shared
-// payload numbers and feedback parameters registered by ControllerPeer.
-async fn add_video_tracks(peer: &ControllerPeer) -> Result<()> {
-    use webrtc::rtp_transceiver::{
-        RTCRtpTransceiverInit, rtp_codec::RTPCodecType,
-        rtp_transceiver_direction::RTCRtpTransceiverDirection,
-    };
-    let primary = farwing_rtc_wire::VIDEO_CODECS
-        .iter()
-        .find(|c| c.mime_type.eq_ignore_ascii_case("video/H264"))
-        .context("H.264 not registered")?
-        .payload_type;
-    let repair = farwing_rtc_wire::rtx_payload_type(primary).context("H.264 RTX not registered")?;
-    for _ in desktop_tracks::VIDEO {
-        let transceiver = peer
-            .core()
-            .connection
-            .add_transceiver_from_kind(
-                RTPCodecType::Video,
-                Some(RTCRtpTransceiverInit {
-                    direction: RTCRtpTransceiverDirection::Recvonly,
-                    send_encodings: vec![],
-                }),
+impl ConnectionPeer for AndroidPeer {
+    fn sessions() -> &'static Connections<Self> {
+        static SESSIONS: LazyLock<Connections<AndroidPeer>> = LazyLock::new(Connections::default);
+        &SESSIONS
+    }
+
+    fn network() -> &'static NetworkProfile {
+        static NETWORK: LazyLock<NetworkProfile> = LazyLock::new(|| {
+            NetworkProfile::new(
+                || {
+                    DATA_DIR
+                        .lock()
+                        .ok()
+                        .and_then(|dir| dir.clone())
+                        .context("Android has no data directory yet")
+                },
+                || None,
             )
-            .await?;
-        let mut codecs = transceiver.receiver().await.get_parameters().await.codecs;
-        codecs.retain(|codec| [primary, repair].contains(&codec.payload_type));
-        ensure!(codecs.len() == 2, "missing H.264 or RTX");
-        transceiver.set_codec_preferences(codecs).await?;
+        });
+        &NETWORK
     }
-    Ok(())
-}
 
-enum Event {
-    Open(&'static str),
-    Closed,
-    Hello(peer::ReceivedHello),
-    Session(Vec<u8>),
-}
-
-struct Channels {
-    control: Channel,
-    session: Channel,
-    events: mpsc::Receiver<Event>,
-}
-
-async fn channels(peer: &ControllerPeer) -> Result<(Channels, ControlReceiver)> {
-    let all = peer.core().open_channels().await?;
-    let (tx, events) = mpsc::channel(128);
-    let observe = |label: &'static str| -> Result<Channel> {
-        let ch = all
-            .iter()
-            .find(|ch| ch.label() == label)
-            .context("missing controller channel")?
-            .clone();
-        let opened = ch.downgrade();
-        let opening = tx.clone();
-        let fct = peer.core().control.clone();
-        ch.on_open(Box::new(move || {
-            Box::pin(async move {
-                if let Some(channel) = opened.upgrade() {
-                    let _ = opening.send(Event::Open(label)).await;
-                    if label == channel::CONTROL {
-                        fct.set_control_stream(channel.id(), true);
-                    }
-                }
-            })
-        }));
-        let closed = tx.clone();
-        ch.on_close(Box::new(move || {
-            let closed = closed.clone();
-            Box::pin(async move {
-                let _ = closed.send(Event::Closed).await;
-            })
-        }));
-        Ok(ch)
-    };
-    let control = observe(channel::CONTROL)?;
-    let session = observe(channel::SESSION)?;
-    let messages = tx.clone();
-    session.on_message(Box::new(move |data| {
-        let messages = messages.clone();
-        Box::pin(async move {
-            let _ = messages.send(Event::Session(data.to_vec())).await;
+    fn local_display() -> Result<LocalDisplayInfo> {
+        let (width, height) = *DISPLAY
+            .lock()
+            .map_err(|_| anyhow::anyhow!("display lock poisoned"))?;
+        Ok(LocalDisplayInfo {
+            width,
+            height,
+            refresh_hz: 60,
         })
-    }));
-    let stream = control.downgrade();
-    let receiver: ControlReceiver = Arc::new(move |id, data| {
-        if stream
-            .upgrade()
-            .is_some_and(|ch| ch.is_open() && ch.id() == id)
-            && let Some(hello) = peer::decode_hello(data)?
-        {
-            tx.try_send(Event::Hello(hello))
-                .map_err(|_| anyhow::anyhow!("HELLO queue unavailable"))?;
-        }
-        Ok(())
-    });
-    Ok((
-        Channels {
-            control,
-            session,
-            events,
-        },
-        receiver,
-    ))
+    }
+
+    fn network_events() -> impl NetworkEvents<Path: Sync> + 'static {
+        AndroidNetwork
+    }
+
+    async fn connect_signal(
+        room: RealtimeTicket,
+        cancel: &CancellationToken,
+    ) -> Result<SignalSession> {
+        let server = SERVER
+            .lock()
+            .ok()
+            .and_then(|server| server.clone())
+            .context("no server configuration for signalling")?;
+        SignalSession::connect(
+            room,
+            SignalRole::Controller,
+            cancel,
+            None,
+            async move |_| Ok(server),
+        )
+        .await
+    }
+
+    async fn create(
+        servers: Vec<IceServer>,
+        transport: TransportChoice,
+        profile: ConnectionMediaProfile,
+    ) -> Result<Self> {
+        let peer = SessionPeer::with_channels(
+            servers,
+            transport,
+            nat_config(),
+            async move |core: &ConnectionCore, performance| {
+                let channels = core.open_channels().await?;
+                let clipboard = CLIPBOARD
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone())
+                    .context("clipboard device not prepared")?;
+                let mut endpoints = ControlEndpoints::watching();
+                endpoints.clipboard = Arc::new(clipboard);
+                let (control, messages, replies) = StreamControlHandle::new(
+                    profile,
+                    performance,
+                    endpoints,
+                    peer::hello(&[peer::feature::CLIPBOARD]),
+                );
+                Ok(channels::bind(
+                    core,
+                    channels,
+                    control.clone(),
+                    messages,
+                    replies,
+                    Arc::new(()),
+                ))
+            },
+        )
+        .await?;
+        Ok(Self { session: peer })
+    }
+
+    fn media_support(profile: ConnectionMediaProfile, hdr_requested: bool) -> Result<MediaSupport> {
+        media_support(profile, hdr_requested)
+    }
+}
+
+/// The H.264 decoder this phone offers: MediaCodec in 4:2:0 8-bit, opened for
+/// the screen geometry the host is allowed to encode.
+pub(crate) fn media_support(
+    profile: ConnectionMediaProfile,
+    _hdr_requested: bool,
+) -> Result<MediaSupport> {
+    let (width, height) =
+        decode_geometry((profile.local_display.width, profile.local_display.height));
+    let mut decoders = vec![Decoder {
+        codec: Codec::H264,
+        chroma444: false,
+        bit10: false,
+        width,
+        height,
+        hardware: true,
+        av1_visible_size: false,
+    }];
+    // H.265 and AV1 where the phone's MediaCodec says it decodes this size.
+    #[cfg(target_os = "android")]
+    decoders.extend(crate::media_codec::extra_decoders(width, height));
+    Ok(MediaSupport {
+        decoders,
+        display_hdr: false,
+    })
 }
 
 type Report = std::sync::mpsc::Sender<Result<ControllerSessionInfo, String>>;
@@ -207,7 +230,7 @@ pub async fn controller_connect(
     data_dir: Option<PathBuf>,
     target_device_id: String,
     display: (u32, u32),
-    stream: StreamSettings,
+    stream: farwing_protocol::session::StreamSettings,
     sender: Report,
 ) {
     if let Err(error) = connect(
@@ -233,23 +256,40 @@ async fn connect(
     data_dir: Option<PathBuf>,
     target: &str,
     display: (u32, u32),
-    stream: StreamSettings,
+    stream: farwing_protocol::session::StreamSettings,
     sender: &Report,
 ) -> Result<()> {
     let api = account(server, token, data_dir.as_deref()).await?;
     let identity = api.identity().context("设备尚未注册")?.clone();
     let purpose = ControlPurpose::Viewing;
-    let options = offer_options(display, stream);
-    let settings = options.stream.context("missing stream offer")?;
-    let start = build_session_start(&identity.device_id, options, purpose, "")?;
-    let (ticket, _) = api
+
+    // The shared peer's static hooks read these; one session at a time.
+    if let Ok(mut slot) = DISPLAY.lock() {
+        *slot = display;
+    }
+    if let Ok(mut slot) = SERVER.lock() {
+        *slot = Some(api.server().clone());
+    }
+    if let Ok(mut slot) = DATA_DIR.lock() {
+        *slot = data_dir.clone();
+    }
+    if let Ok(mut slot) = CLIPBOARD.lock() {
+        *slot = Some(crate::clipboard::Clipboard::new());
+    }
+    let _clipboard_slot = ClipboardSlot;
+
+    let options = media_options(stream);
+    let profile = options.resolve(LocalDisplayInfo {
+        width: display.0,
+        height: display.1,
+        refresh_hz: 60,
+    })?;
+    let preferences = control_preferences(stream);
+    let ticket = api
         .create_session(target, purpose.wire(), false, "")
-        .await?;
-    let sid = ticket
-        .session_id
-        .clone()
-        .context("missing server session")?;
-    let mut signal = SignalSession::connect(
+        .await?
+        .0;
+    let signal = SignalSession::connect(
         ticket,
         SignalRole::Controller,
         &CancellationToken::new(),
@@ -257,280 +297,95 @@ async fn connect(
         async |_| Ok(api.server().clone()),
     )
     .await?;
-    let info = signal.start_controller(Local::new(identity), start).await?;
-    ensure!(
-        info.session_id == sid && info.binding.peer_device == target,
-        "被控端与所选设备不匹配"
-    );
-    let peer = ControllerPeer::new(
-        info.ice_servers.clone(),
-        ice_policy(info.force_relay),
-        nat::Config {
-            aggressive_punching: false,
-            port_mapping: false,
-            discovery: Arc::new(nat::Discovery::new(|| None)),
+    let cancel = CancellationToken::new();
+    let mut connection = ControllerConnection::<AndroidPeer>::establish_on(
+        signal,
+        Local::new(identity),
+        profile,
+        FeaturePolicy::direct(),
+        options.transport,
+        Some(preferences),
+        farwing_client_core::media::audio::AudioSettings {
+            volume: 0,
+            muted: true,
         },
+        None,
+        &cancel,
+        purpose,
+        "",
     )
     .await?;
-    add_video_tracks(&peer).await?;
-    let (channels, receiver) = channels(&peer).await?;
-    let network = NetworkControl::new();
-    network.configure(
-        info.force_relay,
-        info.force_relay,
-        peer.has_relay(),
-        relay_denied(&info.relay),
-    );
-    let endpoint = Endpoint {
-        peer,
-        network,
-        receiver,
-        workers: SessionWorkers::new(),
-    };
+
+    let handle = connection.stream_control_handle();
+    // The shared viewing flow activates the capture itself; here it is the
+    // phone's task: wait for the host's display list, then ask it to send the
+    // screen this viewer shows.
+    let screen = handle.wait_initial_screen().await?;
+    handle.set_viewing_enabled(true);
+    handle.set_screen_capture(screen, true).await?;
+
     let counters = Arc::new(ReceiverCounters::default());
-    let video =
-        video_receive::subscribe(&endpoint.peer, &endpoint.workers, display, counters.clone());
-    signal.negotiate(&info, &endpoint, None).await?;
-    let (shutdown, closing) = oneshot::channel();
-    let drive = signal.run_controller(&endpoint, info, Network, closing);
-    tokio::pin!(drive);
-    let control = Arc::new(ControlChannel::new());
-    let transport = Arc::new(TransportChannel::default());
+    let clipboard = CLIPBOARD
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .context("clipboard device not prepared")?;
+    let control = Arc::new(ControlChannel::new(handle.clone(), clipboard));
+    let transport = Arc::new(TransportChannel::new(handle.clone()));
+
+    let input = connection.prepare_video().await?;
+    let (frames, incoming) = tokio::sync::mpsc::unbounded_channel();
+    let rtc = connection.session_peer().rtc.core().connection.clone();
+    let video = video_receive::subscribe(
+        incoming,
+        rtc,
+        display,
+        input.codec,
+        counters.clone(),
+        input.performance.clone(),
+    );
+    connection
+        .start_video(input.track.ssrc, VideoFrameSink::Async(frames), None)
+        .await?;
+    // The HUD's live readout: the route actually in use, and the frames the
+    // shared monitor says the UI shows.
+    let hud_counters = counters.clone();
+    let hud_performance = input.performance.clone();
+    let hud_rtc = connection.session_peer().rtc.core().connection.clone();
+    let hud_task = tokio::spawn(async move {
+        use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if matches!(
+                hud_rtc.connection_state(),
+                RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
+            ) {
+                break;
+            }
+            let network = super::selected_network(&hud_rtc).await;
+            let fps = hud_performance.snapshot().render_fps;
+            if let Ok(mut hud) = hud_counters.hud.lock() {
+                *hud = format!("{network}\n显示 {fps:.0} fps");
+            }
+        }
+    });
     let ui = ControllerSessionInfo {
         video: Some(video),
         counters,
-        transport: transport.clone(),
-        control: Some(control.clone()),
+        transport,
+        control: Some(control),
+        performance: input.performance.clone(),
     };
-    let view = channels.view(&endpoint, &control, &transport, settings, ui, sender);
-    let result = tokio::select! {
-        result = &mut drive => result,
-        result = view => {
-            let _ = shutdown.send(());
-            result.and(drive.await)
-        }
-    };
-    control.disconnected();
-    result
-}
-
-fn viewer() -> ViewerControl {
-    let mut viewer = ViewerControl::new(peer::hello(&[peer::feature::CLIPBOARD]));
-    // Keep the startup capture distinct from the UI’s first turn (1) and stream request (2).
-    viewer.next_sequence = i64::from(u32::MAX);
-    viewer
-}
-
-// The first capture uses the viewer sequence before handing the session to
-// the UI. Afterwards, odd IDs belong to turns and even IDs to stream changes.
-fn receive_session(
-    bytes: &[u8],
-    viewer: &mut ViewerControl,
-    capture: Option<u32>,
-    control: &ControlChannel,
-    transport: &TransportChannel,
-) -> Result<bool> {
-    let Some(received) = session::decode(bytes)? else {
-        control.absorb(bytes);
-        return Ok(false);
-    };
-    let captured = received.response && capture == Some(received.request_id);
-    if let Some(SessionBody::Displays(list)) = received.body {
-        viewer.apply_displays(list);
-        return Ok(captured);
+    if sender.send(Ok(ui)).is_err() {
+        hud_task.abort();
+        connection.close().await?;
+        return Ok(());
     }
-    if captured {
-        let reason = received.error.map(|e| e.reason).unwrap_or_default();
-        bail!("被控端未能启动画面：{reason}");
-    }
-    if received.request_id % 2 == 0 {
-        transport.absorb_frame(received);
-    } else {
-        control.absorb_session(received);
-    }
-    Ok(false)
-}
-
-// Keep the permission reader live even while the FCT input window is full.
-// Releases must still pass when the host has just revoked the turn.
-async fn send_inputs(
-    endpoint: &Endpoint,
-    channel: &Channel,
-    control: &Arc<ControlChannel>,
-    mut queue: mpsc::UnboundedReceiver<Vec<u8>>,
-) -> Result<()> {
-    use crate::control::State;
-    use farwing_client_core::protocol::input::{self, InputKind, Key, MouseButton};
-    let fct = &endpoint.peer.core().control;
-    while let Some(frame) = queue.recv().await {
-        let release = matches!(
-            input::decode(&frame)?.and_then(|msg| msg.kind),
-            Some(
-                InputKind::Key(Key { down: false, .. })
-                    | InputKind::MouseButton(MouseButton { down: false, .. })
-            )
-        );
-        let current = control.clone();
-        let valid = Arc::new(move || release || current.state() == State::Holding);
-        if !valid() {
-            continue;
-        }
-        let send = async {
-            if !release {
-                fct.wait_input_capacity().await?;
-            }
-            fct.send_input(channel.id(), frame, valid.clone(), release)
-                .await
-        };
-        let result = tokio::time::timeout(Duration::from_secs(3), send).await;
-        if valid() {
-            result.context("键鼠消息发送超时")??;
-        }
-    }
+    let (_shutdown, shutdown) = oneshot::channel::<()>();
+    let result = connection.keep_alive(shutdown).await;
+    hud_task.abort();
+    result?;
     Ok(())
 }
-
-impl Channels {
-    async fn view(
-        mut self,
-        endpoint: &Endpoint,
-        control: &Arc<ControlChannel>,
-        transport: &TransportChannel,
-        settings: StreamSettings,
-        ui: ControllerSessionInfo,
-        sender: &Report,
-    ) -> Result<()> {
-        let (outgoing, mut requests) = mpsc::unbounded_channel();
-        *transport.held.lock().unwrap() = Some(settings);
-        *transport.outgoing.lock().unwrap() = Some(outgoing.clone());
-        control.bind_session(outgoing);
-        let (input, inputs) = mpsc::unbounded_channel();
-        control.bind_input(input);
-        let input_writer = send_inputs(endpoint, &self.control, control, inputs);
-        tokio::pin!(input_writer);
-        let fct = &endpoint.peer.core().control;
-        let mut viewer = viewer();
-        let mut retry = HelloRetry::default();
-        let mut ready = Some(ui);
-        let mut capture = None;
-        let mut heartbeat = tokio::time::interval(Duration::from_millis(15));
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let startup = tokio::time::sleep(Duration::from_secs(30));
-        tokio::pin!(startup);
-        loop {
-            viewer
-                .set_transport_connected(endpoint.peer.connection_state() == PeerState::Connected);
-            tokio::select! {
-                _ = &mut startup, if ready.is_some() => bail!("等待被控端开始传送画面超时"),
-                _ = heartbeat.tick(), if ready.is_none() => control.heartbeat(),
-                _ = retry.tick(viewer.handshake.status()) => {
-                    match retry.attempt(viewer.transport_connected()) {
-                        HelloAttempt::Send(_) => {
-                            if let Some(frame) = viewer.hello_request(None) {
-                                fct.send_control(&self.control, frame).await?;
-                            }
-                        }
-                        HelloAttempt::TimedOut => bail!("被控端握手超时"),
-                        HelloAttempt::Wait => {}
-                    }
-                }
-                result = &mut input_writer => return result,
-                Some(frame) = requests.recv() => {
-                    if let Err(error) = self.session.send_all([frame.into()], || true).await {
-                        transport.fail("会话消息发送失败。");
-                        return Err(error.into());
-                    }
-                }
-                event = self.events.recv() => match event.context("会话已断开")? {
-                    Event::Closed => bail!("会话已断开"),
-                    Event::Open(label) => { viewer.set_channel_open(label, true); }
-                    Event::Hello(hello) => {
-                        if let Some(reply) = viewer.receive_hello(hello) {
-                            fct.send_control(&self.control, reply).await?;
-                        }
-                        control.set_clipboard_support(viewer.handshake.status().connected
-                            && viewer.handshake.peer().is_some_and(|hello| hello.has(peer::feature::CLIPBOARD)));
-                    }
-                    Event::Session(bytes) => {
-                        if receive_session(&bytes, &mut viewer, capture, control, transport)? {
-                            capture = None;
-                            let ui = ready.take().context("duplicate capture reply")?;
-                            self.report_stats(endpoint, ui.counters.clone());
-                            if sender.send(Ok(ui)).is_err() { return Ok(()); }
-                        }
-                    }
-                }
-            }
-            if ready.is_some()
-                && capture.is_none()
-                && let Some(screen) = viewer.first_screen()
-            {
-                // Pin the picture to our single subscribed track, even on multi-screen hosts.
-                let (seq, frame) = viewer.request(SessionBody::Capture(session::CaptureControl {
-                    screen_id: screen,
-                    start: true,
-                    track: Some(0),
-                }));
-                capture = Some(session::request_id(seq));
-                self.session.send_all([frame.into()], || true).await?;
-            }
-        }
-    }
-
-    fn report_stats(&self, endpoint: &Endpoint, counters: Arc<ReceiverCounters>) {
-        let channel = self.session.clone();
-        let pc = endpoint.peer.core().connection.clone();
-        endpoint.workers.spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                let stats = counters.snapshot();
-                let network = selected_network(&pc).await;
-                let fps = stats.as_ref().map_or(0.0, |s| s.render_fps);
-                *counters.hud.lock().unwrap() = format!("{network}\n显示 {fps:.0} fps");
-                if let Some(stats) = stats
-                    && channel
-                        .send_all([receiver_stats_frame(&stats).into()], || true)
-                        .await
-                        .is_err()
-                {
-                    break;
-                }
-            }
-        });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn force_relay_limits_the_local_ice_policy() {
-        assert_eq!(ice_policy(true), IcePolicy::Relay);
-        assert_eq!(ice_policy(false), IcePolicy::Auto);
-    }
-
-    #[tokio::test]
-    async fn android_sdp_is_video_only_and_uses_shared_control_transport() -> Result<()> {
-        let peer = ControllerPeer::loopback().await?;
-        add_video_tracks(&peer).await?;
-        let _routes = channels(&peer).await?;
-        let sdp = peer.core().offer(false, desktop_tracks::AUDIO).await?;
-        assert!(farwing_net::rtc::negotiation::negotiated_mixed_kcp_version(&sdp)?.is_some());
-        assert!(!sdp.contains("m=audio"));
-        let sections = sdp
-            .lines()
-            .filter(|line| line.starts_with("m=video "))
-            .collect::<Vec<_>>();
-        assert_eq!(sections.len(), desktop_tracks::VIDEO.len());
-        assert!(
-            sections.iter().all(|line| line.ends_with(" 98 99")),
-            "{sections:?}"
-        );
-        assert!(sdp.contains("H264/90000") && sdp.contains("apt=98"));
-        peer.core().close().await
-    }
-}
-#[cfg(test)]
-mod loopback;

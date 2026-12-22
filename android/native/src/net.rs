@@ -1,7 +1,9 @@
 //! Android Keystore identity and UI projection of the shared account/session APIs.
-use crate::session::{self, ReceiverStats};
 use crate::{control::ControlChannel, ui::devices::DeviceRow, video_output};
 use anyhow::{Context, Result, bail, ensure};
+use farwing_client_core::features::stream_control::controller::{
+    StreamControlPreferences, StreamControlSettings, StreamQuality, handle::StreamControlHandle,
+};
 use farwing_client_core::{
     account::{
         api::{ApiFailure, ClientIdentity, DeviceInfo, DeviceList, ServerApi},
@@ -531,38 +533,61 @@ pub struct ControllerSessionInfo {
     pub transport: std::sync::Arc<TransportChannel>,
     /// The control token and the input frames it unlocks.
     pub control: Option<std::sync::Arc<ControlChannel>>,
+    /// The shared performance monitor of the video track.
+    pub performance: farwing_client_core::diagnostics::performance::PerformanceMonitor,
 }
 
-/// The stream as the host reports it, and the way to ask for another.
+/// The stream this phone asked for, as the shared controller holds it, and
+/// the way to ask for another.
 ///
-/// A change made while watching is a `SESSION` `StreamRequest` over the
-/// session data channel: the transfer stays up, the host re-encodes, and the
-/// next `StreamState` says what the picture became.
-#[derive(Default)]
+/// `StreamControlHandle` owns the session-channel stream requests and the
+/// host's answers. Its snapshot does not carry the host's `StreamState`
+/// verbatim, so the view the pages read is rebuilt from what the snapshot
+/// reports: the settings in effect and the rate they resolve to on this
+/// screen.
 pub struct TransportChannel {
-    /// The last state the host sent.
-    state: std::sync::Mutex<Option<crate::session::StreamState>>,
-    /// What the host holds of this controller's request, in the protocol's
-    /// own type so it can be compared with a saved setting.
-    held: std::sync::Mutex<Option<farwing_protocol::session::StreamSettings>>,
-    /// Requests to send, handed to the session task.
-    outgoing: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
-    /// Why the last change failed, in the interface language.
+    handle: StreamControlHandle,
+    /// Why the last change was refused or could not be sent, in the
+    /// interface language; empty after the last change went through.
     error: std::sync::Mutex<String>,
-    /// The sequence of the last request put on the wire.
-    sequence: std::sync::atomic::AtomicI64,
 }
 
 impl TransportChannel {
+    pub fn new(handle: StreamControlHandle) -> Self {
+        Self {
+            handle,
+            error: std::sync::Mutex::new(String::new()),
+        }
+    }
+
     /// What the host last reported: its revision, the tier and rate in effect,
     /// and what it can send at most.
     pub fn state(&self) -> Option<crate::session::StreamState> {
-        self.state.lock().ok().and_then(|state| state.clone())
-    }
-
-    /// The stream the host holds of this controller's request.
-    pub fn held(&self) -> Option<farwing_protocol::session::StreamSettings> {
-        *self.held.lock().ok()?
+        let snapshot = self.handle.snapshot();
+        if !snapshot.hello_answered {
+            return None;
+        }
+        let settings = stream_settings(snapshot.settings, snapshot.local_display);
+        let quality = settings.quality;
+        let fps = settings.fps;
+        Some(crate::session::StreamState {
+            revision: snapshot.last_applied_sequence.unwrap_or(0).max(0) as u64,
+            settings: Some(settings),
+            limits: Some(crate::session::StreamLimits {
+                codecs: vec![crate::session::Codec::H264 as i32],
+                chroma444: snapshot.true_color_supported,
+                hdr: snapshot.hdr_supported,
+                max_quality: quality,
+                lossless: snapshot.lossless_supported,
+            }),
+            tracks: vec![crate::session::TrackState {
+                track: 0,
+                quality,
+                fps,
+                codec: crate::session::Codec::H264 as i32,
+                ..Default::default()
+            }],
+        })
     }
 
     /// Why the last change was refused or could not be sent; empty when the
@@ -586,85 +611,20 @@ impl TransportChannel {
         }
     }
 
-    /// Ask the host for `wanted`. Returns whether the request reached the
-    /// session (false: the data channels are not open yet, or have closed).
+    /// Ask the host for `wanted`. Returns whether the shared handle took the
+    /// request (false: the session is not ready, or the host refused it;
+    /// [`Self::error`] says why).
     pub fn request(&self, wanted: farwing_protocol::session::StreamSettings) -> bool {
-        // 自动 is stored as 0 frames per second; the host has no such value, so
-        // it goes out as the protocol's maximum and the host clamps it to the
-        // display it encodes.
-        let wanted = crate::prefs::for_host(wanted);
-        let held = self
-            .held()
-            .map(crate::session::StreamSettings::from)
-            .unwrap_or_else(
-                || crate::session::StreamSettings::from(crate::prefs::default_stream()),
-            );
-        let request = crate::session::StreamRequest::between(
-            held,
-            crate::session::StreamSettings::from(wanted),
-        );
-        if request.is_empty() {
-            self.clear_error();
-            return true;
-        }
-        let Ok(outgoing) = self.outgoing.lock() else {
-            return false;
-        };
-        let Some(outgoing) = outgoing.as_ref() else {
-            return false;
-        };
-        // Even IDs for stream requests, odd for control turns on the same channel.
-        let sequence = self
-            .sequence
-            .fetch_add(2, std::sync::atomic::Ordering::Relaxed)
-            + 2;
-        let frame = crate::session::request(
-            sequence,
-            crate::session::SessionBody::StreamRequest(request),
-        );
-        if outgoing.send(frame).is_err() {
-            self.fail("会话已断开，画质修改没有发送。");
-            return false;
-        }
-        self.clear_error();
-        true
-    }
-
-    /// Take the `StreamState` the host pushed, and note what it now holds.
-    fn absorb(&self, state: crate::session::StreamState) {
-        if let Ok(mut current) = self.state.lock()
-            && current
-                .as_ref()
-                .is_none_or(|old| state.revision >= old.revision)
-        {
-            if let Some(settings) = state.settings
-                && let Ok(mut held) = self.held.lock()
-            {
-                *held = Some(settings.into());
+        let wanted = crate::prefs::sane(wanted);
+        match self.handle.apply(control_settings(wanted)) {
+            Ok(_) => {
+                self.clear_error();
+                true
             }
-            *current = Some(state);
-        }
-    }
-
-    /// Answer to request `sequence`: refused when `error` is set.
-    fn settled(&self, error: Option<farwing_protocol::peer::PeerError>) {
-        match error {
-            Some(error) => self.fail(crate::session::refusal_text(&error)),
-            None => self.clear_error(),
-        }
-    }
-
-    /// Even requests change the stream; pushes carry request ID zero.
-    fn absorb_frame(&self, received: session::Received) {
-        if let Some(error) = received.error {
-            self.settled(Some(error));
-            return;
-        }
-        if let Some(crate::session::SessionBody::Stream(state)) = received.body {
-            self.absorb(state);
-        }
-        if received.request_id != 0 {
-            self.settled(None);
+            Err(error) => {
+                self.fail(format!("{error:#}"));
+                false
+            }
         }
     }
 }
@@ -676,50 +636,9 @@ pub(crate) fn decode_geometry(display: (u32, u32)) -> (u32, u32) {
     (display.0.clamp(320, 3840), display.1.clamp(240, 2160))
 }
 
-/// What this controller offers at `session.start`.
-///
-/// The host intersects these with its own encoders, so the picture a phone
-/// gets is the largest both sides take. Asking for 640x360 (as this used to)
-/// pinned every session to the smallest tier whatever the host could send,
-/// because the host only encodes what it was asked for.
-fn offer_options(
-    display: (u32, u32),
-    stream: farwing_protocol::session::StreamSettings,
-) -> farwing_protocol::session::ConnectOptions {
-    use farwing_protocol::session::{Codec, ConnectOptions, Decoder, LocalDisplay, StreamSettings};
-    // MediaCodec decodes H.264 High in 4:2:0 8-bit, and it is opened for the
-    // screen: claiming more than that invites a tier this decoder cannot take,
-    // and a 4K *format* on this emulator decodes nothing at all.
-    let (width, height) = decode_geometry(display);
-    let decoders = vec![Decoder {
-        codec: Codec::H264,
-        chroma444: false,
-        bit10: false,
-        width,
-        height,
-        hardware: true,
-        av1_visible_size: false,
-    }];
-    ConnectOptions {
-        decoders,
-        display: Some(LocalDisplay {
-            width: display.0,
-            height: display.1,
-            scale: 0,
-        }),
-        // The user's saved transport, with the one field this decoder owns: it
-        // takes H.264 only. 自动 (stored as 0 frames per second) goes out as the
-        // protocol's maximum, which the host clamps to the display it encodes.
-        stream: Some(StreamSettings {
-            codec: Some(Codec::H264),
-            ..crate::prefs::for_host(stream)
-        }),
-        e2ee_only: false,
-    }
-}
 /// Look up the selected pair only. A relay candidate gathered but never
 /// used is not a relay route. ICE reports seconds, not milliseconds.
-async fn selected_network(pc: &webrtc::peer_connection::RTCPeerConnection) -> String {
+pub(crate) async fn selected_network(pc: &webrtc::peer_connection::RTCPeerConnection) -> String {
     use webrtc::{
         ice_transport::ice_candidate_type::RTCIceCandidateType::Relay, stats::StatsReportType,
     };
@@ -754,60 +673,140 @@ async fn selected_network(pc: &webrtc::peer_connection::RTCPeerConnection) -> St
     format!("{route}\nRTT —")
 }
 
-impl ReceiverCounters {
-    /// One second's rates, or `None` when nothing arrived (the host ignores a
-    /// zero receive rate, so a stalled stream reports nothing rather than a
-    /// fake one).
-    pub(crate) fn snapshot(&self) -> Option<ReceiverStats> {
-        use std::sync::atomic::Ordering;
-        let received = self.received.swap(0, Ordering::Relaxed);
-        let decoded = self.decoded.swap(0, Ordering::Relaxed);
-        let rendered = self.rendered.swap(0, Ordering::Relaxed);
-        let micros = self.decode_micros.swap(0, Ordering::Relaxed);
-        let dropped = self.dropped.swap(0, Ordering::Relaxed);
-        if received == 0 {
-            return None;
-        }
-        Some(ReceiverStats {
-            receive_fps: received as f32,
-            decode_fps: decoded as f32,
-            render_fps: rendered as f32,
-            decode_delay_ms: if decoded == 0 {
-                0.0
-            } else {
-                micros as f32 / decoded as f32 / 1000.0
-            },
-            dropped_frames: dropped,
-        })
+/// What the shared controller offers for the settings the phone saved.
+/// H.264 is the only codec this decoder takes; the frame rate is one of the
+/// shared controller's levels (自动, or the level at or below the asked rate).
+pub(crate) fn media_options(
+    stream: farwing_protocol::session::StreamSettings,
+) -> farwing_client_core::media::ConnectionMediaOptions {
+    use farwing_client_core::media::{CodecPreference, ConnectionMediaOptions};
+    ConnectionMediaOptions {
+        frame_rate: frame_rate_choice(stream.fps),
+        // None is the host's choice: it ranks the codecs both sides decode.
+        codec: match stream.codec {
+            None => CodecPreference::Auto,
+            Some(farwing_protocol::session::Codec::H264) => CodecPreference::PreferH264,
+            Some(farwing_protocol::session::Codec::Hevc) => CodecPreference::PreferH265,
+            Some(farwing_protocol::session::Codec::Av1) => CodecPreference::Auto,
+        },
+        quality: stream_quality(stream.quality),
+        ..Default::default()
     }
 }
 
-/// `SESSION` `ReceiverStats`, verbatim the wire shape the desktop sends.
-fn receiver_stats_frame(stats: &ReceiverStats) -> Vec<u8> {
-    session::push(session::SessionBody::ReceiverStats(stats.clone()))
+/// The shared preferences the session starts under: the stream settings and
+/// the per-device choices the phone's settings page edits.
+pub(crate) fn control_preferences(
+    stream: farwing_protocol::session::StreamSettings,
+) -> StreamControlPreferences {
+    use farwing_client_core::features::viewing_settings::DevicePreferences;
+    let mut preferences = StreamControlPreferences::from_saved(control_settings(stream));
+    preferences.device = Some(DevicePreferences {
+        weak_network: match stream.weak_network {
+            farwing_protocol::session::WeakNetwork::Bitrate => {
+                farwing_client_core::features::viewing_settings::WeakNetwork::Bitrate
+            }
+            farwing_protocol::session::WeakNetwork::FrameRate => {
+                farwing_client_core::features::viewing_settings::WeakNetwork::FrameRate
+            }
+        },
+        cinema: stream.cinema,
+        ..Default::default()
+    });
+    preferences
+}
+
+/// The saved settings as the shared controller's own type.
+pub(crate) fn control_settings(
+    stream: farwing_protocol::session::StreamSettings,
+) -> StreamControlSettings {
+    StreamControlSettings {
+        hdr: stream.hdr,
+        true_color: stream.chroma444,
+        frame_rate: frame_rate_choice(stream.fps),
+        quality: stream_quality(stream.quality),
+        custom_bitrate_mbps: if stream.quality == farwing_protocol::session::Quality::Custom {
+            (stream.bitrate_kbps / 1_000).max(1)
+        } else {
+            30
+        },
+    }
+}
+
+/// 自动 is 0; every other rate becomes the shared controller's level at or
+/// below it.
+pub(crate) fn frame_rate_choice(fps: u32) -> farwing_client_core::media::FrameRateChoice {
+    use farwing_client_core::media::FrameRateChoice;
+    if fps == 0 {
+        FrameRateChoice::Auto
+    } else if fps >= 144 {
+        FrameRateChoice::Fps144
+    } else if fps >= 90 {
+        FrameRateChoice::Fps90
+    } else if fps >= 60 {
+        FrameRateChoice::Fps60
+    } else {
+        FrameRateChoice::Fps30
+    }
+}
+
+/// The protocol's saved tier as the shared controller's name for it.
+pub(crate) fn stream_quality(quality: farwing_protocol::session::Quality) -> StreamQuality {
+    use farwing_protocol::session::Quality;
+    match quality {
+        Quality::Auto => StreamQuality::Auto,
+        Quality::Low => StreamQuality::Fast,
+        Quality::Standard => StreamQuality::Clear,
+        Quality::High => StreamQuality::High,
+        Quality::Ultra => StreamQuality::Original,
+        Quality::Custom => StreamQuality::Custom,
+        Quality::Lossless => StreamQuality::Lossless,
+    }
+}
+
+/// The shared controller's tier as the protocol's wire quality.
+fn wire_quality(quality: StreamQuality) -> crate::session::Quality {
+    use crate::session::Quality;
+    match quality {
+        StreamQuality::Auto => Quality::Auto,
+        StreamQuality::Fast => Quality::Low,
+        StreamQuality::Clear => Quality::Standard,
+        StreamQuality::High => Quality::High,
+        StreamQuality::Original => Quality::Ultra,
+        StreamQuality::Custom => Quality::Custom,
+        StreamQuality::Lossless => Quality::Lossless,
+    }
+}
+
+/// The shared settings as the wire `StreamSettings` the pages read.
+fn stream_settings(
+    settings: StreamControlSettings,
+    display: farwing_client_core::media::LocalDisplayInfo,
+) -> crate::session::StreamSettings {
+    crate::session::StreamSettings {
+        quality: wire_quality(settings.quality) as i32,
+        bitrate_kbps: if settings.quality == StreamQuality::Custom {
+            settings.custom_bitrate_mbps * 1_000
+        } else {
+            0
+        },
+        fps: settings
+            .frame_rate
+            .value(display)
+            .min(display.refresh_hz.max(1))
+            .max(1),
+        chroma444: settings.true_color,
+        hdr: settings.hdr,
+        codec: crate::session::Codec::H264 as i32,
+        cursor: true,
+        weak_network: crate::session::WeakNetwork::Bitrate as i32,
+        cinema: false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn older_reports_do_not_change_the_stream_diff_baseline() {
-        let transport = TransportChannel::default();
-        for (revision, fps) in [(3, 60), (2, 24)] {
-            let state = session::StreamState {
-                revision,
-                settings: Some(session::StreamSettings {
-                    fps,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            transport.absorb(state);
-        }
-        assert_eq!(transport.state().unwrap().revision, 3);
-        assert_eq!(transport.held().unwrap().fps, 60);
-    }
 
     #[test]
     fn server_trust_is_shared_by_https_and_wss() -> Result<()> {
@@ -818,36 +817,95 @@ mod tests {
         Ok(())
     }
 
-    /// The offer decides everything the host sends: a pinned 640x360 at a
-    /// fixed bitrate is what kept this controller at the smallest tier, and a
-    /// decoder claim larger than the panel invites a tier that will not decode.
+    /// The saved stream maps onto the shared controller's settings without
+    /// losing the tier or the automatic frame rate; a rate between the
+    /// shared levels becomes the level at or below it.
     #[test]
-    fn the_offer_asks_for_automatic_quality_at_the_real_screen() {
+    fn the_saved_stream_maps_onto_the_shared_settings() {
+        let stream = crate::prefs::default_stream();
+        let settings = control_settings(stream);
+        assert_eq!(settings.quality, StreamQuality::Auto);
+        assert_eq!(
+            settings.frame_rate,
+            farwing_client_core::media::FrameRateChoice::Fps60
+        );
+        assert_eq!(settings.custom_bitrate_mbps, 30);
+        assert_eq!(
+            frame_rate_choice(0),
+            farwing_client_core::media::FrameRateChoice::Auto
+        );
+        assert_eq!(
+            frame_rate_choice(30),
+            farwing_client_core::media::FrameRateChoice::Fps30
+        );
+        assert_eq!(
+            frame_rate_choice(75),
+            farwing_client_core::media::FrameRateChoice::Fps60
+        );
+        assert_eq!(
+            frame_rate_choice(120),
+            farwing_client_core::media::FrameRateChoice::Fps90
+        );
+        assert_eq!(
+            frame_rate_choice(240),
+            farwing_client_core::media::FrameRateChoice::Fps144
+        );
+    }
+
+    /// Every tier the phone can save comes back as the same wire quality.
+    #[test]
+    fn tiers_round_trip_through_the_shared_names() {
+        use farwing_protocol::session::Quality;
+        for quality in [
+            Quality::Auto,
+            Quality::Low,
+            Quality::Standard,
+            Quality::High,
+            Quality::Ultra,
+            Quality::Custom,
+            Quality::Lossless,
+        ] {
+            let shared = stream_quality(quality);
+            assert_eq!(wire_quality(shared).session(), quality);
+        }
+    }
+
+    /// The offer asks for automatic quality and lets the host pick the codec
+    /// at the phone's own screen; the H.264 decoder is always offered, opened
+    /// for the clamped geometry.
+    #[test]
+    fn the_media_options_ask_for_automatic_quality_and_the_hosts_codec() {
+        let options = media_options(crate::prefs::default_stream());
+        assert_eq!(options.quality, StreamQuality::Auto);
+        assert_eq!(
+            options.codec,
+            farwing_client_core::media::CodecPreference::Auto
+        );
+        let mut h264 = crate::prefs::default_stream();
+        h264.codec = Some(farwing_protocol::session::Codec::H264);
+        assert_eq!(
+            media_options(h264).codec,
+            farwing_client_core::media::CodecPreference::PreferH264
+        );
+        let mut hevc = crate::prefs::default_stream();
+        hevc.codec = Some(farwing_protocol::session::Codec::Hevc);
+        assert_eq!(
+            media_options(hevc).codec,
+            farwing_client_core::media::CodecPreference::PreferH265
+        );
         let display = (1080, 2400);
-        let offer = offer_options(display, crate::prefs::default_stream());
-        let stream = offer.stream.expect("the offer states its stream");
-        assert_eq!(
-            stream.quality,
-            farwing_protocol::session::Quality::Auto,
-            "the default asks for automatic quality, not a pinned tier"
-        );
-        assert_eq!(
-            stream.bitrate_kbps, 0,
-            "automatic quality carries no fixed rate"
-        );
-        let stated = offer.display.expect("the offer states its display");
-        assert_eq!((stated.width, stated.height), display);
-        let decoder = offer.decoders.first().expect("a decoder is offered");
-        assert_eq!(
-            (decoder.width, decoder.height),
-            decode_geometry(display),
-            "the host encodes what the decoder is opened for, no more"
-        );
-        assert_eq!(
-            (decoder.width, decoder.height),
-            (1080, 2160),
-            "a tall phone is clamped to the tallest picture the decoder takes"
-        );
+        let profile = options
+            .resolve(farwing_client_core::media::LocalDisplayInfo {
+                width: display.0,
+                height: display.1,
+                refresh_hz: 60,
+            })
+            .unwrap();
+        let support = rtc::media_support(profile, false).unwrap();
+        let decoder = support.decoders.first().expect("a decoder is offered");
+        assert!(decoder.hardware, "MediaCodec is the hardware path");
+        assert!(!decoder.chroma444 && !decoder.bit10);
+        assert_eq!((decoder.width, decoder.height), (1080, 2160));
     }
 
     /// The host caps its own encoder by the offer, so the claim has to be the
@@ -855,11 +913,19 @@ mod tests {
     /// size the decoder is given.
     #[test]
     fn the_offered_decoder_is_the_picture_the_decoder_opens() {
+        use farwing_protocol::session::Codec;
         for display in [(1920, 1080), (1280, 720), (3840, 2160), (7680, 4320)] {
-            let offer = offer_options(display, crate::prefs::default_stream());
-            let decoder = offer.decoders.first().expect("a decoder is offered");
-            assert!(decoder.hardware, "MediaCodec is the hardware path");
-            assert!(!decoder.chroma444 && !decoder.bit10);
+            let options = media_options(crate::prefs::default_stream());
+            let profile = options
+                .resolve(farwing_client_core::media::LocalDisplayInfo {
+                    width: display.0,
+                    height: display.1,
+                    refresh_hz: 60,
+                })
+                .unwrap();
+            let support = rtc::media_support(profile, false).unwrap();
+            let decoder = support.decoders.first().expect("a decoder is offered");
+            assert_eq!(decoder.codec, Codec::H264);
             assert_eq!(
                 (decoder.width, decoder.height),
                 decode_geometry(display),
@@ -869,70 +935,5 @@ mod tests {
         }
         assert_eq!(decode_geometry((7680, 4320)), (3840, 2160));
         assert_eq!(decode_geometry((100, 100)), (320, 240));
-    }
-
-    /// A `SESSION` push of `ReceiverStats`: the host reads the five fields
-    /// back and the frame is the one it expects.
-    #[test]
-    fn receiver_stats_encode_as_the_session_message_the_host_reads() {
-        let frame = receiver_stats_frame(&ReceiverStats {
-            receive_fps: 30.0,
-            decode_fps: 28.0,
-            render_fps: 28.0,
-            decode_delay_ms: 12.5,
-            dropped_frames: 3,
-        });
-        let (header, body) = farwing_protocol::peer::decode(&frame).expect("a peer frame");
-        assert_eq!(
-            header.frame_type(),
-            Some(farwing_protocol::peer::FrameType::Session)
-        );
-        assert_eq!(header.request_id, 0, "a push carries no request id");
-        assert!(!header.is_response());
-
-        // Field 7 is `ReceiverStats`; walk the protobuf by hand, as the host's
-        // prost decoder would.
-        let mut at = 0;
-        let (field, _) = varint(&body, &mut at);
-        assert_eq!(field >> 3, 7, "the oneof tag is ReceiverStats");
-        let (length, _) = varint(&body, &mut at);
-        let stats = &body[at..at + length as usize];
-        let mut at = 0;
-        let mut floats = Vec::new();
-        let mut dropped = 0;
-        while at < stats.len() {
-            let (key, _) = varint(stats, &mut at);
-            match (key >> 3, key & 7) {
-                (field @ 1..=4, 5) => {
-                    let bytes: [u8; 4] = stats[at..at + 4].try_into().unwrap();
-                    at += 4;
-                    floats.push((field, f32::from_bits(u32::from_le_bytes(bytes))));
-                }
-                (5, 0) => {
-                    let (value, _) = varint(stats, &mut at);
-                    dropped = value;
-                }
-                (field, wire) => panic!("unexpected field {field} of wire type {wire}"),
-            }
-        }
-        assert_eq!(floats, [(1, 30.0), (2, 28.0), (3, 28.0), (4, 12.5),]);
-        assert_eq!(dropped, 3);
-    }
-
-    /// A protobuf varint, positioned at `at`.
-    fn varint(bytes: &[u8], at: &mut usize) -> (u64, usize) {
-        let mut value = 0u64;
-        let mut shift = 0;
-        let start = *at;
-        loop {
-            let byte = bytes[*at];
-            *at += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                break;
-            }
-            shift += 7;
-        }
-        (value, *at - start)
     }
 }

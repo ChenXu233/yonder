@@ -3,12 +3,37 @@
 //! The link itself is parsed in [`crate::deeplink`]. The system text editor
 //! also borrows these activity references (see [`crate::editor`]).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static INSTALLED_VM: AtomicUsize = AtomicUsize::new(0);
+static INSTALLED_ACTIVITY: AtomicUsize = AtomicUsize::new(0);
+
 /// The JVM and Activity this app runs in, for the platform calls that need
 /// them (the launch Intent, the clipboard). Empty off device.
 #[derive(Clone, Copy, Default)]
 pub struct Native {
     pub(crate) vm: *mut std::ffi::c_void,
     pub(crate) activity: *mut std::ffi::c_void,
+}
+
+/// Keep the JVM and Activity pointers for the modules that run on their own
+/// threads (the clipboard device), after `android_main` has them.
+pub fn install(native: Native) {
+    INSTALLED_VM.store(native.vm as usize, Ordering::Release);
+    INSTALLED_ACTIVITY.store(native.activity as usize, Ordering::Release);
+}
+
+/// The pointers given to [`install`]; null before that.
+pub fn installed() -> Native {
+    Native {
+        vm: INSTALLED_VM.load(Ordering::Acquire) as *mut std::ffi::c_void,
+        activity: INSTALLED_ACTIVITY.load(Ordering::Acquire) as *mut std::ffi::c_void,
+    }
+}
+
+/// Put `text` on the system clipboard through the installed pointers.
+pub fn set_clipboard_text(text: &str) -> bool {
+    installed().copy_text(text)
 }
 
 impl Native {
@@ -162,4 +187,105 @@ pub fn copy_text(
     _text: &str,
 ) -> bool {
     false
+}
+
+/// The text on the system clipboard: `None` when it holds no text or when
+/// Android does not let this app read it (a background app on Android 10+).
+#[cfg(target_os = "android")]
+pub fn clipboard_text() -> Option<String> {
+    use jni::objects::{JObject, JString, JValue};
+    let native = installed();
+    let vm = native.vm.cast::<jni::sys::JavaVM>();
+    let activity = native.activity.cast::<jni::sys::_jobject>();
+    if vm.is_null() || activity.is_null() {
+        return None;
+    }
+    // SAFETY: both pointers come from `AndroidApp`, which holds them valid for
+    // as long as the app lives, and neither is null.
+    let vm = unsafe { jni::JavaVM::from_raw(vm) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<Option<String>> {
+        let activity = unsafe { JObject::from_raw(env, activity) };
+        let context = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getApplicationContext"),
+                jni::jni_sig!("()Landroid/content/Context;"),
+                &[] as &[JValue],
+            )?
+            .l()?;
+        let service = env.new_string("clipboard")?;
+        let manager = env
+            .call_method(
+                &context,
+                jni::jni_str!("getSystemService"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                &[JValue::Object(&service)],
+            )?
+            .l()?;
+        if manager.is_null() {
+            return Ok(None);
+        }
+        let clip = env
+            .call_method(
+                &manager,
+                jni::jni_str!("getPrimaryClip"),
+                jni::jni_sig!("()Landroid/content/ClipData;"),
+                &[] as &[JValue],
+            )?
+            .l()?;
+        if clip.is_null() {
+            return Ok(None);
+        }
+        let count = env
+            .call_method(
+                &clip,
+                jni::jni_str!("getItemCount"),
+                jni::jni_sig!("()I"),
+                &[] as &[JValue],
+            )?
+            .i()?;
+        if count <= 0 {
+            return Ok(None);
+        }
+        let item = env
+            .call_method(
+                &clip,
+                jni::jni_str!("getItemAt"),
+                jni::jni_sig!("(I)Landroid/content/ClipData$Item;"),
+                &[JValue::Int(0)],
+            )?
+            .l()?;
+        if item.is_null() {
+            return Ok(None);
+        }
+        let text = env
+            .call_method(
+                &item,
+                jni::jni_str!("getText"),
+                jni::jni_sig!("()Ljava/lang/CharSequence;"),
+                &[] as &[JValue],
+            )?
+            .l()?;
+        if text.is_null() {
+            return Ok(None);
+        }
+        let string = env
+            .call_method(
+                &text,
+                jni::jni_str!("toString"),
+                jni::jni_sig!("()Ljava/lang/String;"),
+                &[] as &[JValue],
+            )?
+            .l()?;
+        let string: JString = env.cast_local::<JString>(string)?;
+        let text = string.try_to_string(env)?;
+        Ok((!text.is_empty()).then_some(text))
+    })
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn clipboard_text() -> Option<String> {
+    None
 }

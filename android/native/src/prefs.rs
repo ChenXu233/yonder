@@ -114,7 +114,9 @@ pub fn default_stream() -> StreamSettings {
         quality: Quality::Auto,
         bitrate_kbps: 0,
         fps: 60,
-        codec: Some(Codec::H264),
+        // None: the host picks the best codec both sides decode (H.264, H.265
+        // or AV1 — whatever this phone's MediaCodec advertised).
+        codec: None,
         cursor: true,
         weak_network: WeakNetwork::FrameRate,
         ..Default::default()
@@ -232,6 +234,10 @@ pub fn sane(stream: StreamSettings) -> StreamSettings {
     }
     stream.chroma444 = false;
     stream.hdr = false;
+    // The codec is the host's choice: the shared controller offers what the
+    // phone's MediaCodec decodes (H.264 always, H.265/AV1 where supported)
+    // and the host picks. The old fixed-codec default pinned H.264.
+    stream.codec = None;
     stream
 }
 
@@ -303,7 +309,7 @@ mod tests {
         assert_eq!(stream.quality, Quality::Auto);
         assert_eq!(stream.bitrate_kbps, 0);
         assert_eq!(stream.weak_network, WeakNetwork::FrameRate);
-        assert_eq!(stream.codec, Some(Codec::H264));
+        assert_eq!(stream.codec, None);
         assert!(stream.cursor);
     }
 
@@ -358,6 +364,15 @@ mod tests {
 
         stream.quality = Quality::High;
         assert_eq!(sane(stream).bitrate_kbps, 0);
+    }
+
+    /// A stream saved by the old fixed-codec build (H.264) becomes the host's
+    /// codec choice, like a fresh one: the phone can decode more now.
+    #[test]
+    fn a_saved_h264_choice_becomes_the_hosts_codec_choice() {
+        let mut stream = default_stream();
+        stream.codec = Some(Codec::H264);
+        assert_eq!(sane(stream).codec, None);
     }
 
     /// Android cannot decode the lossless picture, so a saved lossless tier

@@ -5,8 +5,8 @@ Yonder 是基于 Farwing 的独立发行版，由 ChenXu233 维护，详见[发�
 相互隔离。首次使用需单独登录并注册设备。
 
 Rust + eframe/glow 的 Android 主控支持设备注册、账号登录、设备列表、设备页、全屏观看和观看设置。
-可观看 Windows 被控端的 H.264 画面，控制连接支持触摸、实体键鼠、快捷键和手机输入法。
-声音、文件传输、远端屏幕旋转、小窗、按键映射和双向剪贴板同步尚未实现，操作面板仅展示可用功能。
+可观看 Windows 被控端的画面（H.264，以及手机 MediaCodec 支持的 H.265 / AV1），控制连接支持触摸、实体键鼠、快捷键和手机输入法。
+文字剪贴板双向同步已经接入；声音、文件传输、远端屏幕旋转、小窗、按键映射和剪贴板文件同步尚未实现，操作面板仅展示可用功能。
 Android 当前只提供主控。
 
 登录信息存储在 Android Keystore，重开可恢复登录。设备页提供「观看」「控制」与「观看设置」。
@@ -26,7 +26,7 @@ Android 当前只提供主控。
 点「操作」打开面板。
 
 - **控制与输入** 提供直接触控、触控板、直输与整段输入，选中的方式以高亮表示。
-- **显示** 提供画质档位、显示光标和观看设置。
+- **显示** 提供画质档位和观看设置。
 - **会话** 提供重新连接和断开连接。
 
 只观看的连接提供显示与会话两块。键盘和快捷键通过侧栏打开，快捷键包含修饰键和三行按键。
@@ -39,7 +39,7 @@ Android 当前只提供主控。
 - 触控板指针显示在画面内。失去控制权时快捷键面板关闭。
 - 屏幕旋转和外接键盘变化由 Activity 接管，观看中横竖屏互换会按新尺寸发起重连。
 
-观看设置提供画质、帧率、弱网策略、游标和链接。自定义码率与帧率展示真实数值，也可手动输入。
+观看设置提供画质、帧率、弱网策略和链接。自定义码率与帧率展示真实数值，也可手动输入。
 码率使用 Mbps，帧率设为 0 表示自动。数值在确认或失焦后生效。
 
 画质默认为 `auto`（由被控端按带宽决定档位），每台设备可单独保存覆盖值，
@@ -90,18 +90,25 @@ Android 当前只提供主控。
   一个一个字符显出来的内容，也是唯一能把长文本当成一次粘贴发出去的方式。
 
 两种方式共用的规则：一次最多 4096 个 UTF-16 码元；关闭键盘时不发送草稿；不超过 32 个可打印 ASCII 字符按
-美式键位发送（若符号不对，检查远端布局和输入法）；中文、表情或长文本通过远端剪贴板和 Ctrl+V 粘贴，
-**会替换远端剪贴板**，需被控端允许 `clipboard` 并开启剪贴板同步，目标程序也要支持 Ctrl+V。
-不会读取手机剪贴板，不建议用直输发送密码 —— 密码请用「整段输入」。
+美式键位发送（若符号不对，检查远端布局和输入法）。中文、表情或长文本通过共享剪贴板交换送出（CF_UNICODETEXT
+的 offer，约 150 ms 后发 Ctrl+V 粘贴，**会替换远端剪贴板**），需要被控端协商 `clipboard` 且本机持有控制权。
+不建议用直输发送密码 —— 密码请用「整段输入」。
 
 仅观看时不发送键鼠输入。切换操作方式、进入设置、失焦、断开连接或退出时释放按住的键和鼠标按钮；
 按住期间没有其他输入时会发心跳。
+
+## 剪贴板
+
+文字通过共享剪贴板交换双向同步（CF_UNICODETEXT，UTF-16LE、CRLF）：拿到控制权且被控端协商了 `clipboard`
+时自动进行。手机在前台时约每 0.4 秒读一次系统剪贴板，变化的内容会作为新的 offer 发给被控端；被控端复制
+的文字会写进手机剪贴板。进入会话时已有的剪贴板内容不算变化，不会覆盖被控端。Android 10 起后台应用读不到
+剪贴板，所以在别的应用里复制后要回到本应用才会被感知。图片、文件列表等其它格式不交换。
 
 ## 主机测试
 
 在仓库根目录运行 `cargo test --locked --manifest-path android/native/Cargo.toml --features host-preview --lib`。
 使用 Rust stable、系统 C/C++ 构建工具和 NASM（x86-64）；Linux 还需 `pkg-config`、Wayland 与 xkbcommon 开发包。
-测试不需要 Android SDK、图形会话或账号，包含本机 WebRTC 回环中的 HELLO、单屏捕获和显式取权。
+测试不需要 Android SDK、图形会话或账号；共享主控的回环覆盖（HELLO、单屏捕获和取权）在 client-core 的测试里。
 
 ## 工具链
 
@@ -169,15 +176,22 @@ yonder://watch/<device-id>?quality=custom&fps=30&weak=frame&cursor=1&bitrate=20
 
 - 通道：`HELLO` 与 `INPUT` 走 `farwing.control.v2` 协商的 FCT；`ControlTurn` 请求、`PERMISSIONS` 与 `PARTICIPANTS`
   都在 `farwing.session.v2` 上收发。
-- HELLO 声明 `clipboard: 1`，仅按需提供用户提交的文本，不声明文件能力。使用[标准剪贴板消息](../docs/protocol/peer-messages.md)。
+- 这些都是共享主控（[client-core 的 controller](../crates/client-core/src/session/controller/mod.rs)）的实现：
+  手机只提供解码器、触摸键鼠和系统剪贴板设备。HELLO 只声明 `clipboard`（文字，不声明文件能力）。
 - 取权之后才开始发 `INPUT`（被控端会丢弃非持有者的输入，但手机没必要对空气说话）。
 
 ## 传输与解码
 
-Android 使用 [client-core](../crates/client-core/src/lib.rs) 的账号接口、在线状态、会话协商和控制消息，
-由 [net](../crates/net/src/lib.rs) 处理 WSS、ICE、WebRTC、FCT 和视频包重排、重传与组帧。
-[平台接入](native/src/net/rtc.rs)通过 [RTP 配置](../crates/rtc-wire/src/lib.rs) 仅保留 H.264 和配套 RTX，
-不协商 RS-FEC、LTR/RFI 或音频。收到屏幕列表并完成握手后，主控请求将一个桌面送至 `video_0`。
+Android 使用 [client-core](../crates/client-core/src/lib.rs) 的共享主控：`ControllerConnection` 建立会话
+（一条 `SignalSession`、`ConnectionPeer` 和 `SessionPeer`），由它协商 HELLO、请求屏幕捕获、下发画质
+设置并投递输入；[平台接入](native/src/net/rtc.rs)只实现 `ConnectionPeer` 的静态钩子。解码器由
+`MediaCodecList` 探测：H.264 始终声明，H.265 / AV1 在 MediaCodec 报告能解码当前画面尺寸时声明
+（8-bit 4:2:0，硬件解码器优先；软件解码器也可以）。轨道布局与桌面主控相同（`SessionPeer` 的音频和视频
+transceiver），`prepare_video` 选中一个视频轨，`start_video` 把它的访问单元送进手机的解码队列。
+
+H.264 的参数集取自 SDP；H.265 的 VPS/SPS/PPS 与 AV1 的 sequence header 从首个关键帧里取
+（共享的 `extract_parameter_sets`），经 `BUFFER_FLAG_CODEC_CONFIG` 交给 MediaCodec。没有指定编解码器时
+（默认）由被控端在双方都能解码的格式里挑。
 
 [Android 接收器](native/src/video_receive.rs)把完整视频帧交给有界解码队列，向共享接收器回报提交结果。
 队列溢出或输入过大时等待关键帧恢复。MediaCodec 已解码的画面只保留最新一帧，
@@ -190,6 +204,6 @@ Android 本地保留 Keystore、安装身份和首次注册（共享注册器要
 静止桌面可低于协商帧率。「本机」是组帧完成到提交纹理的耗时中位数，不含网络、远端采集编码及最终屏幕呈现，
 不能当作整条链路的输入延迟。读数缺失显示 `—`。
 
-`adb logcat -s Yonder:I` 中，`MediaCodec H.264 decoder` 给出解码器名称；`video local p50` 给出
+`adb logcat -s Yonder:I` 中，`MediaCodec ... decoder` 给出解码器名称与 MIME；`video local p50` 给出
 中位帧的排队（`queue`）、解码器提交至输出（`codec`）、转色（`color`）和等待界面提交（`ui`）耗时。
 如果 RTT 低但本机耗时高，先用相同场景对比流畅档、30 FPS 和真机，按分段读数定位。

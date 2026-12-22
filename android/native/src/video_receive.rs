@@ -1,10 +1,9 @@
-//! Bridge one upstream receive subscription into the bounded MediaCodec FIFO.
+//! Bridge the shared video sink into the bounded MediaCodec FIFO.
 use crate::{net::ReceiverCounters, video_output};
-use farwing_client_core::media::{VideoCodec, desktop_tracks};
-use farwing_net::{
-    rtc::{EncodedVideoFrame, SessionWorkers, controller::ControllerPeer, receive},
-    video_receiver::VideoDecodeResult,
-};
+use farwing_client_core::diagnostics::performance::PerformanceMonitor;
+use farwing_client_core::media::VideoCodec;
+use farwing_client_core::media::decoder::stream::extract_parameter_sets;
+use farwing_net::{rtc::EncodedVideoFrame, video_receiver::VideoDecodeResult};
 use std::sync::{Arc, mpsc};
 
 pub(crate) const MAX_ACCESS_UNIT_BYTES: usize = 8 << 20;
@@ -14,37 +13,41 @@ pub(crate) enum DecodeCommand {
     Picture(EncodedVideoFrame),
 }
 
+/// Follow the shared controller's video sink into the decoder. The shared
+/// peer hands every access unit of the subscribed track to this queue; the
+/// bridge seeds the decoder from the SDP (H.264) or the first keyframe
+/// (H.265, AV1) and drops what the decoder cannot take until the next
+/// keyframe.
 pub(crate) fn subscribe(
-    peer: &ControllerPeer,
-    workers: &Arc<SessionWorkers>,
+    mut frames: tokio::sync::mpsc::UnboundedReceiver<EncodedVideoFrame>,
+    connection: Arc<webrtc::peer_connection::RTCPeerConnection>,
     display: (u32, u32),
+    codec: VideoCodec,
     counters: Arc<ReceiverCounters>,
+    performance: PerformanceMonitor,
 ) -> video_output::Receiver {
-    let mut frames = receive::video_only(
-        peer.core(),
-        workers,
-        peer.rtcp_timing(),
-        desktop_tracks::VIDEO[0],
-    );
-    let (decoder, output) = spawn_h264_decoder(display, counters.clone());
-    let connection = peer.core().connection.clone();
-    workers.spawn(async move {
-        // Subscription precedes SDP installation. Seed before the first picture,
-        // never before the answer has been verified by the signal driver.
+    let (decoder, output) = spawn_decoder(display, codec, counters.clone(), performance);
+    tokio::spawn(async move {
+        // Seed before the first picture, never before the answer has been
+        // verified by the signal driver.
         let mut started = false;
         let mut needs_idr = true;
         while let Some(frame) = frames.recv().await {
             counters.received();
             if !started {
                 started = true;
-                if let Some(answer) = connection.remote_description().await
+                // H.264 parameter sets come in the SDP. H.265 and AV1 carry
+                // theirs in-band with the first keyframe, like the desktop's
+                // decoder extracts them.
+                if codec == VideoCodec::H264
+                    && let Some(answer) = connection.remote_description().await
                     && let Some(seed) = sdp_h264_seed(&answer.sdp)
                     && decoder.try_send(DecodeCommand::Seed(seed)).is_err()
                 {
                     break;
                 }
             }
-            if frame.codec != VideoCodec::H264
+            if frame.codec != codec
                 || frame.data.len() > MAX_ACCESS_UNIT_BYTES
                 || (needs_idr && !frame.keyframe)
             {
@@ -52,6 +55,15 @@ pub(crate) fn subscribe(
                 counters.dropped();
                 needs_idr = true;
                 continue;
+            }
+            if needs_idr
+                && codec != VideoCodec::H264
+                && let Some(seed) = extract_parameter_sets(codec, &frame.data)
+                && decoder
+                    .try_send(DecodeCommand::Seed(seed.to_vec()))
+                    .is_err()
+            {
+                break;
             }
             match decoder.try_send(DecodeCommand::Picture(frame)) {
                 Ok(()) => needs_idr = false,
@@ -72,9 +84,11 @@ pub(crate) fn subscribe(
 /// The decoder opens for the picture the host may send — the phone's own
 /// screen, because the host never encodes above what the controller reports —
 /// and renders at that size.
-fn spawn_h264_decoder(
+fn spawn_decoder(
     display: (u32, u32),
+    codec: VideoCodec,
     counters: std::sync::Arc<ReceiverCounters>,
+    performance: PerformanceMonitor,
 ) -> (
     std::sync::mpsc::SyncSender<DecodeCommand>,
     video_output::Receiver,
@@ -82,10 +96,17 @@ fn spawn_h264_decoder(
     let (sender, receiver) = std::sync::mpsc::sync_channel::<DecodeCommand>(4);
     let (frame_sender, frame_receiver) = video_output::channel();
     #[cfg(target_os = "android")]
-    crate::media_codec::spawn(receiver, frame_sender, counters, display);
+    crate::media_codec::spawn(
+        receiver,
+        frame_sender,
+        counters,
+        display,
+        codec,
+        performance,
+    );
     #[cfg(not(target_os = "android"))]
     {
-        let _ = display;
+        let _ = (display, codec);
         let _ = std::thread::Builder::new()
             .name("yonder-h264".to_owned())
             .spawn(move || {
@@ -124,6 +145,13 @@ fn spawn_h264_decoder(
                                         }
                                         counters.decoded(started.elapsed());
                                         let decoded = std::time::Instant::now();
+                                        performance.record_decoded_frame(
+                                            decoded,
+                                            crop.width as u32,
+                                            crop.height as u32,
+                                            keyframe,
+                                            started.elapsed(),
+                                        );
                                         let image = crate::yuv::nv12_to_rgba(
                                             &packed,
                                             crop.width,

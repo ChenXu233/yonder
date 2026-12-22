@@ -1,147 +1,349 @@
-//! Text-only, controller → Windows. A submission offers CF_UNICODETEXT; the
-//! peer fetches it on demand. Never read or sync either system clipboard here.
-use farwing_client_core::features::clipboard::wire::{self, Body, Data, Format, INLINE, Offer};
-use farwing_protocol::peer;
+//! The phone's clipboard for the shared clipboard exchange: text only.
+//!
+//! `farwing_client_core::features::clipboard` owns the exchange: offers,
+//! fetches, streams and the epoch/policy state machine. This module is its
+//! `Backend` on Android: it watches the system clipboard while the exchange
+//! runs, offers copies as CF_UNICODETEXT, writes a host offer into the system
+//! clipboard, and answers the peer's fetches from the last local copy.
+
+use crate::intent;
+use anyhow::Result;
+use farwing_client_core::features::clipboard::{
+    Backend, Clipboard as Exchange, Session,
+    wire::{self, Body, Format},
+};
+use farwing_client_core::features::stream_control::controller::handle::endpoints::Clipboard as ClipboardEndpoint;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+/// `CF_UNICODETEXT`: the text format every host and viewer knows.
 const UNICODE: u32 = 13;
+/// How often the phone's clipboard is read while a session runs.
+const POLL: Duration = Duration::from_millis(400);
+/// Grace between a submitted offer and the Ctrl+V that pastes it: the host
+/// installs the offer on a different channel from INPUT.
+const PASTE_DELAY: Duration = Duration::from_millis(150);
 
-#[derive(Default)]
-pub struct TextOffer {
-    seq: u32,
-    bytes: Vec<u8>,
-    paste_at: Option<Instant>,
+fn text_format() -> Format {
+    Format {
+        id: UNICODE,
+        name: String::new(),
+    }
 }
 
-impl TextOffer {
-    pub fn clear(&mut self) {
-        self.bytes.clear();
-        self.paste_at = None;
-    }
+fn is_text(format: &Format) -> bool {
+    format.id == UNICODE && format.name.is_empty()
+}
 
-    pub fn offer(&mut self, text: &str, now: Instant) -> Option<Vec<u8>> {
-        if text.is_empty() || text.contains('\0') || text.encode_utf16().count() >= INLINE / 2 {
-            return None;
-        }
-        let bytes: Vec<_> = text
-            .replace("\r\n", "\n")
-            .replace('\n', "\r\n")
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        if bytes.len() > INLINE {
-            return None;
-        }
-        self.bytes = bytes;
-        self.seq = self.seq.wrapping_add(1).max(1);
-        // The host installs the delayed-rendering offer asynchronously,
-        // on a different channel from INPUT. Same grace as the Web viewer.
-        self.paste_at = Some(now + Duration::from_millis(150));
-        Some(wire::push(Body::Offer(Offer {
-            offer: self.seq,
-            formats: vec![Format {
-                id: UNICODE,
-                name: String::new(),
-            }],
-        })))
-    }
+/// CF_UNICODETEXT: UTF-16LE, CRLF line ends, NUL-terminated.
+pub(crate) fn encode_text(text: &str) -> Vec<u8> {
+    text.replace("\r\n", "\n")
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
 
-    pub fn pending(&self) -> bool {
-        self.paste_at.is_some()
+/// The inverse of [`encode_text`], as plain text for Android's clipboard.
+pub(crate) fn decode_text(bytes: &[u8]) -> Option<String> {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    if units.is_empty() {
+        return None;
     }
+    Some(String::from_utf16_lossy(&units).replace("\r\n", "\n"))
+}
 
-    pub fn paste_due(&mut self, now: Instant) -> bool {
-        if let Some(at) = self.paste_at
-            && now >= at
+#[derive(Clone)]
+struct Offered {
+    offer: u32,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Shared {
+    /// The exchange whose session is active.
+    session: Mutex<Option<Weak<Session>>>,
+    /// Text put on the system clipboard from the host: seeing it there again
+    /// must not offer it back.
+    installed: Mutex<Option<String>>,
+    /// The last text read from the system clipboard.
+    seen: Mutex<Option<String>>,
+    /// The local offer we announced, with the bytes a fetch gets.
+    offered: Mutex<Option<Offered>>,
+    /// A submitted text waiting for its Ctrl+V.
+    paste_at: Mutex<Option<Instant>>,
+}
+
+/// The Android clipboard device of the shared controller.
+#[derive(Clone)]
+pub struct Clipboard {
+    exchange: Exchange,
+    shared: Arc<Shared>,
+}
+
+impl Default for Clipboard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clipboard {
+    pub fn new() -> Self {
+        let shared = Arc::new(Shared::default());
+        let exchange = Exchange::new(
+            Android {
+                shared: shared.clone(),
+            },
+            farwing_client_core::transport::transfer::kind::CLIPBOARD,
+            None,
+        );
+        let weak = Arc::downgrade(&shared);
+        if let Err(error) = std::thread::Builder::new()
+            .name("yonder-clipboard".to_owned())
+            .spawn(move || watch(weak))
         {
-            self.paste_at = None;
-            return now.duration_since(at) < Duration::from_secs(1);
+            log::warn!("clipboard watcher thread unavailable: {error}");
         }
-        false
+        Self { exchange, shared }
     }
 
-    pub fn receive(&mut self, header: &peer::Header, body: &[u8]) -> Option<Vec<u8>> {
-        let (id, payload) = match wire::decode(header, body).ok()? {
-            wire::Received::Push(Body::Offer(_)) => {
-                self.clear();
-                return None;
-            }
-            wire::Received::Request(id, payload) => (id, payload),
-            _ => return None,
+    /// Whether the exchange runs and may sync automatically: the viewer holds
+    /// control and the host negotiated the clipboard feature.
+    pub fn can_paste(&self) -> bool {
+        let snapshot = self.exchange.snapshot();
+        snapshot.active && snapshot.auto
+    }
+
+    /// Offer `text` to the host (the keyboard's paste path). The host fetches
+    /// it like any other copy; `paste_due` sends the Ctrl+V once it had time.
+    pub fn submit(&self, text: &str) -> Result<(), &'static str> {
+        if text.is_empty() || text.contains('\0') {
+            return Err("文本为空或包含无效字符");
+        }
+        let bytes = encode_text(text);
+        let epoch = self.exchange.epoch();
+        let offer = self
+            .exchange
+            .session()
+            .offer(epoch, vec![text_format()])
+            .map_err(|_| "会话已断开，文字没有发送")?;
+        if let Ok(mut offered) = self.shared.offered.lock() {
+            *offered = Some(Offered { offer, bytes });
+        }
+        if let Ok(mut due) = self.shared.paste_at.lock() {
+            *due = Some(Instant::now() + PASTE_DELAY);
+        }
+        Ok(())
+    }
+
+    /// The editor's frame: `None` while nothing is pending, `Some(false)`
+    /// while the host is taking the offer, `Some(true)` when Ctrl+V is due.
+    pub fn paste_due(&self) -> Option<bool> {
+        let mut due = self.shared.paste_at.lock().ok()?;
+        let at = (*due)?;
+        if Instant::now() < at {
+            return Some(false);
+        }
+        *due = None;
+        Some(true)
+    }
+}
+
+impl ClipboardEndpoint for Clipboard {
+    fn exchange(&self) -> Option<Exchange> {
+        Some(self.exchange.clone())
+    }
+    fn set_enabled(&self, enabled: bool) -> Result<()> {
+        self.exchange.set_enabled(enabled)
+    }
+    fn set_files(&self, enabled: bool) {
+        self.exchange.set_files(enabled);
+    }
+    fn policy(&self, ready: bool, auto: bool, files: bool) {
+        self.exchange.policy(ready, auto, files);
+    }
+    fn suspend(&self) {
+        self.exchange.suspend();
+    }
+    fn protocol_error(&self, error: String) {
+        self.exchange.protocol_error(error);
+    }
+}
+
+/// The shared exchange's local device: watch the phone's clipboard, install
+/// host offers, answer fetches from the last local offer.
+struct Android {
+    shared: Arc<Shared>,
+}
+
+impl Backend for Android {
+    fn activate(&self, session: &Arc<Session>) -> Result<()> {
+        if let Ok(mut slot) = self.shared.session.lock() {
+            *slot = Some(Arc::downgrade(session));
+        }
+        Ok(())
+    }
+
+    fn remove(&self, _id: u64) {
+        if let Ok(mut slot) = self.shared.session.lock() {
+            *slot = None;
+        }
+    }
+
+    fn offer(
+        &self,
+        session: &Arc<Session>,
+        epoch: u64,
+        offer: u32,
+        formats: Vec<Format>,
+        pulled: bool,
+    ) -> Result<()> {
+        let Some(format) = formats.iter().find(|format| is_text(format)).cloned() else {
+            // Images, files and the rest are not this phone's clipboard.
+            return Ok(());
         };
-        if let Body::Fetch(fetch) = payload
-            && !self.bytes.is_empty()
-            && fetch.offer == self.seq
-            && fetch
-                .format
-                .is_some_and(|f| f.id == UNICODE && f.name.is_empty())
-        {
-            let data = Data {
-                size: self.bytes.len() as u64,
-                inline: self.bytes.clone(),
-            };
-            // The inline cap is below one FPP fragment.
-            return wire::response(id, Body::Data(data)).pop();
+        let session = session.clone();
+        let shared = self.shared.clone();
+        let spawned = std::thread::Builder::new()
+            .name("yonder-clipboard-offer".to_owned())
+            .spawn(move || {
+                let result = (|| -> Result<()> {
+                    let data = session.data(epoch, offer, &format)?;
+                    let Some(text) = decode_text(&data) else {
+                        return Ok(());
+                    };
+                    if !session.valid(epoch) || !(pulled || session.auto()) {
+                        return Ok(());
+                    }
+                    if let Ok(mut installed) = shared.installed.lock() {
+                        *installed = Some(text.clone());
+                    }
+                    if let Ok(mut seen) = shared.seen.lock() {
+                        *seen = Some(text.clone());
+                    }
+                    if !intent::set_clipboard_text(&text) {
+                        log::warn!("clipboard text could not be put on the system clipboard");
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    log::debug!("clipboard offer not installed: {error:#}");
+                }
+            });
+        if let Err(error) = spawned {
+            log::warn!("clipboard offer thread unavailable: {error}");
         }
-        Some(wire::failure(id, peer::error_code::NOT_FOUND, ""))
+        Ok(())
+    }
+
+    fn request(&self, session: &Arc<Session>, epoch: u64, id: u32, body: Body) -> Result<()> {
+        if let Body::Fetch(fetch) = body {
+            let offered = self
+                .shared
+                .offered
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(offered) = offered
+                && offered.offer == fetch.offer
+                && fetch.format.as_ref().is_some_and(is_text)
+            {
+                session.respond_data(epoch, id, fetch.stream, offered.bytes.clone())?;
+                return Ok(());
+            }
+        }
+        session.refuse(
+            id,
+            farwing_protocol::peer::error_code::NOT_FOUND,
+            wire::reason::FORMAT_UNAVAILABLE,
+        );
+        Ok(())
+    }
+}
+
+/// Watch the phone's clipboard while the exchange is alive. Android 10+ lets a
+/// foreground app read it; a copy made in another app is picked up when the
+/// viewer comes back to the foreground.
+fn watch(shared: Weak<Shared>) {
+    loop {
+        std::thread::sleep(POLL);
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let Some(text) = intent::clipboard_text() else {
+            continue;
+        };
+        {
+            let mut seen = shared.seen.lock().unwrap_or_else(|e| e.into_inner());
+            match seen.as_deref() {
+                // First look at a new session: the clipboard as it already was
+                // is not a change, and must not overwrite the host's.
+                None => {
+                    *seen = Some(text.clone());
+                    continue;
+                }
+                Some(current) if current == text.as_str() => continue,
+                Some(_) => *seen = Some(text.clone()),
+            }
+        }
+        if text.is_empty() {
+            continue;
+        }
+        if shared
+            .installed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(text.as_str())
+        {
+            continue;
+        }
+        let Some(session) = shared
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .and_then(|session| session.upgrade())
+        else {
+            continue;
+        };
+        let epoch = session.epoch();
+        if !session.valid(epoch) || !session.auto() {
+            continue;
+        }
+        let bytes = encode_text(&text);
+        match session.offer(epoch, vec![text_format()]) {
+            Ok(offer) => {
+                *shared.offered.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Offered { offer, bytes });
+            }
+            Err(error) => log::debug!("clipboard offer not sent: {error:#}"),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prost::Message;
-    use wire::{ClipboardMessage as Clipboard, Fetch};
+
     #[test]
-    fn only_the_latest_explicit_submission_can_be_fetched() {
-        let mut clip = TextOffer::default();
-        let now = Instant::now();
-        let frame = clip.offer("中\n🙂", now).unwrap();
-        let (header, data) = peer::decode(&frame).unwrap();
-        assert_eq!(header.request_id, 0);
-        assert!(matches!(
-            Clipboard::decode(data).unwrap().body,
-            Some(Body::Offer(Offer { offer: 1, .. }))
-        ));
-        assert!(!clip.paste_due(now));
-        assert!(clip.paste_due(now + Duration::from_millis(151)));
-        assert!(!clip.paste_due(now + Duration::from_millis(152)));
-        let fetch = Clipboard {
-            body: Some(Body::Fetch(Fetch {
-                offer: 1,
-                stream: 0,
-                format: Some(Format {
-                    id: 13,
-                    name: String::new(),
-                }),
-            })),
-        }
-        .encode_to_vec();
-        let request = peer::encode(peer::FrameType::Clipboard, 0, 5, &fetch);
-        let (fetch_header, body) = peer::decode(&request).unwrap();
-        let reply = clip.receive(&fetch_header, body).unwrap();
-        let (header, data) = peer::decode(&reply).unwrap();
-        assert_eq!(header.request_id, 5);
-        assert!(header.is_response());
-        let Some(Body::Data(data)) = Clipboard::decode(data).unwrap().body else {
-            panic!()
-        };
+    fn unicode_text_is_utf16le_crlf_and_nul_terminated() {
+        let bytes = encode_text("a\n中\r\nb");
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        assert_eq!(units.last(), Some(&0));
         assert_eq!(
-            data.inline,
-            [0x2d, 0x4e, 13, 0, 10, 0, 0x3d, 0xd8, 0x42, 0xde, 0, 0]
+            String::from_utf16(&units[..units.len() - 1]).unwrap(),
+            "a\r\n中\r\nb"
         );
-        assert_eq!(data.size, 12);
-        clip.offer("新文本", now).unwrap();
-        assert!(
-            peer::decode(&clip.receive(&fetch_header, body).unwrap())
-                .unwrap()
-                .0
-                .is_error()
-        );
-        clip.clear();
-        assert!(!clip.pending());
-        assert!(clip.offer(&"x".repeat(INLINE / 2), now).is_none());
-        assert!(clip.offer("x\0y", now).is_none());
+        assert_eq!(decode_text(&bytes).as_deref(), Some("a\n中\nb"));
+        assert_eq!(decode_text(&[]), None);
     }
 }
