@@ -490,6 +490,8 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                 .unwrap_or_default();
             page(ui, |ui| {
                 ui::settings::header(ui, "观看设置");
+                let mut category = ui::settings::Category::Quality;
+                ui::settings::category_bar(ui, &mut category);
                 ui::controls::page_scroll("viewing-settings").show(ui, |ui| {
                     let mut stream = state.stream;
                     let _ = ui::settings::body(
@@ -503,6 +505,8 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                             error: String::new(),
                             link: format!("yonder://watch/m4rf7w2qk6dt5nxe?quality=custom&fps={}&weak=frame&cursor=1&bitrate={}", state.stream.fps, state.stream.mbps),
                             copy_note: String::new(),
+                            lossless_available: true,
+                            lossless_active: false,
                         },
                     );
                 });

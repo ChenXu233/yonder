@@ -223,6 +223,9 @@ struct ControllerApp {
     clipboard_note: String,
     clipboard_dismissed: bool,
     last_clipboard_offer: u32,
+    settings_category: crate::ui::settings::Category,
+    settings_subpage: Option<crate::ui::settings::Subpage>,
+    settings_notice: String,
 }
 
 impl ControllerApp {
@@ -315,6 +318,9 @@ impl ControllerApp {
             clipboard_note: String::new(),
             clipboard_dismissed: false,
             last_clipboard_offer: u32::MAX,
+            settings_category: crate::ui::settings::Category::default(),
+            settings_subpage: None,
+            settings_notice: String::new(),
         }
     }
 
@@ -394,6 +400,8 @@ impl ControllerApp {
         self.pip_size = egui::Vec2::ZERO;
         self.clipboard_note.clear();
         self.clipboard_dismissed = false;
+        self.settings_subpage = None;
+        self.settings_notice.clear();
         let transport = self.transport.take();
         let graceful = transport.is_some();
         if let Some(t) = transport {
@@ -982,6 +990,10 @@ impl ControllerApp {
             Screen::ViewingSettings => {
                 if let Some(id) = ctx.memory(|memory| memory.focused()) {
                     ctx.memory_mut(|memory| memory.surrender_focus(id));
+                    ctx.request_repaint();
+                    return;
+                }
+                if self.settings_subpage.take().is_some() {
                     ctx.request_repaint();
                     return;
                 }
@@ -1723,5 +1735,49 @@ mod tests {
         app.connection_notice = None;
         app.session_display = app.display;
         assert!(!app.needs_display_update());
+    }
+
+    #[test]
+    fn settings_subpage_back_closes_subpage_before_leaving_settings() {
+        let (mut app, ctx) = editable_settings();
+        let frame = settings_frame(&mut app, &ctx, vec![]);
+        settings_tap(&mut app, &ctx, text_center(&frame, "网络不佳时优先降低"));
+        assert_eq!(
+            app.settings_subpage,
+            Some(crate::ui::settings::Subpage::WeakNetwork)
+        );
+        let back = egui::Event::Key {
+            key: egui::Key::BrowserBack,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        settings_frame(&mut app, &ctx, vec![back.clone()]);
+        assert_eq!(app.settings_subpage, None);
+        assert_eq!(app.screen, Screen::ViewingSettings);
+        settings_frame(&mut app, &ctx, vec![back]);
+        assert_eq!(app.screen, Screen::Device);
+    }
+
+    #[test]
+    fn settings_codec_subpage_saves_choice_and_returns_to_list() {
+        let (mut app, ctx) = editable_settings();
+        let frame = settings_frame(&mut app, &ctx, vec![]);
+        settings_tap(&mut app, &ctx, text_center(&frame, "编码"));
+        let frame = settings_frame(&mut app, &ctx, vec![]);
+        settings_tap(&mut app, &ctx, text_center(&frame, "优先编码格式"));
+        assert_eq!(
+            app.settings_subpage,
+            Some(crate::ui::settings::Subpage::Codec)
+        );
+        let frame = settings_frame(&mut app, &ctx, vec![]);
+        settings_tap(&mut app, &ctx, text_center(&frame, "优先 H.264"));
+        assert_eq!(app.settings_subpage, None);
+        assert_eq!(app.screen, Screen::ViewingSettings);
+        assert_eq!(
+            app.stream_for_open_device().codec,
+            Some(farwing_protocol::session::Codec::H264)
+        );
     }
 }

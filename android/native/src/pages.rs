@@ -9,7 +9,6 @@ use crate::ui::transport::{Model, Tier, Weak};
 use eframe::egui;
 use farwing_protocol::session::{Quality, StreamSettings};
 
-use crate::prefs;
 use crate::session::Picture;
 use crate::ui;
 
@@ -122,6 +121,7 @@ impl crate::ControllerApp {
                     self.start_connect(crate::SessionMode::Watch);
                 }
                 if page.settings {
+                    self.settings_subpage = None;
                     self.screen = crate::Screen::ViewingSettings;
                 }
                 if page.files {
@@ -410,6 +410,7 @@ impl crate::ControllerApp {
                         self.exit_annotation();
                     }
                     self.stop_input();
+                    self.settings_subpage = None;
                     self.screen = crate::Screen::ViewingSettings;
                     return;
                 }
@@ -648,19 +649,22 @@ impl crate::ControllerApp {
         egui::CentralPanel::default()
             .frame(ui::controls::page_frame(ui.available_width()))
             .show(ui, |ui| {
-                let action = ui::settings::header(ui, "观看设置");
                 let stream = self.preferences.stream_for(&device_id);
                 let mut model = model_of(stream);
-                let state = self
-                    .transport
-                    .as_ref()
-                    .and_then(|transport| transport.state());
+                let mut extra = crate::settings_extra::ExtraSettings::from_preferences(
+                    &self.preferences,
+                    stream,
+                );
+                let extra_ctx = crate::settings_extra::ExtraContext {
+                    in_session: self.transport.is_some(),
+                    all_files_access: crate::file_saf::is_all_files_access(),
+                };
+                let mut cinema_draft = stream.cinema;
+                let state = self.transport.as_ref().and_then(|t| t.state());
                 let effective = state
                     .as_ref()
                     .and_then(|state| state.effective_quality())
                     .map(tier_view)
-                    // The snapshot has no host-reported tier; "自动" is not a tier
-                    // to name in the note "被控端在做…".
                     .filter(|tier| *tier != Tier::Auto);
                 let effective_fps = state.as_ref().and_then(|state| state.effective_fps());
                 let error = self
@@ -674,98 +678,273 @@ impl crate::ControllerApp {
                     self.copy_note.clear();
                     self.last_copied_link.clear();
                 }
+
+                let subpage = self.settings_subpage;
+                let title = subpage.map(|s| s.title()).unwrap_or("观看设置");
+                let header_action = ui::settings::header(ui, title);
                 let mut copy_link = false;
-                let mut extra = crate::settings_extra::ExtraSettings::from_preferences(
-                    &self.preferences,
-                    stream,
-                );
-                let extra_ctx = crate::settings_extra::ExtraContext {
-                    in_session: self.transport.is_some(),
-                    all_files_access: crate::file_saf::is_all_files_access(),
-                };
-                let mut extra_action = crate::settings_extra::ExtraSettingsAction::default();
-                ui::controls::page_scroll("viewing-settings").show(ui, |ui| {
-                    let action = ui::settings::body(
-                        ui,
-                        &mut model,
-                        &ui::settings::Context {
-                            device: &device,
-                            effective,
-                            effective_fps,
-                            max_mbps: crate::prefs::MAX_CUSTOM_MBPS,
-                            error: error.clone(),
-                            link: link.clone(),
-                            copy_note: self.copy_note.clone(),
-                        },
-                    );
-                    copy_link = action.copy_link;
-                    ui.add_space(10.0);
-                    extra_action = crate::settings_extra::show(ui, &mut extra, &extra_ctx);
-                });
-                let stream = prefs::sane(stream_of(model));
-                let before =
-                    prefs::sane(stream_of(model_of(self.preferences.stream_for(&device_id))));
-                if stream != before {
-                    self.copy_note.clear();
-                    self.last_copied_link.clear();
-                    if let Some(transport) = self.transport.clone() {
-                        self.apply_stream(&transport, stream);
-                    } else {
-                        self.preferences.set_stream_for(&device_id, stream);
-                        self.save_preferences();
+                let mut open_weak = false;
+                let mut pick_lossless = false;
+                let mut clear_lossless = false;
+                let mut subpage_done = false;
+                let mut ex_act = crate::settings_extra::ExtraSettingsAction::default();
+
+                if let Some(sub) = subpage {
+                    let sub_id: u8 = match sub {
+                        crate::ui::settings::Subpage::Codec => 0,
+                        crate::ui::settings::Subpage::WeakNetwork => 1,
+                    };
+                    ui::controls::page_scroll(("settings-subpage", sub_id)).show(ui, |ui| {
+                        match sub {
+                            crate::ui::settings::Subpage::Codec => {
+                                let options: [(Option<farwing_protocol::session::Codec>, &str, &str); 4] = [
+                                    (None, "自动", "被控端自选"),
+                                    (Some(farwing_protocol::session::Codec::H264), "优先 H.264", "兼容优先"),
+                                    (Some(farwing_protocol::session::Codec::Hevc), "优先 H.265", "码率更低"),
+                                    (Some(farwing_protocol::session::Codec::Av1), "优先 AV1", "高效压缩"),
+                                ];
+                                ui::controls::card().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    for (i, (value, label, detail)) in options.iter().enumerate() {
+                                        if i > 0 {
+                                            ui::settings::row_separator(ui);
+                                        }
+                                        if ui::settings::menu_row(
+                                            ui,
+                                            label,
+                                            detail,
+                                            Some(extra.codec == *value),
+                                            true,
+                                            false,
+                                        ).clicked() {
+                                            extra.codec = *value;
+                                            subpage_done = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new("默认「自动」由被控端在双方都能解码的格式里挑选；指定编码会在重连后优先协商该格式。")
+                                        .size(ui::theme::SMALL)
+                                        .color(ui::theme::MUTED),
+                                );
+                            }
+                            crate::ui::settings::Subpage::WeakNetwork => {
+                                let options = [
+                                    (ui::transport::Weak::Bitrate, "帧率优先"),
+                                    (ui::transport::Weak::FrameRate, "画质优先"),
+                                ];
+                                ui::controls::card().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    for (i, (value, detail)) in options.iter().enumerate() {
+                                        if i > 0 {
+                                            ui::settings::row_separator(ui);
+                                        }
+                                        if ui::settings::menu_row(
+                                            ui,
+                                            value.label(),
+                                            detail,
+                                            Some(model.weak == *value),
+                                            true,
+                                            false,
+                                        ).clicked() {
+                                            model.weak = *value;
+                                            subpage_done = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new("网络变差时：优先降低码率能保住流畅帧率，画面细节会波动；优先降低帧率能保住清晰度，动作流畅度会下降。")
+                                        .size(ui::theme::SMALL)
+                                        .color(ui::theme::MUTED),
+                                );
+                            }
+                        }
+                    });
+                    if subpage_done {
+                        self.settings_subpage = None;
                     }
+                } else {
+                    let mut category = self.settings_category;
+                    if ui::settings::category_bar(ui, &mut category) {
+                        self.settings_category = category;
+                    }
+                    ui::controls::page_scroll((
+                        "viewing-settings",
+                        self.settings_category.label(),
+                    ))
+                    .show(ui, |ui| {
+                        match self.settings_category {
+                            crate::ui::settings::Category::Quality => {
+                                let act = ui::settings::body(
+                                    ui,
+                                    &mut model,
+                                    &ui::settings::Context {
+                                        device: &device,
+                                        effective,
+                                        effective_fps,
+                                        max_mbps: crate::prefs::MAX_CUSTOM_MBPS,
+                                        error: error.clone(),
+                                        link: link.clone(),
+                                        copy_note: self.copy_note.clone(),
+                                        lossless_available: self.preferences.lossless444,
+                                        lossless_active: stream.quality == Quality::Lossless,
+                                    },
+                                );
+                                copy_link = act.copy_link;
+                                open_weak = act.open_weak;
+                                pick_lossless = act.pick_lossless;
+                                clear_lossless = act.clear_lossless;
+                            }
+                            crate::ui::settings::Category::Codec => {
+                                ex_act = crate::settings_extra::show_codec_category(
+                                    ui,
+                                    &mut extra,
+                                    &extra_ctx,
+                                );
+                            }
+                            crate::ui::settings::Category::Sound => {
+                                ex_act = crate::settings_extra::show_sound_category(
+                                    ui,
+                                    &mut extra,
+                                    &extra_ctx,
+                                );
+                                ui::controls::section(ui, "音画同步", "", |ui| {
+                                    ui::settings::switch_row(
+                                        ui,
+                                        "影院模式",
+                                        "音画同步平滑优先，端到端延迟略高；实时作用于当前播放",
+                                        &mut cinema_draft,
+                                        true,
+                                    );
+                                });
+                            }
+                            crate::ui::settings::Category::Extra => {
+                                ex_act = crate::settings_extra::show_extra_category(
+                                    ui,
+                                    &mut extra,
+                                    &extra_ctx,
+                                );
+                                if !self.settings_notice.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(&self.settings_notice)
+                                            .size(ui::theme::SMALL)
+                                            .color(ui::theme::MUTED),
+                                    );
+                                }
+                            }
+                        }
+                    });
                 }
+
+                if open_weak {
+                    self.settings_subpage = Some(crate::ui::settings::Subpage::WeakNetwork);
+                }
+                if ex_act.open_codec {
+                    self.settings_subpage = Some(crate::ui::settings::Subpage::Codec);
+                }
+                if pick_lossless {
+                    extra.lossless444 = true;
+                    extra.quality_lossless = true;
+                    extra.chroma444 = true;
+                }
+                if clear_lossless {
+                    extra.quality_lossless = false;
+                }
+
+                // One value-diff merge for base model + extra draft: apply, save and
+                // push live in a single pass.
                 {
-                    let old_stream = self.preferences.stream_for(&device_id);
                     let mut next_prefs = self.preferences.clone();
                     let mut merged = stream;
+                    merged.quality = tier_of(model.tier);
+                    merged.bitrate_kbps = if model.tier == Tier::Custom {
+                        model.mbps.max(1) * 1_000
+                    } else {
+                        0
+                    };
+                    merged.fps = model.fps;
+                    merged.weak_network = match model.weak {
+                        ui::transport::Weak::Bitrate => {
+                            farwing_protocol::session::WeakNetwork::Bitrate
+                        }
+                        ui::transport::Weak::FrameRate => {
+                            farwing_protocol::session::WeakNetwork::FrameRate
+                        }
+                    };
                     extra.apply_to(&mut next_prefs, &mut merged);
-                    let prefs_flags_changed = extra_action.audio_changed
-                        || extra_action.clipboard_changed
-                        || next_prefs.ten_bit != self.preferences.ten_bit
-                        || next_prefs.lossless444 != self.preferences.lossless444
-                        || next_prefs.storage_all != self.preferences.storage_all;
-                    let stream_changed = merged != self.preferences.clean_stream(old_stream);
-                    let caps_changed = next_prefs.ten_bit != self.preferences.ten_bit
-                        || next_prefs.lossless444 != self.preferences.lossless444
-                        || extra_action.codec_changed;
-                    if extra_action.audio_changed {
+                    merged.cinema = cinema_draft;
+                    merged = next_prefs.clean_stream(merged);
+
+                    let stream_changed = merged.quality != stream.quality
+                        || merged.bitrate_kbps != stream.bitrate_kbps
+                        || merged.fps != stream.fps
+                        || merged.weak_network != stream.weak_network
+                        || merged.hdr != stream.hdr
+                        || merged.chroma444 != stream.chroma444;
+                    let codec_changed = merged.codec != stream.codec;
+                    let cinema_changed = merged.cinema != stream.cinema;
+                    let caps_pref_changed = next_prefs.ten_bit != self.preferences.ten_bit
+                        || next_prefs.lossless444 != self.preferences.lossless444;
+                    let audio_changed = next_prefs.audio_volume != self.preferences.audio_volume
+                        || next_prefs.audio_muted != self.preferences.audio_muted;
+                    let clipboard_changed = next_prefs.clipboard_sync != self.preferences.clipboard_sync
+                        || next_prefs.clipboard_files != self.preferences.clipboard_files;
+                    let anything = stream_changed
+                        || codec_changed
+                        || cinema_changed
+                        || caps_pref_changed
+                        || audio_changed
+                        || clipboard_changed
+                        || next_prefs.storage_all != self.preferences.storage_all
+                        || next_prefs.sharpen != self.preferences.sharpen
+                        || next_prefs.color_filter != self.preferences.color_filter
+                        || next_prefs.crosshair != self.preferences.crosshair
+                        || next_prefs.grid != self.preferences.grid;
+
+                    if audio_changed {
                         self.audio.set_volume(next_prefs.audio_volume);
                         self.audio.set_muted(next_prefs.audio_muted);
                     }
-                    if stream_changed || prefs_flags_changed || extra_action.codec_changed {
-                        self.preferences = next_prefs;
-                        if stream_changed {
-                            self.preferences.set_stream_for(&device_id, merged);
+                    if cinema_changed {
+                        self.audio.set_cinema(cinema_draft);
+                    }
+                    if clipboard_changed {
+                        if let Some(cb) = crate::net::clipboard() {
+                            cb.set_sync_enabled(next_prefs.clipboard_sync);
+                            cb.set_files_enabled(next_prefs.clipboard_files);
                         }
+                    }
+                    if anything {
+                        self.preferences = next_prefs;
+                        self.preferences.set_stream_for(&device_id, merged);
                         self.save_preferences();
-                        self.copy_note.clear();
-                        let live =
-                            self.transport.is_some() && (self.video.is_some() || self.connecting);
-                        if live && caps_changed {
+                        if stream_changed || codec_changed {
+                            self.copy_note.clear();
+                            self.last_copied_link.clear();
+                        }
+                        let live = self.transport.is_some() && (self.video.is_some() || self.connecting);
+                        if live && (codec_changed || caps_pref_changed) {
                             let mode = self.session_mode;
                             self.start_connect(mode);
                             return;
                         }
                         if live
-                            && stream_changed
+                            && (stream_changed || cinema_changed)
                             && let Some(transport) = self.transport.clone()
                         {
                             self.apply_stream(&transport, merged);
                         }
                     }
                 }
-                if extra_action.clipboard_changed {
-                    if let Some(cb) = crate::net::clipboard() {
-                        cb.set_sync_enabled(self.preferences.clipboard_sync);
-                        cb.set_files_enabled(self.preferences.clipboard_files);
-                    }
-                }
-                if extra_action.open_all_files_settings {
+
+                if ex_act.open_all_files_settings {
                     self.request_all_files_access();
                 }
-                if extra_action.pull_clipboard {
+                if ex_act.pull_clipboard {
                     self.pull_clipboard_now();
+                    self.settings_notice = self.clipboard_note.clone();
                 }
                 if copy_link {
                     let link = crate::deeplink::format(
@@ -783,7 +962,9 @@ impl crate::ControllerApp {
                         "无法写入系统剪贴板，请重试。".to_owned()
                     };
                 }
-                if action.back {
+                if header_action.back {
+                    self.settings_subpage = None;
+                    self.settings_notice.clear();
                     self.screen = if self.video.is_some() || self.connecting {
                         crate::Screen::Viewer
                     } else {
@@ -1037,9 +1218,8 @@ pub(crate) fn model_of(stream: StreamSettings) -> Model {
     }
 }
 
-/// The saved stream a page's choices ask for. H.264 is the only codec this
-/// controller decodes, so it is stated here rather than in the page. `fps` 0 is
-/// 自动 and is kept as 0: it is what the page reads back as "follow the screen".
+/// The base stream fields edited by the quality controls; codec, HDR and
+/// chroma444 are filled by `ExtraSettings::apply_to`. `fps` 0 means follow screen.
 pub(crate) fn stream_of(model: Model) -> StreamSettings {
     StreamSettings {
         quality: tier_of(model.tier),
