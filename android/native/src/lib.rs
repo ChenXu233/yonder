@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(target_os = "android")]
 mod android_input;
+mod clipboard;
 mod control;
 mod deeplink;
 mod editor;
@@ -1131,6 +1132,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
 
     // A launch link says which device and stream to use.
     let native = intent::Native::new(app.vm_as_ptr(), app.activity_as_ptr());
+    intent::install(native);
     let link = native.launch_link();
 
     use winit::platform::android::EventLoopBuilderExtAndroid as _;

@@ -682,7 +682,13 @@ pub(crate) fn media_options(
     use farwing_client_core::media::{CodecPreference, ConnectionMediaOptions};
     ConnectionMediaOptions {
         frame_rate: frame_rate_choice(stream.fps),
-        codec: CodecPreference::PreferH264,
+        // None is the host's choice: it ranks the codecs both sides decode.
+        codec: match stream.codec {
+            None => CodecPreference::Auto,
+            Some(farwing_protocol::session::Codec::H264) => CodecPreference::PreferH264,
+            Some(farwing_protocol::session::Codec::Hevc) => CodecPreference::PreferH265,
+            Some(farwing_protocol::session::Codec::Av1) => CodecPreference::Auto,
+        },
         quality: stream_quality(stream.quality),
         ..Default::default()
     }
@@ -864,16 +870,28 @@ mod tests {
         }
     }
 
-    /// The offer asks for automatic quality at the phone's own screen; the
-    /// decoder is the H.264 MediaCodec capability, opened for the clamped
-    /// geometry.
+    /// The offer asks for automatic quality and lets the host pick the codec
+    /// at the phone's own screen; the H.264 decoder is always offered, opened
+    /// for the clamped geometry.
     #[test]
-    fn the_media_options_ask_for_automatic_quality_and_h264() {
+    fn the_media_options_ask_for_automatic_quality_and_the_hosts_codec() {
         let options = media_options(crate::prefs::default_stream());
         assert_eq!(options.quality, StreamQuality::Auto);
         assert_eq!(
             options.codec,
+            farwing_client_core::media::CodecPreference::Auto
+        );
+        let mut h264 = crate::prefs::default_stream();
+        h264.codec = Some(farwing_protocol::session::Codec::H264);
+        assert_eq!(
+            media_options(h264).codec,
             farwing_client_core::media::CodecPreference::PreferH264
+        );
+        let mut hevc = crate::prefs::default_stream();
+        hevc.codec = Some(farwing_protocol::session::Codec::Hevc);
+        assert_eq!(
+            media_options(hevc).codec,
+            farwing_client_core::media::CodecPreference::PreferH265
         );
         let display = (1080, 2400);
         let profile = options

@@ -29,11 +29,12 @@ const OWNER: u64 = 1;
 
 pub struct ControlChannel {
     handle: StreamControlHandle,
+    clipboard: crate::clipboard::Clipboard,
 }
 
 impl ControlChannel {
-    pub fn new(handle: StreamControlHandle) -> Self {
-        Self { handle }
+    pub fn new(handle: StreamControlHandle, clipboard: crate::clipboard::Clipboard) -> Self {
+        Self { handle, clipboard }
     }
 
     /// What the viewer paints: the shared handle's mouse mode says whether
@@ -130,14 +131,29 @@ impl ControlChannel {
         self.handle.mouse().pause_owner(OWNER);
     }
 
-    /// The phone's text box has no clipboard exchange of its own yet: only
-    /// text that types as keystrokes can be sent.
+    /// The shared clipboard exchange is running and allowed to sync: the
+    /// host negotiated it and this viewer holds control.
     pub fn can_paste(&self) -> bool {
-        false
+        self.state() == State::Holding && self.clipboard.can_paste()
     }
 
+    /// The editor's frame: once a submitted text has been offered, wait until
+    /// the host had time to take the offer, then paste it with Ctrl+V.
     pub fn pasting(&self) -> bool {
-        false
+        if !self.can_paste() {
+            return false;
+        }
+        match self.clipboard.paste_due() {
+            Some(true) => {
+                self.tap_key(
+                    crate::ui::keys::key(0x19),
+                    &[crate::ui::keys::usage::CTRL_LEFT],
+                );
+                true
+            }
+            Some(false) => true,
+            None => false,
+        }
     }
 
     /// Only explicit submissions from the native editor reach this point.
@@ -152,7 +168,10 @@ impl ControlChannel {
             }
             return Ok(());
         }
-        Err("中文及长文本需要远端剪贴板权限")
+        if !self.can_paste() {
+            return Err("中文及长文本需要远端剪贴板权限");
+        }
+        self.clipboard.submit(text)
     }
 
     /// Android sends independent transitions for left/right modifiers and

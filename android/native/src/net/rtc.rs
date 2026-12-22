@@ -50,6 +50,21 @@ use tokio_util::sync::CancellationToken;
 static DISPLAY: Mutex<(u32, u32)> = Mutex::new((0, 0));
 static SERVER: Mutex<Option<farwing_client_core::account::server::ServerConfig>> = Mutex::new(None);
 static DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// The clipboard device of the session being created: `create` binds it to the
+/// shared stream controls before `connect` hands it to the UI's adapter.
+static CLIPBOARD: Mutex<Option<crate::clipboard::Clipboard>> = Mutex::new(None);
+
+/// Clears the clipboard device slot when `connect` ends, on every path: the
+/// clipboard watcher thread stops once no clone is left.
+struct ClipboardSlot;
+
+impl Drop for ClipboardSlot {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = CLIPBOARD.lock() {
+            *slot = None;
+        }
+    }
+}
 
 /// The shared controller peer, bound to the phone's own devices.
 pub struct AndroidPeer {
@@ -149,11 +164,18 @@ impl ConnectionPeer for AndroidPeer {
             nat_config(),
             async move |core: &ConnectionCore, performance| {
                 let channels = core.open_channels().await?;
+                let clipboard = CLIPBOARD
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone())
+                    .context("clipboard device not prepared")?;
+                let mut endpoints = ControlEndpoints::watching();
+                endpoints.clipboard = Arc::new(clipboard);
                 let (control, messages, replies) = StreamControlHandle::new(
                     profile,
                     performance,
-                    ControlEndpoints::watching(),
-                    peer::hello(&[]),
+                    endpoints,
+                    peer::hello(&[peer::feature::CLIPBOARD]),
                 );
                 Ok(channels::bind(
                     core,
@@ -182,16 +204,20 @@ pub(crate) fn media_support(
 ) -> Result<MediaSupport> {
     let (width, height) =
         decode_geometry((profile.local_display.width, profile.local_display.height));
+    let mut decoders = vec![Decoder {
+        codec: Codec::H264,
+        chroma444: false,
+        bit10: false,
+        width,
+        height,
+        hardware: true,
+        av1_visible_size: false,
+    }];
+    // H.265 and AV1 where the phone's MediaCodec says it decodes this size.
+    #[cfg(target_os = "android")]
+    decoders.extend(crate::media_codec::extra_decoders(width, height));
     Ok(MediaSupport {
-        decoders: vec![Decoder {
-            codec: Codec::H264,
-            chroma444: false,
-            bit10: false,
-            width,
-            height,
-            hardware: true,
-            av1_visible_size: false,
-        }],
+        decoders,
         display_hdr: false,
     })
 }
@@ -247,6 +273,10 @@ async fn connect(
     if let Ok(mut slot) = DATA_DIR.lock() {
         *slot = data_dir.clone();
     }
+    if let Ok(mut slot) = CLIPBOARD.lock() {
+        *slot = Some(crate::clipboard::Clipboard::new());
+    }
+    let _clipboard_slot = ClipboardSlot;
 
     let options = media_options(stream);
     let profile = options.resolve(LocalDisplayInfo {
@@ -295,7 +325,12 @@ async fn connect(
     handle.set_screen_capture(screen, true).await?;
 
     let counters = Arc::new(ReceiverCounters::default());
-    let control = Arc::new(ControlChannel::new(handle.clone()));
+    let clipboard = CLIPBOARD
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .context("clipboard device not prepared")?;
+    let control = Arc::new(ControlChannel::new(handle.clone(), clipboard));
     let transport = Arc::new(TransportChannel::new(handle.clone()));
 
     let input = connection.prepare_video().await?;
@@ -305,6 +340,7 @@ async fn connect(
         incoming,
         rtc,
         display,
+        input.codec,
         counters.clone(),
         input.performance.clone(),
     );

@@ -1,7 +1,8 @@
-//! Android MediaCodec H.264 decoder (ByteBuffer output).
+//! Android MediaCodec video decoder (ByteBuffer output): H.264, H.265 and AV1.
 use crate::video_output::{Frame, Latest, Timing};
 use crate::video_receive::DecodeCommand;
 use crate::yuv::{i420_to_rgba, nv12_to_rgba};
+use farwing_client_core::media::VideoCodec;
 use farwing_net::video_receiver::VideoDecodeResult;
 use ndk::media::media_codec::{
     DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
@@ -26,11 +27,20 @@ pub(crate) fn spawn(
     frames: Arc<Latest>,
     counters: std::sync::Arc<crate::net::ReceiverCounters>,
     display: (u32, u32),
+    codec: VideoCodec,
     performance: farwing_client_core::diagnostics::performance::PerformanceMonitor,
 ) {
     let _ = std::thread::Builder::new()
         .name("yonder-mediacodec".to_owned())
-        .spawn(move || run(commands, frames, counters, display, performance));
+        .spawn(move || run(commands, frames, counters, display, codec, performance));
+}
+
+fn mime(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "video/avc",
+        VideoCodec::H265 => "video/hevc",
+        VideoCodec::Av1 => "video/av01",
+    }
 }
 
 fn run(
@@ -38,6 +48,7 @@ fn run(
     frames: Arc<Latest>,
     counters: std::sync::Arc<crate::net::ReceiverCounters>,
     display: (u32, u32),
+    codec: VideoCodec,
     performance: farwing_client_core::diagnostics::performance::PerformanceMonitor,
 ) {
     // Opening for a *ceiling* the stream never reaches is not free: the
@@ -47,12 +58,13 @@ fn run(
     // the same rule the offer uses.
     let (width, height) = crate::net::decode_geometry(display);
     let geometry = (width as i32, height as i32);
-    let Some(codec) = MediaCodec::from_decoder_type("video/avc") else {
-        log::error!("MediaCodec has no H.264 decoder");
+    let mime = mime(codec);
+    let Some(decoder) = MediaCodec::from_decoder_type(mime) else {
+        log::error!("MediaCodec has no decoder for {mime}");
         return;
     };
     let mut format = MediaFormat::new();
-    format.set_str("mime", "video/avc");
+    format.set_str("mime", mime);
     // The host encodes for the display this controller reported, so this is
     // the size that arrives. Declaring a larger ceiling here (4K) makes the
     // emulator's software decoder allocate for it and then decode nothing.
@@ -62,17 +74,17 @@ fn run(
     // Real-time priority; decoders predating API 30 ignore low-latency.
     format.set_i32("priority", 0);
     format.set_i32("low-latency", 1);
-    if let Err(error) = codec.configure(&format, None, MediaCodecDirection::Decoder) {
+    if let Err(error) = decoder.configure(&format, None, MediaCodecDirection::Decoder) {
         log::error!("MediaCodec configure failed: {error:?}");
         return;
     }
-    if let Err(error) = codec.start() {
+    if let Err(error) = decoder.start() {
         log::error!("MediaCodec start failed: {error:?}");
         return;
     }
     log::info!(
-        "MediaCodec H.264 decoder {} started ({}x{})",
-        codec.name().unwrap_or_default(),
+        "MediaCodec {mime} decoder {} started ({}x{})",
+        decoder.name().unwrap_or_default(),
         geometry.0,
         geometry.1
     );
@@ -90,11 +102,11 @@ fn run(
         // a newer one, release the old buffer before paying for RGB conversion.
         let mut latest = None;
         loop {
-            match codec.dequeue_output_buffer(Duration::ZERO) {
+            match decoder.dequeue_output_buffer(Duration::ZERO) {
                 Ok(DequeuedOutputBufferInfoResult::Buffer(output)) => {
                     let info = *output.info();
                     if info.size() <= 0 || info.flags() & BUFFER_FLAG_CODEC_CONFIG != 0 {
-                        let _ = codec.release_output_buffer(output, false);
+                        let _ = decoder.release_output_buffer(output, false);
                         continue;
                     }
                     let decoded = Instant::now();
@@ -106,7 +118,7 @@ fn run(
                         timing.map_or(Duration::ZERO, |(_, submitted, _, _)| decoded - submitted);
                     counters.decoded(processing);
                     let geometry =
-                        *layout.get_or_insert_with(|| output_geometry(&codec.output_format()));
+                        *layout.get_or_insert_with(|| output_geometry(&decoder.output_format()));
                     performance.record_decoded_frame(
                         decoded,
                         geometry.0 as u32,
@@ -115,12 +127,12 @@ fn run(
                         processing,
                     );
                     if let Some((older, ..)) = latest.replace((output, geometry, timing, decoded)) {
-                        let _ = codec.release_output_buffer(older, false);
+                        let _ = decoder.release_output_buffer(older, false);
                         counters.dropped();
                     }
                 }
                 Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
-                    let geometry = output_geometry(&codec.output_format());
+                    let geometry = output_geometry(&decoder.output_format());
                     log::info!(
                         "MediaCodec output (width, height, stride, slice, color): {geometry:?}"
                     );
@@ -169,7 +181,7 @@ fn run(
             } else {
                 counters.dropped();
             }
-            let _ = codec.release_output_buffer(output, false);
+            let _ = decoder.release_output_buffer(output, false);
         }
 
         let command = if let Some(command) = pending.take() {
@@ -205,7 +217,7 @@ fn run(
                 )
             }
         };
-        match codec.dequeue_input_buffer(Duration::ZERO) {
+        match decoder.dequeue_input_buffer(Duration::ZERO) {
             Ok(DequeuedInputBufferResult::Buffer(mut input)) => {
                 let destination = input.buffer_mut();
                 if destination.len() < data.len() {
@@ -225,7 +237,7 @@ fn run(
                     }
                     // There is no API to release a dequeued input buffer.
                     // Return it empty rather than exhausting the input pool.
-                    if codec.queue_input_buffer(input, 0, 0, pts, 0).is_err() {
+                    if decoder.queue_input_buffer(input, 0, 0, pts, 0).is_err() {
                         return;
                     }
                     pts += 33_333;
@@ -234,7 +246,7 @@ fn run(
                 for (slot, byte) in destination.iter_mut().zip(data) {
                     slot.write(*byte);
                 }
-                if let Err(error) = codec.queue_input_buffer(input, 0, data.len(), pts, flags) {
+                if let Err(error) = decoder.queue_input_buffer(input, 0, data.len(), pts, flags) {
                     log::warn!("MediaCodec queue failed: {error:?}");
                     return;
                 }
@@ -291,4 +303,155 @@ fn output_geometry(format: &MediaFormat) -> (usize, usize, usize, usize, i32) {
         .map_or(height, |v| v as usize);
     let color = format.i32("color-format").unwrap_or(0);
     (width, height, stride, slice, color)
+}
+
+/// H.265 and AV1 decoders the phone's MediaCodec reports for this picture
+/// size, as the session's decoder offer. H.264 is offered by the caller:
+/// every Android device decodes it, and a failed probe falls back to it.
+pub(crate) fn extra_decoders(width: u32, height: u32) -> Vec<farwing_protocol::session::Decoder> {
+    use farwing_protocol::session::{Codec, Decoder};
+    let native = crate::intent::installed();
+    if native.vm.is_null() || native.activity.is_null() {
+        return Vec::new();
+    }
+    let vm = unsafe { jni::JavaVM::from_raw(native.vm.cast::<jni::sys::JavaVM>()) };
+    let probe = vm.attach_current_thread(|env| -> jni::errors::Result<Vec<(Codec, bool)>> {
+        use jni::objects::{JObjectArray, JString, JValue};
+        let list_class = env.find_class(jni::jni_str!("android/media/MediaCodecList"))?;
+        // MediaCodecList.REGULAR_CODECS == 0: the codecs that are actually
+        // available, not the ones the system could load on demand.
+        let list = env.new_object(list_class, jni::jni_sig!("(I)V"), &[JValue::Int(0)])?;
+        let infos = env
+            .call_method(
+                &list,
+                jni::jni_str!("getCodecInfos"),
+                jni::jni_sig!("()[Landroid/media/MediaCodecInfo;"),
+                &[] as &[JValue],
+            )?
+            .l()?;
+        let infos = env.cast_local::<JObjectArray>(infos)?;
+        let count = infos.len(env)?;
+        let mut found: Vec<(Codec, bool)> = Vec::new();
+        for index in 0..count {
+            let info = infos.get_element(env, index)?;
+            let encoder = env
+                .call_method(
+                    &info,
+                    jni::jni_str!("isEncoder"),
+                    jni::jni_sig!("()Z"),
+                    &[] as &[JValue],
+                )?
+                .z()?;
+            if encoder {
+                continue;
+            }
+            let name = env
+                .call_method(
+                    &info,
+                    jni::jni_str!("getName"),
+                    jni::jni_sig!("()Ljava/lang/String;"),
+                    &[] as &[JValue],
+                )?
+                .l()?;
+            let name: JString = env.cast_local::<JString>(name)?;
+            let name = name.try_to_string(env)?;
+            let hardware = match env.call_method(
+                &info,
+                jni::jni_str!("isHardwareAccelerated"),
+                jni::jni_sig!("()Z"),
+                &[] as &[JValue],
+            ) {
+                Ok(value) => value.z().unwrap_or(true),
+                Err(_) => {
+                    // Android 9 has no isHardwareAccelerated(): the codec name
+                    // says whether it is the platform's software decoder.
+                    env.exception_clear();
+                    !name.starts_with("OMX.google.") && !name.starts_with("c2.android.")
+                }
+            };
+            let types = env
+                .call_method(
+                    &info,
+                    jni::jni_str!("getSupportedTypes"),
+                    jni::jni_sig!("()[Ljava/lang/String;"),
+                    &[] as &[JValue],
+                )?
+                .l()?;
+            let types = env.cast_local::<JObjectArray>(types)?;
+            let type_count = types.len(env)?;
+            for t in 0..type_count {
+                let ty = types.get_element(env, t)?;
+                let ty: JString = env.cast_local::<JString>(ty)?;
+                let ty_name = ty.try_to_string(env)?;
+                let codec = match ty_name.as_str() {
+                    "video/hevc" => Codec::Hevc,
+                    "video/av01" => Codec::Av1,
+                    _ => continue,
+                };
+                if found.iter().any(|(c, _)| *c == codec) {
+                    continue;
+                }
+                let caps = env
+                    .call_method(
+                        &info,
+                        jni::jni_str!("getCapabilitiesForType"),
+                        jni::jni_sig!(
+                            "(Ljava/lang/String;)Landroid/media/MediaCodecInfo$CodecCapabilities;"
+                        ),
+                        &[JValue::Object(&ty)],
+                    )?
+                    .l()?;
+                let video = env
+                    .call_method(
+                        &caps,
+                        jni::jni_str!("getVideoCapabilities"),
+                        jni::jni_sig!("()Landroid/media/MediaCodecInfo$VideoCapabilities;"),
+                        &[] as &[JValue],
+                    )?
+                    .l()?;
+                if video.is_null() {
+                    continue;
+                }
+                let supported = env
+                    .call_method(
+                        &video,
+                        jni::jni_str!("isSizeSupported"),
+                        jni::jni_sig!("(II)Z"),
+                        &[JValue::Int(width as i32), JValue::Int(height as i32)],
+                    )?
+                    .z()?;
+                if supported {
+                    found.push((codec, hardware));
+                }
+            }
+        }
+        Ok(found)
+    });
+    let found = match probe {
+        Ok(found) => found,
+        Err(error) => {
+            log::debug!("MediaCodec decoder probe failed: {error:?}");
+            return Vec::new();
+        }
+    };
+    let mut out: Vec<Decoder> = Vec::new();
+    for codec in [Codec::Hevc, Codec::Av1] {
+        let Some(&(_, hardware)) = found
+            .iter()
+            .find(|(c, hardware)| *c == codec && *hardware)
+            .or_else(|| found.iter().find(|(c, _)| *c == codec))
+        else {
+            continue;
+        };
+        out.push(Decoder {
+            codec,
+            chroma444: false,
+            bit10: false,
+            width,
+            height,
+            hardware,
+            av1_visible_size: true,
+        });
+    }
+    out
 }

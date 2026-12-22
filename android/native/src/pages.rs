@@ -553,7 +553,7 @@ pub(crate) fn stream_of(model: Model) -> StreamSettings {
             0
         },
         fps: model.fps,
-        codec: Some(farwing_protocol::session::Codec::H264),
+        codec: None,
         weak_network: match model.weak {
             Weak::Bitrate => farwing_protocol::session::WeakNetwork::Bitrate,
             Weak::FrameRate => farwing_protocol::session::WeakNetwork::FrameRate,
