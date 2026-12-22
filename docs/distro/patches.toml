@@ -330,7 +330,7 @@ paths = [
   "android/native/tools/ui-preview/src/main.rs",
   "docs/dev/android-controller-plan.md",
 ]
-include = "Android 被控声音播放与手机麦克风上行/被控麦克风监听、多屏与画中画/摄像头查看与参数/显示与虚拟屏及超级屏拓扑、FILE v2 双栏文件传输与 SAF/MediaStore 存储适配、图片与文件列表剪贴板、共享状态机驱动的协作画笔、内置锐化/滤镜/准星/网格模块、10-bit HEVC 与 4:4:4 无损解码声明和色彩映射、扩展设置与相关测试。"
+include = "Android 被控声音播放与手机麦克风上行/被控麦克风监听、多屏与画中画/摄像头查看与参数/显示与虚拟屏及超级屏拓扑、FILE v2 双栏文件传输与 SAF/MediaStore 存储适配、图片与文件列表剪贴板、共享状态机驱动的协作画笔、内置锐化/滤镜/准星/网格模块、10-bit HEVC 与 4:4:4 无损解码声明和色彩映射、扩展设置与相关测试；观看页本地画面缩放平移（ui/viewport.rs）、双指智能识别/短按拖拽/双击缩放与轻震动反馈（ui/gesture.rs、haptics.rs）及「操作」面板缩放与手势开关。"
 exclude = "手机摄像头推流给被控桌面（协议 SessionBody 无此上行消息类型）、Windows DLL 与子进程插件宿主及私有插件 ABI、共享 crates/ 与 src/ 通用逻辑修改、其他平台代码。"
 reason = "依赖 Android 生命周期、NDK MediaCodec 与 JNI/DEX 类加载、farwing-audio 原生播放与采集后端、MediaStore/SAF 及运行时权限等平台接口；上游 Farwing 不维护本仓库的 android/ 主控工程，按 ownership.md §1 第 2 类与 §3 归核心代码 fork-core（延续 YD-004）。"
-verify = "host-preview 全量 cargo test（213 项通过）与 cargo apk build --lib（arm64 与 x86_64）交叉编译链接通过；真机音频路由、外设键鼠、文件权限跳转、标注与多屏交互按 PR 验收清单核对。"
+verify = "host-preview 全量 cargo test（244 项通过，含双指智能识别/锁定互斥/双击缩放/短按拖拽/黑边第二指与本地视口变换测试）与 cargo apk build --lib（arm64）交叉编译链接打包签名通过；真机音频路由、双指手感与震动反馈、外设键鼠、文件权限跳转、标注与多屏交互按 PR 验收清单核对。"

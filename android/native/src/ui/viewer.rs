@@ -18,6 +18,7 @@ use super::layout::{self, Layout, Sheet};
 use super::panels::{self, Section, Slot, Typing};
 use super::theme::{self, ACCENT_LIGHT, MUTED, SMALL, TEXT, TINY};
 use super::transport::Tier;
+use super::viewport::{Viewport, ZoomPreset};
 
 /// What the viewer's controls asked for.
 #[derive(Default)]
@@ -29,6 +30,11 @@ pub struct ViewerAction {
     pub quality: Option<Tier>,
     /// The other way of driving, from the 直接触控 / 触控板 chip.
     pub toggle_mode: bool,
+    pub zoom_preset: Option<ZoomPreset>,
+    pub toggle_smart_gestures: bool,
+    pub toggle_two_finger_right: bool,
+    pub toggle_haptics: bool,
+    pub haptic_events: Vec<gesture::Haptic>,
     /// The other way of getting text across, from the 直输 / 整段输入 chip.
     pub typing: Option<Typing>,
     /// A key chip, by HID usage: sent with whatever modifiers are latched.
@@ -72,6 +78,10 @@ pub struct Picture<'a> {
     /// The 触控板 pointer, normalized to the picture. Drawn only while the
     /// token is held in that mode: a finger cannot see where it is aiming.
     pub cursor: Option<egui::Pos2>,
+    pub zoom: f32,
+    pub smart_gestures: bool,
+    pub two_finger_right: bool,
+    pub haptics: bool,
     /// The modifiers latched on the key bar, so the chips can say so.
     pub latched: &'a [u32],
 }
@@ -171,22 +181,32 @@ impl Mouse {
 
 /// egui-winit mirrors the first finger as a primary pointer. Keep the raw
 /// touch gestures but never feed that pointer to the physical mouse path.
+///
+/// `picture` is the full (possibly zoomed) picture rectangle in screen
+/// coordinates and `area` is the viewer surface. Touches may START anywhere
+/// in `area` outside HUD controls so a second finger in a portrait letterbox
+/// band joins two-finger gestures instead of being dropped.
 fn drive(
     events: &[Event],
     gesture: &mut Gesture,
     mouse: &mut Mouse,
-    target: Rect,
+    area: Rect,
+    picture: Rect,
+    holding: bool,
     hud: &Layout,
+    blocked: Option<Rect>,
 ) -> Vec<Action> {
-    let free = |pos| target.contains(pos) && !hud.contains(pos);
+    let outside_hud = |pos: Pos2| {
+        !hud.contains(pos) && !blocked.is_some_and(|rect| rect.contains(pos))
+    };
+    let free_touch = |pos: Pos2| area.contains(pos) && outside_hud(pos);
+    let free_mouse = |pos: Pos2| picture.contains(pos) && outside_hud(pos);
     let now = std::time::Instant::now();
     let mut out = Vec::new();
     let mut events = events.iter().peekable();
     while let Some(event) = events.next() {
         match *event {
             Event::Touch { id, phase, pos, .. } => {
-                // egui-winit appends the primary finger’s echoes immediately
-                // after Touch. Do not drop unrelated mouse events in the frame.
                 if matches!(phase, TouchPhase::Start | TouchPhase::Move) {
                     events.next_if(|e| matches!(e, Event::PointerMoved(p) if *p == pos));
                 }
@@ -199,14 +219,14 @@ fn drive(
                 if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
                     events.next_if(|e| matches!(e, Event::PointerGone));
                 }
-                let local = (pos - target.min).to_pos2();
+                let local = (pos - picture.min).to_pos2();
                 match phase {
-                    TouchPhase::Start if free(pos) && mouse.held == 0 => {
-                        out.extend(gesture.down(id.0, local, target.size(), now));
+                    TouchPhase::Start if free_touch(pos) && mouse.held == 0 => {
+                        out.extend(gesture.down(id.0, local, picture.size(), now));
                     }
                     TouchPhase::Start => {}
-                    TouchPhase::Move => out.extend(gesture.moved(id.0, local, target.size(), now)),
-                    TouchPhase::End => out.extend(gesture.up(id.0, local, target.size(), now)),
+                    TouchPhase::Move => out.extend(gesture.moved(id.0, local, picture.size(), now)),
+                    TouchPhase::End => out.extend(gesture.up(id.0, local, picture.size(), now)),
                     TouchPhase::Cancel => out.extend(gesture.cancel(id.0)),
                 }
             }
@@ -215,10 +235,10 @@ fn drive(
                 out.extend(gesture.release());
                 break;
             }
-            Event::PointerMoved(pos) => {
+            Event::PointerMoved(pos) if holding => {
                 mouse.at = Some(pos);
-                if mouse.held != 0 || (free(pos) && mouse.local == 0 && !gesture.active()) {
-                    Mouse::aim(pos, target, gesture, &mut out);
+                if mouse.held != 0 || (free_mouse(pos) && mouse.local == 0 && !gesture.active()) {
+                    Mouse::aim(pos, picture, gesture, &mut out);
                 }
             }
             Event::PointerButton {
@@ -226,14 +246,14 @@ fn drive(
                 button,
                 pressed,
                 ..
-            } => {
+            } if holding => {
                 mouse.at = Some(pos);
                 let button = BUTTONS[button as usize];
                 if pressed {
                     if (mouse.held | mouse.local) & button != 0 {
                         continue;
                     }
-                    if !free(pos) || gesture.active() {
+                    if !free_mouse(pos) || gesture.active() {
                         mouse.local |= button;
                         continue;
                     }
@@ -245,7 +265,7 @@ fn drive(
                     }
                     mouse.held &= !button;
                 }
-                Mouse::aim(pos, target, gesture, &mut out);
+                Mouse::aim(pos, picture, gesture, &mut out);
                 out.push(Action::Button {
                     button,
                     down: pressed,
@@ -253,12 +273,12 @@ fn drive(
             }
             Event::PointerGone => mouse.release(&mut out),
             Event::MouseWheel { unit, delta, .. }
-                if mouse.at.is_some_and(free) && mouse.local == 0 && !gesture.active() =>
+                if holding && mouse.at.is_some_and(free_mouse) && mouse.local == 0 && !gesture.active() =>
             {
                 let units = match unit {
                     egui::MouseWheelUnit::Point => gesture::WHEEL_UNITS_PER_POINT,
                     egui::MouseWheelUnit::Line => 120.0,
-                    egui::MouseWheelUnit::Page => target.height() * gesture::WHEEL_UNITS_PER_POINT,
+                    egui::MouseWheelUnit::Page => picture.height() * gesture::WHEEL_UNITS_PER_POINT,
                 };
                 let dx = (delta.x * units).round() as i32;
                 let dy = (delta.y * units).round() as i32;
@@ -278,14 +298,42 @@ fn drive(
 pub struct ViewerState {
     sheet: Option<Sheet>,
     mouse: Mouse,
+    pub viewport: Viewport,
+    screen_key: Option<i32>,
+    aspect: f32,
+    hint_until: Option<std::time::Instant>,
+    hint_shown: bool,
 }
 
 impl ViewerState {
-    /// Consume Back once per visible layer. The caller can leave the session
-    /// when the picture is the only layer left.
+    pub fn sync_screen(&mut self, screen_id: Option<i32>) {
+        if self.screen_key != screen_id {
+            self.screen_key = screen_id;
+            self.viewport.reset();
+        }
+    }
+
+    pub fn trigger_zoom_hint(&mut self) {
+        self.hint_shown = true;
+        self.hint_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+    }
+
+    fn note_zoom_change(&mut self, was_zoomed: bool) {
+        if self.viewport.is_zoomed() && !was_zoomed && !self.hint_shown {
+            self.hint_shown = true;
+            self.hint_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+        }
+    }
+
     pub fn back(&mut self, chrome: &mut super::hud::Hud) -> bool {
         self.mouse = Mouse::default();
         if self.sheet.take().is_some() {
+            chrome.show();
+            true
+        } else if self.viewport.is_zoomed() {
+            self.viewport.reset();
+            self.hint_until = None;
             chrome.show();
             true
         } else if chrome.visible() {
@@ -295,6 +343,14 @@ impl ViewerState {
             false
         }
     }
+}
+
+/// Bottom-center pill shown while zoomed; tapping it restores the fitted view.
+fn zoom_pill_rect(area: Rect) -> Rect {
+    Rect::from_center_size(
+        pos2(area.center().x, area.bottom() - 30.0),
+        vec2(118.0, 38.0),
+    )
 }
 
 const KEY_COLUMNS: usize = 5;
@@ -348,6 +404,13 @@ pub fn picture(
     if !view.chrome || (!holding && state.sheet == Some(Sheet::Shortcuts)) {
         state.sheet = None;
     }
+    if view.size.x > 0.0 && view.size.y > 0.0 {
+        let aspect = view.size.x / view.size.y;
+        if state.aspect > 0.0 && (aspect - state.aspect).abs() > 0.03 {
+            state.viewport.reset();
+        }
+        state.aspect = aspect;
+    }
     let tools: &[(Icon, &str)] = if view.texture.is_none() {
         state.sheet = None;
         if view.connecting {
@@ -379,19 +442,93 @@ pub fn picture(
         sheet: state.sheet,
         sheet_height: height,
     });
-    let target = hud.target;
     let texture = view
         .texture
         .filter(|_| view.size.x > 0.0 && view.size.y > 0.0);
+    let mut gesture = gesture;
+    if view.chrome {
+        hud.readout = readout(ui, &hud, &view, false);
+    }
+
+    if !holding {
+        state.mouse = Mouse::default();
+    }
+    let mut touch_acted = false;
+    let mut pill_rect = None;
+    if state.viewport.is_zoomed() && texture.is_some() && gesture.is_some() {
+        pill_rect = Some(zoom_pill_rect(area));
+    }
+    if let Some(g) = gesture.as_deref_mut() {
+        g.set_holding(holding);
+        g.set_zoomed(state.viewport.is_zoomed());
+        g.set_gesture_options(view.smart_gestures, view.two_finger_right, view.haptics);
+        let focused = ui.input(|i| i.focused);
+        let opened_now = state.sheet;
+        let can_drive = texture.is_some()
+            && focused
+            && opened_now.is_none()
+            && state.sheet.is_none();
+        let pre_full = state.viewport.full_rect(area, view.size);
+        let out = if can_drive {
+            ui.input(|i| drive(&i.events, g, &mut state.mouse, area, pre_full, holding, &hud, pill_rect))
+        } else {
+            let mut out = g.release();
+            state.mouse.release(&mut out);
+            out
+        };
+        let was_zoomed = state.viewport.is_zoomed();
+        let ops = g.take_local();
+        let had_local = !ops.is_empty();
+        for op in ops {
+            match op {
+                gesture::LocalEvent::Pinch { from, to, factor } => state.viewport.pinch(
+                    pre_full.min + from.to_vec2(),
+                    pre_full.min + to.to_vec2(),
+                    factor,
+                    area,
+                    view.size,
+                ),
+                gesture::LocalEvent::Pan { delta } => state.viewport.pan_by(delta, area, view.size),
+                gesture::LocalEvent::SmartZoom { pivot } => state.viewport.smart_zoom(
+                    pre_full.min + pivot.to_vec2(),
+                    area,
+                    view.size,
+                ),
+            }
+        }
+        if holding && view.control.mode == gesture::Mode::Trackpad && state.viewport.is_zoomed() {
+            state.viewport.keep_in_view(g.cursor(), area, view.size);
+        }
+        state.note_zoom_change(was_zoomed);
+        for h in g.take_haptics() {
+            action.haptic_events.push(h);
+        }
+        if had_local {
+            ui.ctx().request_repaint();
+        }
+        let now = std::time::Instant::now();
+        if let Some(delay) = g.next_repaint_in(now) {
+            ui.ctx().request_repaint_after(delay);
+        }
+        touch_acted = g.acted() || g.multi_touched() || (holding && !out.is_empty());
+        if holding && !out.is_empty() {
+            send(&out);
+        }
+    }
+
+    let full_rect = state.viewport.full_rect(area, view.size);
     if let Some(texture) = texture {
-        ui.painter().image(
-            texture.id(),
-            target,
-            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        if let Some(at) = view.cursor {
-            draw_cursor(ui, target, at);
+        if let Some((vis, uv)) = state.viewport.draw_quad(area, view.size) {
+            ui.painter().image(texture.id(), vis, uv, Color32::WHITE);
+        }
+        let cursor_at = gesture
+            .as_deref()
+            .map(|g| g.cursor())
+            .or(view.cursor);
+        if view.cursor.is_some() {
+            if let Some(at) = cursor_at {
+                draw_cursor(ui, full_rect, at);
+            }
         }
     } else {
         let message = if !view.status.is_empty() {
@@ -417,7 +554,7 @@ pub fn picture(
     }
     let opened = state.sheet;
     if view.chrome {
-        hud.readout = readout(ui, &hud, &view);
+        hud.readout = readout(ui, &hud, &view, true);
         if let Some(bar) = hud.bar {
             bar_tools(ui, bar, hud.back, &view, action);
             if action.close && opened.is_some() {
@@ -463,24 +600,46 @@ pub fn picture(
         }
     }
 
+    if let Some(preset) = action.zoom_preset.take() {
+        let was_zoomed = state.viewport.is_zoomed();
+        let anchor = match (&gesture, view.control.mode) {
+            (Some(g), gesture::Mode::Trackpad) => state.viewport.to_screen(g.cursor(), area, view.size),
+            _ => area.center(),
+        };
+        state.viewport.set_zoom(preset.factor(), anchor, area, view.size);
+        state.note_zoom_change(was_zoomed);
+        state.sheet = None;
+        ui.ctx().request_repaint();
+    }
+
     if background.clicked()
         && let Some(pos) = background.interact_pointer_pos()
         && !hud.contains(pos)
+        && !pill_rect.is_some_and(|r| r.contains(pos))
+        && !touch_acted
     {
         if opened.is_some() {
             state.sheet = None;
-            // Tapping the picture closes the sheet, but it must not also
-            // toggle the controls: the sheet is a place of its own.
-        } else if !holding || !target.contains(pos) || texture.is_none() {
+        } else if !holding || !hud.target.contains(pos) || texture.is_none() {
             *tapped = true;
         }
     }
     let interrupt = action.close || action.reconnect || action.settings || action.keyboard;
+    if interrupt {
+        if let Some(g) = gesture.as_deref_mut() {
+            let mut rel = g.release();
+            state.mouse.release(&mut rel);
+            if holding && !rel.is_empty() {
+                send(&rel);
+            }
+        }
+    }
     if interrupt || *tapped {
         state.sheet = None;
     }
     action.interacting = opened.is_some()
         || state.sheet.is_some()
+        || gesture.as_deref().is_some_and(|g| g.active())
         || ui.input(|i| {
             i.pointer.press_origin().is_some_and(|p| hud.contains(p))
                 || (i.pointer.any_released()
@@ -490,36 +649,68 @@ pub fn picture(
         ui.ctx().request_repaint();
     }
 
-    if let Some(gesture) = gesture {
-        // The first click outside a sheet dismisses it, never the remote
-        // window behind it. Release any capture before opening the keyboard, a
-        // sheet or another page — the corresponding up may never arrive.
-        let focused = ui.input(|i| i.focused);
-        let can_drive = holding
-            && texture.is_some()
-            && focused
-            && !interrupt
-            && opened.is_none()
-            && state.sheet.is_none();
-        let out = if can_drive {
-            ui.input(|i| drive(&i.events, gesture, &mut state.mouse, target, &hud))
-        } else {
-            let mut out = gesture.release();
-            state.mouse.release(&mut out);
-            out
-        };
-        if gesture.active() {
-            ui.ctx().request_repaint_after(gesture::LONG_PRESS);
-        }
-        if view.cursor.is_some() && out.iter().any(|a| matches!(a, Action::Move { .. })) {
+    if state.viewport.is_zoomed() && texture.is_some() && gesture.is_some() {
+        let pill = pill_rect.unwrap_or_else(|| zoom_pill_rect(area));
+        let response = ui.interact(pill, ui.id().with("viewer-zoom-reset"), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "还原缩放")
+        });
+        ui.painter().rect(
+            pill,
+            18,
+            Color32::from_black_alpha(218),
+            Stroke::new(1.0, theme::ACCENT),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            pill.center(),
+            Align2::CENTER_CENTER,
+            format!("{:.1}× 还原", state.viewport.zoom),
+            FontId::proportional(SMALL),
+            ACCENT_LIGHT,
+        );
+        if response.clicked() {
+            state.viewport.reset();
+            if let Some(g) = gesture.as_deref_mut() {
+                let _ = g.release();
+            }
+            state.mouse = Mouse::default();
+            state.hint_until = None;
+            action.interacting = true;
             ui.ctx().request_repaint();
         }
-        if !out.is_empty() {
-            send(&out);
+        if let Some(until) = state.hint_until {
+            let now = std::time::Instant::now();
+            if now < until && state.sheet.is_none() {
+                let text = if view.control.mode == gesture::Mode::Trackpad {
+                    "以光标为中心缩放 · 视野自动跟随光标 · 双指双击还原"
+                } else {
+                    "单指拨动画面 · 双指滑滚轮 · 双指双击还原"
+                };
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    text.to_owned(),
+                    FontId::proportional(TINY),
+                    TEXT,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width((area.width() - 32.0).max(40.0));
+                let galley = ui.painter().layout_job(job);
+                let gpos = pos2(
+                    area.center().x - galley.size().x * 0.5,
+                    pill.top() - galley.size().y - 10.0,
+                );
+                ui.painter().rect_filled(
+                    Rect::from_min_size(gpos - vec2(8.0, 4.0), galley.size() + vec2(16.0, 8.0)),
+                    8,
+                    Color32::from_black_alpha(195),
+                );
+                ui.painter().galley(gpos, galley, TEXT);
+                ui.ctx().request_repaint_after(until.saturating_duration_since(now));
+            } else if now >= until {
+                state.hint_until = None;
+            }
         }
     }
 }
-
 /// The arrow drawn for the 触控板 pointer, in the pointer's own units: the
 /// tip is the click point, and the shaft joins the arrowhead's lower edge.
 const ARROW: [Vec2; 7] = [
@@ -734,7 +925,7 @@ fn bar_tools(
 /// draws them: small, monospaced, in a corner, and out of the way. They are
 /// not a control, so they sit in the one place a finger does not reach for —
 /// and a tap on them still must not fall through to the desktop.
-fn readout(ui: &egui::Ui, hud: &Layout, view: &Picture<'_>) -> Option<Rect> {
+fn readout(ui: &egui::Ui, hud: &Layout, view: &Picture<'_>, paint: bool) -> Option<Rect> {
     let mut lines = view
         .stats
         .lines()
@@ -780,6 +971,9 @@ fn readout(ui: &egui::Ui, hud: &Layout, view: &Picture<'_>) -> Option<Rect> {
     if hud.sheet.is_some_and(|pane| pane.intersects(rect)) {
         return None;
     }
+    if !paint {
+        return Some(rect);
+    }
     if rect.intersects(hud.target) {
         p.rect_filled(
             rect,
@@ -804,6 +998,7 @@ fn readout(ui: &egui::Ui, hud: &Layout, view: &Picture<'_>) -> Option<Rect> {
 fn section(ui: &mut egui::Ui, section: &Section, view: &Picture<'_>, action: &mut ViewerAction) {
     let note = match section.readout {
         panels::Readout::None => String::new(),
+        panels::Readout::Zoom => format!("{:.1}×", view.zoom),
         panels::Readout::Control => view.control.word().to_owned(),
         panels::Readout::Stream => {
             if view.limit.is_empty() {
@@ -817,6 +1012,7 @@ fn section(ui: &mut egui::Ui, section: &Section, view: &Picture<'_>, action: &mu
         panels::Readout::Control if view.control.holding() => theme::GREEN,
         panels::Readout::Control if view.control.state == ControlState::Asking => theme::AMBER,
         panels::Readout::Control => ACCENT_LIGHT,
+        panels::Readout::Zoom => ACCENT_LIGHT,
         _ => MUTED,
     };
     caption(ui, section.title, &note, color);
@@ -824,16 +1020,24 @@ fn section(ui: &mut egui::Ui, section: &Section, view: &Picture<'_>, action: &mu
         let slots = row.entries;
         for (slot, rect) in slots.iter().zip(row_rects(ui, slots.len())) {
             let picked = picked(*slot, view);
+            let is_toggle = matches!(
+                slot,
+                Slot::SmartGestures | Slot::TwoFingerRight | Slot::Haptics
+            );
             let color = if *slot == Slot::Close {
                 theme::RED
             } else {
                 TEXT
             };
-            if !chip(ui, rect, slot.label(), picked, color) || picked {
+            if !chip(ui, rect, slot.label(), picked, color) || (picked && !is_toggle) {
                 continue;
             }
             match *slot {
                 Slot::Mode(_) => action.toggle_mode = true,
+                Slot::Zoom(preset) => action.zoom_preset = Some(preset),
+                Slot::SmartGestures => action.toggle_smart_gestures = true,
+                Slot::TwoFingerRight => action.toggle_two_finger_right = true,
+                Slot::Haptics => action.toggle_haptics = true,
                 Slot::Typing(typing) => action.typing = Some(typing),
                 Slot::Settings => action.settings = true,
                 Slot::Reconnect => action.reconnect = true,
@@ -857,6 +1061,10 @@ fn picked(slot: Slot, view: &Picture<'_>) -> bool {
         Slot::Mode(mode) => view.control.mode == mode,
         Slot::Typing(typing) => view.typing == typing,
         Slot::Quality(tier) => view.held == tier,
+        Slot::Zoom(preset) => preset.matches(view.zoom),
+        Slot::SmartGestures => view.smart_gestures,
+        Slot::TwoFingerRight => view.two_finger_right,
+        Slot::Haptics => view.haptics,
         _ => false,
     }
 }
@@ -997,6 +1205,16 @@ fn chip(ui: &egui::Ui, rect: Rect, text: &str, picked: bool, color: Color32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_drive(
+        events: &[Event],
+        gesture: &mut Gesture,
+        mouse: &mut Mouse,
+        target: Rect,
+        hud: &Layout,
+    ) -> Vec<Action> {
+        super::drive(events, gesture, mouse, hud.area, target, true, hud, None)
+    }
     use crate::ui::layout::Style;
 
     fn area(width: f32, height: f32) -> Rect {
@@ -1039,7 +1257,7 @@ mod tests {
         let at = pos2(240.0, 180.0);
         let moved = Action::Move { x: 0.25, y: 0.5 };
         assert_eq!(
-            drive(
+            run_drive(
                 &[Event::PointerMoved(at)],
                 &mut gesture,
                 &mut mouse,
@@ -1050,7 +1268,7 @@ mod tests {
         );
         assert_eq!(gesture.cursor(), pos2(0.25, 0.5));
         assert_eq!(
-            drive(&[wheel(0.5, -1.0)], &mut gesture, &mut mouse, target, &hud),
+            run_drive(&[wheel(0.5, -1.0)], &mut gesture, &mut mouse, target, &hud),
             [Action::Wheel { dx: 60, dy: -120 }]
         );
         for (key, mask) in [
@@ -1061,7 +1279,7 @@ mod tests {
             (PointerButton::Extra2, 64),
         ] {
             assert_eq!(
-                drive(
+                run_drive(
                     &[button(at, key, true)],
                     &mut gesture,
                     &mut mouse,
@@ -1078,7 +1296,7 @@ mod tests {
             );
             let outside = pos2(799.0, 180.0);
             assert_eq!(
-                drive(
+                run_drive(
                     &[Event::PointerMoved(outside), button(outside, key, false)],
                     &mut gesture,
                     &mut mouse,
@@ -1120,9 +1338,9 @@ mod tests {
             Event::PointerMoved(remote),
             button(remote, key, false),
         ];
-        assert!(drive(&local_drag, &mut gesture, &mut mouse, target, &hud).is_empty());
+        assert!(run_drive(&local_drag, &mut gesture, &mut mouse, target, &hud).is_empty());
         for lost in [Event::PointerGone, Event::WindowFocused(false)] {
-            drive(
+            run_drive(
                 &[
                     button(remote, key, true),
                     button(remote, PointerButton::Middle, true),
@@ -1133,7 +1351,7 @@ mod tests {
                 &hud,
             );
             assert_eq!(
-                drive(
+                run_drive(
                     &[lost, wheel(0.0, 2.0)],
                     &mut gesture,
                     &mut mouse,
@@ -1185,8 +1403,8 @@ mod tests {
             ]
         };
         let rail = hud.rail.expect("rail");
-        assert!(drive(&tap(rail.center()), &mut gesture, &mut mouse, target, &hud).is_empty());
-        let out = drive(
+        assert!(run_drive(&tap(rail.center()), &mut gesture, &mut mouse, target, &hud).is_empty());
+        let out = run_drive(
             &tap(target.center()),
             &mut gesture,
             &mut mouse,
@@ -1226,6 +1444,10 @@ mod tests {
             alias: "Workstation".to_owned(),
             control,
             cursor: None,
+            zoom: 1.0,
+            smart_gestures: true,
+            two_finger_right: true,
+            haptics: false,
             latched: &[],
         }
     }
@@ -1429,6 +1651,7 @@ mod tests {
                     held: gesture::LEFT,
                     local: gesture::RIGHT,
                 },
+                ..Default::default()
             };
             assert!(state.back(&mut hud));
             assert!(state.sheet.is_none() && hud.visible());
@@ -1520,4 +1743,124 @@ mod tests {
         }
         measured
     }
-}
+
+    fn touch_ev(id: u64, phase: TouchPhase, pos: Pos2) -> Event {
+        Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        }
+    }
+
+    fn hud_rail_blocks(h: &Harness, pos: Pos2) -> bool {
+        let layout = Layout::new(layout::Input {
+            area: h.screen,
+            size: vec2(1920.0, 1080.0),
+            chrome: true,
+            tools: 4,
+            sheet: None,
+            sheet_height: 0.0,
+        });
+        layout.rail.is_some_and(|r| r.contains(pos))
+    }
+
+    impl Harness {
+        fn tap_two(&mut self, a: Pos2, b: Pos2) {
+            self.tick(vec![touch_ev(11, TouchPhase::Start, a), touch_ev(22, TouchPhase::Start, b)]);
+            self.tick(vec![touch_ev(11, TouchPhase::End, a), touch_ev(22, TouchPhase::End, b)]);
+        }
+    }
+
+    #[test]
+    fn portrait_letterbox_second_finger_joins_pinch_and_pill_restores_fit() {
+        let screen = area(411.0, 891.0);
+        let mut h = Harness::new(screen, true);
+        let fit = layout::picture_rect(screen, vec2(1920.0, 1080.0));
+        let p1 = pos2(120.0, fit.center().y);
+        let p2 = pos2(210.0, fit.bottom() + 45.0);
+        assert!(!hud_rail_blocks(&h, p2), "p2 clear of rail");
+        h.tick(vec![touch_ev(1, TouchPhase::Start, p1), touch_ev(2, TouchPhase::Start, p2)]);
+        // Finger 1's initial landing hover Move is normal in direct touch; the
+        // pinch itself and its lift must emit zero remote traffic.
+        h.sent.clear();
+        for step in 1..=8 {
+            let k = step as f32 * 12.0;
+            h.tick(vec![
+                touch_ev(1, TouchPhase::Move, pos2(p1.x - k, p1.y - k * 0.3)),
+                touch_ev(2, TouchPhase::Move, pos2(p2.x + k, p2.y + k * 0.3)),
+            ]);
+        }
+        h.tick(vec![touch_ev(1, TouchPhase::End, p1), touch_ev(2, TouchPhase::End, p2)]);
+        assert!(h.state.viewport.is_zoomed(), "pinch zoomed: {}", h.state.viewport.zoom);
+        assert!(h.sent.is_empty(), "pinch zero remote traffic: {:?}", h.sent);
+        assert_eq!(h.toggles, 0);
+        h.tick(vec![]);
+        let pill = zoom_pill_rect(screen);
+        h.tap(pill.center());
+        assert!(!h.state.viewport.is_zoomed());
+        assert!(h.sent.is_empty(), "pill sent nothing: {:?}", h.sent);
+    }
+
+    #[test]
+    fn parallel_two_finger_swipe_scrolls_remote_without_local_zoom() {
+        let screen = area(411.0, 891.0);
+        let mut h = Harness::new(screen, true);
+        let fit = layout::picture_rect(screen, vec2(1920.0, 1080.0));
+        let y0 = fit.center().y;
+        let a0 = pos2(150.0, y0);
+        let b0 = pos2(210.0, y0);
+        h.tick(vec![touch_ev(1, TouchPhase::Start, a0), touch_ev(2, TouchPhase::Start, b0)]);
+        for step in 1..=10 {
+            let dy = step as f32 * -6.0;
+            h.tick(vec![
+                touch_ev(1, TouchPhase::Move, pos2(a0.x, a0.y + dy)),
+                touch_ev(2, TouchPhase::Move, pos2(b0.x, b0.y + dy)),
+            ]);
+        }
+        h.tick(vec![touch_ev(1, TouchPhase::End, pos2(a0.x, y0 - 60.0)), touch_ev(2, TouchPhase::End, pos2(b0.x, y0 - 60.0))]);
+        assert!(!h.state.viewport.is_zoomed());
+        assert!(h.sent.iter().any(|a| matches!(a, Action::Wheel { dy, .. } if *dy < 0)), "{}", h.sent.len());
+        assert!(!h.sent.iter().any(|a| matches!(a, Action::Button { .. })));
+        assert_eq!(h.toggles, 0);
+    }
+
+    #[test]
+    fn two_finger_double_tap_zooms_without_right_click_and_back_resets_zoom() {
+        let screen = area(411.0, 891.0);
+        let mut h = Harness::new(screen, true);
+        let c = screen.center();
+        h.tap_two(c - vec2(20.0, 0.0), c + vec2(20.0, 0.0));
+        h.tap_two(c - vec2(20.0, 0.0), c + vec2(20.0, 0.0));
+        assert!(h.state.viewport.is_zoomed());
+        assert!((h.state.viewport.zoom - 2.5).abs() < 1e-3);
+        assert!(h.sent.iter().all(|a| !matches!(a, Action::Button { button: gesture::RIGHT, .. })));
+        let mut chrome = super::super::hud::Hud::showing();
+        assert!(h.state.back(&mut chrome));
+        assert!(!h.state.viewport.is_zoomed());
+        assert!(chrome.visible());
+    }
+
+    #[test]
+    fn watching_mode_supports_local_pinch_zoom_and_clean_tap_still_toggles() {
+        let screen = area(411.0, 891.0);
+        let mut w = Harness::new(screen, false);
+        let fit = layout::picture_rect(screen, vec2(1920.0, 1080.0));
+        let a0 = pos2(160.0, fit.center().y);
+        let b0 = pos2(220.0, fit.center().y);
+        w.tick(vec![touch_ev(1, TouchPhase::Start, a0), touch_ev(2, TouchPhase::Start, b0)]);
+        for step in 1..=8 {
+            let k = step as f32 * 10.0;
+            w.tick(vec![
+                touch_ev(1, TouchPhase::Move, pos2(a0.x - k, a0.y)),
+                touch_ev(2, TouchPhase::Move, pos2(b0.x + k, b0.y)),
+            ]);
+        }
+        w.tick(vec![touch_ev(1, TouchPhase::End, pos2(a0.x - 80.0, a0.y)), touch_ev(2, TouchPhase::End, pos2(b0.x + 80.0, b0.y))]);
+        assert!(w.state.viewport.is_zoomed());
+        assert!(w.sent.is_empty());
+        assert_eq!(w.toggles, 0);
+        w.tap(screen.center());
+        assert_eq!(w.toggles, 1);
+    }}

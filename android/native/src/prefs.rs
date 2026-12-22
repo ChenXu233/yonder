@@ -100,7 +100,14 @@ pub struct Preferences {
     /// pointer where it was and moves it by the finger's delta. Remembered
     /// across sessions, because it is a habit, not a per-device setting.
     pub trackpad: bool,
-    /// How the phone's keyboard gets text across: true types straight into
+    /// Smart two-finger recognition (pinch local zoom vs parallel scroll);
+    /// false keeps legacy two-finger drag = wheel and instant two-finger tap.
+    pub smart_gestures: bool,
+    /// Two-finger tap opens the remote right-click menu (after a short window
+    /// that lets a two-finger double tap zoom instead).
+    pub two_finger_right: bool,
+    /// Light phone haptics on pinch lock and drag arming.
+    pub gesture_haptics: bool,    /// How the phone's keyboard gets text across: true types straight into
     /// the remote caret, false collects a string in a field and sends it
     /// whole. Also a habit, so it is kept the same way.
     pub direct_typing: bool,
@@ -151,6 +158,9 @@ impl Default for Preferences {
             stream: default_stream(),
             devices: BTreeMap::new(),
             trackpad: false,
+            smart_gestures: true,
+            two_finger_right: true,
+            gesture_haptics: true,
             direct_typing: true,
             audio_volume: 100,
             audio_muted: false,
@@ -488,5 +498,18 @@ mod tempdir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod gesture_pref_tests {
+    use super::Preferences;
+
+    #[test]
+    fn gesture_preferences_default_on_and_backfill_missing_json() {
+        let p = Preferences::default();
+        assert!(p.smart_gestures && p.two_finger_right && p.gesture_haptics);
+        let old: Preferences = serde_json::from_str("{}").expect("defaults from empty json");
+        assert!(old.smart_gestures && old.two_finger_right && old.gesture_haptics);
     }
 }

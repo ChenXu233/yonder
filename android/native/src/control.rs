@@ -225,7 +225,9 @@ impl ControlChannel {
         };
         for action in actions {
             match *action {
-                crate::ui::gesture::Action::Move { x, y } => mouse.absolute(OWNER, screen, x, y),
+                crate::ui::gesture::Action::Move { x, y } => {
+                    mouse.absolute(OWNER, screen, wire_unit(x), wire_unit(y))
+                }
                 crate::ui::gesture::Action::Button { button, down } => {
                     mouse.button(OWNER, button, down)
                 }
@@ -256,5 +258,23 @@ impl ControlChannel {
         for modifier in modifiers.iter().rev() {
             mouse.key(OWNER, *modifier, false);
         }
+    }
+}
+
+fn wire_unit(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.0, 0.999_999)
+    } else {
+        0.5
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn edge_coordinates_stay_inside_the_open_unit_interval() {
+        assert_eq!(super::wire_unit(1.0), 0.999_999);
+        assert_eq!(super::wire_unit(-0.5), 0.0);
+        assert_eq!(super::wire_unit(f64::NAN), 0.5);
     }
 }

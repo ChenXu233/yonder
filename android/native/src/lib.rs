@@ -35,6 +35,7 @@ mod editor;
 mod file_saf;
 mod file_transfer;
 mod files_page;
+mod haptics;
 mod ime;
 mod intent;
 mod keyboard;

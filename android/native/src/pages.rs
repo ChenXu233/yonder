@@ -205,6 +205,7 @@ impl crate::ControllerApp {
                     held_by: token.as_ref().and_then(|control| control.held_by()),
                     mode: self.gesture.mode(),
                 };
+                let preview_zoom = self.viewer.viewport.zoom;
                 let cursor = (control.state == ui::viewer::ControlState::Holding
                     && control.mode == ui::gesture::Mode::Trackpad)
                     .then(|| self.gesture.cursor());
@@ -217,7 +218,6 @@ impl crate::ControllerApp {
                     .unwrap_or_default();
                 let latched = self.latched.usages();
                 let area = ui.available_rect_before_wrap();
-                let target = ui::layout::picture_rect(area, self.video_size);
                 if self.annotation.is_none()
                     && let Some(handle) = self.stream_handle()
                 {
@@ -233,6 +233,7 @@ impl crate::ControllerApp {
                         .as_ref()
                         .is_some_and(|s| s.enabled || (s.toggling && s.supported));
                 {
+                    self.viewer.sync_screen(self.current_viewed_screen());
                     let mut send = |actions: &[ui::gesture::Action]| {
                         if !drawing_overlay
                             && !clipboard_card_open
@@ -259,6 +260,10 @@ impl crate::ControllerApp {
                             alias,
                             control,
                             cursor,
+                            zoom: preview_zoom,
+                            smart_gestures: self.preferences.smart_gestures,
+                            two_finger_right: self.preferences.two_finger_right,
+                            haptics: self.preferences.gesture_haptics,
                             latched: &latched,
                         },
                         &mut action,
@@ -272,8 +277,30 @@ impl crate::ControllerApp {
                     );
                 }
 
+                for h in action.haptic_events.drain(..) {
+                    if !action.toggle_haptics {
+                        crate::haptics::perform(h);
+                    }
+                }
+                if action.toggle_smart_gestures {
+                    self.preferences.smart_gestures = !self.preferences.smart_gestures;
+                    self.save_preferences();
+                    self.chrome.hold();
+                }
+                if action.toggle_two_finger_right {
+                    self.preferences.two_finger_right = !self.preferences.two_finger_right;
+                    self.save_preferences();
+                    self.chrome.hold();
+                }
+                if action.toggle_haptics {
+                    self.preferences.gesture_haptics = !self.preferences.gesture_haptics;
+                    self.save_preferences();
+                    self.chrome.hold();
+                }
+
+                let target = self.viewer.viewport.full_rect(area, self.video_size);
                 if clipboard_card_open {
-                    self.paint_clipboard_card(ui, target);
+                    self.paint_clipboard_card(ui, area);
                     self.chrome.hold();
                 }
                 let screen_id = self.current_viewed_screen().unwrap_or(0);
@@ -287,12 +314,12 @@ impl crate::ControllerApp {
                     && self.pip_size.x > 0.0
                     && self.pip_size.y > 0.0
                 {
-                    let max_w = (target.width() * 0.28).clamp(120.0, 360.0);
-                    let pip_w = max_w.min(target.width() * 0.5);
+                    let max_w = (area.width() * 0.3).clamp(120.0, 360.0);
+                    let pip_w = max_w.min(area.width() * 0.5);
                     let pip_h =
-                        (pip_w * self.pip_size.y / self.pip_size.x).min(target.height() * 0.4);
+                        (pip_w * self.pip_size.y / self.pip_size.x).min(area.height() * 0.4);
                     let pip_rect = egui::Rect::from_min_size(
-                        egui::pos2(target.right() - pip_w - 12.0, target.top() + 44.0),
+                        egui::pos2(area.right() - pip_w - 12.0, area.top() + 64.0),
                         egui::vec2(pip_w, pip_h),
                     );
                     if pip_rect.width() > 10.0 && pip_rect.height() > 10.0 {
@@ -322,10 +349,12 @@ impl crate::ControllerApp {
                     let _ = egui::Area::new(egui::Id::new("yonder-picture-overlays"))
                         .order(egui::Order::Foreground)
                         .fixed_pos(target.min)
+                        .constrain(false)
                         .movable(false)
                         .interactable(false)
                         .show(ui.ctx(), |ui| {
                             ui.allocate_exact_size(target.size(), egui::Sense::hover());
+                            ui.shrink_clip_rect(area);
                             if draw_ink && let Some(tool) = tool_for_paint.as_ref() {
                                 crate::annotation_ui::paint_strokes(ui, target, tool, screen_id);
                             }

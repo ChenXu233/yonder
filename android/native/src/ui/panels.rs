@@ -3,6 +3,7 @@
 
 use super::gesture;
 use super::transport::Tier;
+use super::viewport::ZoomPreset;
 
 /// How the phone's keyboard gets text to the host.
 ///
@@ -52,6 +53,10 @@ impl Typing {
 pub enum Slot {
     Mode(gesture::Mode),
     Typing(Typing),
+    Zoom(ZoomPreset),
+    SmartGestures,
+    TwoFingerRight,
+    Haptics,
     Settings,
     Reconnect,
     Quality(Tier),
@@ -69,6 +74,10 @@ impl Slot {
         match self {
             Self::Mode(mode) => mode.label(),
             Self::Typing(typing) => typing.label(),
+            Self::Zoom(preset) => preset.label(),
+            Self::SmartGestures => "智能双指",
+            Self::TwoFingerRight => "双指右键",
+            Self::Haptics => "震动反馈",
             Self::Settings => "观看设置",
             Self::Reconnect => "重新连接",
             Self::Quality(tier) => tier.label(),
@@ -92,6 +101,7 @@ pub enum Readout {
     None,
     Control,
     Stream,
+    Zoom,
 }
 
 pub struct Section {
@@ -134,6 +144,28 @@ const SESSION: Section = Section {
     rows: &[row(&[Slot::Reconnect, Slot::Close])],
 };
 
+/// Local magnification and the two-finger recognizer options: available
+/// both while controlling and while only watching the picture.
+const ZOOM: Section = Section {
+    title: "画面缩放",
+    readout: Readout::Zoom,
+    rows: &[row(&[
+        Slot::Zoom(ZoomPreset::Fit),
+        Slot::Zoom(ZoomPreset::Detail),
+        Slot::Zoom(ZoomPreset::Fine),
+    ])],
+};
+
+const GESTURE_OPTIONS: Section = Section {
+    title: "双指与反馈",
+    readout: Readout::None,
+    rows: &[row(&[
+        Slot::SmartGestures,
+        Slot::TwoFingerRight,
+        Slot::Haptics,
+    ])],
+};
+
 pub const HOLDING: &[Section] = &[
     Section {
         title: "控制与输入",
@@ -146,15 +178,21 @@ pub const HOLDING: &[Section] = &[
             row(&[Slot::Typing(Typing::Direct), Slot::Typing(Typing::Segment)]),
         ],
     },
+    ZOOM,
+    GESTURE_OPTIONS,
     DISPLAY,
     SESSION_TOOLS,
     SESSION,
 ];
 
-pub const WATCHING: &[Section] = &[DISPLAY, SESSION_TOOLS, SESSION];
+pub const WATCHING: &[Section] = &[ZOOM, GESTURE_OPTIONS, DISPLAY, SESSION_TOOLS, SESSION];
 
 pub fn operations(holding: bool) -> &'static [Section] {
-    if holding { HOLDING } else { WATCHING }
+    if holding {
+        HOLDING
+    } else {
+        WATCHING
+    }
 }
 
 #[cfg(test)]

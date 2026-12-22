@@ -127,6 +127,17 @@ fn main() {
             s.open = Some("m4rf7w2qk6dt5nxe".into());
         }),
         // A watch-only session exposes display and connection controls.
+        ("17-viewer-zoomed", |s| {
+            s.control_shot(None);
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, screen());
+            s.viewer
+                .viewport
+                .set_zoom(2.5, area.center(), area, egui::vec2(1920.0, 1080.0));
+            s.viewer.trigger_zoom_hint();
+        }),
+        ("18-viewer-gesture-options", |s| {
+            s.control_shot(Some("操作"));
+        }),
         ("14-viewer-watch-operations", |s| {
             s.screen = Screen::Viewer;
             s.online = true;
@@ -447,6 +458,7 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                 mode: ui::gesture::Mode::Trackpad,
             };
             let cursor = state.controlling.then(|| egui::pos2(0.62, 0.44));
+            let preview_zoom = state.viewer.viewport.zoom;
             ui::viewer::picture(
                 ui,
                 &mut state.viewer,
@@ -468,6 +480,10 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                     alias,
                     control,
                     cursor,
+                    zoom: preview_zoom,
+                    smart_gestures: true,
+                    two_finger_right: true,
+                    haptics: true,
                     latched: &latched,
                 },
                 &mut action,

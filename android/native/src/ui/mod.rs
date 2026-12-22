@@ -16,3 +16,4 @@ pub mod settings;
 pub mod theme;
 pub mod transport;
 pub mod viewer;
+pub mod viewport;
