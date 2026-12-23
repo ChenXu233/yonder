@@ -111,6 +111,26 @@ class AndroidReleaseApkTests(unittest.TestCase):
             self.assertEqual(z0.read("lib/arm64-v8a/libfarwing_android.so"), b"so-arm64-v8a")
             self.assertEqual(z1.read("lib/armeabi-v7a/libfarwing_android.so"), b"so-armeabi-v7a")
 
+    def test_postprocess_release_manifest_passes_yonder_policy(self):
+        captured = {}
+        original = b.android_manifest.postprocess_apk_manifest
+        def fake_postprocess(apk, **kwargs):
+            captured.update(kwargs)
+            return apk
+        b.android_manifest.postprocess_apk_manifest = fake_postprocess
+        try:
+            b.postprocess_release_manifest(self.dir / "Yonder.apk", b.ROOT, {"K": "V"})
+        finally:
+            b.android_manifest.postprocess_apk_manifest = original
+        self.assertEqual(captured["profile"], "release")
+        self.assertEqual(captured["theme"], b.android_manifest.DEFAULT_THEME)
+        self.assertEqual(captured["orientation"], "fullUser")
+        self.assertEqual(captured["activity_name"], "cool.cnb.yonder.YonderActivity")
+        self.assertTrue(captured["has_code"])
+        self.assertIn("fontScale", captured["config_changes"])
+        self.assertIn("uiMode", captured["config_changes"])
+        self.assertIn("density", captured["config_changes"])
+
     def test_root_cargo_version_matches_repo(self):
         self.assertEqual(b.product_version(b.ROOT), b.product_version(b.ROOT))
 

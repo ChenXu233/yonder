@@ -208,6 +208,7 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
             extra_services=services,
             sdk_dir=self.tools["sdk"],
             build_tools_version=self.tools["build_tools"].name,
+            extra_files={"classes.dex": self.make_fake_dex(b"main-test")},
         )
         am.postprocess_apk_manifest(apk, **kwargs)
         # Idempotent second run on the already-processed APK.
@@ -235,6 +236,8 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
             expected_orientation="fullUser",
             required_config_changes=["orientation", "uiMode", "fontScale", "density"],
             expected_theme_present=True,
+            expected_activity_name="cool.cnb.yonder.YonderActivity",
+            expected_has_code=True,
             expected_services=services,
         )
         # Negative assertion paths must fail loudly.
@@ -331,6 +334,48 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             am.find_built_classes_dex(self.dir / "empty_target", profile="release", triple="aarch64-linux-android")
 
+    def make_fake_dex(self, tag: bytes, descriptor: bytes = b"Lcool/cnb/yonder/YonderActivity;") -> Path:
+        d = self.dir / "dex_fixtures"
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / (tag.decode("ascii", errors="ignore").replace("/", "_") + ".dex")
+        p.write_bytes(b"dex\n035\x00" + tag + b"\x00" * 64 + descriptor)
+        return p
+
+    def test_resolve_classes_dex_matches_apk_abi_and_rejects_wrong_dex(self):
+        # Realistic cargo-apk layout: target/<profile>/apk/Yonder.apk and
+        # target/<triple>/<profile>/build/farwing-android/<hash>/out/classes.dex.
+        target_root = self.dir / "fake_target"
+        apk_dir = target_root / "debug" / "apk"
+        apk_dir.mkdir(parents=True)
+        manifest_xml = apk_dir / "AndroidManifest.xml"
+        manifest_xml.write_text("<manifest/>", encoding="utf-8")
+        with zipfile.ZipFile(apk_dir / "Yonder.apk", "w") as z:
+            z.writestr("lib/arm64-v8a/libfarwing_android.so", b"\x7fELF")
+
+        def write_dex(triple: str, tag: bytes) -> Path:
+            out = target_root / triple / "debug" / "build" / "farwing-android" / ("h" + tag.decode()) / "out"
+            out.mkdir(parents=True, exist_ok=True)
+            p = out / "classes.dex"
+            p.write_bytes(b"dex\n035\x00" + tag + b"Lcool/cnb/yonder/YonderActivity;")
+            return p
+
+        arm64_dex = write_dex("aarch64-linux-android", b"arm64")
+        arm32_dex = write_dex("armv7-linux-androideabi", b"arm32")
+        # Make arm32 newer on disk: ABI matching must still pick arm64.
+        st = arm64_dex.stat().st_mtime_ns
+        os.utime(arm32_dex, ns=(st + 60_000_000_000, st + 60_000_000_000))
+        found = am.resolve_classes_dex(manifest_xml, profile="dev")
+        self.assertEqual(found, arm64_dex, "must resolve DEX matching the APK's lib/arm64-v8a ABI, not newest overall")
+
+        # A DEX missing the main activity class descriptor must fail loudly.
+        bad_out = target_root / "aarch64-linux-android" / "debug" / "build" / "farwing-android" / "hbad" / "out"
+        bad_out.mkdir(parents=True)
+        bad_dex = bad_out / "classes.dex"
+        bad_dex.write_bytes(b"dex\n035\x00" + b"x" * 32 + b"Lcool/cnb/yonder/OtherActivity;")
+        os.utime(bad_dex, ns=(st + 120_000_000_000, st + 120_000_000_000))
+        with self.assertRaises(RuntimeError):
+            am.resolve_classes_dex(manifest_xml, profile="dev")
+
     def test_refuses_to_swap_when_resources_table_differs(self):
         apk = self.build_plain_apk()
         before = apk.read_bytes()
@@ -351,6 +396,7 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
                 keystore=self.keystore,
                 keystore_password="testpass123",
                 sdk_dir=self.tools["sdk"],
+                activity_name="android.app.NativeActivity",
             )
         self.assertEqual(apk.read_bytes(), before, "APK left untouched when preconditions fail")
 

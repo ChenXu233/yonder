@@ -112,7 +112,7 @@ def run_cargo_apk(command: list[str], cwd: Path, env: dict[str, str]) -> None:
 
 
 def postprocess_release_manifest(apk_path: Path, root: Path, env: dict[str, str]) -> None:
-    """Patch allowBackup/launchMode etc., re-sign with the release key and assert via aapt2."""
+    """Patch manifest policy + classes.dex, re-sign with the release key and assert via aapt2."""
     native_dir = root / "android" / "native"
     assets_dir = native_dir / "assets"
     android_manifest.postprocess_apk_manifest(
@@ -122,6 +122,11 @@ def postprocess_release_manifest(apk_path: Path, root: Path, env: dict[str, str]
         assets_dir=assets_dir if assets_dir.is_dir() else None,
         profile="release",
         env=env,
+        theme=android_manifest.DEFAULT_THEME,
+        orientation=android_manifest.DEFAULT_ORIENTATION,
+        config_changes=list(android_manifest.DEFAULT_CONFIG_CHANGES),
+        activity_name=android_manifest.DEFAULT_ACTIVITY_NAME,
+        has_code=True,
     )
 
 

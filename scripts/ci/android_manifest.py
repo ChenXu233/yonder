@@ -36,6 +36,33 @@ ET.register_namespace("android", ANDROID_NS)
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_NATIVE_DIR = ROOT / "android" / "native"
 
+# Policy defaults applied by postprocess_apk_manifest so cargo-apk CLI, CI and
+# the release build script all assert the exact same manifest contract.
+DEFAULT_THEME = "@style/YonderTheme"
+DEFAULT_ORIENTATION = "fullUser"
+DEFAULT_ACTIVITY_NAME = "cool.cnb.yonder.YonderActivity"
+DEFAULT_CONFIG_CHANGES = (
+    "orientation",
+    "keyboard",
+    "keyboardHidden",
+    "navigation",
+    "screenSize",
+    "screenLayout",
+    "smallestScreenSize",
+    "uiMode",
+    "density",
+    "fontScale",
+    "locale",
+    "layoutDirection",
+    "colorMode",
+)
+
+# Extra components/permissions that cargo-apk cannot express in Cargo.toml.
+# Extended alongside their Java implementations; asserted via aapt2 on every build.
+POLICY_EXTRA_PERMISSIONS: tuple[str, ...] = ()
+POLICY_EXTRA_SERVICES: tuple[dict, ...] = ()
+POLICY_EXTRA_ACTIVITIES: tuple[dict, ...] = ()
+
 LAUNCH_MODE_VALUES = {
     "standard": 0,
     "singleTop": 1,
@@ -442,10 +469,27 @@ def postprocess_apk_manifest(
     expected_package = tree.get("package")
     if activity_name is None:
         main_act = next(iter(tree.findall("application/activity")), None)
-        if main_act is not None:
-            current_name = main_act.get(_android_attr("name"))
-            if current_name and current_name != "android.app.NativeActivity":
-                activity_name = current_name
+        current_name = main_act.get(_android_attr("name")) if main_act is not None else None
+        if current_name and current_name != "android.app.NativeActivity":
+            activity_name = current_name
+        else:
+            activity_name = DEFAULT_ACTIVITY_NAME
+
+    merged_permissions = list(dict.fromkeys([*POLICY_EXTRA_PERMISSIONS, *extra_permissions]))
+    merged_services = _merge_named_specs(POLICY_EXTRA_SERVICES, extra_services)
+    merged_activities = _merge_named_specs(POLICY_EXTRA_ACTIVITIES, extra_activities)
+
+    resolved_extra_files = dict(extra_files or {})
+    if activity_name != "android.app.NativeActivity":
+        if has_code is None:
+            has_code = True
+        if "classes.dex" not in resolved_extra_files:
+            resolved_extra_files["classes.dex"] = resolve_classes_dex(
+                manifest_xml,
+                profile=profile,
+                activity_name=activity_name,
+            )
+
     apply_manifest_policy(
         tree,
         theme=theme,
@@ -453,9 +497,9 @@ def postprocess_apk_manifest(
         config_changes=config_changes,
         activity_name=activity_name,
         has_code=has_code,
-        extra_permissions=extra_permissions,
-        extra_services=extra_services,
-        extra_activities=extra_activities,
+        extra_permissions=merged_permissions,
+        extra_services=merged_services,
+        extra_activities=merged_activities,
     )
     augmented_xml = ET.tostring(tree, encoding="utf-8", xml_declaration=True)
 
@@ -554,10 +598,10 @@ def postprocess_apk_manifest(
             expected_theme_style=(f"style/{theme.removeprefix('@style/')}" if theme and theme.startswith("@style/") else None),
             expected_activity_name=activity_name,
             expected_has_code=has_code,
-            expected_extra_files=extra_files,
-            expected_extra_permissions=extra_permissions,
-            expected_services=extra_services,
-            expected_extra_activities=extra_activities,
+            expected_extra_files=resolved_extra_files,
+            expected_extra_permissions=merged_permissions,
+            expected_services=merged_services,
+            expected_extra_activities=merged_activities,
         )
         shutil.copyfile(aligned_apk, apk_path)
     return apk_path
@@ -757,20 +801,36 @@ def assert_manifest_policy(
     return root
 
 
+def _merge_named_specs(defaults: tuple[dict, ...] | list[dict], extra: list[dict] | tuple[dict, ...]) -> list[dict]:
+    by_name: dict[str, dict] = {}
+    order: list[str] = []
+    for spec in [*defaults, *extra]:
+        name = spec.get("name")
+        if not name:
+            raise RuntimeError(f"policy spec without name: {spec!r}")
+        if name not in by_name:
+            order.append(name)
+        by_name[name] = spec
+    return [by_name[name] for name in order]
+
+
 def find_built_classes_dex(
     target_dir: Path,
     *,
     profile: str = "dev",
     triple: str | None = None,
 ) -> Path:
-    """Locate the newest classes.dex produced by build.rs (javac + D8) for a profile/triple."""
+    """Locate the newest classes.dex produced by build.rs (javac + D8) for a profile/triple.
+
+    `profile` is the cargo-apk profile name ("dev" maps to Cargo's "debug" dir).
+    """
     target_dir = Path(target_dir)
+    cargo_profile = "debug" if profile == "dev" else profile
     roots: list[Path] = []
     if triple is not None:
-        roots.append(target_dir / triple / profile)
+        roots.append(target_dir / triple / cargo_profile)
     else:
-        roots.extend(p for p in target_dir.glob(f"*/{profile}") if p.is_dir())
-        roots.append(target_dir / profile)
+        roots.extend(p for p in target_dir.glob(f"*/{cargo_profile}") if p.is_dir())
     candidates: list[Path] = []
     for root in roots:
         if root.is_dir():
@@ -780,6 +840,65 @@ def find_built_classes_dex(
             f"no build output classes.dex found under {target_dir} for profile={profile} triple={triple}"
         )
     return max(candidates, key=lambda p: p.stat().st_mtime_ns)
+
+
+ABI_TO_TRIPLE = {
+    "arm64-v8a": "aarch64-linux-android",
+    "armeabi-v7a": "armv7-linux-androideabi",
+}
+
+
+def resolve_classes_dex(
+    manifest_xml: Path,
+    *,
+    profile: str = "dev",
+    activity_name: str | None = DEFAULT_ACTIVITY_NAME,
+    target_dir: Path | None = None,
+    triple: str | None = None,
+) -> Path:
+    """Resolve the classes.dex matching a built APK, and verify it carries the main activity.
+
+    cargo-apk places `<target>/<cargo_profile>/apk/AndroidManifest.xml` (even with `--target`)
+    while build.rs writes `<target>/<triple>/<cargo_profile>/build/farwing-android/<hash>/out/classes.dex`.
+    The triple is taken from the explicit argument or derived from the APK's `lib/<abi>/` entry
+    so two ABIs built into the same target dir never mix their DEX files.
+    """
+    manifest_xml = Path(manifest_xml)
+    apk_dir = manifest_xml.parent
+    cargo_profile = "debug" if profile == "dev" else profile
+    if target_dir is None:
+        if apk_dir.name == "apk" and apk_dir.parent.name == cargo_profile:
+            target_dir = apk_dir.parent.parent
+        else:
+            target_dir = DEFAULT_NATIVE_DIR / "target"
+    if triple is None and target_dir is not None:
+        apk_candidates = sorted(apk_dir.glob("*.apk"))
+        for apk_file in apk_candidates:
+            try:
+                with zipfile.ZipFile(apk_file) as z:
+                    abis = {
+                        name.split("/")[1]
+                        for name in z.namelist()
+                        if name.startswith("lib/") and name.endswith(".so") and len(name.split("/")) >= 3
+                    }
+            except zipfile.BadZipFile:
+                continue
+            mapped = {ABI_TO_TRIPLE[a] for a in abis if a in ABI_TO_TRIPLE}
+            if len(mapped) == 1:
+                triple = next(iter(mapped))
+                break
+    dex = find_built_classes_dex(target_dir, profile=profile, triple=triple)
+    raw = dex.read_bytes()
+    if not raw.startswith(b"dex\n"):
+        raise RuntimeError(f"resolved classes.dex is not a DEX file: {dex}")
+    if activity_name and activity_name.startswith("."):
+        # Relative class name is resolved against manifest package by caller; skip descriptor check.
+        pass
+    elif activity_name:
+        descriptor = ("L" + activity_name.replace(".", "/") + ";").encode("utf-8")
+        if descriptor not in raw:
+            raise RuntimeError(f"{dex} does not contain {activity_name} descriptor {descriptor!r}")
+    return dex
 
 
 def main() -> int:
@@ -792,15 +911,27 @@ def main() -> int:
     parser.add_argument("--assets-dir", type=Path, default=None)
     parser.add_argument("--keystore", type=Path, default=None)
     parser.add_argument("--keystore-password", default=None)
-    parser.add_argument("--theme", default=None)
-    parser.add_argument("--orientation", default=None)
-    parser.add_argument("--config-changes", default=None)
+    parser.add_argument("--theme", default=DEFAULT_THEME)
+    parser.add_argument("--orientation", default=DEFAULT_ORIENTATION)
+    parser.add_argument("--config-changes", default="|".join(DEFAULT_CONFIG_CHANGES))
+    parser.add_argument("--target-dir", type=Path, default=None, help="cargo target root for locating classes.dex")
+    parser.add_argument("--triple", default=None, help="Rust target triple for locating classes.dex")
     parser.add_argument("--classes-dex", type=Path, default=None, help="compiled classes.dex to package into APK zip root")
-    parser.add_argument("--activity-name", default=None, help="override main activity android:name (e.g. custom NativeActivity subclass)")
-    parser.add_argument("--has-code", action="store_true", help="set android:hasCode=true on application")
+    parser.add_argument("--activity-name", default=DEFAULT_ACTIVITY_NAME, help="main activity android:name")
+    parser.add_argument("--has-code", action="store_true", default=True, help="set android:hasCode=true on application")
     args = parser.parse_args()
-    extra_files = {"classes.dex": args.classes_dex} if args.classes_dex else None
-    has_code = True if args.has_code or args.classes_dex else None
+    if args.classes_dex is not None:
+        extra_files = {"classes.dex": args.classes_dex}
+    else:
+        extra_files = {
+            "classes.dex": resolve_classes_dex(
+                args.manifest_xml or args.apk.parent / "AndroidManifest.xml",
+                profile=args.profile,
+                activity_name=args.activity_name,
+                target_dir=args.target_dir,
+                triple=args.triple,
+            )
+        }
     postprocess_apk_manifest(
         args.apk,
         manifest_xml=args.manifest_xml,
@@ -814,7 +945,7 @@ def main() -> int:
         orientation=args.orientation,
         config_changes=args.config_changes,
         activity_name=args.activity_name,
-        has_code=has_code,
+        has_code=True if (args.has_code or args.activity_name != "android.app.NativeActivity") else None,
         extra_files=extra_files,
     )
     print(f"post-processed and verified AndroidManifest.xml in {args.apk}")
