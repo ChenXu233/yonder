@@ -374,6 +374,7 @@ source_commits = [
   "cc8922c58444ac6181263f482b67a5bacb0db009",
   "cd46b597324a12e9084df9037904e10e98d2bf4d",
   "c76251d31477d9cd7d4f52ac8cbc4a93964d2e10",
+  "6c27791ff1ab783fbe33fc7f5a53a432dc0689be",
 ]
 paths = [
   "THIRD_PARTY_NOTICES",
@@ -392,6 +393,8 @@ paths = [
   "android/native/src/i18n/sysmsg.rs",
   "android/native/src/i18n/viewer.rs",
   "android/native/src/a11y_core.rs",
+  "android/native/java/BridgeActivity.java",
+  "android/native/src/saf_plan.rs",
 ]
 include = "内置 Noto Sans SC 静态 Regular（usWeightClass 400）与 Bold（700）TrueType 子集字体及 OFL 许可证，覆盖全部 6763 个 GB2312 汉字、符号行、常用西文/箭头/符号/假名与当前源码全部 BMP 非 ASCII 字符；附固定源 SHA-256 与固定 head.modified 的可复现子集脚本与覆盖/字重/许可证/体积测试，THIRD_PARTY_NOTICES 追加完整 OFL 文本。；Java UiStrings 双语资源类（49 组中英成对、语言标签覆盖与系统 Locale 回退、英文分支零非 ASCII）与 RemoteEditor 界面文案抽离（localErrorKind 枚举键、refreshStrings/refreshOpenDialogs 保正文选区掩码，JNI 签名与协议码不变）。"
 exclude = "lib.rs 运行时字体加载与西文优先回退顺序、fontScale 字体缩放与浅色主题接入、Rust 侧全量 i18n 资源表与 language 偏好、A11y 无障碍桥、SAF 默认上传与文件双栏（归 W-14 后续集成提交后追加来源）。"
@@ -542,10 +545,13 @@ depends_on = ["YD-006"]
 source_commits = [
   "ea4b1871508a0c5fe78dba5ccf0cae33c4c95ab0",
   "580864dcbe7326c9abba1c675a523011adf6de06",
+  "2bd88cad5bfa093652c92a5e71225c28f5abfa83",
 ]
 paths = [
   "android/native/src/contrast.rs",
   "android/native/src/metrics.rs",
+  "android/native/java/TransferService.java",
+  "android/native/src/fgs.rs",
 ]
 include = "src/contrast.rs WCAG 纯函数与深/浅主题 19 色令牌（禁改桌面主题）。"
 exclude = "ui/theme.rs 及面板/ Viewer 控件替换、退后台音频与 TransferService Java 集成（随 W-13 后续提交补充来源）。"
