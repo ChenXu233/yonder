@@ -236,6 +236,153 @@ pub fn paint_audio_badge(ui: &mut egui::Ui, rect: Rect, item: &AudioBadgeItem) -
     response.clicked()
 }
 
+/// Per-frame snapshot for the W-14 resident transfer badge (pure egui data).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransferBadgeInput {
+    pub active: usize,
+    pub zh: bool,
+}
+
+fn transfer_badge_input_id() -> egui::Id {
+    egui::Id::new("yonder-viewer-transfer-badge-input")
+}
+
+#[allow(dead_code)] // Called by root pages each frame; exercised via set_transfer_badge_input in tests.
+pub fn set_transfer_badge_input(ctx: &egui::Context, input: TransferBadgeInput) {
+    ctx.data_mut(|d| d.insert_temp(transfer_badge_input_id(), input));
+}
+
+pub fn transfer_badge_input(ctx: &egui::Context) -> TransferBadgeInput {
+    ctx.data(|d| {
+        d.get_temp::<TransferBadgeInput>(transfer_badge_input_id())
+            .unwrap_or_default()
+    })
+}
+
+pub fn transfer_badge_label(input: &TransferBadgeInput) -> String {
+    if input.zh {
+        format!("传输中 {}", input.active)
+    } else {
+        format!("Transferring {}", input.active)
+    }
+}
+
+/// Resident transfer badge rect inside `hud.safe` with >=8dp separation from
+/// every HUD region (including already-registered capsules), mouse pad, zoom
+/// pill and `extra_avoid`. Exactly 48dp tall and >=48dp wide; `None` when idle.
+pub fn viewer_transfer_badge_rect(
+    hud: &Layout,
+    pad: Option<Rect>,
+    pill: Option<Rect>,
+    extra_avoid: &[Rect],
+    input: &TransferBadgeInput,
+) -> Option<Rect> {
+    if input.active == 0 || !hud.safe.is_positive() {
+        return None;
+    }
+    let label = transfer_badge_label(input);
+    let max_w = (hud.safe.width() - 16.0).clamp(48.0, 224.0);
+    let w = (label.chars().count() as f32 * 11.0 + 36.0)
+        .clamp(96.0, 224.0)
+        .min(max_w)
+        .max(48.0);
+    let h = 48.0f32;
+    let mut occ: Vec<Rect> = hud.regions().collect();
+    occ.extend(pad);
+    occ.extend(pill);
+    occ.extend(extra_avoid.iter().copied());
+    let occ: Vec<Rect> = occ.into_iter().filter(|r| r.is_positive()).collect();
+
+    let min_x = hud.safe.left() + 4.0;
+    let max_x = (hud.safe.right() - w - 4.0).max(min_x);
+    let min_y = hud.safe.top() + 4.0;
+    let max_y = (hud.safe.bottom() - h - 4.0).max(min_y);
+
+    let xs = [
+        min_x,
+        max_x,
+        hud.safe.center().x - w * 0.5,
+        hud.safe.left() + hud.safe.width() * 0.28 - w * 0.5,
+        hud.safe.left() + hud.safe.width() * 0.72 - w * 0.5,
+    ];
+    let mut ys: Vec<f32> = vec![max_y, min_y];
+    let mut gy = max_y;
+    while gy >= min_y {
+        ys.push(gy);
+        gy -= h + 8.0;
+    }
+    for r in &occ {
+        ys.push(r.top() - 8.0 - h);
+        ys.push(r.bottom() + 8.0);
+        ys.push(r.top() - h);
+        ys.push(r.bottom());
+    }
+    ys.sort_by(|a, b| b.total_cmp(a));
+    ys.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+
+    // Pass 1: >=8dp clear separation from every occupied rect.
+    // Pass 2: non-overlapping fallback ("间距 >=8dp 或不相交") for crowded 360dp-tall screens.
+    for pass_gap in [8.0_f32, 0.0_f32] {
+        for x in xs {
+            for y in &ys {
+                let cx = x.clamp(min_x, max_x);
+                let cy = y.clamp(min_y, max_y);
+                let r = Rect::from_min_size(pos2(cx, cy), vec2(w, h));
+                let fits = occ.iter().all(|o| {
+                    if pass_gap > 0.0 {
+                        let ox = (o.left() - r.right()).max(r.left() - o.right());
+                        let oy = (o.top() - r.bottom()).max(r.top() - o.bottom());
+                        ox >= pass_gap - 0.01 || oy >= pass_gap - 0.01
+                    } else {
+                        r.intersect(*o).area() <= 0.0
+                    }
+                });
+                if fits {
+                    return Some(r);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Paint the resident transfer badge; returns `true` on tap.
+pub fn paint_transfer_badge(ui: &mut egui::Ui, rect: Rect, label: &str) -> bool {
+    let response = ui.interact(rect, egui::Id::new("viewer-transfer-badge"), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let theme_pal = theme::pal();
+    ui.painter().rect_filled(rect, 10.0, theme_pal.wash);
+    ui.painter().rect_stroke(
+        rect,
+        10.0,
+        Stroke::new(1.5, theme_pal.accent_light),
+        StrokeKind::Inside,
+    );
+    ui.painter().circle_filled(
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        5.0,
+        theme_pal.accent_light,
+    );
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_owned(),
+        FontId::proportional(SMALL),
+        theme_pal.text,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 32.0).max(8.0));
+    let galley = ui.painter().layout_job(job);
+    ui.painter().with_clip_rect(rect).galley(
+        egui::pos2(rect.left() + 26.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        theme_pal.text,
+    );
+    response.clicked()
+}
+
 /// What the viewer's controls asked for.
 #[derive(Default)]
 pub struct ViewerAction {
@@ -284,6 +431,8 @@ pub struct ViewerAction {
     pub clipboard_events: Vec<crate::ui::notices_ui::ClipboardUiEvent>,
     /// W-13 resident audio badge actions.
     pub audio_badge_events: Vec<AudioBadgeAction>,
+    /// Tap on the W-14 resident transfer badge (opens Files Tasks tab).
+    pub transfer_badge_tap: bool,
 }
 
 /// Everything the viewer draws from.
@@ -1358,6 +1507,21 @@ pub fn picture(
     for r in &w12_notice_rects {
         hud.add_capsule(*r);
     }
+    // W-14 resident transfer badge: computed AFTER all existing overlays so it
+    // avoids every one of them, then registered in `hud.capsules` BEFORE `ui_rects`
+    // and `drive()` so touches never pass through to remote.
+    let w14_transfer_input = transfer_badge_input(ui.ctx());
+    let w14_transfer_label = transfer_badge_label(&w14_transfer_input);
+    let w14_transfer_rect = viewer_transfer_badge_rect(
+        &hud,
+        pad_rect,
+        pill_rect,
+        &w12_block_extra,
+        &w14_transfer_input,
+    );
+    if let Some(r) = w14_transfer_rect {
+        hud.add_capsule(r);
+    }
     #[cfg(test)]
     ui.ctx().data_mut(|d| {
         let mut avoid = d
@@ -1622,6 +1786,12 @@ pub fn picture(
     for (it, r) in w12_notice_items.iter().zip(w12_notice_rects.iter()) {
         let evs = crate::ui::notices_ui::paint_notice_card(ui, *r, it);
         action.notice_events.extend(evs);
+    }
+    if let Some(r) = w14_transfer_rect
+        && paint_transfer_badge(ui, r, &w14_transfer_label)
+    {
+        action.transfer_badge_tap = true;
+        action.interacting = true;
     }
 
     if let Some(preset) = action.zoom_preset.take() {
@@ -5385,6 +5555,274 @@ mod w11_capsule_tests {
         ] {
             assert!(!capsule_label(&sample_view(kind), false).is_empty());
             assert!(!capsule_label(&sample_view(kind), true).is_empty());
+        }
+    }
+
+    #[test]
+    fn w14_transfer_badge_avoids_all_overlays_and_never_penetrates_remote() {
+        use crate::ui::notices_ui::{
+            ClipboardOverlayModel, UiNoticeAction, UiNoticeItem, UiNoticeLevel,
+            clipboard_overlay_rect, set_clipboard_overlay_model, set_notice_overlay_items,
+        };
+
+        for (w, h) in [(640.0, 360.0), (1080.0, 2400.0)] {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            ctx.set_pixels_per_point(1.0);
+
+            let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+            let mut hud = Layout::new_in_safe_area(
+                layout::Input {
+                    area,
+                    size: vec2(1920.0, 1080.0),
+                    chrome: true,
+                    tools: 4,
+                    sheet: None,
+                    sheet_height: 420.0,
+                },
+                area.shrink(8.0),
+            );
+            hud.readout = Some(Rect::from_min_size(
+                pos2(
+                    hud.safe.left(),
+                    hud.bar.map_or(hud.safe.top(), |b| b.bottom()) + 5.0,
+                ),
+                vec2(180.0, 60.0),
+            ));
+            let pad = Some(mouse_pad_bounds(hud.safe, false));
+            let pill = Some(zoom_pill_rect(hud.safe));
+            let cr = control_capsule_rect(&hud, pad, pill, vec2(216.0, 48.0));
+            hud.add_capsule(cr);
+
+            let audio_items = viewer_audio_badges(&AudioBadgesInput {
+                mic_on: true,
+                mic_starting: false,
+                mic_waiting_perm: false,
+                muted: true,
+                zh: true,
+            });
+            let audio_rects = viewer_audio_badge_rects(&hud, pad, pill, &[], &audio_items);
+            for r in &audio_rects {
+                hud.add_capsule(*r);
+            }
+
+            let clip_model = ClipboardOverlayModel {
+                capsule: true,
+                title: "剪贴板下载".to_owned(),
+                capsule_text: "正在下载 45%".to_owned(),
+                offer_summary: None,
+                offer_lines: Vec::new(),
+                show_progress: true,
+                progress_frac: 0.45,
+                progress_text: "45%".to_owned(),
+                message_text: None,
+                error_text: None,
+                can_download: false,
+                active_download: true,
+                download_label: "下载",
+                dismiss_offer_label: "忽略",
+                pull_label: "拉取",
+                minimize_label: "最小化",
+                cancel_download_label: "取消下载",
+                close_label: "关闭",
+                expand_label: "展开详情",
+                hint_text: "点击展开",
+            };
+            let clip_r = clipboard_overlay_rect(&hud, pad, pill, &[], &clip_model);
+            hud.add_capsule(clip_r);
+
+            let notice_item = UiNoticeItem {
+                id: 77,
+                level: UiNoticeLevel::Warning,
+                text: "W12测试通知主文案".to_owned(),
+                detail: None,
+                expanded: false,
+                action: Some(UiNoticeAction::OpenTransferList),
+                action_label: "打开",
+                details_label: "详情",
+                collapse_label: "收起",
+                close_label: "关闭",
+                level_label: "警告",
+            };
+            let notice_rects = crate::ui::notices_ui::viewer_notice_rects(
+                &hud,
+                pad,
+                pill,
+                &[],
+                std::slice::from_ref(&notice_item),
+            );
+            for r in &notice_rects {
+                hud.add_capsule(*r);
+            }
+
+            let prior: Vec<Rect> = hud.regions().collect();
+            let input = TransferBadgeInput {
+                active: 3,
+                zh: true,
+            };
+            let tr = viewer_transfer_badge_rect(&hud, pad, pill, &[], &input)
+                .expect("transfer badge placed on non-crowded safe area");
+            assert!((tr.height() - 48.0).abs() < 0.01 && tr.width() >= 48.0);
+            assert!(hud.safe.contains(tr.min) && hud.safe.contains(tr.max));
+            hud.add_capsule(tr);
+            assert!(
+                hud.regions().any(|r| r == tr),
+                "registered in Layout capsules"
+            );
+            assert!(hud.contains(tr.center()), "badge center owned by UI/hud");
+
+            for other in prior.iter().copied().chain(pad).chain(pill) {
+                if !other.is_positive() {
+                    continue;
+                }
+                assert!(
+                    tr.intersect(other).area() <= 0.0,
+                    "no overlap {tr:?} vs {other:?} on {w}x{h}"
+                );
+            }
+            // On a clean HUD (no other floating overlays), separation must be >=8dp everywhere.
+            let clean_hud = Layout::new_in_safe_area(
+                layout::Input {
+                    area,
+                    size: vec2(1920.0, 1080.0),
+                    chrome: true,
+                    tools: 4,
+                    sheet: None,
+                    sheet_height: 420.0,
+                },
+                area.shrink(8.0),
+            );
+            let clean_tr = viewer_transfer_badge_rect(&clean_hud, None, None, &[], &input)
+                .expect("clean hud badge placed");
+            for r in clean_hud.regions() {
+                assert!(clean_tr.intersect(r).area() <= 0.0);
+                let gx = (r.left() - clean_tr.right()).max(clean_tr.left() - r.right());
+                let gy = (r.top() - clean_tr.bottom()).max(clean_tr.top() - r.bottom());
+                assert!(
+                    gx >= 8.0 - 0.01 || gy >= 8.0 - 0.01,
+                    "clean HUD >=8dp gap: {clean_tr:?} vs {r:?}"
+                );
+            }
+
+            let mut g = Gesture::default();
+            g.set_mode(gesture::Mode::Direct);
+            let _ = g.set_holding(true);
+            let mut mouse = Mouse::default();
+            let p = tr.center();
+            let touch = |phase| Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: egui::TouchId(7),
+                phase,
+                pos: p,
+                force: None,
+            };
+            let events = [
+                touch(TouchPhase::Start),
+                touch(TouchPhase::Move),
+                touch(TouchPhase::End),
+            ];
+            let mut owners = BTreeMap::new();
+            let drive_pad: Vec<Rect> = pad.into_iter().collect();
+            let out = super::drive(
+                &events,
+                &mut g,
+                &mut mouse,
+                hud.area,
+                hud.target,
+                true,
+                &hud,
+                pill,
+                &drive_pad,
+                &mut owners,
+                false,
+            );
+            assert!(
+                out.is_empty(),
+                "badge touch never emits remote drive: {out:?}"
+            );
+            assert!(!g.active(), "badge touch never starts canvas gesture");
+
+            set_capsule_overlay(&ctx, None);
+            set_notice_overlay_items(&ctx, Vec::new());
+            set_clipboard_overlay_model(&ctx, None);
+            set_transfer_badge_input(&ctx, input);
+
+            let mut state = ViewerState::default();
+            let mut gesture = Gesture::default();
+            let mut sent = Vec::new();
+            let mut tapped = false;
+            for _ in 0..3 {
+                let mut action = ViewerAction::default();
+                let _ = run_picture(
+                    &ctx,
+                    vec2(w, h),
+                    Vec::new(),
+                    &mut state,
+                    &mut action,
+                    &mut tapped,
+                    &mut gesture,
+                    &mut sent,
+                );
+            }
+            let brect = ctx
+                .read_response(egui::Id::new("viewer-transfer-badge"))
+                .expect("transfer badge interact registered")
+                .rect;
+            let p = brect.center();
+            sent.clear();
+            tapped = false;
+            let mut action = ViewerAction::default();
+            let _ = run_picture(
+                &ctx,
+                vec2(w, h),
+                vec![Event::PointerMoved(p)],
+                &mut state,
+                &mut action,
+                &mut tapped,
+                &mut gesture,
+                &mut sent,
+            );
+            let _ = run_picture(
+                &ctx,
+                vec2(w, h),
+                vec![Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut state,
+                &mut action,
+                &mut tapped,
+                &mut gesture,
+                &mut sent,
+            );
+            let _ = run_picture(
+                &ctx,
+                vec2(w, h),
+                vec![Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut state,
+                &mut action,
+                &mut tapped,
+                &mut gesture,
+                &mut sent,
+            );
+            assert!(
+                action.transfer_badge_tap,
+                "badge tap flag set on pointer click"
+            );
+            assert!(
+                sent.is_empty(),
+                "badge click never sends remote actions: {sent:?}"
+            );
+            assert!(!tapped, "badge click never toggles HUD");
+            assert!(!gesture.active(), "badge click never starts remote gesture");
+            set_transfer_badge_input(&ctx, TransferBadgeInput::default());
         }
     }
 }

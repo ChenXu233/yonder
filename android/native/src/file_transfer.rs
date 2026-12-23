@@ -10,6 +10,7 @@ use farwing_client_core::features::file_transfer::state::{Direction, Record, Tas
 use farwing_client_core::features::file_transfer::storage::{Change, LocalFiles};
 use farwing_client_core::features::file_transfer::wire::{self, Body, code, conflict};
 use farwing_client_core::transport::transfer::{CHUNK, Chunk, kind};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -276,6 +277,9 @@ fn list_local_dir(dir: &Path) -> Result<Vec<FileEntry>> {
             (false, false) => entry::FILE,
         };
         let name = e.file_name().to_string_lossy().into_owned();
+        if !crate::saf_plan::is_local_listing_entry(&name) {
+            continue;
+        }
         let hidden = is_hidden_entry(&e.file_name(), &m);
         let icon_type = if is_dir {
             String::new()
@@ -727,6 +731,7 @@ fn slot_row(slot: &TaskSlot) -> FileTaskRow {
         key: slot.record.key.clone(),
         uploading,
         name: slot.display_name.clone(),
+        state: slot.record.state,
         state_text: state_label(slot.record.state, uploading),
         running: slot.running,
         paused: slot.record.state == TaskState::Paused,
@@ -739,6 +744,9 @@ fn slot_row(slot: &TaskSlot) -> FileTaskRow {
 
 struct ManagerState {
     tasks: Vec<TaskSlot>,
+    terminal_emitted: BTreeSet<String>,
+    staged_dirs: BTreeMap<String, PathBuf>,
+    staging_batches: BTreeSet<PathBuf>,
     remote_path: String,
     remote_entries: Vec<FileEntry>,
     remote_busy: bool,
@@ -1664,11 +1672,12 @@ fn spawn_supervisor(inner: &Arc<Inner>) {
 
 // ------------------------------------------------------------- public manager
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone)]
 pub struct FileTaskRow {
     pub key: String,
     pub uploading: bool,
     pub name: String,
+    pub state: TaskState,
     pub state_text: String,
     pub running: bool,
     pub paused: bool,
@@ -1676,6 +1685,169 @@ pub struct FileTaskRow {
     pub error: Option<String>,
     pub done_bytes: u64,
     pub total_bytes: u64,
+}
+
+fn state_debug_name(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Queued => "Queued",
+        TaskState::Running => "Running",
+        TaskState::Paused => "Paused",
+        TaskState::Failed => "Failed",
+        TaskState::Done => "Done",
+        TaskState::Cancelled => "Cancelled",
+        TaskState::Skipped => "Skipped",
+    }
+}
+
+impl std::fmt::Debug for FileTaskRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileTaskRow")
+            .field("key", &self.key)
+            .field("uploading", &self.uploading)
+            .field("name", &self.name)
+            .field("state", &state_debug_name(self.state))
+            .field("state_text", &self.state_text)
+            .field("running", &self.running)
+            .field("paused", &self.paused)
+            .field("finished", &self.finished)
+            .field("error", &self.error)
+            .field("done_bytes", &self.done_bytes)
+            .field("total_bytes", &self.total_bytes)
+            .finish()
+    }
+}
+
+impl Default for FileTaskRow {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            uploading: false,
+            name: String::new(),
+            state: TaskState::Queued,
+            state_text: String::new(),
+            running: false,
+            paused: false,
+            finished: false,
+            error: None,
+            done_bytes: 0,
+            total_bytes: 0,
+        }
+    }
+}
+
+/// Snapshot counts by structured task state (`done` = Done, `failed` = Failed;
+/// cancelled/skipped tasks are counted in `total` and not in either bucket).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileTaskSummary {
+    pub active: usize,
+    pub done: usize,
+    pub failed: usize,
+    pub total: usize,
+}
+
+/// Terminal transition emitted at most once per run to a finished state.
+pub struct FinishedTaskEvent {
+    pub key: String,
+    pub name: String,
+    pub state: TaskState,
+    pub error: Option<String>,
+}
+
+impl Clone for FinishedTaskEvent {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            name: self.name.clone(),
+            state: self.state,
+            error: self.error.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for FinishedTaskEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FinishedTaskEvent")
+            .field("key", &self.key)
+            .field("name", &self.name)
+            .field("state", &state_debug_name(self.state))
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+/// Pure check: `dir` is an existing non-symlink DIRECT child directory of
+/// `staging_root` with a safe non-dot name, never `staging_root` itself.
+pub fn is_safe_batch_cleanup_dir(staging_root: &Path, dir: &Path) -> bool {
+    let Some(name) = dir.file_name().map(|n| n.to_string_lossy()) else {
+        return false;
+    };
+    if !is_safe_name(&name) || name.chars().any(|c| (c as u32) < 32) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let Ok(canon_root) = canonical_clean(staging_root) else {
+        return false;
+    };
+    let Ok(canon_dir) = canonical_clean(dir) else {
+        return false;
+    };
+    canon_dir != canon_root
+        && is_path_under(&canon_dir, &canon_root)
+        && canon_dir.parent() == Some(canon_root.as_path())
+        && canon_dir.is_dir()
+}
+
+/// A staged batch dir may be removed once no tracked task still running,
+/// non-terminal, paused, or failed-and-retryable references it.
+fn slot_blocks_staging_cleanup(state: &ManagerState, slot: &TaskSlot, dir: &Path) -> bool {
+    if state
+        .staged_dirs
+        .get(&slot.record.key)
+        .map(PathBuf::as_path)
+        != Some(dir)
+    {
+        return false;
+    }
+    slot.running
+        || !matches!(
+            slot.record.state,
+            TaskState::Done | TaskState::Skipped | TaskState::Cancelled
+        )
+}
+
+fn cleanable_staging_dirs(state: &ManagerState) -> Vec<PathBuf> {
+    state
+        .staging_batches
+        .iter()
+        .filter(|dir| {
+            !state
+                .tasks
+                .iter()
+                .any(|slot| slot_blocks_staging_cleanup(state, slot, dir))
+        })
+        .cloned()
+        .collect()
+}
+
+fn untrack_staging_dirs(state: &mut ManagerState, dirs: &[PathBuf]) {
+    for d in dirs {
+        state.staging_batches.remove(d);
+    }
+    state.staged_dirs.retain(|_, d| !dirs.contains(d));
+}
+
+fn remove_staging_dirs_on_disk(local_root: &Path, dirs: Vec<PathBuf>) {
+    let staging_root = crate::saf_plan::staging_root(local_root);
+    for dir in dirs {
+        if is_safe_batch_cleanup_dir(&staging_root, &dir) {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1711,6 +1883,13 @@ impl Drop for Inner {
         lock(&self.remote_query_stop).cancel();
         self.queue_notify.notify_waiters();
         self.queue_notify.notify_one();
+        let dirs: Vec<PathBuf> = {
+            let mut guard = lock(&self.state);
+            let all: Vec<PathBuf> = guard.staging_batches.iter().cloned().collect();
+            untrack_staging_dirs(&mut guard, &all);
+            all
+        };
+        remove_staging_dirs_on_disk(&self.local_root, dirs);
     }
 }
 
@@ -1732,6 +1911,9 @@ impl FileManager {
         let query_stop = Arc::new(Mutex::new(CancellationToken::new()));
         let state = Arc::new(Mutex::new(ManagerState {
             tasks: Vec::new(),
+            terminal_emitted: BTreeSet::new(),
+            staged_dirs: BTreeMap::new(),
+            staging_batches: BTreeSet::new(),
             remote_path: String::new(),
             remote_entries: Vec::new(),
             remote_busy: false,
@@ -1742,7 +1924,7 @@ impl FileManager {
             notice: String::new(),
             remote_query_stop: query_stop.clone(),
         }));
-        Self {
+        let mgr = Self {
             inner: Arc::new(Inner {
                 wire,
                 local_root: root,
@@ -1754,7 +1936,117 @@ impl FileManager {
                 remote_query_stop: query_stop,
                 queue_notify: Arc::new(tokio::sync::Notify::new()),
             }),
+        };
+        mgr.cleanup_stale_staging_at(std::time::SystemTime::now());
+        mgr
+    }
+
+    /// Canonical local root directory.
+    pub fn local_root(&self) -> PathBuf {
+        self.inner.local_root.clone()
+    }
+
+    /// Restricted discard of an untracked/pre-upload staged batch dir. Refuses
+    /// anything that is not a direct child of `.saf-staging` or that any current
+    /// task still references as source or staged batch.
+    pub fn discard_staging_batch(&self, batch_dir: &Path) -> bool {
+        let staging_root = self.staging_root();
+        if !is_safe_batch_cleanup_dir(&staging_root, batch_dir) {
+            return false;
         }
+        let Ok(canon) = canonical_clean(batch_dir) else {
+            return false;
+        };
+        {
+            let mut guard = lock(&self.inner.state);
+            let referenced = guard.tasks.iter().any(|slot| {
+                if guard
+                    .staged_dirs
+                    .get(&slot.record.key)
+                    .is_some_and(|d| d == &canon)
+                {
+                    return true;
+                }
+                if slot.record.direction == Direction::Upload
+                    && let Ok(src) = canonical_clean(Path::new(&slot.record.source))
+                {
+                    return is_path_under(&src, &canon);
+                }
+                false
+            });
+            if referenced {
+                return false;
+            }
+            guard.staging_batches.remove(&canon);
+            guard.staged_dirs.retain(|_, d| d != &canon);
+        }
+        if !is_safe_batch_cleanup_dir(&staging_root, &canon) {
+            return false;
+        }
+        std::fs::remove_dir_all(&canon).is_ok()
+    }
+
+    /// Root directory for SAF staged batches (`<local_root>/.saf-staging`).
+    pub fn staging_root(&self) -> PathBuf {
+        crate::saf_plan::staging_root(&self.inner.local_root)
+    }
+
+    /// Remove tracked staged batch dirs that are safe direct children of
+    /// `staging_root` and no longer referenced by live/retryable tasks.
+    fn sweep_cleanable_staging(&self) {
+        let dirs = {
+            let mut guard = lock(&self.inner.state);
+            let dirs = cleanable_staging_dirs(&guard);
+            untrack_staging_dirs(&mut guard, &dirs);
+            dirs
+        };
+        remove_staging_dirs_on_disk(&self.inner.local_root, dirs);
+    }
+
+    /// Delete batch dirs directly inside `.saf-staging` older than 24h at `now`.
+    pub fn cleanup_stale_staging_at(&self, now: std::time::SystemTime) {
+        const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+        let root = self.staging_root();
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            return;
+        };
+        let mut candidates = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            if !is_safe_batch_cleanup_dir(&root, &path) {
+                continue;
+            }
+            let old_enough = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age > MAX_AGE);
+            if old_enough {
+                candidates.push(path);
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let mut guard = lock(&self.inner.state);
+        let before = candidates.len();
+        candidates.retain(|dir| {
+            !guard
+                .tasks
+                .iter()
+                .any(|slot| slot_blocks_staging_cleanup(&guard, slot, dir))
+        });
+        let _ = before;
+        untrack_staging_dirs(&mut guard, &candidates);
+        drop(guard);
+        remove_staging_dirs_on_disk(&self.inner.local_root, candidates);
     }
 
     pub fn set_allow_all_storage(&self, allow: bool) {
@@ -1884,10 +2176,12 @@ impl FileManager {
         true
     }
 
-    pub fn upload(&self, local_path: PathBuf, remote_dir: String) {
+    /// Enqueue one local upload; returns the task key when enqueued, `None` when
+    /// refused (remote root, outside local scope, or duplicate active task).
+    pub fn upload(&self, local_path: PathBuf, remote_dir: String) -> Option<String> {
         if remote_dir.trim().is_empty() || remote_dir == ROOTS {
             self.set_notice("请先进入远端具体目录再上传".to_owned());
-            return;
+            return None;
         }
         if !is_local_path_allowed(
             &local_path,
@@ -1895,9 +2189,13 @@ impl FileManager {
             self.allow_all_storage(),
         ) {
             self.set_notice("本地文件不在允许访问的目录内".to_owned());
-            return;
+            return None;
         }
         let canonical = canonical_clean(&local_path).unwrap_or(local_path);
+        if canonical.is_dir() {
+            self.set_notice("请选择具体文件上传".to_owned());
+            return None;
+        }
         let name = canonical
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1908,22 +2206,109 @@ impl FileManager {
             remote_dir,
             conflict::RENAME,
         );
+        let key = record.key.clone();
         if self.enqueue(record, name) {
             self.set_notice("已加入上传队列".to_owned());
+            Some(key)
+        } else {
+            None
         }
     }
 
-    pub fn upload_many(&self, local_paths: Vec<PathBuf>, remote_dir: String) {
+    /// Enqueue multiple uploads; returns the keys that were actually enqueued.
+    pub fn upload_many(&self, local_paths: Vec<PathBuf>, remote_dir: String) -> Vec<String> {
         if local_paths.is_empty() {
-            return;
+            return Vec::new();
         }
         if remote_dir.trim().is_empty() || remote_dir == ROOTS {
             self.set_notice("请先进入远端具体目录再上传".to_owned());
-            return;
+            return Vec::new();
         }
-        for p in local_paths {
-            self.upload(p, remote_dir.clone());
+        local_paths
+            .into_iter()
+            .filter_map(|p| self.upload(p, remote_dir.clone()))
+            .collect()
+    }
+
+    /// Enqueue staged SAF files strictly inside `batch_dir` (a direct child of
+    /// `.saf-staging`). Returns `(enqueued_keys, rejection_reasons)`. Tracks
+    /// `batch_dir` so it is removed once all its tasks are non-resumable and idle.
+    pub fn upload_staged_files(
+        &self,
+        batch_dir: &Path,
+        remote_dir: &str,
+        files: &[PathBuf],
+    ) -> (Vec<String>, Vec<String>) {
+        let mut keys = Vec::new();
+        let mut rejected = Vec::new();
+        if files.is_empty() {
+            return (keys, rejected);
         }
+        if remote_dir.trim().is_empty() || remote_dir == ROOTS {
+            self.set_notice("请先进入远端具体目录再上传".to_owned());
+            for _ in files {
+                rejected.push("请先进入远端具体目录再上传".to_owned());
+            }
+            return (keys, rejected);
+        }
+        let staging_root = self.staging_root();
+        let Ok(canon_batch) = canonical_clean(batch_dir) else {
+            for _ in files {
+                rejected.push("暂存批次目录不存在或不可读".to_owned());
+            }
+            return (keys, rejected);
+        };
+        if !is_safe_batch_cleanup_dir(&staging_root, &canon_batch) {
+            for _ in files {
+                rejected.push("暂存批次目录不在允许的暂存范围内".to_owned());
+            }
+            return (keys, rejected);
+        }
+        {
+            let mut guard = lock(&self.inner.state);
+            guard.staging_batches.insert(canon_batch.clone());
+        }
+        for file in files {
+            let canon_f = match canonical_clean(file) {
+                Ok(p) => p,
+                Err(_) => {
+                    rejected.push(format!("{}：暂存文件不存在", file.display()));
+                    continue;
+                }
+            };
+            let meta = std::fs::symlink_metadata(&canon_f).ok();
+            let safe_file_meta = meta
+                .as_ref()
+                .is_some_and(|m| m.is_file() && !m.file_type().is_symlink());
+            let file_name_ok = canon_f
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .is_some_and(|n| is_safe_name(&n) && !n.chars().any(|c| (c as u32) < 32));
+            if !safe_file_meta || !file_name_ok {
+                rejected.push(format!("{}：不是安全的普通文件", canon_f.display()));
+                continue;
+            }
+            if !is_path_under(&canon_f, &canon_batch)
+                || canon_f == canon_batch
+                || !is_local_path_allowed(&canon_f, &self.inner.local_root, false)
+            {
+                rejected.push(format!("{}：文件不在本批次暂存目录内", file.display()));
+                continue;
+            }
+            match self.upload(canon_f.clone(), remote_dir.to_owned()) {
+                Some(key) => {
+                    lock(&self.inner.state)
+                        .staged_dirs
+                        .insert(key.clone(), canon_batch.clone());
+                    keys.push(key);
+                }
+                None => {
+                    rejected.push(format!("{}：入队失败或重复任务", canon_f.display()));
+                }
+            }
+        }
+        self.sweep_cleanable_staging();
+        (keys, rejected)
     }
 
     pub fn download(&self, entries: Vec<FileEntry>, dest_dir: PathBuf) {
@@ -2086,6 +2471,7 @@ impl FileManager {
         self.start();
         {
             let mut guard = lock(&self.inner.state);
+            guard.terminal_emitted.remove(key);
             if let Some(slot) = guard.tasks.iter_mut().find(|s| s.record.key == key) {
                 if slot.running {
                     if slot.record.state == TaskState::Paused {
@@ -2162,6 +2548,7 @@ impl FileManager {
                 let _ = cleanup_partials(&wire, &removed.record).await;
             });
         }
+        self.sweep_cleanable_staging();
         self.inner.queue_notify.notify_one();
     }
 
@@ -2233,6 +2620,35 @@ impl FileManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn disable_supervisor_for_test(&self) {
+        self.inner.started.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_task_state_for_back(&self, key: &str, state: TaskState) {
+        if let Some(slot) = lock(&self.inner.state)
+            .tasks
+            .iter_mut()
+            .find(|s| s.record.key == key)
+        {
+            slot.record.state = state;
+            slot.running = false;
+            if state != TaskState::Failed {
+                slot.record.error = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_remote_entries(&self, entries: Vec<FileEntry>, remote_path: String) {
+        let mut guard = lock(&self.inner.state);
+        guard.remote_entries = entries;
+        guard.remote_path = remote_path;
+        guard.remote_busy = false;
+        guard.remote_error = None;
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_task_state_for_back(&self, key: &str) -> Option<TaskState> {
         lock(&self.inner.state)
             .tasks
@@ -2241,10 +2657,66 @@ impl FileManager {
             .map(|s| s.record.state)
     }
 
+    /// Structured task counts by `TaskState` (`active` = Queued/Running/Paused,
+    /// `done` = Done, `failed` = Failed, `total` = all rows).
+    pub fn task_summary(&self) -> FileTaskSummary {
+        let guard = lock(&self.inner.state);
+        let mut s = FileTaskSummary {
+            total: guard.tasks.len(),
+            ..FileTaskSummary::default()
+        };
+        for slot in &guard.tasks {
+            match slot.record.state {
+                TaskState::Done => s.done += 1,
+                TaskState::Failed => s.failed += 1,
+                _ => {}
+            }
+            if !is_finished_state(slot.record.state) {
+                s.active += 1;
+            }
+        }
+        s
+    }
+
+    /// Drain terminal transitions (`Done`, `Failed`, `Skipped`, `Cancelled`)
+    /// whose worker has stopped, each emitted exactly once per run. Also
+    /// cleans staged batch dirs that no longer have live/retryable tasks.
+    pub fn drain_finished_events(&self) -> Vec<FinishedTaskEvent> {
+        let mut events = Vec::new();
+        {
+            let mut guard = lock(&self.inner.state);
+            let state = &mut *guard;
+            for slot in &state.tasks {
+                if slot.running || !is_finished_state(slot.record.state) {
+                    continue;
+                }
+                if state.terminal_emitted.insert(slot.record.key.clone()) {
+                    events.push(FinishedTaskEvent {
+                        key: slot.record.key.clone(),
+                        name: slot.display_name.clone(),
+                        state: slot.record.state,
+                        error: slot.record.error.clone(),
+                    });
+                }
+            }
+        }
+        self.sweep_cleanable_staging();
+        events
+    }
+
     pub fn clear_finished(&self) {
-        lock(&self.inner.state)
-            .tasks
-            .retain(|s| s.running || !is_finished_state(s.record.state));
+        {
+            let mut guard = lock(&self.inner.state);
+            guard
+                .tasks
+                .retain(|s| s.running || !is_finished_state(s.record.state));
+            let live_keys: std::collections::BTreeSet<String> =
+                guard.tasks.iter().map(|s| s.record.key.clone()).collect();
+            guard
+                .terminal_emitted
+                .retain(|k| live_keys.contains(k.as_str()));
+        }
+        self.sweep_cleanable_staging();
     }
 
     pub fn set_notice(&self, text: String) {
@@ -2276,6 +2748,17 @@ impl FileManager {
         }
         self.inner.shutdown_token.cancel();
         lock(&self.inner.remote_query_stop).cancel();
+        self.queue_notify_notify();
+        let dirs: Vec<PathBuf> = {
+            let mut guard = lock(&self.inner.state);
+            let all: Vec<PathBuf> = guard.staging_batches.iter().cloned().collect();
+            untrack_staging_dirs(&mut guard, &all);
+            all
+        };
+        remove_staging_dirs_on_disk(&self.inner.local_root, dirs);
+    }
+
+    fn queue_notify_notify(&self) {
         self.inner.queue_notify.notify_waiters();
         self.inner.queue_notify.notify_one();
     }
@@ -2877,6 +3360,347 @@ mod tests {
 
         mgr.clear_finished();
         assert!(mgr.snapshot().tasks.is_empty());
+        mgr.shutdown();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn staging_root_hidden_and_safe_cleanup_rejects_escapes() {
+        let base = scratch("staging-hide");
+        let mgr = FileManager::new(Arc::new(Transport::default()), base.clone(), true);
+        assert!(mgr.allow_all_storage());
+        let staging = mgr.staging_root();
+        assert_eq!(staging, base.join(".saf-staging"));
+        let batch = staging.join("req-1");
+        let item_dir = batch.join("item0");
+        std::fs::create_dir_all(&item_dir).unwrap();
+        let staged = item_dir.join("a.txt");
+        std::fs::write(&staged, b"hi").unwrap();
+        std::fs::write(base.join(".saf-staging-like"), b"keep").unwrap();
+
+        let listed = mgr.local_listing_at(&base).unwrap();
+        assert!(listed.iter().all(|e| e.name != ".saf-staging"));
+        assert!(listed.iter().any(|e| e.name == ".saf-staging-like"));
+        assert!(is_local_path_allowed(&staged, &base, false));
+
+        assert!(is_safe_batch_cleanup_dir(&staging, &batch));
+        assert!(!is_safe_batch_cleanup_dir(&staging, &staging));
+        assert!(!is_safe_batch_cleanup_dir(&staging, &base));
+        assert!(!is_safe_batch_cleanup_dir(&staging, &item_dir));
+        assert!(!is_safe_batch_cleanup_dir(
+            &staging,
+            &staging.join("..").join("req-1")
+        ));
+        let outside = base.join("outside-dir");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(!is_safe_batch_cleanup_dir(&staging, &outside));
+        assert!(!is_safe_batch_cleanup_dir(
+            &staging,
+            &staging.join("missing-batch")
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = staging.join("link-batch");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(!is_safe_batch_cleanup_dir(&staging, &link));
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        // remove_task must NEVER delete outside/symlink-like candidate even if tricked.
+        {
+            let mut guard = lock(&mgr.inner.state);
+            guard.staging_batches.insert(base.clone());
+            guard.staging_batches.insert(staging.clone());
+            guard.staging_batches.insert(item_dir.clone());
+        }
+        mgr.sweep_cleanable_staging();
+        assert!(base.exists() && staging.exists() && item_dir.exists());
+        mgr.shutdown();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn upload_and_upload_many_return_enqueued_keys_only() {
+        let base = scratch("upload-ret");
+        let mgr = local_test_manager(&base);
+        mgr.inner.started.store(true, Ordering::Release);
+        let f1 = base.join("one.txt");
+        let f2 = base.join("two.txt");
+        std::fs::write(&f1, b"1").unwrap();
+        std::fs::write(&f2, b"22").unwrap();
+
+        let k1 = mgr
+            .upload(f1.clone(), "/remote/dir".into())
+            .expect("k1 enqueued");
+        assert_eq!(
+            mgr.upload(f1.clone(), "/remote/dir".into()),
+            None,
+            "duplicate active upload refused"
+        );
+        assert_eq!(mgr.upload(f1.clone(), ":/".into()), None);
+        assert_eq!(mgr.upload(f1.clone(), "".into()), None);
+        assert_eq!(
+            mgr.upload(PathBuf::from("../outside.txt"), "/remote/dir".into()),
+            None
+        );
+        let many = mgr.upload_many(vec![f2.clone(), f2.clone()], "/remote/dir".into());
+        assert_eq!(many.len(), 1);
+        assert_ne!(many[0], k1);
+        assert!(mgr.upload_many(Vec::new(), "/remote/dir".into()).is_empty());
+        let summary = mgr.task_summary();
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.active, 2);
+        assert_eq!(summary.done, 0);
+        assert_eq!(summary.failed, 0);
+        let rows = mgr.snapshot().tasks;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.state == TaskState::Queued));
+        mgr.shutdown();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn upload_staged_files_containment_and_shared_batch_lifecycle() {
+        let base = scratch("staged-life");
+        let mgr = local_test_manager(&base);
+        mgr.inner.started.store(true, Ordering::Release);
+        let batch = mgr.staging_root().join("batch-abc");
+        let item_a = batch.join("uuidA");
+        let item_b = batch.join("uuidB");
+        std::fs::create_dir_all(&item_a).unwrap();
+        std::fs::create_dir_all(&item_b).unwrap();
+        let fa = item_a.join("a.bin");
+        let fb = item_b.join("b.bin");
+        std::fs::write(&fa, b"aaa").unwrap();
+        std::fs::write(&fb, b"bbb").unwrap();
+        let outsider = base.join("outsider.txt");
+        std::fs::write(&outsider, b"out").unwrap();
+        let other_batch_file = mgr.staging_root().join("batch-other").join("x.txt");
+        std::fs::create_dir_all(other_batch_file.parent().unwrap()).unwrap();
+        std::fs::write(&other_batch_file, b"x").unwrap();
+
+        let traversal = batch.join("..").join("batch-other").join("x.txt");
+        let (keys, rejected) = mgr.upload_staged_files(
+            &batch,
+            "/remote/dir",
+            &[
+                fa.clone(),
+                outsider.clone(),
+                traversal.clone(),
+                other_batch_file.clone(),
+            ],
+        );
+        assert_eq!(
+            keys.len(),
+            1,
+            "only the in-batch file is enqueued: {rejected:?}"
+        );
+        assert_eq!(rejected.len(), 3);
+        assert_eq!(keys.len() + rejected.len(), 4);
+
+        // batch_dir == staging_root is refused outright.
+        let (root_keys, root_rej) = mgr.upload_staged_files(
+            &mgr.staging_root(),
+            "/remote/dir",
+            std::slice::from_ref(&fa),
+        );
+        assert!(root_keys.is_empty() && root_rej.len() == 1);
+
+        // Bad remote dir refuses all.
+        let (bad_keys, bad_rej) = mgr.upload_staged_files(&batch, ":/", std::slice::from_ref(&fb));
+        assert!(bad_keys.is_empty() && bad_rej.len() == 1);
+
+        let k1 = keys[0].clone();
+        // Second valid file in the SAME batch (uploaded via fb inside batch).
+        let (keys2, rej2) =
+            mgr.upload_staged_files(&batch, "/remote/dir", std::slice::from_ref(&fb));
+        assert!(rej2.is_empty());
+        let k2 = keys2[0].clone();
+
+        // Mark k1 Done while k2 is still active: batch dir MUST survive.
+        {
+            let mut guard = lock(&mgr.inner.state);
+            let slot = guard.tasks.iter_mut().find(|s| s.record.key == k1).unwrap();
+            slot.record.state = TaskState::Done;
+            slot.running = false;
+        }
+        let ev1 = mgr.drain_finished_events();
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(ev1[0].key, k1);
+        assert!(ev1[0].state == TaskState::Done);
+        assert!(batch.exists(), "k2 still queued so batch dir kept");
+        assert!(
+            mgr.drain_finished_events().is_empty(),
+            "exactly-once terminal event"
+        );
+
+        // Cancel k2 (not running): drain emits Cancelled once and cleans batch dir.
+        mgr.cancel(&k2);
+        let ev2 = mgr.drain_finished_events();
+        assert_eq!(ev2.len(), 1);
+        assert_eq!(ev2[0].key, k2);
+        assert!(ev2[0].state == TaskState::Cancelled);
+        assert!(
+            !batch.exists(),
+            "all batch tasks terminal non-retryable -> cleaned"
+        );
+        assert!(mgr.drain_finished_events().is_empty());
+        assert!(fa.exists() == false && fb.exists() == false);
+
+        mgr.shutdown();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn staged_failed_kept_for_retry_until_remove_or_shutdown_and_clear_finished() {
+        let base = scratch("staged-fail");
+        let mgr = local_test_manager(&base);
+        mgr.inner.started.store(true, Ordering::Release);
+        let batch = mgr.staging_root().join("batch-fail");
+        std::fs::create_dir_all(&batch).unwrap();
+        let f = batch.join("f.bin");
+        std::fs::write(&f, b"data").unwrap();
+        let (keys, _) = mgr.upload_staged_files(&batch, "/r", std::slice::from_ref(&f));
+        assert_eq!(keys.len(), 1);
+        let key = keys[0].clone();
+        {
+            let mut guard = lock(&mgr.inner.state);
+            let slot = guard
+                .tasks
+                .iter_mut()
+                .find(|s| s.record.key == key)
+                .unwrap();
+            slot.record.state = TaskState::Failed;
+            slot.record.error = Some("network down".to_owned());
+            slot.running = false;
+        }
+        let ev = mgr.drain_finished_events();
+        assert_eq!(ev.len(), 1);
+        assert!(ev[0].state == TaskState::Failed);
+        assert_eq!(ev[0].error.as_deref(), Some("network down"));
+        assert!(
+            batch.exists(),
+            "Failed task is retryable -> keep staged file"
+        );
+
+        // Retry resets terminal_emitted so second failure is reported once.
+        mgr.resume(&key);
+        {
+            let mut guard = lock(&mgr.inner.state);
+            let slot = guard
+                .tasks
+                .iter_mut()
+                .find(|s| s.record.key == key)
+                .unwrap();
+            slot.record.state = TaskState::Failed;
+            slot.running = false;
+        }
+        assert_eq!(mgr.drain_finished_events().len(), 1);
+        assert!(mgr.drain_finished_events().is_empty());
+
+        // remove_task drops retry ref -> batch cleaned.
+        mgr.remove_task(&key);
+        assert!(
+            !batch.exists(),
+            "remove_task cleans unreferenced failed batch"
+        );
+
+        // Second batch cleaned by clear_finished after failure, or shutdown while active.
+        let batch2 = mgr.staging_root().join("batch-fail-2");
+        std::fs::create_dir_all(&batch2).unwrap();
+        let f2 = batch2.join("f2.bin");
+        std::fs::write(&f2, b"data2").unwrap();
+        let (keys2, _) = mgr.upload_staged_files(&batch2, "/r", std::slice::from_ref(&f2));
+        assert_eq!(keys2.len(), 1);
+        {
+            let mut guard = lock(&mgr.inner.state);
+            let slot = guard
+                .tasks
+                .iter_mut()
+                .find(|s| s.record.key == keys2[0])
+                .unwrap();
+            slot.record.state = TaskState::Failed;
+            slot.running = false;
+        }
+        mgr.clear_finished();
+        assert!(
+            !batch2.exists(),
+            "clear_finished removes failed retry ref -> cleaned"
+        );
+
+        let batch3 = mgr.staging_root().join("batch-active-3");
+        std::fs::create_dir_all(&batch3).unwrap();
+        let f3 = batch3.join("f3.bin");
+        std::fs::write(&f3, b"data3").unwrap();
+        let (_k3, _) = mgr.upload_staged_files(&batch3, "/r", std::slice::from_ref(&f3));
+        assert!(batch3.exists());
+        mgr.shutdown();
+        assert!(!batch3.exists(), "shutdown cleans remaining staged batches");
+        assert!(base.exists(), "local_root itself never deleted");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cleanup_stale_staging_injected_now_preserves_fresh_and_sibling_dirs() {
+        let base = scratch("staged-stale");
+        let mgr = local_test_manager(&base);
+        let root = mgr.staging_root();
+        let old_dir = root.join("old-batch");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("x"), b"1").unwrap();
+        let decoy = base.join("user-folder");
+        std::fs::create_dir_all(&decoy).unwrap();
+
+        let t0 = std::time::SystemTime::now();
+        // 12h later: nothing stale yet.
+        mgr.cleanup_stale_staging_at(t0 + Duration::from_secs(12 * 3600));
+        assert!(old_dir.exists());
+        // 25h later: old_dir is stale and removed.
+        mgr.cleanup_stale_staging_at(t0 + Duration::from_secs(25 * 3600));
+        assert!(!old_dir.exists());
+        assert!(decoy.exists() && base.exists());
+
+        // Fresh batch created now is NOT deleted at t0+20h (<24h since creation).
+        let fresh = root.join("fresh-batch");
+        std::fs::create_dir_all(&fresh).unwrap();
+        mgr.cleanup_stale_staging_at(std::time::SystemTime::now() + Duration::from_secs(20 * 3600));
+        assert!(fresh.exists());
+
+        mgr.shutdown();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn discard_staging_batch_never_deletes_referenced_or_escape_dirs() {
+        let base = scratch("discard-guard");
+        let mgr = local_test_manager(&base);
+        mgr.inner.started.store(true, Ordering::Release);
+        let root = mgr.staging_root();
+        let b1 = root.join("b1");
+        std::fs::create_dir_all(&b1).unwrap();
+        let f1 = b1.join("a.bin");
+        std::fs::write(&f1, b"a").unwrap();
+        let b2 = root.join("b2");
+        std::fs::create_dir_all(&b2).unwrap();
+        std::fs::write(b2.join("b.bin"), b"b").unwrap();
+
+        // Untracked direct child -> removable.
+        assert!(mgr.discard_staging_batch(&b2));
+        assert!(!b2.exists());
+        // Outside / local_root / staging_root / non-direct-child -> never removed.
+        assert!(!mgr.discard_staging_batch(&base));
+        assert!(!mgr.discard_staging_batch(&root));
+        assert!(!mgr.discard_staging_batch(&root.join("..")));
+
+        // Referenced by active task -> refuse until task removed.
+        let (keys, rej) = mgr.upload_staged_files(&b1, "/r", std::slice::from_ref(&f1));
+        assert!(rej.is_empty() && keys.len() == 1);
+        assert!(!mgr.discard_staging_batch(&b1));
+        assert!(f1.exists());
+        mgr.remove_task(&keys[0]);
+        assert!(mgr.discard_staging_batch(&b1) || !b1.exists());
+        assert!(!b1.exists());
         mgr.shutdown();
         std::fs::remove_dir_all(&base).unwrap();
     }

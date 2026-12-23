@@ -420,6 +420,20 @@ impl crate::ControllerApp {
                         ui.ctx(),
                         self.clipboard_overlay_model(),
                     );
+                    let active_transfers = self
+                        .file_manager
+                        .as_ref()
+                        .map_or(0, |m| m.task_summary().active);
+                    ui::viewer::set_transfer_badge_input(
+                        ui.ctx(),
+                        ui::viewer::TransferBadgeInput {
+                            active: active_transfers,
+                            zh: matches!(
+                                farwing_client_core::i18n::language(),
+                                farwing_client_core::i18n::Language::ZhCn
+                            ),
+                        },
+                    );
                     ui::viewer::set_orientation_choice_for_ui(ui.ctx(), self.orientation_choice);
                     ui::viewer::picture(
                         ui,
@@ -801,6 +815,10 @@ impl crate::ControllerApp {
                 if action.display_tools {
                     self.stop_input();
                     self.screen = crate::Screen::DisplayTools;
+                    return;
+                }
+                if action.transfer_badge_tap {
+                    self.open_files_tasks_tab();
                     return;
                 }
                 if action.files {
@@ -1793,7 +1811,7 @@ impl crate::ControllerApp {
                 self.files_page_state.sync_owner(None);
                 let ctx = ui.ctx().clone();
                 egui::CentralPanel::default()
-                    .frame(ui::controls::page_frame(ui.available_width()))
+                    .frame(ui::controls::page_frame_wide(ui.available_width()))
                     .show(ui, |ui| {
                         if ui::settings::header(ui, "文件传输").back {
                             self.handle_files_back(&ctx);
@@ -1829,7 +1847,7 @@ impl crate::ControllerApp {
                     generation: self.session_generation,
                 });
         let action = egui::CentralPanel::default()
-            .frame(ui::controls::page_frame(ui.available_width()))
+            .frame(ui::controls::page_frame_wide(ui.available_width()))
             .show(ui, |ui| {
                 crate::files_page::show(
                     ui,
@@ -1841,6 +1859,9 @@ impl crate::ControllerApp {
                 )
             })
             .inner;
+        if action.start_saf_upload {
+            self.start_saf_upload();
+        }
         if action.back {
             self.handle_files_back(ui.ctx());
         }

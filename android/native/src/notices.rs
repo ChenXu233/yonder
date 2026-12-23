@@ -93,10 +93,18 @@ pub enum NoticeCode {
     NotificationPermOptional,
     /// WaitNegotiation pending mic enable exceeded 10s without gate becoming Ready.
     MicNegotiationTimeout,
+    /// SAF picker missing/unlaunchable; local directory upload still works.
+    SafPickerUnavailable,
+    /// SAF upload requested from roots/no permission.
+    SafUploadTargetInvalid,
+    /// SAF selection discarded because target device or remote dir changed.
+    SafTargetDiscarded,
+    /// Part of a SAF selection skipped/failed or selection interrupted.
+    SafSelectionIncomplete,
 }
 
 impl NoticeCode {
-    pub const ALL: [NoticeCode; 33] = [
+    pub const ALL: [NoticeCode; 37] = [
         NoticeCode::MicPermWaiting,
         NoticeCode::MicPermRetryable,
         NoticeCode::MicPermPermanent,
@@ -130,6 +138,10 @@ impl NoticeCode {
         NoticeCode::TransferFailedNotice,
         NoticeCode::NotificationPermOptional,
         NoticeCode::MicNegotiationTimeout,
+        NoticeCode::SafPickerUnavailable,
+        NoticeCode::SafUploadTargetInvalid,
+        NoticeCode::SafTargetDiscarded,
+        NoticeCode::SafSelectionIncomplete,
     ];
 }
 
@@ -271,6 +283,22 @@ fn notice_pair(code: NoticeCode) -> (&'static str, &'static str) {
         NoticeCode::MicNegotiationTimeout => (
             "等待麦克风协商超时，请检查连接后重试",
             "Microphone negotiation timed out. Check the connection and retry.",
+        ),
+        NoticeCode::SafPickerUnavailable => (
+            "系统文件选择器不可用，可改用「本机」目录上传",
+            "System file picker unavailable; upload from the Local tab",
+        ),
+        NoticeCode::SafUploadTargetInvalid => (
+            "请先进入远端具体目录并确认文件权限后再上传",
+            "Open a specific remote folder and check file permission before uploading",
+        ),
+        NoticeCode::SafTargetDiscarded => (
+            "目标设备或目录已变化，本次所选文件未上传",
+            "Target device or folder changed; selected files were not uploaded",
+        ),
+        NoticeCode::SafSelectionIncomplete => (
+            "部分所选文件未加入上传",
+            "Some selected files were not added to upload",
         ),
     }
 }
@@ -616,7 +644,7 @@ mod tests {
 
     #[test]
     fn all_notice_codes_have_nonempty_zh_and_pure_ascii_en() {
-        assert_eq!(NoticeCode::ALL.len(), 33);
+        assert_eq!(NoticeCode::ALL.len(), 37);
         let mut seen = HashSet::new();
         for code in NoticeCode::ALL {
             assert!(seen.insert(code), "duplicate code in ALL: {code:?}");

@@ -69,6 +69,8 @@ mod perm_bridge;
 mod permission;
 mod picture_tools;
 mod prefs;
+mod saf_plan;
+mod saf_upload;
 mod secret_store;
 mod session;
 mod session_actions;
@@ -83,6 +85,8 @@ mod video_tracks;
 mod w12_integration_tests;
 #[cfg(test)]
 mod w13_metrics_tests;
+#[cfg(test)]
+mod w14_p1_tests;
 mod yuv;
 
 use crate::auth_flow::{AuthStage, FieldTarget, PresenceStatus, strings_for};
@@ -290,6 +294,9 @@ struct ControllerApp {
     pip_screen: Option<i32>,
     file_manager: Option<crate::file_transfer::FileManager>,
     files_page_state: crate::files_page::FilesPageState,
+    saf_pending: Option<crate::saf_plan::SafPending>,
+    saf_pending_session_gen: u64,
+    last_saf_poll: std::time::Instant,
     session_device_id: Option<String>,
     session_generation: u64,
     all_files_access: bool,
@@ -463,6 +470,9 @@ impl ControllerApp {
             pip_screen: None,
             file_manager: None,
             files_page_state: crate::files_page::FilesPageState::default(),
+            saf_pending: None,
+            saf_pending_session_gen: 0,
+            last_saf_poll: std::time::Instant::now() - std::time::Duration::from_millis(1_000),
             session_device_id: None,
             session_generation: 0,
             all_files_access: crate::file_saf::is_all_files_access(),
@@ -843,6 +853,13 @@ impl ControllerApp {
         self.audio.release_audio();
         self.audio_bg_suspended = false;
         self.stop_transfer_fg_now();
+        if let Some(pending) = self.saf_pending.take() {
+            if let Some(manager) = self.file_manager.as_ref() {
+                manager.discard_staging_batch(&pending.batch_dir);
+            } else {
+                crate::saf_upload::discard_dir_detached(&pending.batch_dir);
+            }
+        }
         if let Some(manager) = self.file_manager.take() {
             manager.shutdown();
         }
@@ -1660,6 +1677,7 @@ impl ControllerApp {
         self.poll_audio_power();
         self.poll_transfer_fg();
         self.poll_w12();
+        self.poll_saf_and_transfer_events();
     }
 
     fn refresh_connection_notice(&mut self) {

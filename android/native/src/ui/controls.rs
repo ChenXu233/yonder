@@ -343,6 +343,23 @@ pub fn page_frame(width: f32) -> egui::Frame {
         })
 }
 
+/// Wide multi-pane page frame (file manager dual-pane): keeps modest side
+/// margins so an 800dp landscape window has enough content width for two panes,
+/// while ultra-wide displays still centre within 1280dp.
+#[allow(dead_code)] // Used by Android files_screen; kept cross-platform with page_frame.
+pub fn page_frame_wide(width: f32) -> egui::Frame {
+    let side = (width - 1280.0).max(0.0) * 0.5;
+    let side = theme::PAGE_MARGIN.max(side);
+    egui::Frame::new()
+        .fill(super::theme::pal().bg)
+        .inner_margin(egui::Margin {
+            left: side as i8,
+            right: side as i8,
+            top: 20,
+            bottom: 0,
+        })
+}
+
 /// The side margin that holds a page `width` wide inside the column: the shared
 /// margin until the screen is wider than the column, then whatever centres it.
 pub fn column_margin(width: f32) -> f32 {

@@ -908,6 +908,31 @@ impl crate::ControllerApp {
         }
     }
 
+    /// Jump to the Files page Tasks tab without closing the session. Shared by
+    /// `NoticeAction::OpenTransferList` and the Viewer transfer badge.
+    pub(crate) fn open_files_tasks_tab(&mut self) {
+        self.files_page_state.open_tasks_tab();
+        if self.transport.is_some() {
+            self.stop_input();
+            if self.screen != crate::Screen::Files {
+                self.files_return = if self.screen == crate::Screen::Viewer {
+                    crate::Screen::Viewer
+                } else {
+                    crate::Screen::Device
+                };
+            } else if self.video.is_some() {
+                self.files_return = crate::Screen::Viewer;
+            }
+            self.screen = crate::Screen::Files;
+        } else if self.session_device_id.is_some() || self.open.is_some() {
+            self.stop_input();
+            self.screen = crate::Screen::Files;
+        } else {
+            self.stop_input();
+            self.screen = crate::Screen::Devices;
+        }
+    }
+
     pub(crate) fn execute_notice_action(&mut self, action: NoticeAction) {
         // Dismiss the source entry BEFORE running the action: success leaves it
         // cleared, while a still-failing retry immediately re-upserts its key.
@@ -978,23 +1003,7 @@ impl crate::ControllerApp {
                 self.notices.dismiss_key("notification-perm");
                 self.notices.dismiss_key("notification-perm-optional");
             }
-            NoticeAction::OpenTransferList => {
-                if self.transport.is_some() {
-                    self.stop_input();
-                    self.files_return = if self.screen == crate::Screen::Viewer {
-                        crate::Screen::Viewer
-                    } else {
-                        crate::Screen::Device
-                    };
-                    self.screen = crate::Screen::Files;
-                } else if self.session_device_id.is_some() || self.open.is_some() {
-                    self.stop_input();
-                    self.screen = crate::Screen::Files;
-                } else {
-                    self.stop_input();
-                    self.screen = crate::Screen::Devices;
-                }
-            }
+            NoticeAction::OpenTransferList => self.open_files_tasks_tab(),
         }
     }
 
