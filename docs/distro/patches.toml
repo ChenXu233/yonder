@@ -288,7 +288,13 @@ title = "Android 主控完整会话能力与内置画面工具"
 layer = "fork-core"
 status = "downstream-only"
 downstream_pr = "https://cnb.cool/ChenXu233/yonder/-/pulls/39"
-source_commits = ["a5871f1d6bd94a8221945560ebb0f61b85dd4be2"]
+source_commits = [
+  "a5871f1d6bd94a8221945560ebb0f61b85dd4be2",
+  "1725fa191e5191ba45ea739d65a2a4c7c39fe703",
+  "179bf5334fc8b1a3f27b4fe54a856ab7f0322c6d",
+  "0b439ee630b3f2567bbee7537d27266f6dd16c4e",
+  "b9e8bc12a78bb5e629d98e5b91b60a80d0d96dcc",
+]
 depends_on = ["YD-004"]
 paths = [
   "android/README.md",
@@ -322,7 +328,9 @@ paths = [
   "android/native/src/settings_extra.rs",
   "android/native/src/software_decode.rs",
   "android/native/src/ui/devices.rs",
+  "android/native/src/ui/gesture.rs",
   "android/native/src/ui/panels.rs",
+  "android/native/src/ui/viewport.rs",
   "android/native/src/ui/viewer.rs",
   "android/native/src/video_output.rs",
   "android/native/src/video_receive.rs",
@@ -330,7 +338,170 @@ paths = [
   "android/native/tools/ui-preview/src/main.rs",
   "docs/dev/android-controller-plan.md",
 ]
-include = "Android 被控声音播放与手机麦克风上行/被控麦克风监听、多屏与画中画/摄像头查看与参数/显示与虚拟屏及超级屏拓扑、FILE v2 双栏文件传输与 SAF/MediaStore 存储适配、图片与文件列表剪贴板、共享状态机驱动的协作画笔、内置锐化/滤镜/准星/网格模块、10-bit HEVC 与 4:4:4 无损解码声明和色彩映射、扩展设置与相关测试；观看页本地画面缩放平移（ui/viewport.rs）、双指智能识别/短按拖拽/双击缩放与轻震动反馈（ui/gesture.rs、haptics.rs）及「操作」面板缩放与手势开关。"
+include = "Android 被控声音播放与手机麦克风上行/被控麦克风监听、多屏与画中画/摄像头查看与参数/显示与虚拟屏及超级屏拓扑、FILE v2 双栏文件传输与 SAF/MediaStore 存储适配、图片与文件列表剪贴板、共享状态机驱动的协作画笔、内置锐化/滤镜/准星/网格模块、10-bit HEVC 与 4:4:4 无损解码声明和色彩映射、扩展设置与相关测试；观看页本地画面缩放平移（ui/viewport.rs）、双指智能识别/短按拖拽/双击缩放与轻震动反馈（ui/gesture.rs、haptics.rs）及「操作」面板缩放与手势开关；触控板长按不触发左键也不补单击、未移动轻点不强发位置移动、黑边起始触点整段不发送远端移动或点击（off_picture 与长按消费分离）、第 1 指移动取消双指轻点资格、直接触控拖拽目标 Move 先于 LEFT_DOWN；统一远端输入释放与鼠标按键账本（held_mouse_buttons），阻断浮层进出、缩放还原/档位变更、模式切换、切屏、失焦/失权/断开统一释放且 down:false 穿透控制权与权限门禁；文件页状态绑定会话设备 ID 与代次（关闭/切设备/重连/新 FileManager 全量重置），删除改固定位置路径快照模态确认（选择变化或 5 秒超时解除、双语新文案），文件页返回统一先关确认/表单草稿再导航。"
 exclude = "手机摄像头推流给被控桌面（协议 SessionBody 无此上行消息类型）、Windows DLL 与子进程插件宿主及私有插件 ABI、共享 crates/ 与 src/ 通用逻辑修改、其他平台代码。"
 reason = "依赖 Android 生命周期、NDK MediaCodec 与 JNI/DEX 类加载、farwing-audio 原生播放与采集后端、MediaStore/SAF 及运行时权限等平台接口；上游 Farwing 不维护本仓库的 android/ 主控工程，按 ownership.md §1 第 2 类与 §3 归核心代码 fork-core（延续 YD-004）。"
-verify = "host-preview 全量 cargo test（246 项通过，含双指智能识别/锁定互斥/双击缩放/短按拖拽/黑边第二指与本地视口变换测试）与 cargo apk build --lib（arm64）交叉编译链接打包签名通过；真机音频路由、双指手感与震动反馈、外设键鼠、文件权限跳转、标注与多屏交互按 PR 验收清单核对。"
+verify = "host-preview 全量 cargo test（286 项通过，含触控板长按无按键与首点无中心 Move、黑边滑隔离、副指取消不丢拖拽释放、真实 RemoteInput/StreamControlHandle 释放穿透与打断 fuzz 后线端掩码归零并恢复成对轻点、文件页跨设备/代次零残留、同数量换选与 5 秒超时解除删除确认、固定按钮位置与统一返回顺序测试）与 cargo apk build --lib --target aarch64-linux-android（arm64 交叉编译、javac/D8、链接、打包对齐与签名）通过；当前无连接 ARM 真机，触控手感、外接键鼠与取消分发、文件删除弹窗实机触控、音频与多屏交互未在真机执行。"
+
+[[patch]]
+id = "YD-007"
+title = "Android 统一触控取消与浮层输入门禁"
+layer = "fork-core"
+status = "downstream-only"
+depends_on = ["YD-006"]
+source_commits = ["791f0ec8d08cb0a6fe1910833687aa6d50aeb5bd"]
+paths = [
+  "android/README.md",
+  "android/native/src/android_input.rs",
+  "android/native/src/control.rs",
+  "android/native/src/input_router.rs",
+  "android/native/src/lib.rs",
+  "android/native/src/pages.rs",
+  "android/native/src/ui/viewer.rs",
+]
+include = "非鼠标触摸分支读取 flags 的 FLAG_CANCELED（0x20）：ACTION_CANCEL 取消全部触点，单指 POINTER_UP 带 0x20 仅取消目标指；主指取消补齐位移超过 max_click_dist 的合成主键抬起与 PointerGone 以清除 egui pointer.down 残留，drive() 同步跳过该合成镜像从而不移动远端光标、不误放同时按住的外接鼠标左键、不产生本地或远端点击；ToolType::Palm 触点不进入手势；ControlChannel::input_blocked 与输入路由 key_disposition 统一门禁覆盖触控、画布鼠标、外接物理键盘、软键盘与按键芯片，剪贴板/画笔硬阻断与工具面板分别收口，释放全部穿透；README 行为同步。"
+exclude = "Trackpad/Direct 完整状态机重写与硬件 eventTime 推进（归 W-07/YD-011）、返回栈重构（W-03/YD-008）、远端键盘队列（W-08/YD-012）、Source::Touchpad 裸触点流与 Stylus 独立分流。"
+reason = "触摸取消标志、egui-winit 镜像补齐与 Android 输入路由门禁均绑定 NativeActivity 输入队列与 Android 主控 egui 视图，上游不维护本仓库 android/ 主控工程，按 ownership.md 归 fork-core。"
+verify = "host-preview 全量 cargo test 298 项通过（含真实 Session/ControlChannel 门禁释放穿透、0x20 与 ACTION_CANCEL 单指/多指序列、1.0/2.75 像素比镜像下 pointer.any_down 复位、HUD 按钮取消不点击、取消不误放物理鼠标左键、24 轮随机多指/取消/浮层打断后 any_down 与远端键鼠零残留并恢复成对轻点）；默认特性 cargo check 与 arm64 cargo apk build --lib --target aarch64-linux-android 退出码 0；当前无连接 ARM 真机，掌触拒绝与实体外接键盘实机未执行。"
+
+[[patch]]
+id = "YD-018"
+title = "Android 内置简中 SC 子集字体资产与生成校验"
+layer = "fork-core"
+status = "downstream-only"
+source_commits = [
+  "1169da6af9fc3f044baa6f39158f8df770daa9ac",
+  "cc8922c58444ac6181263f482b67a5bacb0db009",
+]
+paths = [
+  "THIRD_PARTY_NOTICES",
+  "android/native/fonts/NotoSansSC-Bold.ttf",
+  "android/native/fonts/NotoSansSC-Regular.ttf",
+  "android/native/fonts/OFL.txt",
+  "android/native/java/RemoteEditor.java",
+  "android/native/java/UiStrings.java",
+  "scripts/ci/subset_android_fonts.py",
+  "scripts/ci/test_subset_android_fonts.py",
+]
+include = "内置 Noto Sans SC 静态 Regular（usWeightClass 400）与 Bold（700）TrueType 子集字体及 OFL 许可证，覆盖全部 6763 个 GB2312 汉字、符号行、常用西文/箭头/符号/假名与当前源码全部 BMP 非 ASCII 字符；附固定源 SHA-256 与固定 head.modified 的可复现子集脚本与覆盖/字重/许可证/体积测试，THIRD_PARTY_NOTICES 追加完整 OFL 文本。；Java UiStrings 双语资源类（49 组中英成对、语言标签覆盖与系统 Locale 回退、英文分支零非 ASCII）与 RemoteEditor 界面文案抽离（localErrorKind 枚举键、refreshStrings/refreshOpenDialogs 保正文选区掩码，JNI 签名与协议码不变）。"
+exclude = "lib.rs 运行时字体加载与西文优先回退顺序、fontScale 字体缩放与浅色主题接入、Rust 侧全量 i18n 资源表与 language 偏好、A11y 无障碍桥、SAF 默认上传与文件双栏（归 W-14 后续集成提交后追加来源）。"
+reason = "字体内嵌进 Android 核心原生库以保证任意 ROM 简中字形（非 JP index 0）与真粗体，属 Android 主控核心 UI 资产；上游不维护本仓库 Android 主控包，故 downstream-only。"
+verify = "python -B -m unittest scripts.ci.test_subset_android_fonts 4 项通过（GB2312 6763 汉字完整、源码 BMP 非 ASCII 全覆盖、TrueType glyf 非 TTC/CFF、400/700 字重与粗体位正确、版权/OFL 字段保留、每字体 <2.5MiB）；连续两次生成 SHA-256 完全一致；CI 字体检查步骤已配置；UiStrings/RemoteEditor 通过 javac --release 8 与 D8 --min-api 28 及 javap 签名核对，arm64 cargo apk 构建产出含 UiStrings/RemoteEditor/YonderActivity 的 classes.dex；运行时字体加载与真机语言切换待后续验证。"
+
+[[patch]]
+id = "YD-019"
+title = "Android 打包 Manifest 后处理与 CI aapt2/字体检查"
+layer = "distro"
+status = "not-applicable"
+source_commits = [
+  "26a9122a6eb8e7c570b6d38dd6a1bcf95c88cc11",
+  "b5b3f1153bf2507953fd494ee82a3cba36d3baa2",
+  "3d20eb74f22b5789b26cc42c719e593503f36bba",
+  "3b4da96460dde6e456868ab22887fda9b872690a",
+  "03187b9e64e0c681780241d2b2131ec4e989d45d",
+  "978a8bc509ee0ec60d61b946a237c70f8bfd10c6",
+  "2d4ef135c26f5c26a76c3da0b0d0bf0fc1d2a867",
+]
+paths = [
+  ".github/workflows/platform-checks.yml",
+  "scripts/ci/android_manifest.py",
+  "scripts/ci/build_android_apks.py",
+  "scripts/ci/test_android_apks.py",
+  "scripts/ci/test_android_manifest.py",
+]
+include = "cargo-apk/ndk-build 不支持清单字段的确定性后处理：沿用未改动的纯文本 AndroidManifest.xml 注入 allowBackup=false、launchMode=singleTask、YonderTheme/fullUser/扩展 configChanges/YonderActivity/hasCode、权限/service/透明 extra_activities，按 APK 内 ABI 自动匹配 build.rs 产出的 classes.dex（校验 DEX magic 与主 Activity 类描述符）打入 zip 根，同参数 aapt 重编译并断言 resources.arsc 与 res/* 逐字节一致后替换二进制清单，剔除旧 v1 签名并重跑 zipalign 与 apksigner sign/verify，内置 aapt2 dump xmltree --file、resources 主题 ID 精确比对与 extra_files/permissions/services/activities 断言；接入正式双 ABI 打包脚本、GitHub Actions android-arm64 debug APK 构建断言与字体子集检查。"
+exclude = "Cargo.toml theme/has_code/activity.name 元数据与 lib.rs 窗口外壳集成（随 W-10 核心提交登记）。"
+verify = "python -B -m unittest scripts.ci.test_android_manifest scripts.ci.test_android_apks 14 项通过（含 classes.dex 入包与 YonderTheme 资源 ID 精确比对、extra_activities/extra_permissions 断言、find_built_classes_dex）（含真实 SDK aapt 编译、zipalign、apksigner 临时密钥库签名与 verify --print-certs、二次幂等、resources.arsc 不一致拒绝替换、负例断言）；CLI 在真实 debug Yonder.apk 副本上验证 allowBackup=false、launchMode=2 通过。"
+
+[[patch]]
+id = "YD-014"
+title = "Android 窗口外壳 YonderActivity、主题与深链/弱引用基础"
+layer = "fork-core"
+status = "downstream-only"
+depends_on = ["YD-006"]
+source_commits = ["d28cfc10e833edfe3196874c8d8d364a2fdcb5b4"]
+paths = [
+  "android/native/java/YonderActivity.java",
+  "android/native/res/values/styles.xml",
+  "android/native/src/intent.rs",
+]
+include = "YonderActivity extends NativeActivity：onNewIntent 调 setIntent 并把非空深链 URL 入 ConcurrentLinkedQueue 供 Rust pollDeepLink 消费（冷启动由 getIntent 读一次不入队防双消费）、softInputMode=ADJUST_NOTHING、静态 setWindowImmersive/setWindowKeepScreenOn；YonderTheme 深色 NoActionBar 主题（背景/强调色对齐 Android ui/theme.rs）；intent.rs 弱全局 Activity 引用与 with_activity 存活校验（isDestroyed/isFinishing、锁外调用、不回退裸指针）及 poll_deep_links，纯函数 decide_deep_link（空 id/未加载延后/同会话不升级控制/跨设备确认/OpenDevice/短链）、window_mode_plan 与 requested_orientation（fullUser=13），保留全部原有公开签名。"
+exclude = "Cargo.toml theme/has_code/activity.name 元数据接入、lib.rs 深链路由/确认弹窗/沉浸常亮沿触发接线与 HUD 安全区布局（随后续 W-09/W-10 集成提交补充来源）、BackBridge 返回回调（归 YD-008）。"
+reason = "NativeActivity 子类、Android 窗口 flag/InsetsController 与 JNI 弱引用生命周期均绑定 Android 平台，上游 Farwing 不维护本仓库 android/ 主控工程，按 ownership.md §1 第 2 类归 fork-core。"
+verify = "intent:: 宿主单测 17 项通过（隔离 intent+deeplink 32 项通过）；arm64 cargo apk build --lib --target aarch64-linux-android 退出码 0（javac/D8、链接、zipalign、apksigner 通过）；对真实新构建 debug APK 副本执行 postprocess_apk_manifest 通过 resources.arsc 逐字节一致、classes.dex 入包、YonderTheme 资源 ID、hasCode、YonderActivity、launchMode、screenOrientation=13、configChanges 断言；rustfmt 1.96 --check 通过；无连接 ARM 真机，单实例热启动/沉浸/系统栏实机未执行。"
+
+[[patch]]
+id = "YD-012"
+title = "Android 远端键盘语义与统一串行发送队列"
+layer = "fork-core"
+status = "downstream-only"
+depends_on = ["YD-007"]
+source_commits = ["30aab043705d8f6d17ede283de1283020213b83b"]
+paths = [
+  "android/README.md",
+  "android/native/java/RemoteEditor.java",
+  "android/native/src/clipboard.rs",
+  "android/native/src/control.rs",
+  "android/native/src/editor.rs",
+  "android/native/src/ime.rs",
+  "android/native/src/keyboard.rs",
+  "android/native/src/pages.rs",
+]
+include = "ControlChannel 统一有界串行键盘 FIFO（256 项/256KiB，TextKeys/PasteText/KeyTap/RemoteKey）：剪贴板 PasteText 严格 offer→150ms→一次 Ctrl+V→80ms 沉降→出队，后接退格/回车不插队，粘贴中持续排空 Java 消息入队，3s 粘贴超时与无剪贴板权限原因上屏；Coalesce::clear 关闭/取消/切方式/失权/失焦/阻断浮层清空不发，阻断期拒新入队并释放穿透，按队列截止时间驱动重绘去掉固定 25ms；Segment 本地草稿空发禁用/序号去重/组字与控制字符可见拒因/远端键独立警示行/密码掩码眼睛保选区与关闭复位/非密码草稿回填，纯可打印 ASCII 32..=126 至 4096 UTF-16 全走分段 HID 不占剪贴板；Direct 去 VISIBLE_PASSWORD 与全屏提取标志、Editable 组字差量提交只发一次、deleteSurroundingText 处理 after 按码点含 Forward Delete、NUMPAD_ENTER、未处理 sendKeyEvent 交 super、4096 码元上限；README 键盘段同步。"
+exclude = "主 Activity 内非模态底部输入条替代 Dialog 及画布触控路由同步放开（归后续 W-09/远端键盘规则 5 收口）、本地登录/文件框 FieldOverlay（W-09/YD-013）、Back 返回状态机（YD-008）。"
+reason = "InputConnection、Android IMM 桥与 JNI Dialog/编辑框行为及剪贴板粘贴窗口时序均绑定 Android 平台与主控 ControlChannel，上游不维护本仓库 android/ 工程，归 fork-core。"
+verify = "默认 cargo check --locked --lib 退出码 0；arm64 cargo apk build --lib --target aarch64-linux-android 退出码 0（javac/D8、链接、zipalign、签名通过）；工作区全量 host-preview cargo test 365 项中 363 通过（唯一 2 个失败位于并行 A1 未提交的 login_tls_tests.rs，不在本提交树内；本包新增 14 项队列/密码 HID/4096 上限测试及改写测试全部通过，无禁改文件回归）；rustfmt 1.96 --check 与 git diff --check 通过；无连接 ARM 真机，多输入法与物理键盘实机组合未执行。"
+
+[[patch]]
+id = "YD-009"
+title = "Android 登录取消与生命周期、Keystore 自愈、离线与登出一致性"
+layer = "fork-core"
+status = "downstream-only"
+depends_on = ["YD-007"]
+source_commits = ["f15ef8fafc310a14a704c7fb3a8f5b2433140293"]
+paths = [
+  "android/README.md",
+  "android/native/Cargo.lock",
+  "android/native/Cargo.toml",
+  "android/native/src/auth_dialogs.rs",
+  "android/native/src/auth_flow.rs",
+  "android/native/src/lib.rs",
+  "android/native/src/login_strings.rs",
+  "android/native/src/login_tls_tests.rs",
+  "android/native/src/net.rs",
+  "android/native/src/prefs.rs",
+  "android/native/src/secret_store.rs",
+  "android/native/src/ui/controls.rs",
+  "android/native/src/ui/devices.rs",
+  "android/native/src/ui/login.rs",
+  "android/native/tools/ui-preview/src/main.rs",
+]
+include = "登录/恢复任务句柄+CancellationToken+代次：cancel_auth() 中止任务递增代次清通道复位 busy/restoring（SignIn Back 与固定 48dp 取消按钮接入，提供 auth_busy()），所有 try_recv 显式处理 Disconnected 防任务 panic 卡死忙碌，busy 行真 Spinner+阶段文字固定高度；Keystore device-key 缺失/读取解密失败自动重建写 Keystore、清旧 device_id/服务器绑定重新 DEVICE_INIT、作废旧 token，Keystore 整体不可用回退私有文件并显示降级告警，提供「重置本机登录身份」确认兜底，空/坏 token 立即清整个 session 落盘；last_server/last_username 独立持久化，登出/失焦/登录成功复位 show_password 并清密码 undoer（Ctrl+Z 不可恢复），字段按 https-only/用户名<=128B/密码<=1024B 预校验、修改即清字段错且错误占固定 supporting 槽不推按钮；Unreachable 恢复免密「重试恢复登录」（单次退避自动重试）/「使用密码登录」与离线缓存设备列表（缓存落盘、上次同步时间与重试入口、空缓存文案），登出确认+logout_best_effort 调 ServerApi::logout 并保留服务器/用户名，presence_loop 401/403/会话退役停止重试清会话回登录页；深链错误独立 link_error 浮层不污染 login_error；新增文案中英双语；allowBackup=false 经清单后处理强制。"
+exclude = "自签名证书 pin 持久化与指纹卡片（归 YD-010）、save_preferences 写失败 UI 通知（归 W-12/YD-016）、OnBackInvokedCallback 与全页返回状态机（归 W-03/YD-008）、原生 FieldOverlay EditText（归 W-09/YD-013）。"
+reason = "Android Keystore、JNI 生命周期、NativeActivity 输入取消与 Android 主控登录/设备页 UI 均绑定平台，上游 Farwing 不维护本仓库 android/ 主控工程，按 ownership.md 归 fork-core。"
+verify = "host-preview 全量 cargo test --locked 365 项全部通过（含 Disconnected/panic 恢复 busy、取消与迟到结果丢弃、Keystore 丢 key 自愈重注册与重置身份、坏 token 落盘清除、TextEdit+Ctrl+Z 密码不可恢复、离线缓存与免密恢复、登出确认与服务端 revoke/未确认提示、presence 401 停重试与 503 退避可取消，401/503 测试另连续压测 12 次全过）；默认 cargo check --locked 与独立 ui-preview cargo check --locked 均退出码 0；arm64 cargo apk build --lib --target aarch64-linux-android（local-test-tls 关闭）退出码 0；rustfmt 1.96 --check 通过。无连接 ARM 真机，Android Keystore 真机 JNI/解密异常路径未执行。"
+
+[[patch]]
+id = "YD-010"
+title = "Android 自签名证书指纹核对与 SHA-256 pin 持久化"
+layer = "fork-core"
+status = "downstream-only"
+depends_on = ["YD-009"]
+source_commits = ["f15ef8fafc310a14a704c7fb3a8f5b2433140293"]
+paths = [
+  "android/README.md",
+  "android/native/Cargo.lock",
+  "android/native/Cargo.toml",
+  "android/native/src/auth_dialogs.rs",
+  "android/native/src/cert_pin.rs",
+  "android/native/src/lib.rs",
+  "android/native/src/login_strings.rs",
+  "android/native/src/login_tls_tests.rs",
+  "android/native/src/net.rs",
+  "android/native/src/prefs.rs",
+  "android/native/src/ui/login.rs",
+]
+include = "登录页「服务器证书与指纹」面板：纯类型与 TLS 探测展示规范化 https origin、冒号分隔完整 SHA-256、subject、issuer、UTC 有效期与是否过期、与 ServerConfig 一致的 Mozilla 根信任状态（握手签名照常验签，探测不发应用数据）；用户点「信任此服务器证书」后才把规范化 origin->64 位小写 sha256 存入 Preferences.certificate_pins 并落盘，支持移除；server_config 按 canonical_origin 传 pin 给 ServerConfig::new，登录/恢复前加 probe_server_cert pin 预检使证书不匹配在 TLS 握手阶段失败、密码/token HTTP 请求零发送；按结构化 ApiFailure/reqwest/rustls 错误链与探测结果区分 TlsUntrusted 与 PinChanged（非解析翻译文案），卡片展示当前与期望指纹、支持核对后「更新信任的证书」；证书过期提示、超时与网络不可达分开；正式构建 local-test-tls 保持关闭（测试断言回环不自动 pin）；文案中英双语。"
+exclude = "安卓原生用户 CA 证书导入界面、Keystore 身份自愈与登录任务取消（归 YD-009）、清单 allowBackup 后处理实现（归 YD-019）。"
+reason = "证书 pin 复用上游公开 ServerConfig/probe 接口但 UI 入口、Preferences 持久化、TLS 预检拦截与 reqwest/rustls 错误分类均在 Android 主控侧实现，上游不维护本仓库 android/ 主控，归 fork-core。"
+verify = "host-preview 全量 365 项通过（含本地自签 HTTPS 服务端全链路：首次不受信->探测指纹->确认保存 pin->重登免确认->服务端换证书后拦截且断言零登录 HTTP 请求/密码零发送->显式更新 pin 后恢复；非法 pin/非规范 origin 拒存、非 https 地址拒绝、local-test-tls 未开启时回环不自动 pin、英文/中文词条成对）；arm64 cargo apk 正式默认特性（无 local-test-tls）交叉构建通过；无连接 ARM 真机，真机自签服务端与不同系统根环境未执行。"
