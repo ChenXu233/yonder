@@ -53,17 +53,46 @@ impl crate::ControllerApp {
                     .frame(egui::Frame::NONE)
                     .show_separator_line(false)
                     .show(ui, |ui| {
+                        let last_synced_text = if self.preferences.last_synced_at > 0 {
+                            crate::cert_pin::format_unix_minutes(self.preferences.last_synced_at)
+                        } else {
+                            String::new()
+                        };
+                        let header_status = if !online || self.offline_mode {
+                            if last_synced_text.is_empty() {
+                                self.status.clone()
+                            } else {
+                                let lang = farwing_client_core::i18n::language();
+                                let s = crate::auth_flow::strings_for(lang);
+                                (s.offline_cached_banner)(&last_synced_text)
+                            }
+                        } else {
+                            self.status.clone()
+                        };
                         header = ui::devices::header(
                             ui,
                             self.devices.len(),
                             online,
                             self.refreshing,
-                            &self.status,
+                            &header_status,
                         );
                     });
                 let mut list = ui::devices::ListAction::default();
                 ui::controls::page_scroll("devices").show(ui, |ui| {
-                    list = ui::devices::list(ui, &self.devices, online, &self.list_error);
+                    let last_synced_text = if self.preferences.last_synced_at > 0 {
+                        crate::cert_pin::format_unix_minutes(self.preferences.last_synced_at)
+                    } else {
+                        String::new()
+                    };
+                    list = ui::devices::list_with_options(
+                        ui,
+                        &self.devices,
+                        online,
+                        &self.list_error,
+                        self.refreshing,
+                        self.devices_loaded_once,
+                        &last_synced_text,
+                    );
                 });
                 if let Some(id) = list.open {
                     self.pending_link = None;
@@ -202,10 +231,6 @@ impl crate::ControllerApp {
                 let mut action = ui::viewer::ViewerAction::default();
                 let transport = self.transport.clone();
                 let state = transport.as_ref().and_then(|transport| transport.state());
-                let mut error = transport
-                    .as_ref()
-                    .map(|transport| transport.error())
-                    .unwrap_or_default();
                 let summary = transport_summary(state.as_ref());
                 let limit = state
                     .as_ref()
@@ -235,22 +260,7 @@ impl crate::ControllerApp {
                         self.latched.clear();
                     }
                 }
-                let refusal = token
-                    .as_ref()
-                    .map(|control| match control.state() {
-                        crate::control::State::Refused(why) => why,
-                        _ => String::new(),
-                    })
-                    .unwrap_or_default();
-                if !refusal.is_empty() {
-                    error = refusal;
-                }
-                if !self.input_error.is_empty() {
-                    error = self.input_error.clone();
-                }
-                if let Some(reason) = self.connection_notice {
-                    error = reason.to_owned();
-                }
+                let error = String::new();
                 let typing = ui::panels::Typing::of(self.preferences.direct_typing);
                 let control = ui::viewer::Control {
                     state: token
@@ -286,7 +296,7 @@ impl crate::ControllerApp {
                     tool.tick();
                 }
                 let ast = self.annotation.as_ref().map(|t| t.snapshot());
-                let clipboard_card_open = self.clipboard_overlay_active();
+                let clipboard_card_open = self.clipboard_blocks_input();
                 let drawing_overlay = self.annotation_open
                     && ast
                         .as_ref()
@@ -386,6 +396,14 @@ impl crate::ControllerApp {
                     };
                     let capsule_view = self.capsule_view_for_app(self.chrome.visible());
                     ui::viewer::set_capsule_overlay(ui.ctx(), capsule_view);
+                    ui::notices_ui::set_notice_overlay_items(
+                        ui.ctx(),
+                        crate::build_notice_items(&self.notices, crate::notice_lang()),
+                    );
+                    ui::notices_ui::set_clipboard_overlay_model(
+                        ui.ctx(),
+                        self.clipboard_overlay_model(),
+                    );
                     ui::viewer::set_orientation_choice_for_ui(ui.ctx(), self.orientation_choice);
                     ui::viewer::picture(
                         ui,
@@ -428,11 +446,19 @@ impl crate::ControllerApp {
                         if tp_drive { &raw_batch.events } else { &[] },
                         &mut send,
                     );
+                    if !action.notice_events.is_empty() {
+                        let evs = std::mem::take(&mut action.notice_events);
+                        self.handle_notice_ui_events(evs);
+                    }
+                    if !action.clipboard_events.is_empty() {
+                        let evs = std::mem::take(&mut action.clipboard_events);
+                        self.handle_clipboard_ui_events(evs);
+                    }
                     if let Some((_bar_rect, strip_rect)) = remote_bar_and_strip {
                         let status_text = token
                             .as_ref()
                             .map(|c| self.remote_keyboard_status_text(c, false))
-                            .unwrap_or_else(|| self.input_error.clone());
+                            .unwrap_or_default();
                         egui::Area::new(egui::Id::new("viewer-remote-status-strip"))
                             .order(egui::Order::Foreground)
                             .fixed_pos(strip_rect.min)
@@ -501,9 +527,17 @@ impl crate::ControllerApp {
                                                 (token.as_ref(), self.last_retry_text.as_ref())
                                             {
                                                 match control.enqueue_text(text) {
-                                                    Ok(()) => self.input_error.clear(),
+                                                    Ok(()) => {
+                                                        self.notices.dismiss_key("input-send");
+                                                    }
                                                     Err(e) => {
-                                                        self.input_error = e.text().to_owned();
+                                                        self.push_action_failure(
+                                                        "input-send",
+                                                        crate::notices::NoticeLevel::Warning,
+                                                        crate::notices::NoticeCode::InputSendFailed,
+                                                        e.text(),
+                                                        None,
+                                                    );
                                                     }
                                                 }
                                             }
@@ -574,7 +608,6 @@ impl crate::ControllerApp {
 
                 let target = self.viewer.viewport.full_rect(area, self.video_size);
                 if clipboard_card_open {
-                    self.paint_clipboard_card(ui, area);
                     self.chrome.hold();
                 }
                 let screen_id = self.current_viewed_screen().unwrap_or(0);
@@ -758,8 +791,13 @@ impl crate::ControllerApp {
                     }
                     if let Some(tool) = self.annotation.clone() {
                         if !tool.snapshot().supported {
-                            self.input_error =
-                                "当前主机不支持协作标注或尚未协商 annotation".to_owned();
+                            self.push_action_failure(
+                                "annotate",
+                                crate::notices::NoticeLevel::Warning,
+                                crate::notices::NoticeCode::AnnotateFailed,
+                                "annotation unsupported or not negotiated",
+                                None,
+                            );
                         } else {
                             self.stop_input();
                             match tool.set_enabled(true) {
@@ -769,7 +807,13 @@ impl crate::ControllerApp {
                                     ui.ctx().request_repaint();
                                 }
                                 Err(e) => {
-                                    self.input_error = e;
+                                    self.push_action_failure(
+                                        "annotate",
+                                        crate::notices::NoticeLevel::Warning,
+                                        crate::notices::NoticeCode::AnnotateFailed,
+                                        e,
+                                        None,
+                                    );
                                     self.annotation_open = false;
                                 }
                             }
@@ -816,7 +860,13 @@ impl crate::ControllerApp {
                                     typing == ui::panels::Typing::Direct,
                                 );
                                 if self.editor.is_none() {
-                                    self.input_error = "无法打开系统输入法".to_owned();
+                                    self.push_action_failure(
+                                        "editor-open",
+                                        crate::notices::NoticeLevel::Warning,
+                                        crate::notices::NoticeCode::EditorOpenFailed,
+                                        "remote keyboard open failed",
+                                        None,
+                                    );
                                 }
                                 self.chrome.show();
                                 ui.ctx().request_repaint();
@@ -873,7 +923,6 @@ impl crate::ControllerApp {
 
     pub(crate) fn stop_input(&mut self) {
         self.editor = None;
-        self.input_error.clear();
         self.release_remote_inputs();
     }
 
@@ -961,16 +1010,34 @@ impl crate::ControllerApp {
                     match control.enqueue_segment_text(seq, &text) {
                         Ok(()) => {
                             if let Some(notice) = control.keyboard_notice() {
-                                self.input_error = notice;
+                                self.push_action_failure(
+                                    "input-send",
+                                    crate::notices::NoticeLevel::Warning,
+                                    crate::notices::NoticeCode::InputSendFailed,
+                                    notice,
+                                    None,
+                                );
                             }
                         }
-                        Err(error) => self.input_error = error.text().to_owned(),
+                        Err(error) => self.push_action_failure(
+                            "input-send",
+                            crate::notices::NoticeLevel::Warning,
+                            crate::notices::NoticeCode::InputSendFailed,
+                            error.text(),
+                            None,
+                        ),
                     }
                 }
                 Chunk::Physical { code, down, repeat } => {
                     if let Some(usage) = crate::keyboard::physical(code) {
                         if let Err(error) = control.enqueue_remote_key(usage, down, repeat) {
-                            self.input_error = error.text().to_owned();
+                            self.push_action_failure(
+                                "input-send",
+                                crate::notices::NoticeLevel::Warning,
+                                crate::notices::NoticeCode::InputSendFailed,
+                                error.text(),
+                                None,
+                            );
                         }
                     }
                 }
@@ -999,7 +1066,13 @@ impl crate::ControllerApp {
 
         control.advance_keyboard_queue_at(now);
         if let Some(notice) = control.keyboard_notice() {
-            self.input_error = notice;
+            self.push_action_failure(
+                "input-send",
+                crate::notices::NoticeLevel::Warning,
+                crate::notices::NoticeCode::InputSendFailed,
+                notice,
+                None,
+            );
         }
 
         // Event-driven repaint: only exact FIFO/paste deadlines or Coalesce
@@ -1072,9 +1145,6 @@ impl crate::ControllerApp {
         if !ks.is_empty() {
             parts.push(ks);
         }
-        if !self.input_error.is_empty() {
-            parts.push(self.input_error.clone());
-        }
         parts.join(" · ")
     }
 
@@ -1092,12 +1162,18 @@ impl crate::ControllerApp {
                     self.last_retry_text = Some(text.to_owned());
                 }
                 if control.keyboard_notice().is_none() {
-                    self.input_error.clear();
+                    self.notices.dismiss_key("input-send");
                 }
             }
             Err(error) => {
                 self.last_retry_text = Some(text.to_owned());
-                self.input_error = error.to_owned();
+                self.push_action_failure(
+                    "input-send",
+                    crate::notices::NoticeLevel::Warning,
+                    crate::notices::NoticeCode::InputSendFailed,
+                    error,
+                    None,
+                );
             }
         }
     }
@@ -1107,7 +1183,13 @@ impl crate::ControllerApp {
     fn type_editor_key(&mut self, control: &crate::control::ControlChannel, usage: u32) {
         match control.enqueue_tap(usage, &[]) {
             Ok(()) => {}
-            Err(error) => self.input_error = error.text().to_owned(),
+            Err(error) => self.push_action_failure(
+                "input-send",
+                crate::notices::NoticeLevel::Warning,
+                crate::notices::NoticeCode::InputSendFailed,
+                error.text(),
+                None,
+            ),
         }
     }
 
@@ -1322,13 +1404,7 @@ impl crate::ControllerApp {
                                     &mut extra,
                                     &extra_ctx,
                                 );
-                                if !self.settings_notice.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(&self.settings_notice)
-                                            .size(ui::theme::SMALL)
-                                            .color(ui::theme::MUTED),
-                                    );
-                                }
+
                             }
                         }
                     });
@@ -1479,7 +1555,6 @@ impl crate::ControllerApp {
                 }
                 if ex_act.pull_clipboard {
                     self.pull_clipboard_now();
-                    self.settings_notice = self.clipboard_note.clone();
                 }
                 if copy_link {
                     let link = crate::deeplink::format(

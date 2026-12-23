@@ -12,6 +12,7 @@ pub mod icons;
 pub mod keys;
 pub mod layout;
 pub mod login;
+pub mod notices_ui;
 pub mod panels;
 pub mod settings;
 pub mod theme;

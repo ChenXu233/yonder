@@ -473,7 +473,8 @@ impl ControllerApp {
             d.get_temp::<bool>(crate::ui::settings::rate_draft_open_id())
                 .unwrap_or(false)
         });
-        let clipboard_overlay = self.screen == Screen::Viewer && self.clipboard_overlay_active();
+        let clipboard_overlay =
+            self.screen == Screen::Viewer && self.clipboard_back_expanded_open();
         BackState {
             back_override: if self.selectable_link_fallback.is_some()
                 && self.back_override.is_none()
@@ -627,7 +628,7 @@ impl ControllerApp {
                 ctx.request_repaint();
             }
             BackAction::DismissClipboardOverlay => {
-                self.clipboard_dismissed = true;
+                self.clipboard_back_dismiss();
                 self.release_remote_inputs();
                 ctx.request_repaint();
             }
@@ -690,13 +691,11 @@ impl ControllerApp {
                     d.insert_temp(crate::ui::settings::force_commit_draft_id(), true);
                 });
                 self.settings_subpage = None;
-                self.settings_notice.clear();
                 ctx.request_repaint();
             }
             BackAction::LeaveSettings => {
                 self.stop_input();
                 self.settings_subpage = None;
-                self.settings_notice.clear();
                 self.screen = if self.video.is_some() || self.connecting {
                     Screen::Viewer
                 } else {

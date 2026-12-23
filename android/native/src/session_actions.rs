@@ -1,7 +1,72 @@
 //! Cross-page session actions shared by the viewer, audio, screens and
 //! display pages. Keeps `lib.rs` and `pages.rs` focused on layout and state.
 
+use std::time::{Duration, Instant};
+
 use farwing_client_core::media::audio::MAX_VOLUME;
+
+use crate::notices::{
+    ClipboardBackStep, ClipboardCardMode, NoticeAction, NoticeCode, NoticeLevel,
+    clipboard_back_step, clipboard_overlay_blocks_input, default_ttl,
+};
+use crate::permission::{
+    MicCapGate, PermNoticeAction, PermNoticeKind, PermissionDecision, PermissionOutcome,
+    PermissionProbe, classify_mic_capability, perm_notice_action, perm_notice_is_persistent,
+    perm_notice_level,
+};
+
+/// Pure input-gate decision for the clipboard card: Capsule never blocks.
+pub(crate) fn clipboard_blocks_input_pure(mode: ClipboardCardMode, expanded_open: bool) -> bool {
+    clipboard_overlay_blocks_input(mode, expanded_open)
+}
+
+/// Pure Back transition for the clipboard card. Returns `(next_mode, dismissed)`.
+/// Expanded with active download -> Capsule (download keeps running, not dismissed).
+/// Expanded without download -> dismissed (card closes).
+/// Capsule -> unchanged and not dismissed (Back passes through to later steps).
+pub(crate) fn clipboard_back_transition_pure(
+    mode: ClipboardCardMode,
+    download_active: bool,
+) -> (ClipboardCardMode, bool) {
+    match clipboard_back_step(mode) {
+        ClipboardBackStep::CollapseToCapsule => {
+            if download_active {
+                (ClipboardCardMode::Capsule, false)
+            } else {
+                (mode, true)
+            }
+        }
+        ClipboardBackStep::PassThrough => (mode, false),
+    }
+}
+
+pub(crate) struct AsyncSessionNotice {
+    pub session_gen: u64,
+    pub code: NoticeCode,
+    pub detail: String,
+    pub action: Option<NoticeAction>,
+    pub clear_screen_if: Option<i32>,
+    pub clear_pip_if: Option<i32>,
+}
+
+pub(crate) fn session_notice_key_for(code: NoticeCode) -> &'static str {
+    match code {
+        NoticeCode::ScreenSwitchFailed => "screen-switch",
+        NoticeCode::PipSwitchFailed => "pip-switch",
+        NoticeCode::CameraOpenFailed => "camera-open",
+        NoticeCode::ListRefreshFailed => "list-refresh",
+        NoticeCode::PrefsSaveFailed => "prefs-save",
+        NoticeCode::MicEnableFailed => "mic-enable",
+        NoticeCode::ClipboardPullFailed | NoticeCode::ClipboardPullRequested => "clipboard-pull",
+        NoticeCode::ClipboardDownloadFailed | NoticeCode::ClipboardDownloadDone => {
+            "clipboard-download-result"
+        }
+        NoticeCode::StorageSettingsFailed
+        | NoticeCode::StorageSettingsOpened
+        | NoticeCode::StorageAccessGranted => "storage-settings-result",
+        _ => "session-action",
+    }
+}
 
 impl crate::ControllerApp {
     pub(crate) fn picture_effects(&self) -> crate::picture_tools::PictureEffects {
@@ -34,6 +99,51 @@ impl crate::ControllerApp {
             .and_then(|h| h.snapshot().remote_display.map(|d| d.screen_id))
     }
 
+    pub(crate) fn upsert_notice_now(
+        &mut self,
+        key: &str,
+        level: NoticeLevel,
+        code: NoticeCode,
+        detail: Option<String>,
+        ttl: Option<Duration>,
+        persistent: bool,
+        session_gen: u64,
+        action: Option<NoticeAction>,
+    ) -> u64 {
+        self.notices.upsert_at(
+            Instant::now(),
+            key,
+            level,
+            code,
+            detail,
+            ttl,
+            persistent,
+            session_gen,
+            action,
+        )
+    }
+
+    pub(crate) fn push_action_failure(
+        &mut self,
+        key: &str,
+        level: NoticeLevel,
+        code: NoticeCode,
+        detail: impl Into<String>,
+        action: Option<NoticeAction>,
+    ) {
+        let session_gen = self.session_generation;
+        self.upsert_notice_now(
+            key,
+            level,
+            code,
+            Some(detail.into()),
+            Some(default_ttl(level)),
+            false,
+            session_gen,
+            action,
+        );
+    }
+
     /// Switch the main view to a desktop/virtual screen id (capture + mouse
     /// mapping; the multi-track decoder binding also hooks in here).
     pub(crate) fn switch_main_screen(&mut self, screen_id: i32) {
@@ -43,17 +153,38 @@ impl crate::ControllerApp {
         if let Some(control) = &self.control {
             control.set_viewed_screen(screen_id);
         }
+        let session_gen = self.session_generation;
         if let Some(videos) = &self.videos {
             if let Err(error) = videos.switch_screen(screen_id) {
-                self.input_error = error;
+                if self.current_screen_override == Some(screen_id) {
+                    self.current_screen_override = old_screen;
+                }
+                self.push_action_failure(
+                    "screen-switch",
+                    NoticeLevel::Error,
+                    NoticeCode::ScreenSwitchFailed,
+                    error,
+                    Some(NoticeAction::RetryScreen(screen_id)),
+                );
                 return;
             }
+            self.notices.dismiss_key("screen-switch");
         } else if let Some(handle) = self.stream_handle() {
+            let tx = self.async_notice_tx.clone();
             crate::runtime().spawn(async move {
                 if let Err(error) = handle.set_screen_capture(screen_id, true).await {
                     log::warn!("switch screen {screen_id} failed: {error:#}");
+                    let _ = tx.send(AsyncSessionNotice {
+                        session_gen,
+                        code: NoticeCode::ScreenSwitchFailed,
+                        detail: format!("{error:#}"),
+                        action: Some(NoticeAction::RetryScreen(screen_id)),
+                        clear_screen_if: Some(screen_id),
+                        clear_pip_if: None,
+                    });
                 }
             });
+            self.notices.dismiss_key("screen-switch");
         }
         self.transport.as_ref().map(|t| {
             t.set_track_index(
@@ -84,6 +215,7 @@ impl crate::ControllerApp {
             if let Some(control) = &self.control {
                 control.set_viewed_screen(camera_id);
             }
+            self.notices.dismiss_key("camera-open");
             return;
         }
         self.current_screen_override = Some(camera_id);
@@ -91,9 +223,19 @@ impl crate::ControllerApp {
             control.set_viewed_screen(camera_id);
         }
         if let Some(handle) = self.stream_handle() {
+            let session_gen = self.session_generation;
+            let tx = self.async_notice_tx.clone();
             crate::runtime().spawn(async move {
                 if let Err(error) = handle.open_camera(camera_id).await {
                     log::warn!("open camera {camera_id} failed: {error:#}");
+                    let _ = tx.send(AsyncSessionNotice {
+                        session_gen,
+                        code: NoticeCode::CameraOpenFailed,
+                        detail: format!("{error:#}"),
+                        action: Some(NoticeAction::RetryCamera(camera_id)),
+                        clear_screen_if: Some(camera_id),
+                        clear_pip_if: None,
+                    });
                 }
             });
         }
@@ -104,18 +246,49 @@ impl crate::ControllerApp {
         self.pip_screen = screen_id;
         if let Some(videos) = &self.videos {
             if let Err(error) = videos.set_pip_screen(screen_id) {
-                self.input_error = error;
+                self.pip_screen = old;
+                if let Some(failed_id) = screen_id {
+                    self.push_action_failure(
+                        "pip-switch",
+                        NoticeLevel::Error,
+                        NoticeCode::PipSwitchFailed,
+                        error,
+                        Some(NoticeAction::RetryPip(Some(failed_id))),
+                    );
+                } else {
+                    self.push_action_failure(
+                        "pip-switch",
+                        NoticeLevel::Error,
+                        NoticeCode::PipSwitchFailed,
+                        error,
+                        Some(NoticeAction::RetryPip(old)),
+                    );
+                }
                 return;
             }
             self.pip_screen = videos.pip_screen();
+            self.notices.dismiss_key("pip-switch");
         } else if let Some(new_id) = screen_id
             && let Some(handle) = self.stream_handle()
         {
+            let session_gen = self.session_generation;
+            let tx = self.async_notice_tx.clone();
             crate::runtime().spawn(async move {
                 if let Err(error) = handle.set_screen_capture(new_id, true).await {
                     log::warn!("PiP capture {new_id} failed: {error:#}");
+                    let _ = tx.send(AsyncSessionNotice {
+                        session_gen,
+                        code: NoticeCode::PipSwitchFailed,
+                        detail: format!("{error:#}"),
+                        action: Some(NoticeAction::RetryPip(Some(new_id))),
+                        clear_screen_if: None,
+                        clear_pip_if: Some(new_id),
+                    });
                 }
             });
+            self.notices.dismiss_key("pip-switch");
+        } else {
+            self.notices.dismiss_key("pip-switch");
         }
         if let Some(old_id) = old
             && old != screen_id
@@ -129,219 +302,874 @@ impl crate::ControllerApp {
     }
 
     pub(crate) fn request_all_files_access(&mut self) {
-        if !crate::file_saf::open_all_files_settings() {
-            self.input_error = "无法打开系统所有文件权限设置，请在系统设置中手动授予。".to_owned();
+        if crate::file_saf::open_all_files_settings() {
+            self.storage_return_pending = true;
+            self.storage_saw_unfocused = false;
+            self.storage_return_started_ms = crate::perm_bridge::mono_ms();
+            let now = Instant::now();
+            self.notices.sync_condition(
+                now,
+                "storage-await-return",
+                true,
+                NoticeLevel::Info,
+                NoticeCode::StorageSettingsOpened,
+                None,
+                None,
+                true,
+                0,
+                None,
+            );
+            self.notices.dismiss_key("storage-settings-result");
         } else {
-            self.input_error = "授权完成后请返回本应用查看效果。".to_owned();
+            self.storage_return_pending = false;
+            let session_gen = 0;
+            self.upsert_notice_now(
+                "storage-settings-result",
+                NoticeLevel::Warning,
+                NoticeCode::StorageSettingsFailed,
+                Some("MANAGE_EXTERNAL_STORAGE settings intent unavailable".to_owned()),
+                Some(default_ttl(NoticeLevel::Warning)),
+                false,
+                session_gen,
+                Some(NoticeAction::RetryStorageSettings),
+            );
         }
     }
 
     pub(crate) fn pull_clipboard_now(&mut self) {
+        let session_gen = self.session_generation;
         if let Some(cb) = crate::net::clipboard() {
             match cb.pull_remote() {
-                Ok(count) => {
-                    self.clipboard_note = format!("已请求拉取远端剪贴板（{count} 种格式）");
+                Ok(_count) => {
+                    self.upsert_notice_now(
+                        "clipboard-pull",
+                        NoticeLevel::Info,
+                        NoticeCode::ClipboardPullRequested,
+                        None,
+                        Some(Duration::from_secs(4)),
+                        false,
+                        session_gen,
+                        None,
+                    );
                 }
                 Err(error) => {
-                    self.clipboard_note = format!("拉取远端剪贴板失败：{error}");
+                    self.push_action_failure(
+                        "clipboard-pull",
+                        NoticeLevel::Error,
+                        NoticeCode::ClipboardPullFailed,
+                        error,
+                        Some(NoticeAction::RetryPullClipboard),
+                    );
                 }
             }
             self.clipboard_dismissed = false;
         } else {
-            self.clipboard_note = "剪贴板尚未连接，请稍后再试。".to_owned();
+            self.push_action_failure(
+                "clipboard-pull",
+                NoticeLevel::Warning,
+                NoticeCode::ClipboardPullFailed,
+                "clipboard endpoint not connected",
+                Some(NoticeAction::RetryPullClipboard),
+            );
             self.clipboard_dismissed = false;
         }
     }
 
-    pub(crate) fn clipboard_overlay_active(&mut self) -> bool {
-        if self.clipboard_dismissed {
-            return false;
-        }
+    // ---------------- Clipboard card (Expanded / Capsule) ----------------
+
+    pub(crate) fn clipboard_expanded_has_content(&self) -> bool {
         let Some(cb) = crate::net::clipboard() else {
             return false;
         };
         let dl = cb.download_progress();
-        if dl.active
+        cb.files_offer().is_some()
+            || dl.active
             || !dl.message.is_empty()
             || cb.clipboard_error().is_some()
-            || !self.clipboard_note.is_empty()
-        {
-            return true;
+    }
+
+    pub(crate) fn clipboard_expanded_open(&self) -> bool {
+        !self.clipboard_dismissed
+            && self.clipboard_card_mode == ClipboardCardMode::Expanded
+            && self.clipboard_expanded_has_content()
+    }
+
+    pub(crate) fn clipboard_capsule_open(&self) -> bool {
+        if self.clipboard_dismissed || self.clipboard_card_mode != ClipboardCardMode::Capsule {
+            return false;
         }
-        match cb.files_offer() {
-            Some(off) => {
-                if off.offer != self.last_clipboard_offer {
-                    self.last_clipboard_offer = off.offer;
-                    self.clipboard_dismissed = false;
-                }
-                !self.clipboard_dismissed
+        crate::net::clipboard().is_some_and(|cb| {
+            let dl = cb.download_progress();
+            dl.active || cb.files_offer().is_some()
+        })
+    }
+
+    pub(crate) fn clipboard_blocks_input(&self) -> bool {
+        clipboard_blocks_input_pure(self.clipboard_card_mode, self.clipboard_expanded_open())
+    }
+
+    pub(crate) fn clipboard_back_expanded_open(&self) -> bool {
+        self.clipboard_expanded_open()
+    }
+
+    /// X close on Expanded or Capsule: closes view and cleans `files_offer`
+    /// (protocol release via `dismiss_files_offer`) so old offers never re-pop.
+    /// An active download keeps running in background and still reports via notice.
+    pub(crate) fn close_clipboard_card(&mut self) {
+        self.clipboard_dismissed = true;
+        if let Some(cb) = crate::net::clipboard() {
+            let dl = cb.download_progress();
+            if !dl.active
+                && let Some(off) = cb.files_offer()
+            {
+                cb.dismiss_files_offer(off.offer);
             }
-            None => false,
         }
     }
 
-    pub(crate) fn paint_clipboard_card(&mut self, ui: &egui::Ui, target: egui::Rect) {
-        let Some(cb) = crate::net::clipboard() else {
-            return;
-        };
-        if self.clipboard_dismissed {
-            return;
-        }
-        let offer = cb.files_offer();
+    /// Back on Expanded card: collapse to Capsule when a download is running;
+    /// otherwise close the card view (never cancels download). Capsule never
+    /// reaches this branch because `BackState.clipboard_overlay` is false then.
+    pub(crate) fn clipboard_back_dismiss(&mut self) {
+        let downloading = crate::net::clipboard().is_some_and(|cb| cb.download_progress().active);
+        let (next_mode, dismissed) =
+            clipboard_back_transition_pure(self.clipboard_card_mode, downloading);
+        self.clipboard_card_mode = next_mode;
+        self.clipboard_dismissed = dismissed;
+    }
+
+    pub(crate) fn clipboard_overlay_model(
+        &self,
+    ) -> Option<crate::ui::notices_ui::ClipboardOverlayModel> {
+        let cb = crate::net::clipboard()?;
         let dl = cb.download_progress();
-        let clip_error = cb.clipboard_error();
-        let has_content = offer.is_some()
-            || dl.active
-            || !dl.message.is_empty()
-            || clip_error.is_some()
-            || !self.clipboard_note.is_empty();
-        if !has_content {
-            return;
+        let offer = cb.files_offer();
+        if self.clipboard_card_mode == ClipboardCardMode::Capsule && !self.clipboard_capsule_open()
+        {
+            return None;
+        }
+        if self.clipboard_dismissed {
+            return None;
+        }
+        if self.clipboard_card_mode == ClipboardCardMode::Expanded
+            && !(offer.is_some()
+                || dl.active
+                || !dl.message.is_empty()
+                || cb.clipboard_error().is_some())
+        {
+            return None;
         }
 
-        let pos = egui::pos2(
-            target.left() + 12.0,
-            (target.bottom() - 12.0).max(target.top() + 180.0),
-        );
-        let mut action: u8 = 0; // 1 = download, 2 = dismiss offer, 3 = dismiss card, 4 = pull
-        let mut download_offer_id = 0;
-        egui::Window::new("剪贴板")
-            .id(egui::Id::new("yonder-clipboard-offer-card"))
-            .order(egui::Order::Foreground)
-            .pivot(egui::Align2::LEFT_BOTTOM)
-            .fixed_pos(pos)
-            .resizable(false)
-            .collapsible(false)
-            .max_width((target.width() - 24.0).clamp(200.0, 340.0))
-            .frame(
-                egui::Frame::window(ui.style())
-                    .fill(crate::ui::theme::SURFACE)
-                    .inner_margin(egui::Margin::symmetric(12, 10)),
-            )
-            .show(ui.ctx(), |ui| {
-                ui.set_width(ui.available_width().max(260.0).min(320.0));
-                if let Some(off) = &offer {
-                    let total_bytes: u64 = off
-                        .items
-                        .iter()
-                        .filter(|i| {
-                            i.attributes & crate::clipboard_formats::FILE_ATTRIBUTE_DIRECTORY == 0
-                        })
-                        .map(|i| i.size)
-                        .sum();
-                    ui.label(format!(
-                        "被控端剪贴板含 {} 项文件（约 {:.1} MB）",
-                        off.items.len(),
-                        total_bytes as f64 / (1024.0 * 1024.0)
-                    ));
-                    for item in off.items.iter().take(3) {
-                        ui.label(
-                            egui::RichText::new(&item.path)
-                                .size(12.0)
-                                .color(crate::ui::theme::MUTED),
-                        );
-                    }
-                    if off.items.len() > 3 {
-                        ui.label(
-                            egui::RichText::new(format!("… 以及另外 {} 项", off.items.len() - 3))
-                                .size(12.0)
-                                .color(crate::ui::theme::MUTED),
-                        );
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(!dl.active, egui::Button::new("下载到手机"))
-                            .clicked()
-                        {
-                            action = 1;
-                            download_offer_id = off.offer;
-                        }
-                        if ui.button("忽略").clicked() {
-                            action = 2;
-                            download_offer_id = off.offer;
-                        }
-                    });
-                    ui.add_space(4.0);
-                }
-                if dl.active {
-                    let frac = if dl.total_bytes > 0 {
-                        (dl.done_bytes as f32 / dl.total_bytes as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ui.add(egui::ProgressBar::new(frac).show_percentage());
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "正在下载：{:.1} / {:.1} MB（{}/{} 个文件）",
-                            dl.done_bytes as f64 / (1024.0 * 1024.0),
-                            dl.total_bytes as f64 / (1024.0 * 1024.0),
-                            dl.done_files,
-                            dl.total_files,
-                        ))
-                        .size(12.0),
-                    );
-                } else if !dl.message.is_empty() {
-                    ui.add(egui::Label::new(egui::RichText::new(&dl.message).size(12.0)).wrap());
-                }
-                if let Some(err) = &clip_error {
-                    ui.colored_label(crate::ui::theme::RED, format!("剪贴板：{err}"));
-                }
-                if !self.clipboard_note.is_empty() {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&self.clipboard_note).size(12.0))
-                            .wrap(),
-                    );
-                }
-                ui.horizontal(|ui| {
-                    if ui.small_button("拉取远端剪贴板").clicked() {
-                        action = 4;
-                    }
-                    if ui.small_button("关闭").clicked() {
-                        action = 3;
-                    }
-                });
-                ui.label(
-                    egui::RichText::new("卡片显示时暂停向桌面发送触控；点关闭恢复。")
-                        .size(11.0)
-                        .color(crate::ui::theme::MUTED),
-                );
+        let lang = crate::i18n::Lang::from_en(matches!(
+            farwing_client_core::i18n::language(),
+            farwing_client_core::i18n::Language::En
+        ));
+        let t = crate::i18n::clipboard::clipboard_t(lang);
+        let zh = lang.is_zh();
+        let pct = if dl.total_bytes > 0 {
+            ((dl.done_bytes as f64 / dl.total_bytes as f64) * 100.0).round() as u64
+        } else {
+            0
+        };
+        let capsule_text = if dl.active {
+            if zh {
+                format!("正在下载 {pct}%")
+            } else {
+                format!("Downloading {pct}%")
+            }
+        } else {
+            format!("{} · {}", t.file_list, t.expand_details)
+        };
+
+        let mut offer_summary = None;
+        let mut offer_lines = Vec::new();
+        if let Some(off) = &offer {
+            let total_bytes: u64 = off
+                .items
+                .iter()
+                .filter(|i| i.attributes & crate::clipboard_formats::FILE_ATTRIBUTE_DIRECTORY == 0)
+                .map(|i| i.size)
+                .sum();
+            offer_summary = Some(if zh {
+                format!(
+                    "被控端剪贴板含 {} 项文件（约 {:.1} MB）",
+                    off.items.len(),
+                    total_bytes as f64 / (1024.0 * 1024.0)
+                )
+            } else {
+                format!(
+                    "Host clipboard has {} items ({:.1} MB)",
+                    off.items.len(),
+                    total_bytes as f64 / (1024.0 * 1024.0)
+                )
             });
-        match action {
-            1 => {
-                let dest = crate::file_saf::default_local_root()
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join("Clipboard");
-                if let Err(err) = cb.download_files_offer(download_offer_id, vec![], dest) {
-                    self.clipboard_note = format!("下载失败：{err}");
+            for item in off.items.iter().take(3) {
+                offer_lines.push(item.path.clone());
+            }
+            if off.items.len() > 3 {
+                offer_lines.push(if zh {
+                    format!("… 以及另外 {} 项", off.items.len() - 3)
                 } else {
-                    self.clipboard_note.clear();
+                    format!("… and {} more", off.items.len() - 3)
+                });
+            }
+        }
+
+        Some(crate::ui::notices_ui::ClipboardOverlayModel {
+            capsule: self.clipboard_card_mode == ClipboardCardMode::Capsule,
+            title: t.title.to_owned(),
+            capsule_text,
+            offer_summary,
+            offer_lines,
+            show_progress: dl.active,
+            progress_frac: if dl.total_bytes > 0 {
+                (dl.done_bytes as f32 / dl.total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            progress_text: format!(
+                "{:.1} / {:.1} MB ({}/{})",
+                dl.done_bytes as f64 / (1024.0 * 1024.0),
+                dl.total_bytes as f64 / (1024.0 * 1024.0),
+                dl.done_files,
+                dl.total_files
+            ),
+            message_text: if !dl.active && !dl.message.is_empty() {
+                Some(dl.message.clone())
+            } else {
+                None
+            },
+            error_text: cb.clipboard_error(),
+            can_download: !dl.active,
+            active_download: dl.active,
+            download_label: t.download_to_phone,
+            dismiss_offer_label: t.dismiss_offer,
+            pull_label: t.pull_remote_clipboard,
+            minimize_label: t.minimize_to_capsule,
+            cancel_download_label: t.cancel_download,
+            close_label: t.close,
+            expand_label: t.expand_details,
+            hint_text: if zh {
+                "最小化后下载继续且不阻断远端触控；关闭卡片会清理未下载的文件列表"
+            } else {
+                "Minimize keeps downloading without blocking remote touch; X clears pending file offers"
+            },
+        })
+    }
+
+    pub(crate) fn handle_clipboard_ui_events(
+        &mut self,
+        events: Vec<crate::ui::notices_ui::ClipboardUiEvent>,
+    ) {
+        use crate::ui::notices_ui::ClipboardUiEvent as E;
+        for event in events {
+            match event {
+                E::DownloadOffer => {
+                    if let Some(cb) = crate::net::clipboard()
+                        && let Some(off) = cb.files_offer()
+                    {
+                        let dest = crate::file_saf::default_local_root()
+                            .unwrap_or_else(std::env::temp_dir)
+                            .join("Clipboard");
+                        match cb.download_files_offer(off.offer, vec![], dest) {
+                            Ok(()) => {
+                                self.clipboard_dismissed = false;
+                                self.clipboard_card_mode = ClipboardCardMode::Capsule;
+                                self.clipboard_dl_seen_active = true;
+                                self.notices.dismiss_key("clipboard-pull");
+                            }
+                            Err(err) => {
+                                self.push_action_failure(
+                                    "clipboard-download-result",
+                                    NoticeLevel::Warning,
+                                    NoticeCode::ClipboardDownloadFailed,
+                                    err,
+                                    Some(NoticeAction::OpenClipboardCard),
+                                );
+                            }
+                        }
+                    }
+                }
+                E::DismissOffer => {
+                    if let Some(cb) = crate::net::clipboard()
+                        && let Some(off) = cb.files_offer()
+                    {
+                        cb.dismiss_files_offer(off.offer);
+                    }
+                }
+                E::Minimize => {
+                    self.clipboard_card_mode = ClipboardCardMode::Capsule;
+                    self.clipboard_dismissed = false;
+                }
+                E::CancelDownload => {
+                    if let Some(cb) = crate::net::clipboard() {
+                        cb.cancel_download();
+                    }
+                }
+                E::CloseCard => self.close_clipboard_card(),
+                E::PullRemote => self.pull_clipboard_now(),
+                E::ExpandCard => {
+                    self.clipboard_card_mode = ClipboardCardMode::Expanded;
+                    self.clipboard_dismissed = false;
                 }
             }
-            2 => {
-                cb.dismiss_files_offer(download_offer_id);
-                self.clipboard_dismissed = true;
-            }
-            3 => {
-                self.clipboard_dismissed = true;
-                self.clipboard_note.clear();
-            }
-            4 => self.pull_clipboard_now(),
-            _ => {}
         }
+    }
+
+    pub(crate) fn poll_clipboard_state(&mut self) {
+        let now = Instant::now();
+        let Some(cb) = crate::net::clipboard() else {
+            self.clipboard_dl_seen_active = false;
+            return;
+        };
+        if let Some(off) = cb.files_offer()
+            && off.offer != self.last_clipboard_offer
+        {
+            self.last_clipboard_offer = off.offer;
+            self.clipboard_dismissed = false;
+            self.clipboard_card_mode = ClipboardCardMode::Expanded;
+        }
+        let dl = cb.download_progress();
+        if dl.active {
+            self.clipboard_dl_seen_active = true;
+        } else if self.clipboard_dl_seen_active {
+            self.clipboard_dl_seen_active = false;
+            use crate::clipboard::ClipboardDownloadOutcome as O;
+            match dl.outcome {
+                O::Done => {
+                    self.upsert_notice_now(
+                        "clipboard-download-result",
+                        NoticeLevel::Info,
+                        NoticeCode::ClipboardDownloadDone,
+                        Some(dl.message.clone()),
+                        Some(default_ttl(NoticeLevel::Info)),
+                        false,
+                        self.session_generation,
+                        Some(NoticeAction::OpenTransferList),
+                    );
+                }
+                O::Failed => {
+                    self.push_action_failure(
+                        "clipboard-download-result",
+                        NoticeLevel::Warning,
+                        NoticeCode::ClipboardDownloadFailed,
+                        dl.message.clone(),
+                        Some(NoticeAction::OpenClipboardCard),
+                    );
+                }
+                O::Cancelled | O::None | O::Active => {}
+            }
+        }
+        // Clipboard endpoint error: condition-bound warning, removed as soon as cleared.
+        let clip_err = cb.clipboard_error();
+        let err_active = clip_err.is_some();
+        self.notices.sync_condition(
+            now,
+            "clipboard-endpoint-error",
+            err_active,
+            NoticeLevel::Warning,
+            NoticeCode::ClipboardPullFailed,
+            clip_err,
+            None,
+            true,
+            self.session_generation,
+            err_active.then_some(NoticeAction::RetryPullClipboard),
+        );
+    }
+
+    // ---------------- Microphone capability + permission flow ----------------
+
+    pub(crate) fn mic_cap_input(&self) -> crate::permission::MicCapInput {
+        let Some(handle) = self.stream_handle() else {
+            return crate::permission::MicCapInput {
+                hello_answered: false,
+                mic_configured: false,
+                mic_available: false,
+                perms_known: false,
+                mic_cap_granted: false,
+                session_ready: false,
+            };
+        };
+        let snap = handle.snapshot();
+        let granted = handle.granted();
+        let perms_known = granted.is_some();
+        let mic_cap_granted = granted
+            .as_ref()
+            .is_some_and(|caps| caps.iter().any(|c| c == farwing_protocol::caps::MICROPHONE));
+        crate::permission::MicCapInput {
+            hello_answered: perms_known || snap.remote_display.is_some(),
+            mic_configured: handle.microphone().configured(),
+            mic_available: handle.microphone_available(),
+            perms_known,
+            mic_cap_granted,
+            session_ready: snap.ready,
+        }
+    }
+
+    pub(crate) fn mic_cap_gate(&self) -> MicCapGate {
+        classify_mic_capability(self.mic_cap_input())
+    }
+
+    pub(crate) fn mic_permission_probe(&self) -> PermissionProbe {
+        crate::perm_bridge::record_audio_probe(self.native.vm, self.window_focused)
+    }
+
+    /// Unified toggle entry for every microphone uplink button. Turning off never
+    /// checks capability or OS permission. Turning on runs capability gate first.
+    pub(crate) fn handle_mic_enable_click(&mut self) {
+        let state = self.audio.state();
+        let mic_on = state.mic_enabled || state.mic_pending || state.mic_capturing;
+        if mic_on {
+            let now_ms = crate::perm_bridge::mono_ms();
+            let out = self.mic_perm.cancel_pending();
+            self.consume_permission_outcome(now_ms, out);
+            self.notices.dismiss_key("mic-perm");
+            if let Some(handle) = self.stream_handle() {
+                if let Err(error) = self.audio.set_microphone(&handle, false) {
+                    self.push_action_failure(
+                        "mic-enable",
+                        NoticeLevel::Warning,
+                        NoticeCode::MicEnableFailed,
+                        error,
+                        Some(NoticeAction::RetryMic),
+                    );
+                } else {
+                    self.notices.dismiss_key("mic-enable");
+                }
+            }
+            return;
+        }
+        if self.stream_handle().is_none() {
+            let out = self.mic_perm.cancel_pending();
+            self.consume_permission_outcome(crate::perm_bridge::mono_ms(), out);
+            self.notices.dismiss_key("mic-perm");
+            self.push_action_failure(
+                "mic-enable",
+                NoticeLevel::Warning,
+                NoticeCode::MicEnableFailed,
+                "session not connected",
+                Some(NoticeAction::RetryMic),
+            );
+            return;
+        }
+        let now_ms = crate::perm_bridge::mono_ms();
+        let probe = self.mic_permission_probe();
+        let gate = self.mic_cap_gate();
+        self.start_mic_enable_with(now_ms, probe, gate);
+    }
+
+    /// Testable seam: injects `(now_ms, probe, gate)` and runs machine + adapter.
+    pub(crate) fn start_mic_enable_with(
+        &mut self,
+        now_ms: i64,
+        probe: PermissionProbe,
+        gate: MicCapGate,
+    ) {
+        let out = self.mic_perm.on_enable_click(now_ms, probe, gate);
+        self.consume_permission_outcome(now_ms, out);
+    }
+
+    pub(crate) fn tick_mic_permission_with(
+        &mut self,
+        now_ms: i64,
+        probe: PermissionProbe,
+        gate: MicCapGate,
+    ) {
+        let out = self.mic_perm.tick(now_ms, probe, gate);
+        self.consume_permission_outcome(now_ms, out);
+    }
+
+    pub(crate) fn consume_permission_outcome(&mut self, _now_ms: i64, out: PermissionOutcome) {
+        // 1. Clear mic permission notice if instructed.
+        if out.dismiss_mic_perm_notice {
+            self.notices.dismiss_key("mic-perm");
+        }
+        // 2. Upsert mapped notice (level/persistent/action straight from helpers).
+        if let Some(kind) = out.notice {
+            let code = match kind {
+                PermNoticeKind::Waiting => NoticeCode::MicPermWaiting,
+                PermNoticeKind::Retryable => NoticeCode::MicPermRetryable,
+                PermNoticeKind::Permanent => NoticeCode::MicPermPermanent,
+                PermNoticeKind::Unsupported => NoticeCode::MicCapUnsupported,
+                PermNoticeKind::NoCapPermission => NoticeCode::MicNoPermission,
+                PermNoticeKind::Timeout => NoticeCode::MicNegotiationTimeout,
+            };
+            let action = match perm_notice_action(kind) {
+                PermNoticeAction::None => None,
+                PermNoticeAction::RetryPermission => Some(NoticeAction::RetryMicPermission),
+                PermNoticeAction::OpenSettings => Some(NoticeAction::OpenSettings),
+                PermNoticeAction::RetryEnable => Some(NoticeAction::RetryMic),
+            };
+            let persistent = perm_notice_is_persistent(kind);
+            let level = perm_notice_level(kind);
+            let ttl = if persistent {
+                None
+            } else {
+                Some(default_ttl(level))
+            };
+            self.upsert_notice_now(
+                "mic-perm",
+                level,
+                code,
+                None,
+                ttl,
+                persistent,
+                self.session_generation,
+                action,
+            );
+        }
+        // 3. Execute side-effect decision.
+        match out.decision {
+            PermissionDecision::None | PermissionDecision::Notice(_) => {}
+            PermissionDecision::RequestPerm => {
+                self.mic_perm_requests = self.mic_perm_requests.saturating_add(1);
+                #[cfg(target_os = "android")]
+                {
+                    crate::perm_bridge::request_record_audio(self.native.vm);
+                }
+            }
+            PermissionDecision::EnableMic => {
+                self.mic_enable_dispatches = self.mic_enable_dispatches.saturating_add(1);
+                self.notices.dismiss_key("mic-perm");
+                if let Some(handle) = self.stream_handle() {
+                    match self.audio.set_microphone(&handle, true) {
+                        Ok(()) => {
+                            self.notices.dismiss_key("mic-enable");
+                        }
+                        Err(error) => self.push_action_failure(
+                            "mic-enable",
+                            NoticeLevel::Warning,
+                            NoticeCode::MicEnableFailed,
+                            error,
+                            Some(NoticeAction::RetryMic),
+                        ),
+                    }
+                }
+            }
+            PermissionDecision::OpenSettings => {
+                #[cfg(target_os = "android")]
+                {
+                    crate::perm_bridge::open_app_details_settings(self.native.vm);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn poll_mic_permission(&mut self, force: bool) {
+        let now_ms = crate::perm_bridge::mono_ms();
+        if !self.mic_perm.needs_poll() {
+            if force && self.window_focused {
+                let probe = self.mic_permission_probe();
+                self.mic_perm.sync_passive_grant(probe);
+            }
+            return;
+        }
+        if !force
+            && self
+                .last_mic_perm_poll
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(180))
+        {
+            return;
+        }
+        self.last_mic_perm_poll = Some(Instant::now());
+        let probe = self.mic_permission_probe();
+        let gate = self.mic_cap_gate();
+        self.tick_mic_permission_with(now_ms, probe, gate);
+    }
+
+    // ---------------- Notice action dispatch & W-12 poll driver ----------------
+
+    pub(crate) fn handle_notice_ui_events(
+        &mut self,
+        events: Vec<crate::ui::notices_ui::NoticeUiEvent>,
+    ) {
+        use crate::ui::notices_ui::NoticeUiEvent as E;
+        for event in events {
+            match event {
+                E::Dismiss(id) => {
+                    self.notices.dismiss(id);
+                }
+                E::ToggleDetail(id) => {
+                    self.notices.toggle_expanded(id);
+                }
+                E::RunAction(id, action) => {
+                    let key = self
+                        .notices
+                        .get(id)
+                        .map(|n| n.key.clone())
+                        .unwrap_or_default();
+                    if !key.is_empty() {
+                        self.notices.dismiss_key(&key);
+                    }
+                    self.execute_notice_action(ui_action_to_notice(action));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn execute_notice_action(&mut self, action: NoticeAction) {
+        // Dismiss the source entry BEFORE running the action: success leaves it
+        // cleared, while a still-failing retry immediately re-upserts its key.
+        let key = match action {
+            NoticeAction::RetryScreen(_) => "screen-switch",
+            NoticeAction::RetryPip(_) => "pip-switch",
+            NoticeAction::RetryCamera(_) => "camera-open",
+            NoticeAction::RetryListRefresh => "list-refresh",
+            NoticeAction::RetryPrefsSave => "prefs-save",
+            NoticeAction::RetryPullClipboard => "clipboard-pull",
+            NoticeAction::RetryStorageSettings => "storage-settings-result",
+            _ => "",
+        };
+        if !key.is_empty() {
+            self.notices.dismiss_key(key);
+        }
+
+        match action {
+            NoticeAction::RetryScreen(id) => self.switch_main_screen(id),
+            NoticeAction::RetryPip(opt) => self.set_pip_screen(opt),
+            NoticeAction::RetryCamera(id) => self.open_camera_view(id),
+            NoticeAction::RetryMic | NoticeAction::RetryMicPermission => {
+                self.handle_mic_enable_click();
+            }
+            NoticeAction::OpenSettings => {
+                if self.mic_perm.phase == crate::permission::PermPhase::DeniedPermanent {
+                    let _ = self.mic_perm.on_settings_clicked();
+                }
+                #[cfg(target_os = "android")]
+                crate::perm_bridge::open_app_details_settings(self.native.vm);
+            }
+            NoticeAction::RetryStorageSettings => self.request_all_files_access(),
+            NoticeAction::RetryPullClipboard => self.pull_clipboard_now(),
+            NoticeAction::OpenClipboardCard => {
+                self.clipboard_dismissed = false;
+                self.clipboard_card_mode = ClipboardCardMode::Expanded;
+                if (self.video.is_some() || self.connecting)
+                    && matches!(
+                        self.screen,
+                        crate::Screen::Audio
+                            | crate::Screen::Screens
+                            | crate::Screen::ViewingSettings
+                            | crate::Screen::DisplayTools
+                    )
+                {
+                    self.stop_input();
+                    self.screen = crate::Screen::Viewer;
+                }
+            }
+            NoticeAction::RetryListRefresh => {
+                if self.screen != crate::Screen::Devices && self.token.trim().is_empty() {
+                    return;
+                }
+                self.start_refresh();
+            }
+            NoticeAction::RetryPrefsSave => self.save_preferences(),
+            NoticeAction::OpenDeviceList => {
+                self.stop_input();
+                self.settings_subpage = None;
+                self.screen = crate::Screen::Devices;
+            }
+            NoticeAction::Relogin => self.sign_out(),
+            NoticeAction::RequestNotifications => {
+                #[cfg(target_os = "android")]
+                {
+                    crate::perm_bridge::request_post_notifications(self.native.vm);
+                }
+                self.notices.dismiss_key("notification-perm");
+            }
+            NoticeAction::OpenTransferList => {
+                if self.transport.is_some() {
+                    self.stop_input();
+                    self.files_return = if self.screen == crate::Screen::Viewer {
+                        crate::Screen::Viewer
+                    } else {
+                        crate::Screen::Device
+                    };
+                    self.screen = crate::Screen::Files;
+                } else if self.session_device_id.is_some() || self.open.is_some() {
+                    self.stop_input();
+                    self.screen = crate::Screen::Files;
+                } else {
+                    self.stop_input();
+                    self.screen = crate::Screen::Devices;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn poll_w12(&mut self) {
+        let now = Instant::now();
+        self.notices.expire_at(now);
+
+        // 1. Async screen/PiP/camera failures from worker tasks (generation checked).
+        while let Ok(msg) = self.async_notice_rx.try_recv() {
+            if msg.session_gen != self.session_generation {
+                continue;
+            }
+            if let Some(id) = msg.clear_screen_if
+                && self.current_screen_override == Some(id)
+            {
+                self.current_screen_override = None;
+            }
+            if let Some(id) = msg.clear_pip_if
+                && self.pip_screen == Some(id)
+            {
+                self.pip_screen = None;
+            }
+            let level = NoticeLevel::Error;
+            let key = session_notice_key_for(msg.code);
+            self.upsert_notice_now(
+                key,
+                level,
+                msg.code,
+                Some(msg.detail),
+                Some(default_ttl(level)),
+                false,
+                msg.session_gen,
+                msg.action,
+            );
+        }
+
+        // 2. Storage settings return state machine (condition-bound persistent wait).
+        let storage_granted = crate::file_saf::is_all_files_access();
+        let elapsed_ms = crate::perm_bridge::mono_ms() - self.storage_return_started_ms;
+        let (next_pending, next_saw, ev) =
+            crate::perm_bridge::storage_return_step(crate::perm_bridge::StorageReturnInput {
+                pending: self.storage_return_pending,
+                granted: self.storage_return_pending && storage_granted,
+                window_focused: self.window_focused,
+                saw_unfocused: self.storage_saw_unfocused,
+                elapsed_ms,
+            });
+        self.storage_return_pending = next_pending;
+        self.storage_saw_unfocused = next_saw;
+        if next_pending {
+            self.notices.sync_condition(
+                now,
+                "storage-await-return",
+                true,
+                NoticeLevel::Info,
+                NoticeCode::StorageSettingsOpened,
+                None,
+                None,
+                true,
+                0,
+                None,
+            );
+        } else {
+            self.notices.sync_condition(
+                now,
+                "storage-await-return",
+                false,
+                NoticeLevel::Info,
+                NoticeCode::StorageSettingsOpened,
+                None,
+                None,
+                true,
+                0,
+                None,
+            );
+        }
+        match ev {
+            crate::perm_bridge::StorageReturnEvent::Granted => {
+                self.all_files_access = true;
+                self.last_all_files_check = Instant::now();
+                self.upsert_notice_now(
+                    "storage-settings-result",
+                    NoticeLevel::Info,
+                    NoticeCode::StorageAccessGranted,
+                    None,
+                    Some(Duration::from_secs(4)),
+                    false,
+                    0,
+                    None,
+                );
+            }
+            crate::perm_bridge::StorageReturnEvent::StillDeniedReturned => {
+                self.upsert_notice_now(
+                    "storage-settings-result",
+                    NoticeLevel::Warning,
+                    NoticeCode::StorageSettingsFailed,
+                    Some("MANAGE_EXTERNAL_STORAGE still not granted".to_owned()),
+                    Some(default_ttl(NoticeLevel::Warning)),
+                    false,
+                    0,
+                    Some(NoticeAction::RetryStorageSettings),
+                );
+            }
+            crate::perm_bridge::StorageReturnEvent::None => {}
+        }
+        if self.last_all_files_check.elapsed() >= Duration::from_secs(1) {
+            self.all_files_access = storage_granted;
+            self.last_all_files_check = Instant::now();
+        }
+
+        // 3. Microphone permission poll tick + mic_error condition notice.
+        self.poll_mic_permission(false);
+        let mic_err = self.audio.state().mic_error;
+        let mic_err_active = mic_err.is_some();
+        self.notices.sync_condition(
+            now,
+            "mic-uplink",
+            mic_err_active,
+            NoticeLevel::Warning,
+            NoticeCode::MicUplinkRefused,
+            mic_err,
+            None,
+            true,
+            self.session_generation,
+            None,
+        );
+
+        // 4. Transport / connection persistent condition notices (auto-removed when clear).
+        let transport_err = self
+            .transport
+            .as_ref()
+            .map(|t| t.error())
+            .unwrap_or_default();
+        let transport_active = !transport_err.is_empty();
+        self.notices.sync_condition(
+            now,
+            "transport-error",
+            transport_active,
+            NoticeLevel::Warning,
+            NoticeCode::TransportError,
+            transport_active.then_some(transport_err),
+            None,
+            true,
+            self.session_generation,
+            None,
+        );
+        let conn_reason = self.connection_notice;
+        let conn_active = conn_reason.is_some();
+        self.notices.sync_condition(
+            now,
+            "connection-notice",
+            conn_active,
+            NoticeLevel::Info,
+            NoticeCode::ConnectionNotice,
+            conn_reason.map(str::to_owned),
+            None,
+            true,
+            self.session_generation,
+            None,
+        );
+
+        // 5. Clipboard download completion/failure and offer tracking.
+        self.poll_clipboard_state();
     }
 
     /// Shared touch-sized audio settings panel (used on its own page).
     pub(crate) fn render_audio_controls(&mut self, ui: &mut eframe::egui::Ui) {
         let state = self.audio.state();
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             let label = if state.muted {
                 "取消静音"
             } else {
                 "静音"
             };
             if ui
-                .add_sized([96.0, 40.0], eframe::egui::Button::new(label))
+                .add_sized([96.0, 48.0], eframe::egui::Button::new(label))
                 .clicked()
             {
                 self.audio.set_muted(!state.muted);
@@ -378,15 +1206,21 @@ impl crate::ControllerApp {
             };
             if ui
                 .add_sized(
-                    [ui.available_width(), 42.0],
+                    [ui.available_width(), 48.0],
                     eframe::egui::Button::new(listen_label),
                 )
                 .clicked()
             {
                 if let Err(error) = self.audio.set_listening(&handle, !listening) {
-                    self.input_error = error;
+                    self.push_action_failure(
+                        "audio-listen",
+                        NoticeLevel::Warning,
+                        NoticeCode::TransportError,
+                        error,
+                        None,
+                    );
                 } else {
-                    self.input_error.clear();
+                    self.notices.dismiss_key("audio-listen");
                 }
             }
 
@@ -399,23 +1233,19 @@ impl crate::ControllerApp {
             };
             if ui
                 .add_sized(
-                    [ui.available_width(), 42.0],
+                    [ui.available_width(), 48.0],
                     eframe::egui::Button::new(mic_label),
                 )
                 .clicked()
             {
-                if let Err(error) = self.audio.set_microphone(&handle, !mic_on) {
-                    self.input_error = error;
-                } else {
-                    self.input_error.clear();
-                }
+                self.handle_mic_enable_click();
             }
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             let mic_status = format!(
                 "麦克风：{}{}{}",
                 if state.mic_capturing {
                     "正在采集"
-                } else if mic_on {
+                } else if mic_on || self.mic_perm.needs_poll() {
                     "等待开启"
                 } else {
                     "已关闭"
@@ -436,17 +1266,12 @@ impl crate::ControllerApp {
                     .size(13.0)
                     .color(crate::ui::theme::MUTED),
             );
-            if !state.mic_configured {
-                ui.label(
-                    eframe::egui::RichText::new(
-                        "提示：被控端尚未为本会话协商麦克风编码参数时无法开启麦克风。",
-                    )
-                    .size(12.0)
-                    .color(crate::ui::theme::MUTED),
-                );
-            }
             if let Some(err) = &state.mic_error {
-                ui.colored_label(crate::ui::theme::RED, format!("麦克风错误：{err}"));
+                ui.label(
+                    eframe::egui::RichText::new(format!("麦克风状态：{err}"))
+                        .size(12.0)
+                        .color(crate::ui::theme::MUTED),
+                );
             }
             let mut cinema = self.stream_for_open_device().cinema;
             if ui
@@ -474,17 +1299,170 @@ impl crate::ControllerApp {
                 match self.open.clone() {
                     Some(id) => {
                         self.preferences.set_stream_for(&id, stream);
+                        self.save_preferences();
                     }
                     None => {
                         self.preferences.stream = stream;
+                        self.save_preferences();
                     }
                 }
-                self.save_preferences();
             }
         }
-        if !self.input_error.is_empty() {
-            ui.add_space(6.0);
-            ui.colored_label(crate::ui::theme::RED, &self.input_error);
+        if self.mic_perm.needs_poll() {
+            ui.add_space(8.0);
+            if ui
+                .add_sized(
+                    [ui.available_width(), 48.0],
+                    eframe::egui::Button::new("取消麦克风开启等待"),
+                )
+                .clicked()
+            {
+                let now_ms = crate::perm_bridge::mono_ms();
+                let out = self.mic_perm.cancel_pending();
+                self.consume_permission_outcome(now_ms, out);
+            }
+        }
+    }
+}
+
+pub(crate) fn notice_action_to_ui(action: NoticeAction) -> crate::ui::notices_ui::UiNoticeAction {
+    use crate::ui::notices_ui::UiNoticeAction as U;
+    match action {
+        NoticeAction::RetryScreen(v) => U::RetryScreen(v),
+        NoticeAction::RetryPip(v) => U::RetryPip(v),
+        NoticeAction::RetryCamera(v) => U::RetryCamera(v),
+        NoticeAction::RetryMic => U::RetryMic,
+        NoticeAction::RetryMicPermission => U::RetryMicPermission,
+        NoticeAction::OpenSettings => U::OpenSettings,
+        NoticeAction::RetryStorageSettings => U::RetryStorageSettings,
+        NoticeAction::RetryPullClipboard => U::RetryPullClipboard,
+        NoticeAction::OpenClipboardCard => U::OpenClipboardCard,
+        NoticeAction::RetryListRefresh => U::RetryListRefresh,
+        NoticeAction::RetryPrefsSave => U::RetryPrefsSave,
+        NoticeAction::OpenDeviceList => U::OpenDeviceList,
+        NoticeAction::Relogin => U::Relogin,
+        NoticeAction::RequestNotifications => U::RequestNotifications,
+        NoticeAction::OpenTransferList => U::OpenTransferList,
+    }
+}
+
+pub(crate) fn ui_action_to_notice(action: crate::ui::notices_ui::UiNoticeAction) -> NoticeAction {
+    use crate::ui::notices_ui::UiNoticeAction as U;
+    match action {
+        U::RetryScreen(v) => NoticeAction::RetryScreen(v),
+        U::RetryPip(v) => NoticeAction::RetryPip(v),
+        U::RetryCamera(v) => NoticeAction::RetryCamera(v),
+        U::RetryMic => NoticeAction::RetryMic,
+        U::RetryMicPermission => NoticeAction::RetryMicPermission,
+        U::OpenSettings => NoticeAction::OpenSettings,
+        U::RetryStorageSettings => NoticeAction::RetryStorageSettings,
+        U::RetryPullClipboard => NoticeAction::RetryPullClipboard,
+        U::OpenClipboardCard => NoticeAction::OpenClipboardCard,
+        U::RetryListRefresh => NoticeAction::RetryListRefresh,
+        U::RetryPrefsSave => NoticeAction::RetryPrefsSave,
+        U::OpenDeviceList => NoticeAction::OpenDeviceList,
+        U::Relogin => NoticeAction::Relogin,
+        U::RequestNotifications => NoticeAction::RequestNotifications,
+        U::OpenTransferList => NoticeAction::OpenTransferList,
+    }
+}
+
+pub(crate) fn notice_action_label(
+    action: NoticeAction,
+    lang: crate::notices::TextLang,
+) -> &'static str {
+    let zh = lang.is_zh();
+    match action {
+        NoticeAction::RetryScreen(_) | NoticeAction::RetryPip(_) | NoticeAction::RetryCamera(_) => {
+            if zh {
+                "重试"
+            } else {
+                "Retry"
+            }
+        }
+        NoticeAction::RetryMic => {
+            if zh {
+                "重试开启"
+            } else {
+                "Retry mic"
+            }
+        }
+        NoticeAction::RetryMicPermission => {
+            if zh {
+                "重新申请"
+            } else {
+                "Request again"
+            }
+        }
+        NoticeAction::OpenSettings => {
+            if zh {
+                "去系统设置"
+            } else {
+                "Open settings"
+            }
+        }
+        NoticeAction::RetryStorageSettings => {
+            if zh {
+                "去系统设置"
+            } else {
+                "Open settings"
+            }
+        }
+        NoticeAction::RetryPullClipboard => {
+            if zh {
+                "重试拉取"
+            } else {
+                "Retry pull"
+            }
+        }
+        NoticeAction::OpenClipboardCard => {
+            if zh {
+                "打开剪贴板卡片"
+            } else {
+                "Open clipboard"
+            }
+        }
+        NoticeAction::RetryListRefresh => {
+            if zh {
+                "重试刷新"
+            } else {
+                "Retry refresh"
+            }
+        }
+        NoticeAction::RetryPrefsSave => {
+            if zh {
+                "重试保存"
+            } else {
+                "Retry save"
+            }
+        }
+        NoticeAction::OpenDeviceList => {
+            if zh {
+                "设备列表"
+            } else {
+                "Devices"
+            }
+        }
+        NoticeAction::Relogin => {
+            if zh {
+                "重新登录"
+            } else {
+                "Sign in again"
+            }
+        }
+        NoticeAction::RequestNotifications => {
+            if zh {
+                "申请通知权限"
+            } else {
+                "Allow notifications"
+            }
+        }
+        NoticeAction::OpenTransferList => {
+            if zh {
+                "查看传输"
+            } else {
+                "View transfers"
+            }
         }
     }
 }

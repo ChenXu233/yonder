@@ -111,6 +111,16 @@ pub struct ClipboardFilesOffer {
     pub items: Vec<FileItem>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClipboardDownloadOutcome {
+    #[default]
+    None,
+    Active,
+    Done,
+    Failed,
+    Cancelled,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClipboardDownloadProgress {
     pub active: bool,
@@ -119,6 +129,7 @@ pub struct ClipboardDownloadProgress {
     pub done_files: usize,
     pub total_files: usize,
     pub message: String,
+    pub outcome: ClipboardDownloadOutcome,
 }
 
 struct Shared {
@@ -148,6 +159,7 @@ struct Shared {
     files_pref: AtomicBool,
     pending_files: Mutex<Option<ClipboardFilesOffer>>,
     download_progress: Mutex<ClipboardDownloadProgress>,
+    download_cancel: AtomicBool,
 }
 
 /// The Android clipboard device of the shared controller.
@@ -185,6 +197,7 @@ impl Clipboard {
             files_pref: AtomicBool::new(files),
             pending_files: Mutex::new(None),
             download_progress: Mutex::new(ClipboardDownloadProgress::default()),
+            download_cancel: AtomicBool::new(false),
         });
         let exchange = Exchange::new(
             Android {
@@ -359,6 +372,40 @@ impl Clipboard {
             .unwrap_or_default()
     }
 
+    /// Cancel an in-flight clipboard file download without affecting clipboard sync.
+    /// The worker notices the flag between blocks, cleans `.part` files and releases
+    /// the remote offer stream once; outcome is `Cancelled` (never reported as failure).
+    pub fn cancel_download(&self) {
+        self.shared.download_cancel.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_download_cancel_requested(&self) -> bool {
+        self.shared.download_cancel.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed_offer_and_download(
+        &self,
+        offer: Option<u32>,
+        progress: ClipboardDownloadProgress,
+    ) {
+        if let Ok(mut slot) = self.shared.pending_files.lock() {
+            *slot = offer.map(|offer| ClipboardFilesOffer {
+                offer,
+                items: vec![FileItem {
+                    path: "sample.bin".to_owned(),
+                    attributes: 0x80,
+                    mtime: 0,
+                    size: 1024,
+                }],
+            });
+        }
+        if let Ok(mut dl) = self.shared.download_progress.lock() {
+            *dl = progress;
+        }
+    }
+
     pub fn download_files_offer(
         &self,
         offer: u32,
@@ -374,9 +421,11 @@ impl Clipboard {
             if progress.active {
                 return Err("正在下载剪贴板文件…".to_owned());
             }
+            self.shared.download_cancel.store(false, Ordering::Release);
             *progress = ClipboardDownloadProgress {
                 active: true,
                 message: "正在准备下载…".to_owned(),
+                outcome: ClipboardDownloadOutcome::Active,
                 ..ClipboardDownloadProgress::default()
             };
         }
@@ -404,12 +453,25 @@ impl Clipboard {
                     cached_items,
                     &shared,
                 );
-                let message = match &result {
-                    Ok(done) => done.clone(),
-                    Err(error) => format!("下载失败：{error}"),
+                let cancelled = shared.download_cancel.load(Ordering::Acquire);
+                let outcome = if cancelled {
+                    ClipboardDownloadOutcome::Cancelled
+                } else if result.is_ok() {
+                    ClipboardDownloadOutcome::Done
+                } else {
+                    ClipboardDownloadOutcome::Failed
+                };
+                let message = if cancelled {
+                    "下载已取消".to_owned()
+                } else {
+                    match &result {
+                        Ok(done) => done.clone(),
+                        Err(error) => format!("下载失败：{error}"),
+                    }
                 };
                 if let Ok(mut progress) = shared.download_progress.lock() {
                     progress.active = false;
+                    progress.outcome = outcome;
                     progress.message = message;
                 }
                 if let Ok(mut pending) = shared.pending_files.lock() {
@@ -422,6 +484,7 @@ impl Clipboard {
         if let Err(error) = spawned {
             if let Ok(mut progress) = self.shared.download_progress.lock() {
                 progress.active = false;
+                progress.outcome = ClipboardDownloadOutcome::Failed;
                 progress.message = format!("无法启动下载线程：{error}");
             }
             return Err(format!("无法启动下载线程：{error}"));
@@ -540,7 +603,7 @@ fn run_download(
         if is_directory(item) {
             continue;
         }
-        if !session.valid(epoch) {
+        if !session.valid(epoch) || shared.download_cancel.load(Ordering::Acquire) {
             return Err("会话已关闭，下载已中止".to_owned());
         }
         let dest = clipboard_formats::local_path_for_item(&dest_dir, &item.path)
@@ -555,7 +618,7 @@ fn run_download(
                 .map_err(|e| format!("无法写入文件 {}：{e}", final_path.display()))?;
             let mut offset = 0u64;
             while offset < item.size {
-                if !session.valid(epoch) {
+                if !session.valid(epoch) || shared.download_cancel.load(Ordering::Acquire) {
                     return Err("会话已关闭，下载已中止".to_owned());
                 }
                 let want = (item.size - offset).min(FILE_BLOCK as u64) as usize;
@@ -1333,6 +1396,23 @@ fn offer_local_files(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn dismiss_files_offer_clears_only_matching_offer() {
+        let cb = Clipboard::with_options(false, true);
+        cb.test_seed_offer_and_download(
+            Some(41),
+            ClipboardDownloadProgress {
+                active: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(cb.files_offer().map(|o| o.offer), Some(41));
+        cb.dismiss_files_offer(999);
+        assert_eq!(cb.files_offer().map(|o| o.offer), Some(41));
+        cb.dismiss_files_offer(41);
+        assert!(cb.files_offer().is_none());
+    }
     use super::*;
     use clipboard_android::ClipboardItemInfo;
 

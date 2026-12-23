@@ -261,6 +261,13 @@ impl endpoints::Local for AndroidLocal {
 /// Decoders this phone actually implements, filtered by the session codec
 /// preference and the user's 10-bit / software-444 toggles.
 /// Clone of the session clipboard handle for live sync toggles and file offers.
+#[cfg(test)]
+pub(crate) fn set_test_clipboard(cb: Option<crate::clipboard::Clipboard>) {
+    if let Ok(mut slot) = CLIPBOARD.lock() {
+        *slot = cb;
+    }
+}
+
 pub fn clipboard() -> Option<crate::clipboard::Clipboard> {
     CLIPBOARD.lock().ok().and_then(|slot| slot.clone())
 }

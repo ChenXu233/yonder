@@ -1,12 +1,9 @@
 //! W-12 unified notice queue and clipboard overlay pure helpers (pure `std`).
 //!
-//! Standalone pre-build slice: intentionally NOT declared in `lib.rs` yet because
-//! W-03 is editing `lib.rs` concurrently. Main agent wires `mod notices;` and maps
-//! `farwing_client_core::i18n::Language::{ZhCn, En}` to `TextLang::{Zh, En}`.
-//! Compile/test standalone:
-//! `rustc --edition 2024 --test -D warnings android/native/src/notices.rs`
+//! Wired into `lib.rs` as `mod notices;`. Root `ui_body` maps `Language` to
+//! `TextLang::{Zh, En}` and converts items to `ui::notices_ui::UiNoticeItem`.
 
-// W-12 集成前由主代理挂接 lib.rs，本切片独立 rustc 编译，部分 pub API 暂未被外部引用。
+// Pure queue also keeps standalone helpers exercised mainly by tests.
 #![allow(dead_code)]
 
 use std::time::{Duration, Instant};
@@ -88,6 +85,7 @@ pub enum NoticeCode {
     AnnotateFailed,
     EditorOpenFailed,
     InputSendFailed,
+    ControlRequestFailed,
     TransferFgUnavailable,
     TransferTimeoutWarning,
     TransferFinished,
@@ -98,7 +96,7 @@ pub enum NoticeCode {
 }
 
 impl NoticeCode {
-    pub const ALL: [NoticeCode; 32] = [
+    pub const ALL: [NoticeCode; 33] = [
         NoticeCode::MicPermWaiting,
         NoticeCode::MicPermRetryable,
         NoticeCode::MicPermPermanent,
@@ -125,6 +123,7 @@ impl NoticeCode {
         NoticeCode::AnnotateFailed,
         NoticeCode::EditorOpenFailed,
         NoticeCode::InputSendFailed,
+        NoticeCode::ControlRequestFailed,
         NoticeCode::TransferFgUnavailable,
         NoticeCode::TransferTimeoutWarning,
         NoticeCode::TransferFinished,
@@ -244,6 +243,10 @@ fn notice_pair(code: NoticeCode) -> (&'static str, &'static str) {
         NoticeCode::InputSendFailed => (
             "输入发送失败，请检查连接后重试",
             "Failed to send input. Check the connection and retry.",
+        ),
+        NoticeCode::ControlRequestFailed => (
+            "申请控制未成功，请检查会话权限或连接状态",
+            "Control request was not accepted. Check session permission or connection.",
         ),
         NoticeCode::TransferFgUnavailable => (
             "后台传输保活服务不可用，传输将在应用内继续",
@@ -613,7 +616,7 @@ mod tests {
 
     #[test]
     fn all_notice_codes_have_nonempty_zh_and_pure_ascii_en() {
-        assert_eq!(NoticeCode::ALL.len(), 32);
+        assert_eq!(NoticeCode::ALL.len(), 33);
         let mut seen = HashSet::new();
         for code in NoticeCode::ALL {
             assert!(seen.insert(code), "duplicate code in ALL: {code:?}");

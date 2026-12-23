@@ -5,8 +5,7 @@
 //! a thin adapter in `lib.rs` / `audio.rs`; all time is injected as `now_ms`.
 //!
 //! Integration mapping cheatsheet:
-//! - `permission::NoticeLevel::{Info, Warning, Error}` maps 1:1 to `notices::NoticeLevel`
-//!   (or replace the local enum below with `pub use crate::notices::NoticeLevel;`).
+//! - `permission::NoticeLevel` is re-exported from `crate::notices::NoticeLevel`.
 //! - `PermNoticeKind` -> `(NoticeCode, NoticeAction, level, persistent)`:
 //!   - `Waiting`        -> (`MicPermWaiting`,        `None`,                         `Info`,    `true`)
 //!   - `Retryable`      -> (`MicPermRetryable`,      `RetryMicPermission`,           `Warning`, `false`)
@@ -16,20 +15,14 @@
 //!   - `Timeout`        -> (`MicNegotiationTimeout`, `RetryMic`,                     `Warning`, `false`)
 //! - Canonical queue key for all mic-permission notices is `"mic-perm"`.
 
-// W-12 集成前由主代理挂接 lib.rs，本切片独立 rustc 编译，部分 pub API 暂未被外部引用。
+// Pure state machine also keeps convenience constructors used mainly by tests.
 #![allow(dead_code)]
 
 pub const MIC_PERMISSION_REQUEST_CODE: i32 = 7001;
 pub const NEGOTIATION_TIMEOUT_MS: i64 = 10_000;
 pub const NO_DIALOG_PERMANENT_TIMEOUT_MS: i64 = 2_500;
 
-/// Local mirror of `notices::NoticeLevel` so this file compiles standalone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NoticeLevel {
-    Info,
-    Warning,
-    Error,
-}
+pub use crate::notices::NoticeLevel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MicCapInput {

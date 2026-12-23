@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::controls::{self, card, chip, status_dot};
 use super::icons::{self, Icon};
 use super::theme::{
-    self, ACCENT_LIGHT, BG, CONTROL_HEIGHT, LINE, MUTED, ROW_HEIGHT, ROW_RADIUS, SECTION, SMALL,
-    SURFACE, TILE_SIZE,
+    self, ACCENT_LIGHT, BG, LINE, MUTED, ROW_HEIGHT, ROW_RADIUS, SECTION, SMALL, SURFACE, TILE_SIZE,
 };
+use crate::i18n::Lang;
+use crate::i18n::devices::{DeviceListEmptyKind, devices_t, empty_body, empty_title};
 use crate::login_strings::text_for;
 
 /// Set once per frame by `ControllerApp::ui` from the app language so
@@ -62,6 +63,43 @@ pub struct ListAction {
     pub open: Option<String>,
     pub refresh: bool,
     pub sign_out: bool,
+    /// Exact outer rect of the refresh slot this frame (fixed in idle and busy).
+    pub refresh_rect: Option<Rect>,
+    /// Exact outer rect of the sign-out button this frame.
+    pub logout_rect: Option<Rect>,
+}
+
+/// Fixed refresh slot width (both idle button with label and busy spinner).
+pub const REFRESH_SLOT_WIDTH: f32 = 104.0;
+
+fn ui_lang() -> Lang {
+    Lang::from_en(UI_EN.load(Ordering::Relaxed))
+}
+
+/// Four empty-state classification (pure, host-testable).
+pub fn classify_device_list_state(
+    devices_empty: bool,
+    online: bool,
+    refreshing: bool,
+    loaded_once: bool,
+    has_error: bool,
+) -> Option<DeviceListEmptyKind> {
+    if !devices_empty {
+        return None;
+    }
+    if refreshing && !loaded_once {
+        return Some(DeviceListEmptyKind::Loading);
+    }
+    if !online {
+        return Some(DeviceListEmptyKind::OfflineUncached);
+    }
+    if has_error {
+        return Some(DeviceListEmptyKind::RequestFailed);
+    }
+    if !loaded_once || refreshing {
+        return Some(DeviceListEmptyKind::Loading);
+    }
+    Some(DeviceListEmptyKind::EmptyAccount)
 }
 
 /// A disconnected presence link leaves the last report intact.
@@ -258,35 +296,77 @@ pub fn header(
         egui::Layout::right_to_left(Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            // Fixed 48x48 refresh slot: idle button and busy spinner occupy the
-            // exact same rectangle, so refreshing never shifts neighbours.
-            ui.allocate_ui_with_layout(
-                vec2(48.0, 48.0),
-                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                |ui| {
+            // Fixed refresh slot with visible short text: outer rect never changes
+            // between idle and busy, and never squeezes the sign-out label.
+            let (refresh_rect, refresh_resp) =
+                ui.allocate_exact_size(vec2(REFRESH_SLOT_WIDTH, 48.0), Sense::click());
+            let refresh_text = devices_t(ui_lang()).refresh;
+            refresh_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
                     if refreshing {
-                        let (rect, response) =
-                            ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
-                        response.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Label,
-                                true,
-                                s.refresh_busy_tooltip,
-                            )
-                        });
-                        egui::Spinner::new()
-                            .size(20.0)
-                            .color(MUTED)
-                            .paint_at(ui, rect.shrink(13.0));
-                    } else if controls::icon_button(ui, Icon::Refresh, s.refresh_tooltip).clicked()
-                    {
-                        action.refresh = true;
-                    }
-                },
-            );
-            // Visible text sign-out button (opens a confirmation dialog via
-            // `ControllerApp::sign_out`), >=72x48dp, never an ambiguous icon.
-            if controls::sized_button(ui, s.logout_header_label, vec2(88.0, 48.0)).clicked() {
+                        s.refresh_busy_tooltip.to_owned()
+                    } else {
+                        refresh_text.to_owned()
+                    },
+                )
+            });
+            if ui.is_rect_visible(refresh_rect) {
+                let p = ui.painter();
+                p.rect_filled(
+                    refresh_rect,
+                    8.0,
+                    if refresh_resp.hovered() {
+                        theme::HOVER
+                    } else {
+                        SURFACE
+                    },
+                );
+                p.rect_stroke(
+                    refresh_rect,
+                    8.0,
+                    Stroke::new(1.0, LINE),
+                    StrokeKind::Inside,
+                );
+                if refreshing {
+                    egui::Spinner::new()
+                        .size(20.0)
+                        .color(MUTED)
+                        .paint_at(ui, refresh_rect.shrink(14.0));
+                } else {
+                    icons::paint_icon(
+                        &p,
+                        Rect::from_center_size(
+                            egui::pos2(refresh_rect.left() + 22.0, refresh_rect.center().y),
+                            vec2(20.0, 20.0),
+                        ),
+                        Icon::Refresh,
+                        theme::TEXT,
+                    );
+                    let galley = p.layout_no_wrap(
+                        refresh_text.to_owned(),
+                        egui::FontId::proportional(theme::SMALL),
+                        theme::TEXT,
+                    );
+                    p.galley(
+                        egui::pos2(
+                            refresh_rect.left() + 38.0,
+                            refresh_rect.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        theme::TEXT,
+                    );
+                }
+            }
+            action.refresh_rect = Some(refresh_resp.rect);
+            if !refreshing && refresh_resp.clicked() {
+                action.refresh = true;
+            }
+            // Visible text sign-out button, fixed 88x48 >=72x48dp.
+            let logout_resp = controls::sized_button(ui, s.logout_header_label, vec2(88.0, 48.0));
+            action.logout_rect = Some(logout_resp.rect);
+            if logout_resp.clicked() {
                 action.sign_out = true;
             }
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
@@ -320,17 +400,44 @@ pub fn header(
 }
 
 /// The scrolling part of the list page: the error banner, then one row per
-/// device, or the empty state.
+/// device, or one of four distinct empty states.
 pub fn list(ui: &mut egui::Ui, devices: &[DeviceRow], online: bool, error: &str) -> ListAction {
+    list_with_options(ui, devices, online, error, false, true, "")
+}
+
+pub fn list_with_options(
+    ui: &mut egui::Ui,
+    devices: &[DeviceRow],
+    online: bool,
+    error: &str,
+    refreshing: bool,
+    loaded_once: bool,
+    last_synced_text: &str,
+) -> ListAction {
     let mut action = ListAction::default();
     let s = ui_strings();
+    let lang = ui_lang();
+    let dt = devices_t(lang);
 
-    if !online {
+    if !online && !devices.is_empty() {
         // Offline cached mode: say why rows are stale and give an explicit
         // retry entry (>=48dp), instead of only a banner or a wrong empty hint.
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.0;
+            if !last_synced_text.is_empty() {
+                let synced_line = (s.offline_cached_banner)(last_synced_text);
+                ui.add(
+                    egui::Label::new(RichText::new(synced_line).size(SMALL).color(theme::TEXT))
+                        .wrap(),
+                );
+                let count_line = if ui_lang().is_zh() {
+                    format!("缓存 {} 台设备", devices.len())
+                } else {
+                    format!("{} cached devices", devices.len())
+                };
+                ui.label(RichText::new(count_line).size(SMALL).color(MUTED));
+            }
             let reason = if error.is_empty() {
                 s.offline_cached_fallback
             } else {
@@ -344,21 +451,96 @@ pub fn list(ui: &mut egui::Ui, devices: &[DeviceRow], online: bool, error: &str)
             }
         });
         ui.add_space(10.0);
-    } else if !error.is_empty() {
+    } else if online && !error.is_empty() && !devices.is_empty() {
         controls::banner(ui, Icon::Alert, error, theme::RED);
         ui.add_space(10.0);
     }
 
     if devices.is_empty() {
-        if !online {
-            controls::empty_state(ui, Icon::Monitor, s.offline_empty_title, "");
-        } else {
-            controls::empty_state(
-                ui,
-                Icon::Monitor,
-                "还没有设备",
-                "登录后，这台账号下的设备会出现在这里。",
-            );
+        if let Some(kind) =
+            classify_device_list_state(true, online, refreshing, loaded_once, !error.is_empty())
+        {
+            match kind {
+                DeviceListEmptyKind::Loading => {
+                    card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        ui.vertical_centered(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+                            egui::Spinner::new()
+                                .size(26.0)
+                                .color(theme::ACCENT_LIGHT)
+                                .paint_at(ui, r.shrink(8.0));
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(empty_title(lang, kind)).color(theme::TEXT));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(empty_body(lang, kind))
+                                        .size(SMALL)
+                                        .color(MUTED),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                }
+                DeviceListEmptyKind::OfflineUncached => {
+                    card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        ui.label(RichText::new(s.offline_empty_title).color(theme::TEXT));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(empty_body(lang, kind))
+                                    .size(SMALL)
+                                    .color(MUTED),
+                            )
+                            .wrap(),
+                        );
+                        if controls::sized_button(
+                            ui,
+                            s.offline_retry_button,
+                            vec2(ui.available_width(), 48.0),
+                        )
+                        .clicked()
+                        {
+                            action.refresh = true;
+                        }
+                    });
+                }
+                DeviceListEmptyKind::RequestFailed => {
+                    card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        ui.label(RichText::new(empty_title(lang, kind)).color(theme::TEXT));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(if error.is_empty() {
+                                    empty_body(lang, kind).to_owned()
+                                } else {
+                                    error.to_owned()
+                                })
+                                .size(SMALL)
+                                .color(theme::AMBER),
+                            )
+                            .wrap(),
+                        );
+                        if controls::sized_button(ui, dt.retry, vec2(ui.available_width(), 48.0))
+                            .clicked()
+                        {
+                            action.refresh = true;
+                        }
+                    });
+                }
+                DeviceListEmptyKind::EmptyAccount => {
+                    controls::empty_state(
+                        ui,
+                        Icon::Monitor,
+                        empty_title(lang, kind),
+                        empty_body(lang, kind),
+                    );
+                }
+            }
         }
         return action;
     }
@@ -397,20 +579,69 @@ pub struct DetailPage {
 /// the refresh action on the right.
 pub fn detail_header(ui: &mut egui::Ui, refreshing: bool) -> DetailAction {
     let mut action = DetailAction::default();
+    let dt = devices_t(ui_lang());
     ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), CONTROL_HEIGHT + 8.0),
+        vec2(ui.available_width(), 48.0),
         egui::Layout::left_to_right(Align::Center),
         |ui| {
-            if controls::back_button(ui, "设备").clicked() {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if controls::back_button(ui, dt.back).clicked() {
                 action.back = true;
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if refreshing {
-                    ui.add_sized(
-                        [CONTROL_HEIGHT, CONTROL_HEIGHT],
-                        egui::Spinner::new().size(18.0).color(MUTED),
+                let (r, resp) =
+                    ui.allocate_exact_size(vec2(REFRESH_SLOT_WIDTH, 48.0), Sense::click());
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        if refreshing {
+                            dt.refresh_busy_tooltip
+                        } else {
+                            dt.refresh_tooltip
+                        },
+                    )
+                });
+                if ui.is_rect_visible(r) {
+                    let p = ui.painter();
+                    p.rect_filled(
+                        r,
+                        8.0,
+                        if resp.hovered() && !refreshing {
+                            theme::HOVER
+                        } else {
+                            SURFACE
+                        },
                     );
-                } else if controls::icon_button(ui, Icon::Refresh, "刷新设备状态").clicked() {
+                    p.rect_stroke(r, 8.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+                    if refreshing {
+                        egui::Spinner::new()
+                            .size(20.0)
+                            .color(MUTED)
+                            .paint_at(ui, r.shrink(14.0));
+                    } else {
+                        icons::paint_icon(
+                            &p,
+                            Rect::from_center_size(
+                                egui::pos2(r.left() + 22.0, r.center().y),
+                                vec2(20.0, 20.0),
+                            ),
+                            Icon::Refresh,
+                            theme::TEXT,
+                        );
+                        let galley = p.layout_no_wrap(
+                            dt.refresh.to_owned(),
+                            egui::FontId::proportional(theme::SMALL),
+                            theme::TEXT,
+                        );
+                        p.galley(
+                            egui::pos2(r.left() + 38.0, r.center().y - galley.size().y * 0.5),
+                            galley,
+                            theme::TEXT,
+                        );
+                    }
+                }
+                if !refreshing && resp.clicked() {
                     action.refresh = true;
                 }
             });

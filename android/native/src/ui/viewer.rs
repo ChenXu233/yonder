@@ -65,6 +65,10 @@ pub struct ViewerAction {
     pub orientation_choice: Option<ViewerOrientationChoice>,
     /// Tap on the resident control capsule.
     pub capsule_tap: Option<CapsuleTapAction>,
+    /// W-12 notice stack UI events collected from the resident overlay.
+    pub notice_events: Vec<super::notices_ui::NoticeUiEvent>,
+    /// W-12 clipboard card / progress capsule UI events.
+    pub clipboard_events: Vec<super::notices_ui::ClipboardUiEvent>,
 }
 
 /// Everything the viewer draws from.
@@ -1093,6 +1097,27 @@ pub fn picture(
         let cr = control_capsule_rect(&hud, pad_rect, pill_rect, vec2(width, 48.0));
         hud.add_capsule(cr);
     }
+    // W-12 resident clipboard card/capsule and notice stack: register rects into
+    // `hud.capsules` BEFORE `ui_rects` and `drive()` so touches never reach remote.
+    let w12_block_extra = crate::native_fields::all_touch_block_rects(ui.ctx());
+    let w12_clip_model = super::notices_ui::clipboard_overlay_model(ui.ctx());
+    let w12_clip_rect = w12_clip_model.as_ref().map(|m| {
+        super::notices_ui::clipboard_overlay_rect(&hud, pad_rect, pill_rect, &w12_block_extra, m)
+    });
+    if let Some(r) = w12_clip_rect {
+        hud.add_capsule(r);
+    }
+    let w12_notice_items = super::notices_ui::notice_overlay_items(ui.ctx());
+    let w12_notice_rects = super::notices_ui::viewer_notice_rects(
+        &hud,
+        pad_rect,
+        pill_rect,
+        &w12_block_extra,
+        &w12_notice_items,
+    );
+    for r in &w12_notice_rects {
+        hud.add_capsule(*r);
+    }
     // Native bar bounds + egui status strip + native field rects: never reach remote.
     let block_extra = crate::native_fields::all_touch_block_rects(ui.ctx());
     let mut drive_extra: Vec<Rect> = pad_slice.clone();
@@ -1334,6 +1359,14 @@ pub fn picture(
     {
         action.capsule_tap = Some(cv.tap);
         action.interacting = true;
+    }
+    if let (Some(m), Some(r)) = (w12_clip_model.as_ref(), w12_clip_rect) {
+        let evs = super::notices_ui::paint_clipboard_overlay(ui, r, m);
+        action.clipboard_events.extend(evs);
+    }
+    for (it, r) in w12_notice_items.iter().zip(w12_notice_rects.iter()) {
+        let evs = super::notices_ui::paint_notice_card(ui, *r, it);
+        action.notice_events.extend(evs);
     }
 
     if let Some(preset) = action.zoom_preset.take() {
@@ -4645,6 +4678,174 @@ mod w11_capsule_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn picture_w12_notice_and_clipboard_capsule_never_penetrate_remote() {
+        use crate::ui::notices_ui::{
+            ClipboardOverlayModel, ClipboardUiEvent, NoticeUiEvent, UiNoticeAction, UiNoticeItem,
+            UiNoticeLevel, set_clipboard_overlay_model, set_notice_overlay_items,
+        };
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        crate::native_fields::set_lang_en(&ctx, false);
+        set_capsule_overlay(&ctx, None);
+
+        let item = UiNoticeItem {
+            id: 901,
+            level: UiNoticeLevel::Warning,
+            text: "W12测试通知主文案".to_owned(),
+            detail: Some("raw detail".to_owned()),
+            expanded: false,
+            action: Some(UiNoticeAction::RetryScreen(7)),
+            action_label: "W12通知动作钮",
+            details_label: "详情",
+            collapse_label: "收起",
+            close_label: "关闭",
+            level_label: "警告",
+        };
+        let clip = ClipboardOverlayModel {
+            capsule: true,
+            title: "剪贴板下载".to_owned(),
+            capsule_text: "正在下载 45%".to_owned(),
+            offer_summary: None,
+            offer_lines: Vec::new(),
+            show_progress: true,
+            progress_frac: 0.45,
+            progress_text: "45%".to_owned(),
+            message_text: None,
+            error_text: None,
+            can_download: false,
+            active_download: true,
+            download_label: "下载",
+            dismiss_offer_label: "忽略",
+            pull_label: "拉取",
+            minimize_label: "最小化",
+            cancel_download_label: "取消下载",
+            close_label: "关闭",
+            expand_label: "展开详情",
+            hint_text: "点击展开",
+        };
+        set_notice_overlay_items(&ctx, vec![item.clone()]);
+        set_clipboard_overlay_model(&ctx, Some(clip.clone()));
+
+        let size = vec2(800.0, 600.0);
+        let mut state = ViewerState::default();
+        let mut action = ViewerAction::default();
+        let mut tapped = false;
+        let mut gesture = Gesture::default();
+        let mut sent = Vec::new();
+
+        macro_rules! frame {
+            ($evs:expr) => {
+                run_picture(
+                    &ctx,
+                    size,
+                    $evs,
+                    &mut state,
+                    &mut action,
+                    &mut tapped,
+                    &mut gesture,
+                    &mut sent,
+                )
+            };
+        }
+        macro_rules! click_at {
+            ($p:expr) => {{
+                action.notice_events.clear();
+                action.clipboard_events.clear();
+                sent.clear();
+                tapped = false;
+                let p = $p;
+                let btn = |pressed: bool| Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let _ = frame!(vec![Event::PointerMoved(p), btn(true)]);
+                let _ = frame!(vec![btn(false), Event::PointerGone]);
+            }};
+        }
+
+        let _ = frame!(vec![]);
+        let out0 = frame!(vec![]);
+        let c_action = find_text_rect(&out0, "W12通知动作钮")
+            .expect("notice action label drawn")
+            .center();
+        click_at!(c_action);
+        assert!(
+            action.notice_events.iter().any(|e| matches!(
+                e,
+                NoticeUiEvent::RunAction(901, UiNoticeAction::RetryScreen(7))
+            )),
+            "action click reaches notice handler: {:?}",
+            action.notice_events
+        );
+        assert!(
+            sent.is_empty(),
+            "notice button click never sends remote action"
+        );
+        assert!(!tapped, "notice button click never toggles HUD");
+        assert!(
+            !gesture.active(),
+            "notice button click never starts gesture"
+        );
+
+        let out1 = frame!(vec![]);
+        let c_detail = find_text_rect(&out1, "详情")
+            .expect("detail button label drawn")
+            .center();
+        click_at!(c_detail);
+        assert!(
+            action
+                .notice_events
+                .iter()
+                .any(|e| matches!(e, NoticeUiEvent::ToggleDetail(901))),
+            "detail click emits ToggleDetail"
+        );
+        assert!(sent.is_empty() && !tapped);
+
+        // Capsule body click: expands card, never touches canvas.
+        set_notice_overlay_items(&ctx, Vec::new());
+        let out2 = frame!(vec![]);
+        let c_cap = find_text_rect(&out2, "正在下载 45%")
+            .expect("capsule text drawn")
+            .center();
+        click_at!(c_cap);
+        assert!(
+            action
+                .clipboard_events
+                .iter()
+                .any(|e| matches!(e, ClipboardUiEvent::ExpandCard)),
+            "capsule body click emits ExpandCard: {:?}",
+            action.clipboard_events
+        );
+        assert!(sent.is_empty(), "capsule click never sends remote action");
+        assert!(!tapped, "capsule click never toggles HUD");
+        assert!(!gesture.active());
+
+        // Click on notice main text body (non-button card area) also never hits canvas.
+        set_notice_overlay_items(&ctx, vec![item.clone()]);
+        let _ = frame!(vec![]);
+        let out4 = frame!(vec![]);
+        let c_text = find_text_rect(&out4, "W12测试通知主文案")
+            .expect("notice main text drawn")
+            .center();
+        click_at!(c_text);
+        assert!(
+            action.notice_events.is_empty(),
+            "body click is not a button action"
+        );
+        assert!(
+            sent.is_empty(),
+            "notice card body click never penetrates to canvas"
+        );
+        assert!(!tapped && !gesture.active());
+
+        set_notice_overlay_items(&ctx, Vec::new());
+        set_clipboard_overlay_model(&ctx, None);
+        set_capsule_overlay(&ctx, None);
     }
 
     fn walk_texts(sh: &egui::Shape, label: &str, out: &mut Vec<Rect>) {

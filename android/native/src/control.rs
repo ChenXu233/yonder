@@ -1835,7 +1835,7 @@ mod tests {
             hold_mouse_and_touch(&mut app, &mut s, &ctx, &texture, screen);
 
             app.stop_input();
-            assert_eq!(app.input_error, "");
+            assert!(app.notices.get_key("input-send").is_none());
             assert!(app.editor.is_none());
             assert!(app.latched.usages().is_empty());
             assert!(app.gesture.local_contacts_empty());

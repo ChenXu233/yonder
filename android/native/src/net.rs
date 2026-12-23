@@ -45,6 +45,8 @@ use tokio_util::sync::CancellationToken;
 mod rtc;
 pub(crate) use rtc::clipboard;
 pub use rtc::controller_connect;
+#[cfg(test)]
+pub(crate) use rtc::set_test_clipboard;
 
 const USER_AGENT: &str = concat!(
     env!("ANDROID_LABEL"),

@@ -43,6 +43,7 @@ mod file_saf;
 mod file_transfer;
 mod files_page;
 mod haptics;
+mod i18n;
 mod ime;
 mod input_router;
 mod insets;
@@ -57,8 +58,11 @@ mod login_tls_tests;
 mod media_codec;
 mod native_fields;
 mod net;
+mod notices;
 mod overlay_bridge;
 mod pages;
+mod perm_bridge;
+mod permission;
 mod picture_tools;
 mod prefs;
 mod secret_store;
@@ -70,6 +74,8 @@ mod ui;
 mod video_output;
 mod video_receive;
 mod video_tracks;
+#[cfg(test)]
+mod w12_integration_tests;
 mod yuv;
 
 use crate::auth_flow::{AuthStage, FieldTarget, PresenceStatus, strings_for};
@@ -227,7 +233,6 @@ struct ControllerApp {
     typing: ime::Coalesce,
     #[cfg(target_os = "android")]
     viewer_input: android_input::Shared,
-    input_error: String,
     remote_input_gate: control::InputGateState,
     /// A hard viewer overlay (clipboard card, drawing canvas) is blocking remote input.
     viewer_overlay_blocked: bool,
@@ -285,12 +290,23 @@ struct ControllerApp {
     videos: Option<crate::video_tracks::VideoTrackManager>,
     pip_texture: Option<egui::TextureHandle>,
     pip_size: egui::Vec2,
-    clipboard_note: String,
     clipboard_dismissed: bool,
     last_clipboard_offer: u32,
+    pub(crate) notices: notices::NoticeQueue,
+    pub(crate) mic_perm: permission::PermissionMachine,
+    pub(crate) prefs_warning: Option<String>,
+    pub(crate) clipboard_card_mode: notices::ClipboardCardMode,
+    storage_return_pending: bool,
+    storage_saw_unfocused: bool,
+    storage_return_started_ms: i64,
+    last_mic_perm_poll: Option<Instant>,
+    async_notice_tx: std::sync::mpsc::Sender<session_actions::AsyncSessionNotice>,
+    async_notice_rx: std::sync::mpsc::Receiver<session_actions::AsyncSessionNotice>,
+    clipboard_dl_seen_active: bool,
+    pub(crate) mic_perm_requests: usize,
+    pub(crate) mic_enable_dispatches: usize,
     settings_category: crate::ui::settings::Category,
     settings_subpage: Option<crate::ui::settings::Subpage>,
-    settings_notice: String,
     pub(crate) back_override: Option<back::BackAction>,
     #[allow(dead_code)]
     pub(crate) last_back_action: Option<back::BackAction>,
@@ -323,6 +339,7 @@ impl ControllerApp {
         let preferences = store.as_ref().map(prefs::Store::load).unwrap_or_default();
         let audio =
             crate::audio::AudioDevices::new(preferences.audio_volume, preferences.audio_muted);
+        let (async_notice_tx, async_notice_rx) = std::sync::mpsc::channel();
         let mut form = LoginForm::default();
         form.language_en = matches!(
             farwing_client_core::i18n::language(),
@@ -401,7 +418,6 @@ impl ControllerApp {
             typing: ime::Coalesce::new(),
             #[cfg(target_os = "android")]
             viewer_input: Default::default(),
-            input_error: String::new(),
             remote_input_gate: control::InputGateState::default(),
             viewer_overlay_blocked: false,
             // Filled in from the first frame: the context still reports a
@@ -444,12 +460,23 @@ impl ControllerApp {
             videos: None,
             pip_texture: None,
             pip_size: egui::Vec2::ZERO,
-            clipboard_note: String::new(),
             clipboard_dismissed: false,
             last_clipboard_offer: u32::MAX,
+            notices: notices::NoticeQueue::new(),
+            mic_perm: permission::PermissionMachine::new(),
+            prefs_warning: None,
+            clipboard_card_mode: notices::ClipboardCardMode::Expanded,
+            storage_return_pending: false,
+            storage_saw_unfocused: false,
+            storage_return_started_ms: 0,
+            last_mic_perm_poll: None,
+            async_notice_tx,
+            async_notice_rx,
+            clipboard_dl_seen_active: false,
+            mic_perm_requests: 0,
+            mic_enable_dispatches: 0,
             settings_category: crate::ui::settings::Category::default(),
             settings_subpage: None,
-            settings_notice: String::new(),
             back_override: None,
             last_back_action: None,
             leave_confirm: None,
@@ -474,8 +501,27 @@ impl ControllerApp {
         let Some(store) = &self.store else {
             return;
         };
-        if let Err(error) = store.save(&self.preferences) {
-            log::warn!("save Android preferences: {error:#}");
+        match store.save(&self.preferences) {
+            Ok(()) => {
+                self.prefs_warning = None;
+                self.notices.dismiss_key("prefs-save");
+            }
+            Err(error) => {
+                log::warn!("save Android preferences: {error:#}");
+                let detail = format!("{error:#}");
+                self.prefs_warning = Some(detail.clone());
+                self.notices.upsert_at(
+                    Instant::now(),
+                    "prefs-save",
+                    notices::NoticeLevel::Warning,
+                    notices::NoticeCode::PrefsSaveFailed,
+                    Some(detail),
+                    None,
+                    true,
+                    0,
+                    Some(notices::NoticeAction::RetryPrefsSave),
+                );
+            }
         }
     }
 
@@ -764,6 +810,7 @@ impl ControllerApp {
 
     /// Abort the session and forget everything it owned.
     fn close_session(&mut self) {
+        let closing_gen = self.session_generation;
         self.release_remote_inputs();
         self.remote_input_gate = control::InputGateState::default();
         self.viewer_overlay_blocked = false;
@@ -772,7 +819,6 @@ impl ControllerApp {
         }
         self.editor = None;
         self.typing.take();
-        self.input_error.clear();
         self.session_result = None;
         self.annotation = None;
         self.annotation_open = false;
@@ -793,10 +839,17 @@ impl ControllerApp {
         }
         self.pip_texture = None;
         self.pip_size = egui::Vec2::ZERO;
-        self.clipboard_note.clear();
         self.clipboard_dismissed = false;
+        self.clipboard_card_mode = notices::ClipboardCardMode::Expanded;
         self.settings_subpage = None;
-        self.settings_notice.clear();
+        self.mic_perm.reset();
+        self.notices.dismiss_session(closing_gen);
+        self.notices.dismiss_key("mic-perm");
+        self.storage_return_pending = false;
+        self.notices.dismiss_key("storage-await-return");
+        self.notices.dismiss_key("mic-uplink");
+        self.notices.dismiss_key("transport-error");
+        self.notices.dismiss_key("connection-notice");
         let transport = self.transport.take();
         let graceful = transport.is_some();
         if let Some(t) = transport {
@@ -942,6 +995,7 @@ impl ControllerApp {
         self.refresh_cancel = Some(cancel.clone());
         self.refreshing = true;
         self.list_error.clear();
+        self.notices.dismiss_key("list-refresh");
         let (sender, receiver) = mpsc::channel();
         self.refresh_result = Some(receiver);
         let server = self.server.clone();
@@ -1463,7 +1517,13 @@ impl ControllerApp {
                                     unix_now_ms(),
                                 );
                                 self.save_preferences();
-                                self.status = format!("已同步 {} 台设备", self.devices.len());
+                                self.status =
+                                    if matches!(lang, farwing_client_core::i18n::Language::En) {
+                                        format!("Synced {} devices", self.devices.len())
+                                    } else {
+                                        format!("已同步 {} 台设备", self.devices.len())
+                                    };
+                                self.notices.dismiss_key("list-refresh");
                                 self.mark_devices_loaded();
                             }
                             Err(net::ListError::AuthExpired { status }) => {
@@ -1483,6 +1543,7 @@ impl ControllerApp {
                                 } else {
                                     s.network_unreachable.to_owned()
                                 };
+                                self.upsert_list_refresh_notice();
                             }
                         }
                     }
@@ -1493,9 +1554,15 @@ impl ControllerApp {
                     self.refresh_task = None;
                     let was_refreshing = self.refreshing;
                     self.refreshing = false;
-                    if was_refreshing {
-                        self.list_error = strings_for(lang).task_interrupted.to_owned();
+                    if self.list_error.is_empty() || was_refreshing {
+                        self.list_error = notices::notice_text(
+                            notices::NoticeCode::ListRefreshFailed,
+                            notice_lang(),
+                        )
+                        .to_owned();
                     }
+                    self.refresh_cancel = None;
+                    self.upsert_list_refresh_notice();
                 }
             }
         }
@@ -1575,6 +1642,7 @@ impl ControllerApp {
             self.retry_pending_link();
         }
         self.last_presence_online = online_now;
+        self.poll_w12();
     }
 
     fn refresh_connection_notice(&mut self) {
@@ -2026,13 +2094,14 @@ impl ControllerApp {
     /// - `TakeLocal` (default): checks `take_preconditions_ok` then `control.take()`
     ///   (`set_mouse_mode(Local)` + `confirm_neutral`) and syncs `session_mode`.
     pub(crate) fn request_control_session(&mut self) -> bool {
-        let lang_en = self.lifecycle_lang_en();
         let Some(control) = self.control.clone() else {
-            self.input_error = if lang_en {
-                "Control channel is not available yet".to_owned()
-            } else {
-                "控制通道尚未就绪".to_owned()
-            };
+            self.push_action_failure(
+                "control-request",
+                notices::NoticeLevel::Warning,
+                notices::NoticeCode::ControlRequestFailed,
+                "control channel unavailable",
+                None,
+            );
             self.chrome.hold();
             return false;
         };
@@ -2040,11 +2109,13 @@ impl ControllerApp {
         let ready = control.ready();
         match lifecycle_core::plan_request_strategy(granted_opt, false) {
             lifecycle_core::RequestStrategy::DenyByCapability => {
-                self.input_error = if lang_en {
-                    "This device is not shared for control (no control permission)".to_owned()
-                } else {
-                    "这台设备未共享键鼠控制（无控制权限）".to_owned()
-                };
+                self.push_action_failure(
+                    "control-request",
+                    notices::NoticeLevel::Warning,
+                    notices::NoticeCode::ControlRequestFailed,
+                    "device not shared for control (no control permission / 无控制权限)",
+                    None,
+                );
                 self.chrome.hold();
                 false
             }
@@ -2056,18 +2127,26 @@ impl ControllerApp {
                     true
                 }
                 Err(error) => {
-                    self.input_error = format!("{error:#}");
+                    self.push_action_failure(
+                        "control-request",
+                        notices::NoticeLevel::Warning,
+                        notices::NoticeCode::ControlRequestFailed,
+                        format!("{error:#}"),
+                        None,
+                    );
                     self.chrome.hold();
                     false
                 }
             },
             lifecycle_core::RequestStrategy::TakeLocal => {
                 if !lifecycle_core::take_preconditions_ok(granted_opt, ready) {
-                    self.input_error = if lang_en {
-                        "Connection is not ready to take control yet".to_owned()
-                    } else {
-                        "连接尚未就绪，暂时无法申请控制".to_owned()
-                    };
+                    self.push_action_failure(
+                        "control-request",
+                        notices::NoticeLevel::Warning,
+                        notices::NoticeCode::ControlRequestFailed,
+                        "connection not ready to take control",
+                        None,
+                    );
                     self.chrome.hold();
                     return false;
                 }
@@ -2076,15 +2155,17 @@ impl ControllerApp {
                     self.session_mode = SessionMode::Control;
                     self.pending_control = false;
                     self.refusal_latch.clear();
-                    self.input_error.clear();
+                    self.notices.dismiss_key("control-request");
                     self.chrome.hold();
                     true
                 } else {
-                    self.input_error = if lang_en {
-                        "Control request not sent: session not ready or restricted".to_owned()
-                    } else {
-                        "申请控制未发出：连接未就绪或权限受限".to_owned()
-                    };
+                    self.push_action_failure(
+                        "control-request",
+                        notices::NoticeLevel::Warning,
+                        notices::NoticeCode::ControlRequestFailed,
+                        "control request not sent: session not ready or restricted",
+                        None,
+                    );
                     self.chrome.hold();
                     false
                 }
@@ -2190,7 +2271,7 @@ impl ControllerApp {
     }
 
     /// Assemble `RestoreGate` from real `ControllerApp` state. Clipboard flag is
-    /// computed by `&mut self` caller (`clipboard_overlay_active`).
+    /// computed by `&mut self` caller (`clipboard_blocks_input`).
     pub(crate) fn restore_gate_snapshot(
         &self,
         clipboard_card_blocks_input: bool,
@@ -2254,7 +2335,7 @@ impl ControllerApp {
             .control
             .as_ref()
             .is_some_and(|c| c.handle_transport_connected());
-        let clipboard_blocks = self.clipboard_overlay_active();
+        let clipboard_blocks = self.clipboard_blocks_input();
         let gate = self.restore_gate_snapshot(clipboard_blocks);
         if self.restore_attempt_plan(transport_connected, &gate)
             && let Some(control) = self.control.as_ref()
@@ -2277,6 +2358,21 @@ impl ControllerApp {
                 self.route_deep_link(&raw, true);
             }
         }
+    }
+
+    fn upsert_list_refresh_notice(&mut self) {
+        let detail = (!self.list_error.is_empty()).then(|| self.list_error.clone());
+        self.notices.upsert_at(
+            std::time::Instant::now(),
+            "list-refresh",
+            notices::NoticeLevel::Warning,
+            notices::NoticeCode::ListRefreshFailed,
+            detail,
+            Some(notices::default_ttl(notices::NoticeLevel::Warning)),
+            false,
+            0,
+            Some(notices::NoticeAction::RetryListRefresh),
+        );
     }
 
     pub(crate) fn mark_devices_loaded(&mut self) {
@@ -2896,6 +2992,7 @@ impl ControllerApp {
         if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
             self.window_focused = true;
             self.audio.focus_audio();
+            self.poll_mic_permission(true);
         }
 
         // Unified HUD safe margins (already in points, never re-scaled):
@@ -2920,6 +3017,27 @@ impl ControllerApp {
         );
 
         self.draw_pages_with_preview(ui);
+
+        // W-12 global notice stack on all non-viewer pages (viewer paints its own
+        // inside `picture()` with same-frame `hud.add_capsule` exclusion).
+        if self.screen != Screen::Viewer {
+            let items = build_notice_items(&self.notices, notice_lang());
+            if !items.is_empty() {
+                let safe = crate::overlay_bridge::local_page_safe_rect(
+                    &self.overlay_bridge.insets,
+                    ui.max_rect(),
+                    true,
+                );
+                let rects = ui::notices_ui::nonviewer_notice_rects(safe, &items);
+                let mut evs = Vec::new();
+                for (it, r) in items.iter().zip(rects.iter()) {
+                    evs.extend(ui::notices_ui::paint_notice_card(ui, *r, it));
+                }
+                if !evs.is_empty() {
+                    self.handle_notice_ui_events(evs);
+                }
+            }
+        }
 
         // Selectable full-link fallback when system clipboard write failed.
         if let Some(link_text) = self.selectable_link_fallback.clone() {
@@ -3102,9 +3220,104 @@ impl ControllerApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
+        if let Some(delay) = next_notice_repaint_delay(
+            &self.notices,
+            self.mic_perm.needs_poll(),
+            std::time::Instant::now(),
+        ) {
+            ctx.request_repaint_after(delay);
+        }
+
         // Single-IME invariant: egui never drives winit's IME (`PlatformOutput::ime`).
         ctx.output_mut(|o| o.ime = None);
     }
+}
+
+pub(crate) fn build_notice_items(
+    queue: &crate::notices::NoticeQueue,
+    lang: crate::notices::TextLang,
+) -> Vec<crate::ui::notices_ui::UiNoticeItem> {
+    use crate::notices::{NoticeLevel, notice_text};
+    use crate::ui::notices_ui::{UiNoticeItem, UiNoticeLevel};
+    queue
+        .visible_items()
+        .into_iter()
+        .map(|n| {
+            let level = match n.level {
+                NoticeLevel::Info => UiNoticeLevel::Info,
+                NoticeLevel::Warning => UiNoticeLevel::Warning,
+                NoticeLevel::Error => UiNoticeLevel::Error,
+            };
+            let level_label = match n.level {
+                NoticeLevel::Info => {
+                    if lang.is_zh() {
+                        "提示"
+                    } else {
+                        "Info"
+                    }
+                }
+                NoticeLevel::Warning => {
+                    if lang.is_zh() {
+                        "警告"
+                    } else {
+                        "Warning"
+                    }
+                }
+                NoticeLevel::Error => {
+                    if lang.is_zh() {
+                        "错误"
+                    } else {
+                        "Error"
+                    }
+                }
+            };
+            UiNoticeItem {
+                id: n.id,
+                level,
+                text: notice_text(n.code, lang).to_owned(),
+                detail: n.detail.clone(),
+                expanded: n.expanded,
+                action: n.action.map(session_actions::notice_action_to_ui),
+                action_label: n
+                    .action
+                    .map(|a| session_actions::notice_action_label(a, lang))
+                    .unwrap_or(""),
+                details_label: if lang.is_zh() { "详情" } else { "Details" },
+                collapse_label: if lang.is_zh() { "收起" } else { "Collapse" },
+                close_label: if lang.is_zh() { "关闭" } else { "Close" },
+                level_label,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn notice_lang() -> notices::TextLang {
+    match farwing_client_core::i18n::language() {
+        farwing_client_core::i18n::Language::ZhCn => notices::TextLang::Zh,
+        farwing_client_core::i18n::Language::En => notices::TextLang::En,
+    }
+}
+
+pub(crate) fn next_notice_repaint_delay(
+    queue: &notices::NoticeQueue,
+    mic_polling: bool,
+    now: Instant,
+) -> Option<std::time::Duration> {
+    if mic_polling {
+        return Some(std::time::Duration::from_millis(180));
+    }
+    let mut best: Option<std::time::Duration> = None;
+    for n in queue.items() {
+        if n.persistent {
+            continue;
+        }
+        if let Some(ttl) = n.ttl {
+            let rem = ttl.saturating_sub(now.saturating_duration_since(n.created));
+            let d = rem.max(std::time::Duration::from_millis(1));
+            best = Some(best.map_or(d, |b| b.min(d)));
+        }
+    }
+    best
 }
 
 fn unix_now_ms() -> i64 {
@@ -5616,10 +5829,18 @@ mod w11_lifecycle_tests {
         // Capability denied: no request sent, explicit reason shown.
         s.grant_caps(&[]);
         s.channel.suspend_control_session();
-        app.input_error.clear();
+        app.notices.dismiss_key("control-request");
         assert!(!app.request_control_session());
         assert!(s.channel.control_granted_opt() == Some(false));
-        assert!(app.input_error.contains("无控制权限") || app.input_error.contains("control"));
+        let detail = app
+            .notices
+            .get_key("control-request")
+            .and_then(|n| n.detail.as_deref())
+            .unwrap_or("");
+        assert!(
+            detail.contains("无控制权限") || detail.contains("control"),
+            "{detail}"
+        );
         assert_eq!(s.mouse.mode(), MouseMode::View);
     }
 

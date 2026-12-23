@@ -37,6 +37,9 @@ mod input_router {
 #[path = "../../../src/login_strings.rs"]
 mod login_strings;
 
+#[path = "../../../src/i18n/mod.rs"]
+mod i18n;
+
 /// How many frames a shot is laid out over. More than the two a static page
 /// needs, so a state that animates in or out settles before it is saved.
 const PASSES: usize = 6;
@@ -580,12 +583,134 @@ fn devices_page(ui: &mut egui::Ui, state: &mut State) {
             .frame(egui::Frame::NONE)
             .show_separator_line(false)
             .show(ui, |ui| {
-                ui::devices::header(ui, devices.len(), state.online, false, &state.status);
+                let h = ui::devices::header(ui, devices.len(), state.online, false, &state.status);
+                let _ = (h.refresh_rect, h.logout_rect);
             });
         ui::controls::page_scroll("devices").show(ui, |ui| {
-            ui::devices::list(ui, &devices, state.online, &state.list_error);
+            let l = ui::devices::list(ui, &devices, state.online, &state.list_error);
+            let _ = (l.refresh_rect, l.logout_rect);
         });
     });
+    w12_preview_overlays(ui);
+}
+
+/// Offscreen W-12 preview sanity calls so notice cards, clipboard cards and all
+/// action/level variants compile into the preview binary without altering shots.
+fn w12_preview_overlays(ui: &mut egui::Ui) {
+    use crate::ui::notices_ui as nu;
+    ui::devices::set_ui_english(false);
+    let actions = [
+        nu::UiNoticeAction::RetryScreen(1),
+        nu::UiNoticeAction::RetryPip(Some(2)),
+        nu::UiNoticeAction::RetryCamera(0),
+        nu::UiNoticeAction::RetryMic,
+        nu::UiNoticeAction::RetryMicPermission,
+        nu::UiNoticeAction::OpenSettings,
+        nu::UiNoticeAction::RetryStorageSettings,
+        nu::UiNoticeAction::RetryPullClipboard,
+        nu::UiNoticeAction::OpenClipboardCard,
+        nu::UiNoticeAction::RetryListRefresh,
+        nu::UiNoticeAction::RetryPrefsSave,
+        nu::UiNoticeAction::OpenDeviceList,
+        nu::UiNoticeAction::Relogin,
+        nu::UiNoticeAction::RequestNotifications,
+        nu::UiNoticeAction::OpenTransferList,
+    ];
+    let levels = [
+        nu::UiNoticeLevel::Info,
+        nu::UiNoticeLevel::Warning,
+        nu::UiNoticeLevel::Error,
+    ];
+    let mut items = Vec::new();
+    for (i, action) in actions.into_iter().enumerate() {
+        items.push(nu::UiNoticeItem {
+            id: (i + 1) as u64,
+            level: levels[i % 3],
+            text: format!("W-12 preview notice {i}"),
+            detail: Some("preview detail".to_owned()),
+            expanded: i == 0,
+            action: Some(action),
+            action_label: "重试",
+            details_label: "详情",
+            collapse_label: "收起",
+            close_label: "关闭",
+            level_label: "提示",
+        });
+    }
+    nu::set_notice_overlay_items(ui.ctx(), items.clone());
+    let _ = nu::notice_overlay_items(ui.ctx());
+    let off = Rect::from_min_size(egui::pos2(-4000.0, -4000.0), egui::vec2(420.0, 900.0));
+    let mut out_events = Vec::new();
+    let mut clip_events = Vec::new();
+    let _ = ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(off)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            let rects = nu::nonviewer_notice_rects(off, &items);
+            for (it, r) in items.iter().zip(rects.iter()) {
+                out_events.extend(nu::paint_notice_card(ui, *r, it));
+            }
+            let cmodel = nu::ClipboardOverlayModel {
+                capsule: true,
+                title: "剪贴板".to_owned(),
+                capsule_text: "正在下载 45%".to_owned(),
+                offer_summary: None,
+                offer_lines: Vec::new(),
+                show_progress: true,
+                progress_frac: 0.45,
+                progress_text: "45%".to_owned(),
+                message_text: None,
+                error_text: None,
+                can_download: false,
+                active_download: true,
+                download_label: "下载",
+                dismiss_offer_label: "忽略",
+                pull_label: "拉取",
+                minimize_label: "最小化",
+                cancel_download_label: "取消下载",
+                close_label: "关闭",
+                expand_label: "展开",
+                hint_text: "提示",
+            };
+            let emodel = nu::ClipboardOverlayModel {
+                capsule: false,
+                offer_summary: Some("2 files".to_owned()),
+                offer_lines: vec!["a.bin".to_owned()],
+                message_text: Some("ok".to_owned()),
+                error_text: Some("err".to_owned()),
+                can_download: true,
+                ..cmodel.clone()
+            };
+            clip_events.extend(nu::paint_clipboard_overlay(
+                ui,
+                Rect::from_min_size(
+                    egui::pos2(off.left(), off.top() + 500.0),
+                    egui::vec2(320.0, 48.0),
+                ),
+                &cmodel,
+            ));
+            clip_events.extend(nu::paint_clipboard_overlay(
+                ui,
+                Rect::from_min_size(
+                    egui::pos2(off.left(), off.top() + 560.0),
+                    egui::vec2(380.0, 300.0),
+                ),
+                &emodel,
+            ));
+            nu::set_clipboard_overlay_model(ui.ctx(), Some(cmodel));
+        },
+    );
+    for pair in out_events.windows(2) {
+        let _ = pair[0] == pair[1];
+    }
+    let nr = nu::nonviewer_notice_rects(off, &items);
+    if let (Some(a), Some(b)) = (nr.first().copied(), nr.get(1).copied()) {
+        let _ = nu::rects_have_min_gap(a, b, nu::GAP);
+    }
+    let _ = clip_events;
+    nu::set_clipboard_overlay_model(ui.ctx(), None);
+    nu::set_notice_overlay_items(ui.ctx(), Vec::new());
 }
 
 /// The page frame the app uses: background, side margins, no bottom margin.

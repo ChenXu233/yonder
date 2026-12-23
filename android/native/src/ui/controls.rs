@@ -240,6 +240,7 @@ pub fn submit_row(ui: &mut egui::Ui, label: &str, busy: bool, enabled: bool) -> 
 }
 
 /// A square icon button; the frame appears on hover and when pressed.
+#[allow(dead_code)] // compact icon slot helper retained for W-13/W-14
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(vec2(CONTROL_HEIGHT, CONTROL_HEIGHT), Sense::click());
@@ -385,19 +386,93 @@ pub fn status_color(status: &str) -> Color32 {
     }
 }
 
-/// A key/value line in a detail sheet, with a hairline under it.
-pub fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(SMALL).color(MUTED));
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.add(egui::Label::new(RichText::new(value).size(SMALL)).truncate())
-                .on_hover_text(value);
-        });
+/// A key/value line in a detail sheet, with a hairline under it. Tapping the
+/// value toggles in-place full-text expansion (touch has no hover tooltip).
+/// Returns true on click; expansion is stored in `Context` temp data by value key.
+pub fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) -> bool {
+    let flag_id = egui::Id::new(("w12-detail-row-flag", label, value));
+    let mut expanded = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(flag_id).unwrap_or(false));
+
+    let label_galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), FontId::proportional(SMALL), MUTED);
+    let total_w = ui.available_width().max(48.0);
+    let row_h = CONTROL_HEIGHT.max(48.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(total_w, row_h), Sense::hover());
+    ui.painter().galley(
+        egui::pos2(rect.left(), rect.center().y - label_galley.size().y * 0.5),
+        label_galley,
+        MUTED,
+    );
+
+    let val_left = (rect.left() + label_w(ui, label) + 8.0).min(rect.right() - 48.0);
+    let val_rect = egui::Rect::from_min_max(
+        egui::pos2(val_left.max(rect.left()), rect.top()),
+        egui::pos2(rect.right(), rect.bottom()),
+    );
+    let resp = ui.interact(val_rect, flag_id.with("value"), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, value.to_owned())
     });
-    let rect = ui.min_rect();
+    if ui.is_rect_visible(val_rect) {
+        let p = ui.painter().with_clip_rect(val_rect);
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            value.to_owned(),
+            FontId::proportional(SMALL),
+            TEXT,
+        );
+        job.wrap.max_width = val_rect.width().max(16.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = p.layout_job(job);
+        let x = (val_rect.right() - galley.size().x).max(val_rect.left());
+        p.galley(
+            egui::pos2(x, val_rect.center().y - galley.size().y * 0.5),
+            galley,
+            TEXT,
+        );
+    }
+
+    if resp.clicked() {
+        expanded = !expanded;
+        ui.ctx().data_mut(|d| d.insert_temp(flag_id, expanded));
+        ui.ctx().request_repaint();
+    }
+
+    if expanded {
+        let avail = ui.available_width().max(32.0);
+        let galley =
+            ui.painter()
+                .layout(value.to_owned(), FontId::proportional(SMALL), TEXT, avail);
+        let h = galley.size().y.max(24.0);
+        let (erect, eresp) = ui.allocate_exact_size(vec2(avail, h), Sense::click());
+        eresp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, value.to_owned())
+        });
+        if ui.is_rect_visible(erect) {
+            ui.painter().galley(erect.min, galley, TEXT);
+        }
+        if eresp.clicked() {
+            expanded = false;
+            ui.ctx().data_mut(|d| d.insert_temp(flag_id, false));
+        }
+    }
+    ui.painter().hline(
+        rect.x_range(),
+        ui.min_rect().bottom() + 2.0,
+        Stroke::new(0.5, LINE),
+    );
+    ui.add_space(8.0);
+    expanded
+}
+
+fn label_w(ui: &egui::Ui, label: &str) -> f32 {
     ui.painter()
-        .hline(rect.x_range(), rect.bottom() + 5.0, Stroke::new(0.5, LINE));
-    ui.add_space(9.0);
+        .layout_no_wrap(label.to_owned(), FontId::proportional(SMALL), MUTED)
+        .size()
+        .x
 }
 
 /// The back control at the head of a detail page: an arrow and the name of
