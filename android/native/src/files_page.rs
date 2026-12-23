@@ -1296,6 +1296,12 @@ mod tests {
             .unwrap_or_else(|| panic!("missing label {label:?}"))
     }
 
+    fn find_label_pos(frame: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+        let mut texts = Vec::new();
+        collect_texts(&frame.shapes, &mut texts);
+        texts.iter().find(|(t, _)| t == label).map(|(_, p)| *p)
+    }
+
     fn tap_label(
         ctx: &egui::Context,
         mgr: &FileManager,
@@ -1304,9 +1310,37 @@ mod tests {
         now: Instant,
         label: &str,
     ) -> egui::FullOutput {
-        let pre = render_at(ctx, mgr, state, owner.clone(), now, Vec::new());
-        let pos = label_pos(&pre, label);
-        drop(pre);
+        // `show_at` may kick off async remote listing on its first frame (when
+        // `initial_remote_requested` defaults to false). Under CPU contention the
+        // listing can finish between the probe frame and the tap frame and shift
+        // button coordinates inside the ScrollArea. Settle until remote listing
+        // is idle and the label position is identical for 3 consecutive frames.
+        let mut last_pos: Option<egui::Pos2> = None;
+        let mut stable_frames = 0usize;
+        let mut settled_pos = None;
+        for _ in 0..300 {
+            let frame = render_at(ctx, mgr, state, owner.clone(), now, Vec::new());
+            let pos = find_label_pos(&frame, label);
+            let busy = mgr.snapshot().remote_busy;
+            drop(frame);
+            if let (Some(p), Some(prev)) = (pos, last_pos) {
+                if !busy && (p - prev).length() < 0.5 {
+                    stable_frames += 1;
+                    if stable_frames >= 3 {
+                        settled_pos = Some(p);
+                        break;
+                    }
+                } else {
+                    stable_frames = 0;
+                }
+            } else {
+                stable_frames = 0;
+            }
+            last_pos = pos;
+            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let pos = settled_pos.unwrap_or_else(|| panic!("label {label:?} layout never settled"));
         render_at(ctx, mgr, state, owner, now, tap(pos))
     }
 
