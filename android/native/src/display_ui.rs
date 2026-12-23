@@ -412,6 +412,7 @@ pub fn show_screen_picker(
                                     RichText::new(screen_title(screen))
                                         .size(theme::BODY)
                                         .strong()
+                                        .family(crate::ui::theme::bold_family_for(ui.ctx()))
                                         .color(if is_current {
                                             pal().accent_light
                                         } else {

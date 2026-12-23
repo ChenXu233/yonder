@@ -175,6 +175,13 @@ pub struct Preferences {
     pub last_synced_at: i64,
     /// Canonical origin the cached device list belongs to.
     pub cached_devices_server: String,
+    /// UI appearance preference: `"system"`, `"dark"` or `"light"`.
+    #[serde(default = "default_theme_pref_str")]
+    pub theme: String,
+}
+
+fn default_theme_pref_str() -> String {
+    "system".to_owned()
 }
 
 /// The transport a phone starts at: automatic quality, the link decides the
@@ -232,12 +239,21 @@ impl Default for Preferences {
             cached_devices: Vec::new(),
             last_synced_at: 0,
             cached_devices_server: String::new(),
+            theme: default_theme_pref_str(),
         }
     }
 }
 
 impl Preferences {
     /// The transport this device starts at.
+    pub fn theme_choice(&self) -> crate::ui::theme::ThemeChoice {
+        crate::ui::theme::ThemeChoice::from_pref_str(&self.theme)
+    }
+
+    pub fn set_theme_choice(&mut self, choice: crate::ui::theme::ThemeChoice) {
+        self.theme = choice.pref_id().to_owned();
+    }
+
     pub fn stream_for(&self, device_id: &str) -> StreamSettings {
         self.devices.get(device_id).copied().unwrap_or(self.stream)
     }
@@ -778,5 +794,58 @@ mod credential_pin_tests {
         assert_eq!(back.last_synced_at, 1_700_000_000_000);
         assert_eq!(back.cached_devices[0].alias, "Desk");
         assert_eq!(DEVICE_KEY_ENTRY, "device-key");
+    }
+}
+
+#[cfg(test)]
+mod w14_theme_prefs_tests {
+    use super::*;
+    use crate::ui::theme::ThemeChoice;
+
+    #[test]
+    fn theme_defaults_and_serde_roundtrip_and_invalid_fallback() {
+        let p: Preferences = serde_json::from_str("{}").expect("empty json");
+        assert_eq!(p.theme, "system");
+        assert_eq!(p.theme_choice(), ThemeChoice::System);
+        assert_eq!(Preferences::default().theme, "system");
+
+        for (choice, id) in [
+            (ThemeChoice::Dark, "dark"),
+            (ThemeChoice::Light, "light"),
+            (ThemeChoice::System, "system"),
+        ] {
+            let mut p = Preferences::default();
+            p.set_theme_choice(choice);
+            assert_eq!(p.theme, id);
+            let json = serde_json::to_string(&p).unwrap();
+            let back: Preferences = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.theme, id);
+            assert_eq!(back.theme_choice(), choice);
+        }
+
+        for bad in ["neon", "DARK", "", "auto"] {
+            let mut p = Preferences::default();
+            p.theme = bad.to_owned();
+            assert_eq!(p.theme_choice(), ThemeChoice::System);
+        }
+        let only_bad: Preferences = serde_json::from_str(r#"{"theme":"neon"}"#).unwrap();
+        assert_eq!(only_bad.theme_choice(), ThemeChoice::System);
+    }
+
+    #[test]
+    fn theme_store_persists_across_reload() {
+        let dir = std::env::temp_dir().join(format!("fw-w14-prefs-theme-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(&dir);
+        for choice in [ThemeChoice::Dark, ThemeChoice::Light, ThemeChoice::System] {
+            let mut prefs = Preferences::default();
+            prefs.set_theme_choice(choice);
+            store.save(&prefs).expect("save prefs");
+            let loaded = store.load();
+            assert_eq!(loaded.theme_choice(), choice);
+            assert_eq!(loaded.theme, choice.pref_id());
+        }
+        let disk = std::fs::read_to_string(dir.join("preferences.json")).unwrap();
+        assert!(disk.contains("\"theme\": \"system\""), "disk json: {disk}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

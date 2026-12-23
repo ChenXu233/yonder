@@ -234,8 +234,15 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
         badges(&mut measure);
         let alias_width = (ui.available_width() - measure.min_size().x - gap).max(1.0);
         ui.allocate_ui(vec2(alias_width, 0.0), |ui| {
-            ui.add(egui::Label::new(RichText::new(&row.alias).strong()).truncate())
-                .on_hover_text(&row.alias);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&row.alias)
+                        .strong()
+                        .family(theme::bold_family_for(ui.ctx())),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&row.alias);
         });
         badges(ui);
     });
@@ -369,7 +376,12 @@ pub fn header(
                 action.sign_out = true;
             }
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                ui.label(RichText::new("设备").size(theme::TITLE).strong());
+                ui.label(
+                    RichText::new("设备")
+                        .size(theme::TITLE)
+                        .strong()
+                        .family(theme::bold_family_for(ui.ctx())),
+                );
                 ui.label(
                     RichText::new(count.to_string())
                         .size(SMALL)
@@ -749,8 +761,13 @@ fn hero(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
                 ui.spacing_mut().interact_size.y = 0.0;
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.add(
-                    egui::Label::new(RichText::new(&device.alias).size(SECTION).strong())
-                        .truncate(),
+                    egui::Label::new(
+                        RichText::new(&device.alias)
+                            .size(SECTION)
+                            .strong()
+                            .family(theme::bold_family_for(ui.ctx())),
+                    )
+                    .truncate(),
                 )
                 .on_hover_text(&device.alias);
                 ui.horizontal(|ui| {

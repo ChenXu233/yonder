@@ -190,7 +190,15 @@ pub fn password_row_sized(
 /// decides whether it can be pressed.
 pub fn submit_row(ui: &mut egui::Ui, label: &str, busy: bool, enabled: bool) -> egui::Response {
     let width = ui.available_width();
-    let height = CONTROL_HEIGHT.max(48.0);
+    let font_scale = theme::current_font_scale(ui.ctx());
+    let label_pt = crate::metrics::scaled_font_size(theme::BODY, font_scale);
+    let text_color = pal().primary_button_text();
+    let label_h = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(label_pt), text_color)
+        .size()
+        .y;
+    let height = crate::metrics::elastic_row_height(label_h, CONTROL_HEIGHT.max(48.0), 10.0);
     if busy {
         let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         ui.painter()
@@ -198,12 +206,12 @@ pub fn submit_row(ui: &mut egui::Ui, label: &str, busy: bool, enabled: bool) -> 
         if ui.is_rect_visible(rect) {
             let galley = ui.painter().layout(
                 label.to_owned(),
-                FontId::proportional(theme::BODY),
-                pal().primary_button_text(),
+                FontId::proportional(label_pt),
+                text_color,
                 (width - 56.0).max(40.0),
             );
             let gap = 8.0;
-            let spinner_side = 20.0;
+            let spinner_side = 20.0; // diameter in dp: never passed through scaled_font_size
             let content_w = (spinner_side + gap + galley.size().x).min(width - 8.0);
             let left = rect.center().x - content_w / 2.0;
             let spinner_rect = Rect::from_center_size(
@@ -212,7 +220,7 @@ pub fn submit_row(ui: &mut egui::Ui, label: &str, busy: bool, enabled: bool) -> 
             );
             egui::Spinner::new()
                 .size(spinner_side)
-                .color(pal().primary_button_text())
+                .color(text_color)
                 .paint_at(ui, spinner_rect);
             ui.painter().galley(
                 egui::pos2(
@@ -220,7 +228,7 @@ pub fn submit_row(ui: &mut egui::Ui, label: &str, busy: bool, enabled: bool) -> 
                     rect.center().y - galley.size().y / 2.0,
                 ),
                 galley,
-                pal().primary_button_text(),
+                text_color,
             );
         }
         return response;
@@ -231,8 +239,10 @@ pub fn submit_row(ui: &mut egui::Ui, label: &str, busy: bool, enabled: bool) -> 
             egui::Button::new((
                 egui::Atom::grow(),
                 RichText::new(label)
+                    .size(label_pt)
                     .color(pal().primary_button_text())
-                    .strong(),
+                    .strong()
+                    .family(theme::bold_family_for(ui.ctx())),
                 egui::Atom::grow(),
             ))
             .gap(0.0)
@@ -573,6 +583,81 @@ pub fn id_row(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.add_space(9.0);
 }
 
+/// Pure non-overlapping label/detail rect geometry inside `row_rect` (inset by
+/// `pad_x`/`pad_y`, separated by `gap` when inner space permits).
+///
+/// `stack == false`: side-by-side columns (detail capped at 45% inner width,
+/// label left of detail, both vertically centered). `stack == true`: label on
+/// top at full inner width, detail below separated by `gap`. Returned rects are
+/// always contained in `row_rect` with zero positive-area intersection.
+pub fn row_label_detail_rects(
+    row_rect: egui::Rect,
+    label_galley: Vec2,
+    detail_galley: Vec2,
+    pad_x: f32,
+    pad_y: f32,
+    gap: f32,
+    stack: bool,
+) -> (egui::Rect, egui::Rect) {
+    let inner = row_rect.shrink2(vec2(pad_x.max(0.0), pad_y.max(0.0)));
+    let (ix, iy) = (inner.left(), inner.top());
+    let aw = inner.width().max(0.0);
+    let ah = inner.height().max(0.0);
+    if stack {
+        let g = gap.max(0.0).min(ah);
+        let lh = label_galley.y.max(0.0).min(ah);
+        let dh = detail_galley.y.max(0.0).min((ah - lh - g).max(0.0));
+        let lrect = Rect::from_min_size(egui::pos2(ix, iy), vec2(aw, lh));
+        let drect = Rect::from_min_size(egui::pos2(ix, iy + lh + g), vec2(aw, dh));
+        (lrect, drect)
+    } else {
+        let g = gap.max(0.0).min(aw);
+        let dw = detail_galley
+            .x
+            .max(0.0)
+            .min(aw * 0.45)
+            .min((aw - g).max(0.0));
+        let lw = label_galley.x.max(0.0).min((aw - dw - g).max(0.0));
+        let lh = label_galley.y.max(0.0).min(ah);
+        let dh = detail_galley.y.max(0.0).min(ah);
+        let ly = iy + (ah - lh) * 0.5;
+        let dy = iy + (ah - dh) * 0.5;
+        let lrect = Rect::from_min_size(egui::pos2(ix, ly), vec2(lw, lh));
+        let drect = Rect::from_min_size(egui::pos2(ix + lw + g, dy), vec2(dw, dh));
+        (lrect, drect)
+    }
+}
+
+/// Wrapping `LayoutJob` with `break_anywhere` so galley width never exceeds
+/// `max_width` (including unbroken Latin runs), with `max_rows` cap.
+pub fn wrapped_text_job(
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+    max_rows: usize,
+) -> egui::text::LayoutJob {
+    let w = max_width.max(0.0);
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, w);
+    job.wrap.max_width = w;
+    job.wrap.max_rows = max_rows.max(1);
+    job.wrap.break_anywhere = true;
+    job
+}
+
+/// Single-line truncated `LayoutJob` bounded to `max_width`.
+#[allow(dead_code)] // Called by nav_row (itself dead in ui-preview); covered by host tests.
+pub fn single_line_bounded_job(
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(0.0));
+    job
+}
+
 /// A row that opens something: a title, an optional detail line and a value on
 /// the right. The whole row is the tap target, the way a settings list works on
 /// a phone.
@@ -583,13 +668,124 @@ pub fn nav_row(
     detail: &str,
     value: &str,
 ) -> egui::Response {
-    let height = if detail.is_empty() {
+    let width = ui.available_width();
+    let font_scale = theme::current_font_scale(ui.ctx());
+    let body_pt = crate::metrics::scaled_font_size(theme::BODY, font_scale);
+    let small_pt = crate::metrics::scaled_font_size(SMALL, font_scale);
+    let title_color = pal().text;
+    let detail_color = pal().muted;
+    let value_color = if value.is_empty() {
+        pal().muted
+    } else {
+        pal().text
+    };
+
+    let text_left_off = 48.0; // 12 left pad + 22 icon + 14 gap
+    let text_right_off = 12.0;
+    let ta_w = (width - text_left_off - text_right_off).max(0.0);
+
+    let value_col_w = if value.is_empty() {
+        0.0
+    } else {
+        (width * 0.42).min(ta_w * 0.45).max(16.0).min(ta_w)
+    };
+    let label_col_for_check = (ta_w
+        - if value_col_w > 0.0 {
+            value_col_w + 14.0
+        } else {
+            0.0
+        })
+    .max(0.0);
+    let stack = crate::metrics::should_stack_detail(
+        label_col_for_check,
+        value_col_w,
+        ta_w,
+        font_scale,
+        14.0,
+    ) || (!value.is_empty() && ta_w >= 96.0 && label_col_for_check < 48.0);
+
+    let title_font = FontId::proportional(body_pt);
+    let detail_font = FontId::proportional(small_pt);
+    let value_font = FontId::proportional(small_pt);
+
+    let (title_g, detail_g, value_g, content_h) = if stack {
+        let tg = ui.painter().layout_job(wrapped_text_job(
+            title,
+            title_font,
+            title_color,
+            ta_w.max(1.0),
+            usize::MAX,
+        ));
+        let dg = if detail.is_empty() {
+            None
+        } else {
+            Some(ui.painter().layout_job(wrapped_text_job(
+                detail,
+                detail_font,
+                detail_color,
+                ta_w.max(1.0),
+                usize::MAX,
+            )))
+        };
+        let vg = if value.is_empty() {
+            None
+        } else {
+            Some(ui.painter().layout_job(wrapped_text_job(
+                value,
+                value_font,
+                value_color,
+                ta_w.max(1.0),
+                usize::MAX,
+            )))
+        };
+        let mut below_h = dg.as_ref().map_or(0.0, |d| d.size().y);
+        if dg.is_some() && vg.is_some() {
+            below_h += 6.0;
+        }
+        below_h += vg.as_ref().map_or(0.0, |v| v.size().y);
+        let h = tg.size().y + if below_h > 0.0 { 8.0 + below_h } else { 0.0 };
+        (tg, dg, vg, h)
+    } else {
+        let vg = if value.is_empty() {
+            None
+        } else {
+            Some(ui.painter().layout_job(single_line_bounded_job(
+                value,
+                value_font,
+                value_color,
+                value_col_w.max(1.0),
+            )))
+        };
+        let vg_w = vg.as_ref().map_or(0.0, |g| g.size().x);
+        let title_col_w = (ta_w - if vg_w > 0.0 { vg_w + 14.0 } else { 0.0 }).max(1.0);
+        let tg = ui.painter().layout_job(single_line_bounded_job(
+            title,
+            title_font,
+            title_color,
+            title_col_w,
+        ));
+        let dg = if detail.is_empty() {
+            None
+        } else {
+            Some(ui.painter().layout_job(single_line_bounded_job(
+                detail,
+                detail_font,
+                detail_color,
+                title_col_w,
+            )))
+        };
+        let lh = tg.size().y + dg.as_ref().map_or(0.0, |d| 3.0 + d.size().y);
+        let ch = lh.max(vg.as_ref().map_or(0.0, |g| g.size().y));
+        (tg, dg, vg, ch)
+    };
+
+    let base_min_h = if detail.is_empty() {
         ROW_STEP
     } else {
         ROW_STEP + 14.0
     };
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    let height = crate::metrics::elastic_row_height(content_h, base_min_h, 9.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
     if !ui.is_rect_visible(rect) {
         return response;
@@ -603,59 +799,61 @@ pub fn nav_row(
     );
     paint_icon(ui.painter(), icon_box, icon, pal().muted);
 
-    let text_left = icon_box.right() + 14.0;
-    let value_color = if value.is_empty() {
-        pal().muted
-    } else {
-        pal().text
-    };
-    let value_max_w = (rect.width() * 0.42).max(16.0);
-    let mut vjob = egui::text::LayoutJob::simple_singleline(
-        value.to_owned(),
-        FontId::proportional(SMALL),
-        value_color,
+    let text_area = Rect::from_min_max(
+        egui::pos2(rect.left() + text_left_off, rect.top()),
+        egui::pos2(rect.right() - text_right_off, rect.bottom()),
     );
-    vjob.wrap = egui::text::TextWrapping::truncate_at_width(value_max_w);
-    let galley = ui.painter().layout_job(vjob);
-    let value_draw_w = if value.is_empty() {
-        0.0
-    } else {
-        galley.size().x
-    };
-    let text_right = (rect.right()
-        - 12.0
-        - if value_draw_w > 0.0 {
-            value_draw_w + 12.0
-        } else {
-            0.0
-        })
-    .max(text_left + 16.0);
-    let mut text = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_max(
-                egui::pos2(text_left, rect.top() + 9.0),
-                egui::pos2(text_right, rect.bottom() - 9.0),
-            ))
-            .layout(egui::Layout::top_down(Align::Min)),
-    );
-    // Labels only: the 46 px interact size the theme reserves for controls a
-    // finger hits would push the second line out of the row.
-    text.spacing_mut().interact_size.y = 0.0;
-    text.spacing_mut().item_spacing.y = 3.0;
-    text.add(egui::Label::new(RichText::new(title).color(pal().text)).truncate());
-    if !detail.is_empty() {
-        text.add(egui::Label::new(RichText::new(detail).size(SMALL).color(pal().muted)).truncate());
-    }
-
-    if value_draw_w > 0.0 {
-        ui.painter().galley(
-            egui::pos2(
-                rect.right() - 12.0 - value_draw_w,
-                rect.center().y - galley.size().y / 2.0,
-            ),
-            galley,
-            value_color,
+    if stack {
+        let below_h = (content_h - title_g.size().y - 8.0).max(0.0);
+        let (lrect, rest) = row_label_detail_rects(
+            text_area,
+            title_g.size(),
+            vec2(0.0, below_h),
+            0.0,
+            9.0,
+            8.0,
+            true,
         );
+        ui.painter().galley(lrect.left_top(), title_g, title_color);
+        let mut y = rest.top();
+        if let Some(dg) = detail_g {
+            let dh = dg.size().y;
+            ui.painter()
+                .galley(egui::pos2(rest.left(), y), dg, detail_color);
+            y += dh + 6.0;
+        }
+        if let Some(vg) = value_g {
+            ui.painter()
+                .galley(egui::pos2(rest.left(), y), vg, value_color);
+        }
+    } else {
+        let left_block_h = title_g.size().y + detail_g.as_ref().map_or(0.0, |d| 3.0 + d.size().y);
+        let left_block_w = title_g
+            .size()
+            .x
+            .max(detail_g.as_ref().map_or(0.0, |d| d.size().x));
+        let vsize = value_g.as_ref().map_or(egui::Vec2::ZERO, |g| g.size());
+        let (lrect, vrect) = row_label_detail_rects(
+            text_area,
+            vec2(left_block_w, left_block_h),
+            vsize,
+            0.0,
+            0.0,
+            14.0,
+            false,
+        );
+        let title_h = title_g.size().y;
+        ui.painter().galley(lrect.left_top(), title_g, title_color);
+        if let Some(dg) = detail_g {
+            ui.painter().galley(
+                egui::pos2(lrect.left(), lrect.top() + title_h + 3.0),
+                dg,
+                detail_color,
+            );
+        }
+        if let Some(vg) = value_g {
+            ui.painter().galley(vrect.left_top(), vg, value_color);
+        }
     }
     response
 }
@@ -710,10 +908,14 @@ pub fn segmented<T: Copy + PartialEq>(
                     ),
                     StrokeKind::Inside,
                 );
-                let color = if picked { Color32::WHITE } else { pal().text };
+                let color = if picked {
+                    pal().primary_button_text()
+                } else {
+                    pal().text
+                };
                 if picked {
                     let cy = rect.center().y;
-                    let ck = Stroke::new(2.0, Color32::WHITE);
+                    let ck = Stroke::new(2.0, pal().primary_button_text());
                     ui.painter().line_segment(
                         [
                             egui::pos2(rect.left() + 5.0, cy),

@@ -10,7 +10,7 @@
 //! `ACTIVE_PALETTE`; `primary_fill` + white text is for solid primary buttons,
 //! `accent_text` for checks/accents on `selection`, `muted` for reason text.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use egui::{Color32, FontId, Margin, Stroke, vec2};
 
@@ -90,23 +90,25 @@ const fn palette_for_index(index: usize) -> ThemePalette {
     if index == 1 { LIGHT } else { DARK }
 }
 
-static ACTIVE_PALETTE: AtomicUsize = AtomicUsize::new(0);
+// Thread-local on all platforms: production egui draws on one UI thread, and
+// parallel host tests must never flip `pal()` underneath another test thread.
+thread_local! {
+    static ACTIVE_PALETTE: Cell<usize> = const { Cell::new(0) };
+}
 
-/// Active palette (dark by default; W-14 P2 binds `prefs.theme` to
-/// [`apply_palette_index`] + [`configure`]).
+/// Active palette on the current thread (dark by default).
 pub fn pal() -> ThemePalette {
     palette_for_index(current_palette_index())
 }
 
-/// Select palette `0` = dark, `1` = light (other indices map to dark). Does not
-/// rebuild egui `Style`; call [`configure`] afterwards when switching live.
-#[allow(dead_code)] // W-14 P2 binds prefs.theme to this entry point.
+/// Select palette `0` = dark, `1` = light on this thread (other indices map to
+/// dark). Rebuilds `Style` only via [`apply`] / [`configure`].
 pub fn apply_palette_index(index: usize) {
-    ACTIVE_PALETTE.store(usize::from(index == 1), Ordering::Relaxed);
+    ACTIVE_PALETTE.with(|p| p.set(usize::from(index == 1)));
 }
 
 pub fn current_palette_index() -> usize {
-    ACTIVE_PALETTE.load(Ordering::Relaxed)
+    ACTIVE_PALETTE.with(Cell::get)
 }
 
 // -- legacy DARK snapshot aliases (kept so existing const comparisons compile) --
@@ -189,6 +191,7 @@ pub const TILE_SIZE: egui::Vec2 = egui::Vec2::new(104.0, 58.0);
 /// The input field's inner margin; the height comes from [`CONTROL_HEIGHT`].
 pub const INPUT_MARGIN: Margin = Margin::symmetric(14, 8);
 
+/// Base (unscaled) type scale; callers get W-14 scaling via [`apply`].
 pub fn typography(style: &mut egui::Style) {
     style
         .text_styles
@@ -207,26 +210,132 @@ pub fn typography(style: &mut egui::Style) {
         .insert(egui::TextStyle::Monospace, FontId::monospace(SMALL));
 }
 
-/// The shared control appearance: every surface, button and field of the app.
-/// Uses the current [`pal()`] so re-running `configure` applies a palette switch.
-pub fn configure(ctx: &egui::Context) {
-    let p = pal();
-    let light = current_palette_index() == 1;
-    let theme = if light {
-        egui::Theme::Light
-    } else {
-        egui::Theme::Dark
-    };
-    ctx.set_theme(if light {
-        egui::ThemePreference::Light
-    } else {
-        egui::ThemePreference::Dark
-    });
-    let mut style = (*ctx.style_of(theme)).clone();
-    style.visuals = if light {
-        egui::Visuals::light()
-    } else {
+/// User-facing theme preference stored in `Preferences.theme` (`system`/`dark`/`light`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Dark,
+    #[allow(dead_code)] // Constructed by settings_extra.rs (outside ui-preview).
+    Light,
+}
+
+impl ThemeChoice {
+    #[allow(dead_code)] // Used by prefs.rs (outside ui-preview).
+    pub const fn pref_id(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    #[allow(dead_code)] // Used by prefs.rs (outside ui-preview).
+    pub fn from_pref_str(s: &str) -> Self {
+        match s.trim() {
+            "dark" => Self::Dark,
+            "light" => Self::Light,
+            _ => Self::System,
+        }
+    }
+}
+
+/// Shared real-Bold family name (`fonts::install_fonts` binds it to `noto-sc-bold`).
+pub fn bold_family() -> egui::FontFamily {
+    egui::FontFamily::Name("Strong".into())
+}
+
+/// Resolve the Bold family for a widget inside the current pass.
+///
+/// When `fonts::install_fonts` ran (production startup and font tests),
+/// `"Strong"` is bound before the pass and returned directly. On a bare
+/// `Context` that never installed fonts (e.g. legacy unit tests constructing
+/// `Context::default()` and calling a widget directly), queue a one-time
+/// fallback binding of `"Strong"` to the default Proportional font list for the
+/// NEXT pass (`set_fonts` applies at pass start) and use `Proportional` for this
+/// pass only, so no pass ever panics on an unbound family name.
+pub fn bold_family_for(ctx: &egui::Context) -> egui::FontFamily {
+    let strong = bold_family();
+    let bound = ctx.fonts(|view| view.families().contains(&strong));
+    if bound {
+        return strong;
+    }
+    let queued_id = egui::Id::new("yonder-strong-fallback-queued");
+    let queued = ctx.data(|d| d.get_temp::<bool>(queued_id)).unwrap_or(false);
+    if !queued {
+        let mut defs = ctx.fonts(|view| view.definitions().clone());
+        let fallback = defs
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_else(|| vec!["Ubuntu-Light".to_owned()]);
+        defs.families.insert(strong, fallback);
+        ctx.set_fonts(defs);
+        ctx.data_mut(|d| d.insert_temp(queued_id, true));
+    }
+    egui::FontFamily::Proportional
+}
+
+/// Resolve whether dark mode is active for `choice` given system night mode.
+pub fn resolve_dark(choice: ThemeChoice, system_night: bool) -> bool {
+    match choice {
+        ThemeChoice::Dark => true,
+        ThemeChoice::Light => false,
+        ThemeChoice::System => system_night,
+    }
+}
+
+fn font_scale_id() -> egui::Id {
+    egui::Id::new("yonder-theme-current-font-scale")
+}
+
+/// Current normalized `fontScale` last applied to `ctx` (1.0 before first apply).
+pub fn current_font_scale(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp::<f32>(font_scale_id()))
+        .unwrap_or(1.0)
+        .max(crate::metrics::MIN_FONT_SCALE)
+}
+
+/// Scaled `TextStyle` point sizes for Option B (`zoom_factor` stays 1.0).
+///
+/// Bases are `SMALL` (13) for Small/Monospace, `BODY` (16) for Body/Button and
+/// `TITLE` (26) for Heading — all >= 12 and non-decreasing. Uses
+/// `metrics::scaled_font_size` (`(base.max(12) * clamp(scale, 0.5, 3.0)).round()`)
+/// and additionally floors the result at `MIN_FONT_PT` (12) so `font_scale < 1`
+/// never renders text smaller than 12pt. `Spinner.size` is never scaled here.
+pub fn scaled_text_style_sizes(font_scale: f32) -> Vec<(egui::TextStyle, f32)> {
+    [
+        (egui::TextStyle::Small, SMALL),
+        (egui::TextStyle::Monospace, SMALL),
+        (egui::TextStyle::Body, BODY),
+        (egui::TextStyle::Button, BODY),
+        (egui::TextStyle::Heading, TITLE),
+    ]
+    .into_iter()
+    .map(|(ts, base)| {
+        let size =
+            crate::metrics::scaled_font_size(base, font_scale).max(crate::metrics::MIN_FONT_PT);
+        (ts, size)
+    })
+    .collect()
+}
+
+fn typography_for_scale(style: &mut egui::Style, font_scale: f32) {
+    typography(style);
+    for (ts, size) in scaled_text_style_sizes(font_scale) {
+        if let Some(font_id) = style.text_styles.get_mut(&ts) {
+            font_id.size = size;
+        }
+    }
+}
+
+fn style_for_palette(dark: bool, font_scale: f32) -> egui::Style {
+    let p = if dark { DARK } else { LIGHT };
+    let mut style = egui::Style::default();
+    style.visuals = if dark {
         egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
     };
     style.visuals.panel_fill = p.bg;
     style.visuals.window_fill = p.surface;
@@ -243,7 +352,7 @@ pub fn configure(ctx: &egui::Context) {
     style.visuals.slider_trailing_fill = true;
     style.visuals.text_cursor.stroke = Stroke::new(2.0, p.accent_text);
 
-    typography(&mut style);
+    typography_for_scale(&mut style, font_scale);
     style.spacing.interact_size = vec2(120.0, CONTROL_HEIGHT);
     style.spacing.button_padding = vec2(16.0, 10.0);
     style.spacing.item_spacing = vec2(10.0, 10.0);
@@ -274,10 +383,34 @@ pub fn configure(ctx: &egui::Context) {
     active.bg_fill = p.primary_fill;
     active.weak_bg_fill = p.primary_fill;
     active.bg_stroke = Stroke::new(1.0, p.border_focus);
-    active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    active.fg_stroke = Stroke::new(1.0, p.primary_button_text());
     active.corner_radius = CONTROL_RADIUS.into();
+    style
+}
 
-    ctx.set_style_of(theme, style);
+/// Apply theme choice, Option B `fontScale` and dark/light palette to `ctx`.
+///
+/// Only touches palette index, `zoom_factor` (forced to 1.0), `ThemePreference`,
+/// `Style` slots and cached `fontScale`; never touches `FontDefinitions`, layout
+/// sizes in px (`Spinner.size` untouched) or any session/transport state.
+pub fn apply(ctx: &egui::Context, choice: ThemeChoice, font_scale: f32, system_night: bool) {
+    let dark = resolve_dark(choice, system_night);
+    let fs = crate::metrics::clamp_font_scale(font_scale);
+    apply_palette_index(if dark { 0 } else { 1 });
+    ctx.options_mut(|o| o.zoom_factor = 1.0);
+    ctx.data_mut(|d| d.insert_temp(font_scale_id(), fs));
+    ctx.set_theme(if dark {
+        egui::ThemePreference::Dark
+    } else {
+        egui::ThemePreference::Light
+    });
+    ctx.set_style_of(egui::Theme::Dark, style_for_palette(true, fs));
+    ctx.set_style_of(egui::Theme::Light, style_for_palette(false, fs));
+}
+
+/// Deterministic default (dark palette, fontScale 1.0) used by tests/preview.
+pub fn configure(ctx: &egui::Context) {
+    apply(ctx, ThemeChoice::Dark, 1.0, true);
 }
 
 #[cfg(test)]

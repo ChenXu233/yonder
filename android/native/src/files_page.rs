@@ -1725,7 +1725,9 @@ fn put_modal_label(
     }
     let mut rt = RichText::new(text).size(size).color(color);
     if strong {
-        rt = rt.strong();
+        rt = rt
+            .strong()
+            .family(crate::ui::theme::bold_family_for(ui.ctx()));
     }
     ui.put(
         rect,

@@ -1536,6 +1536,9 @@ impl crate::ControllerApp {
                         }
                     };
                     extra.apply_to(&mut next_prefs, &mut merged);
+                    if let Some(choice) = ex_act.theme {
+                        next_prefs.set_theme_choice(choice);
+                    }
                     merged.cinema = cinema_draft;
                     next_prefs.background_audio = background_audio_draft;
                     merged = next_prefs.clean_stream(merged);
@@ -1571,7 +1574,8 @@ impl crate::ControllerApp {
                         || next_prefs.secure_keyboard_compat
                             != self.preferences.secure_keyboard_compat
                         || next_prefs.background_audio != self.preferences.background_audio
-                        || next_prefs.gesture_haptics != self.preferences.gesture_haptics;
+                        || next_prefs.gesture_haptics != self.preferences.gesture_haptics
+                        || next_prefs.theme != self.preferences.theme;
 
                     if audio_changed {
                         self.audio.set_volume(next_prefs.audio_volume);

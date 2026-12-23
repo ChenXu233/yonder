@@ -33,6 +33,7 @@ pub struct ExtraSettings {
     pub trackpad_accel: u8,
     pub trackpad_natural_scroll: bool,
     pub secure_keyboard_compat: bool,
+    pub theme: theme::ThemeChoice,
 }
 
 impl ExtraSettings {
@@ -59,6 +60,7 @@ impl ExtraSettings {
             trackpad_accel: prefs.trackpad_accel.min(2),
             trackpad_natural_scroll: prefs.trackpad_natural_scroll,
             secure_keyboard_compat: prefs.secure_keyboard_compat,
+            theme: prefs.theme_choice(),
         }
     }
 
@@ -80,6 +82,7 @@ impl ExtraSettings {
         prefs.trackpad_accel = self.trackpad_accel.min(2);
         prefs.trackpad_natural_scroll = self.trackpad_natural_scroll;
         prefs.secure_keyboard_compat = self.secure_keyboard_compat;
+        prefs.set_theme_choice(self.theme);
 
         stream.codec = self.codec;
         stream.hdr = self.hdr;
@@ -108,6 +111,7 @@ pub struct ExtraSettingsAction {
     pub open_codec: bool,
     pub open_all_files_settings: bool,
     pub pull_clipboard: bool,
+    pub theme: Option<theme::ThemeChoice>,
 }
 
 pub fn codec_label(codec: Option<Codec>) -> &'static str {
@@ -308,6 +312,28 @@ pub fn show_extra_category(
     ctx: &ExtraContext,
 ) -> ExtraSettingsAction {
     let mut out = ExtraSettingsAction::default();
+
+    let lang = crate::i18n::Lang::from_en(matches!(
+        farwing_client_core::i18n::language(),
+        farwing_client_core::i18n::Language::En
+    ));
+    let st = crate::i18n::settings::settings_t(lang);
+    crate::ui::settings::settings_group(ui, st.appearance_theme, st.theme_hint, |ui| {
+        // Standalone >=48dp choice rows separated by an explicit >=8dp gap.
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let options = [
+            (theme::ThemeChoice::System, st.theme_system),
+            (theme::ThemeChoice::Dark, st.theme_dark),
+            (theme::ThemeChoice::Light, st.theme_light),
+        ];
+        for (choice, label) in options {
+            let picked = s.theme == choice;
+            if ui::menu_row(ui, label, "", Some(picked), true, false).clicked() {
+                s.theme = choice;
+                out.theme = Some(choice);
+            }
+        }
+    });
 
     crate::ui::settings::settings_group(
         ui,
@@ -515,6 +541,7 @@ mod tests {
         draft.trackpad_sensitivity = 2.4;
         draft.trackpad_accel = 2;
         draft.trackpad_natural_scroll = true;
+        draft.theme = theme::ThemeChoice::Light;
         // Lossless stays off while lossless444 switch is off.
         draft.quality_lossless = true;
         draft.apply_to(&mut prefs, &mut stream);
@@ -537,6 +564,8 @@ mod tests {
         assert_eq!(prefs.trackpad_sensitivity, 2.4);
         assert_eq!(prefs.trackpad_accel, 2);
         assert!(prefs.trackpad_natural_scroll);
+        assert_eq!(prefs.theme, "light");
+        assert_eq!(reloaded.theme, theme::ThemeChoice::Light);
         assert_eq!(reloaded, draft);
     }
 

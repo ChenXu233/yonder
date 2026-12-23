@@ -45,6 +45,7 @@ mod field_overlay;
 mod file_saf;
 mod file_transfer;
 mod files_page;
+mod fonts;
 mod haptics;
 mod i18n;
 mod ime;
@@ -87,6 +88,8 @@ mod w12_integration_tests;
 mod w13_metrics_tests;
 #[cfg(test)]
 mod w14_p1_tests;
+#[cfg(test)]
+mod w14_p2_tests;
 mod yuv;
 
 use crate::auth_flow::{AuthStage, FieldTarget, PresenceStatus, strings_for};
@@ -146,6 +149,11 @@ struct ControllerApp {
     data_dir: Option<PathBuf>,
     store: Option<prefs::Store>,
     preferences: prefs::Preferences,
+    last_appearance: Option<(String, u32, bool)>,
+    cached_system_night: bool,
+    last_system_night_probe: std::time::Instant,
+    #[cfg(test)]
+    appearance_apply_count_for_test: usize,
     form: LoginForm,
     /// The last failure, shown on the sign-in card.
     login_error: String,
@@ -346,7 +354,7 @@ struct ControllerApp {
 
 impl ControllerApp {
     fn new(cc: &eframe::CreationContext<'_>, data_dir: Option<PathBuf>) -> Self {
-        install_cjk_font(&cc.egui_ctx);
+        fonts::install_fonts(&cc.egui_ctx);
         ui::theme::configure(&cc.egui_ctx);
         Self::load(data_dir)
     }
@@ -367,6 +375,11 @@ impl ControllerApp {
             data_dir,
             store,
             preferences,
+            last_appearance: None,
+            cached_system_night: true,
+            last_system_night_probe: std::time::Instant::now() - std::time::Duration::from_secs(2),
+            #[cfg(test)]
+            appearance_apply_count_for_test: 0,
             form,
             login_error: String::new(),
             restoring: false,
@@ -520,6 +533,86 @@ impl ControllerApp {
 
     /// The saved preferences, written back after a change. A write that fails
     /// is reported where the user is looking instead of being swallowed.
+    /// Option B appearance sync with injectable inputs (host tests / UI thread).
+    ///
+    /// Only reapplies `theme::apply` when `(theme_id, font_scale_milli, night)`
+    /// differs from `last_appearance`; never writes prefs or touches transport,
+    /// sessions, `file_manager` or `start_connect`.
+    pub(crate) fn sync_appearance_with(
+        &mut self,
+        ctx: &egui::Context,
+        font_scale: f32,
+        system_night: bool,
+    ) {
+        let fs = crate::metrics::clamp_font_scale(font_scale);
+        let choice = self.preferences.theme_choice();
+        let key = (
+            choice.pref_id().to_owned(),
+            (fs * 1000.0).round() as u32,
+            system_night,
+        );
+        if self.last_appearance.as_ref() != Some(&key) {
+            crate::ui::theme::apply(ctx, choice, fs, system_night);
+            self.last_appearance = Some(key);
+            #[cfg(test)]
+            {
+                self.appearance_apply_count_for_test += 1;
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn probe_system_night(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if now.duration_since(self.last_system_night_probe) < std::time::Duration::from_millis(500)
+        {
+            return self.cached_system_night;
+        }
+        self.last_system_night_probe = now;
+        let night = crate::intent::with_activity(
+            self.native.vm,
+            |env, activity| -> jni::errors::Result<bool> {
+                use jni::objects::JValue;
+                let res = env
+                    .call_method(
+                        activity,
+                        jni::jni_str!("getResources"),
+                        jni::jni_sig!("()Landroid/content/res/Resources;"),
+                        &[] as &[JValue],
+                    )?
+                    .l()?;
+                let cfg = env
+                    .call_method(
+                        &res,
+                        jni::jni_str!("getConfiguration"),
+                        jni::jni_sig!("()Landroid/content/res/Configuration;"),
+                        &[] as &[JValue],
+                    )?
+                    .l()?;
+                let ui_mode = env
+                    .get_field(&cfg, jni::jni_str!("uiMode"), jni::jni_sig!("I"))?
+                    .i()?;
+                // UI_MODE_NIGHT_MASK = 0x30, UI_MODE_NIGHT_YES = 0x20.
+                Ok((ui_mode & 0x30) == 0x20)
+            },
+        );
+        if let Some(n) = night {
+            self.cached_system_night = n;
+        }
+        // On None `with_activity` already cleared any pending JNI exception;
+        // keep last cached value (defaults to true = dark).
+        self.cached_system_night
+    }
+
+    pub(crate) fn sync_appearance(&mut self, ctx: &egui::Context) {
+        let fs = crate::metrics::clamp_font_scale(self.overlay_bridge.insets.font_scale);
+        #[cfg(target_os = "android")]
+        let night = self.probe_system_night();
+        #[cfg(not(target_os = "android"))]
+        let night = self.cached_system_night;
+        self.sync_appearance_with(ctx, fs, night);
+    }
+
     fn save_preferences(&mut self) {
         let Some(store) = &self.store else {
             return;
@@ -2696,37 +2789,6 @@ fn display_pixels(ctx: &egui::Context, insets_pt: &crate::insets::InsetsSnapshot
     display_pixels_for_safe(rect.width(), rect.height(), scale, insets_pt)
 }
 
-/// NativeActivity can read the platform CJK collection. Load it instead of
-/// shipping a ~18 MB font in the APK; a bundled subset comes with the release
-/// packaging work.
-#[cfg(target_os = "android")]
-fn install_cjk_font(ctx: &egui::Context) {
-    let Ok(bytes) = std::fs::read("/system/fonts/NotoSansCJK-Regular.ttc") else {
-        log::warn!("Android CJK font not found");
-        return;
-    };
-
-    let mut fonts = egui::FontDefinitions::default();
-    let mut data = egui::FontData::from_owned(bytes);
-    data.index = 0;
-    fonts
-        .font_data
-        .insert("android-cjk".to_owned(), data.into());
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        if let Some(fonts) = fonts.families.get_mut(&family) {
-            if family == egui::FontFamily::Monospace {
-                fonts.push("android-cjk".to_owned());
-            } else {
-                fonts.insert(0, "android-cjk".to_owned());
-            }
-        }
-    }
-    ctx.set_fonts(fonts);
-}
-
-#[cfg(not(target_os = "android"))]
-fn install_cjk_font(_ctx: &egui::Context) {}
-
 impl ControllerApp {
     /// Show the viewer's controls for a few seconds.
     fn show_chrome(&mut self) {
@@ -2928,6 +2990,7 @@ impl ControllerApp {
         winit_window_id: Option<winit::window::WindowId>,
     ) {
         let ctx = ui.ctx().clone();
+        self.sync_appearance(&ctx);
         crate::native_fields::begin_frame(&ctx);
         crate::haptics::set_app_enabled(self.preferences.gesture_haptics);
         for on in crate::ui::settings::take_switch_toggles(&ctx) {

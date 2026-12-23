@@ -72,6 +72,7 @@ fn modal_title(ui: &mut egui::Ui, title: &str) {
                     RichText::new(title)
                         .size(ui::theme::DIALOG_TITLE - 2.0)
                         .strong()
+                        .family(crate::ui::theme::bold_family_for(ui.ctx()))
                         .color(pal().text),
                 )
                 .truncate(),
@@ -148,7 +149,8 @@ fn controls_button(
             RichText::new(label)
                 .size(ui::theme::SMALL)
                 .color(text_color)
-                .strong(),
+                .strong()
+                .family(crate::ui::theme::bold_family_for(ui.ctx())),
         )
         .fill(fill)
         .stroke(Stroke::new(
