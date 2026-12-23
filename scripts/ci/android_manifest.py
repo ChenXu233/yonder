@@ -884,10 +884,17 @@ def find_built_classes_dex(
     *,
     profile: str = "dev",
     triple: str | None = None,
+    so_blobs: list[bytes] | None = None,
 ) -> Path:
-    """Locate the newest classes.dex produced by build.rs (javac + D8) for a profile/triple.
+    """Locate classes.dex produced by build.rs (javac + D8) for a profile/triple.
 
     `profile` is the cargo-apk profile name ("dev" maps to Cargo's "debug" dir).
+    Cargo writes OUT_DIR either as `build/farwing-android-<hash>/out` or
+    `build/farwing-android/<hash>/out` depending on unit kind / invocation, so
+    both layouts are searched. When `so_blobs` are supplied and one or more DEX
+    candidates are embedded verbatim inside an `.so` (via `include_bytes!`), only
+    those embedded candidates are considered so a stale sibling build output
+    with a newer mtime can never be packaged next to a different `.so`.
     """
     target_dir = Path(target_dir)
     cargo_profile = "debug" if profile == "dev" else profile
@@ -899,11 +906,20 @@ def find_built_classes_dex(
     candidates: list[Path] = []
     for root in roots:
         if root.is_dir():
-            candidates.extend(p for p in root.glob("build/farwing-android/*/out/classes.dex") if p.is_file())
+            for pattern in ("build/farwing-android-*/out/classes.dex", "build/farwing-android/*/out/classes.dex"):
+                candidates.extend(p for p in root.glob(pattern) if p.is_file())
     if not candidates:
         raise RuntimeError(
             f"no build output classes.dex found under {target_dir} for profile={profile} triple={triple}"
         )
+    if so_blobs:
+        embedded: list[Path] = []
+        for candidate in candidates:
+            raw = candidate.read_bytes()
+            if raw.startswith(bytes([100, 101, 120, 10])) and len(raw) >= 64 and any(raw in so for so in so_blobs):
+                embedded.append(candidate)
+        if embedded:
+            return max(embedded, key=lambda p: p.stat().st_mtime_ns)
     return max(candidates, key=lambda p: p.stat().st_mtime_ns)
 
 
@@ -924,9 +940,12 @@ def resolve_classes_dex(
     """Resolve the classes.dex matching a built APK, and verify it carries the main activity.
 
     cargo-apk places `<target>/<cargo_profile>/apk/AndroidManifest.xml` (even with `--target`)
-    while build.rs writes `<target>/<triple>/<cargo_profile>/build/farwing-android/<hash>/out/classes.dex`.
-    The triple is taken from the explicit argument or derived from the APK's `lib/<abi>/` entry
-    so two ABIs built into the same target dir never mix their DEX files.
+    while build.rs writes `classes.dex` under `<target>/<triple>/<cargo_profile>/build/` in either
+    `farwing-android-<hash>/out` or `farwing-android/<hash>/out`. The triple is taken from the
+    explicit argument or derived from the APK's `lib/<abi>/` entry so two ABIs built into the
+    same target dir never mix their DEX files. When the APK's `lib/<abi>/libfarwing_android.so`
+    embeds one of the candidate DEX files verbatim, that embedded DEX is preferred over any
+    newer-mtime leftover from another build unit.
     """
     manifest_xml = Path(manifest_xml)
     apk_dir = manifest_xml.parent
@@ -952,7 +971,23 @@ def resolve_classes_dex(
             if len(mapped) == 1:
                 triple = next(iter(mapped))
                 break
-    dex = find_built_classes_dex(target_dir, profile=profile, triple=triple)
+    so_blobs: list[bytes] = []
+    for apk_file in apk_candidates if apk_dir.is_dir() else []:
+        try:
+            with zipfile.ZipFile(apk_file) as z:
+                for name in z.namelist():
+                    parts = name.split("/")
+                    if (
+                        len(parts) == 3
+                        and parts[0] == "lib"
+                        and parts[2] == "libfarwing_android.so"
+                        and name.endswith(".so")
+                        and (triple is None or ABI_TO_TRIPLE.get(parts[1]) == triple)
+                    ):
+                        so_blobs.append(z.read(name))
+        except (OSError, zipfile.BadZipFile):
+            continue
+    dex = find_built_classes_dex(target_dir, profile=profile, triple=triple, so_blobs=so_blobs)
     raw = dex.read_bytes()
     if not raw.startswith(b"dex\n"):
         raise RuntimeError(f"resolved classes.dex is not a DEX file: {dex}")

@@ -348,6 +348,73 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             am.find_built_classes_dex(self.dir / "empty_target", profile="release", triple="aarch64-linux-android")
 
+    def test_find_built_classes_dex_covers_hyphen_and_slash_layouts(self):
+        target = self.dir / "layout_target"
+        # Newest output written by Cargo in hyphen layout farwing-android-<hash>/out.
+        hy_out = target / "aarch64-linux-android" / "debug" / "build" / "farwing-android-feedface12345678" / "out"
+        hy_out.mkdir(parents=True)
+        hy_dex = hy_out / "classes.dex"
+        hy_dex.write_bytes(b"hyphen-layout-dex")
+        # Older leftover in slash layout farwing-android/<hash>/out.
+        sl_out = target / "aarch64-linux-android" / "debug" / "build" / "farwing-android" / "legacyhash" / "out"
+        sl_out.mkdir(parents=True)
+        sl_dex = sl_out / "classes.dex"
+        sl_dex.write_bytes(b"slash-layout-dex")
+        older = hy_dex.stat().st_mtime_ns - 60_000_000_000
+        os.utime(sl_dex, ns=(older, older))
+        found = am.find_built_classes_dex(target, profile="dev", triple="aarch64-linux-android")
+        self.assertEqual(found, hy_dex, "hyphen-layout classes.dex must be discovered, not just slash layout")
+        # Reverse mtimes: slash layout is now newer and must win in pure-mtime mode.
+        future = hy_dex.stat().st_mtime_ns + 60_000_000_000
+        os.utime(sl_dex, ns=(future, future))
+        found2 = am.find_built_classes_dex(target, profile="dev", triple="aarch64-linux-android")
+        self.assertEqual(found2, sl_dex)
+
+    def test_resolve_classes_dex_prefers_so_embedded_dex_over_newer_stale_output(self):
+        target_root = self.dir / "so_match_target"
+        apk_dir = target_root / "debug" / "apk"
+        apk_dir.mkdir(parents=True)
+        manifest_xml = apk_dir / "AndroidManifest.xml"
+        manifest_xml.write_text("<manifest/>", encoding="utf-8")
+        dex_hdr = bytes([100, 101, 120, 10, 48, 51, 53, 0])  # b'dex\n035\x00'
+        fresh_dex = (
+            dex_hdr + b"fresh" + bytes([0]) * 40
+            + b"Lcool/cnb/yonder/YonderActivity;"
+            + b"Lcool/cnb/yonder/TransferService;"
+            + b"setChannelName"
+        )
+        # .so embeds `fresh_dex` verbatim via include_bytes! (like build.rs OUT_DIR).
+        so_blob = b"ELF" + bytes([170]) * 128 + fresh_dex + bytes([187]) * 128
+        with zipfile.ZipFile(apk_dir / "Yonder.apk", "w") as z:
+            z.writestr("lib/arm64-v8a/libfarwing_android.so", so_blob)
+
+        stale_dir = target_root / "aarch64-linux-android" / "debug" / "build" / "farwing-android" / "stalehash" / "out"
+        stale_dir.mkdir(parents=True)
+        stale_dex = stale_dir / "classes.dex"
+        stale_bytes = (
+            dex_hdr + b"stale" + bytes([0]) * 40
+            + b"Lcool/cnb/yonder/YonderActivity;"
+            + b"Lcool/cnb/yonder/TransferService;"
+        )
+        stale_dex.write_bytes(stale_bytes)
+
+        fresh_dir = target_root / "aarch64-linux-android" / "debug" / "build" / "farwing-android-cafebabe00112233" / "out"
+        fresh_dir.mkdir(parents=True)
+        fresh_path = fresh_dir / "classes.dex"
+        fresh_path.write_bytes(fresh_dex)
+
+        # Make stale DEX mtime 2 minutes NEWER than the fresh embedded DEX.
+        f_mtime = fresh_path.stat().st_mtime_ns
+        os.utime(stale_dex, ns=(f_mtime + 120_000_000_000, f_mtime + 120_000_000_000))
+
+        found = am.resolve_classes_dex(manifest_xml, profile="dev")
+        self.assertEqual(
+            found,
+            fresh_path,
+            "resolve_classes_dex must prefer the DEX embedded in the APK's .so over a newer stale sibling output",
+        )
+        self.assertNotEqual(stale_dex.read_bytes(), found.read_bytes())
+
     def test_w13_w14_policy_specs_real_aapt2_assertions(self):
         (self.res / "values" / "styles.xml").write_text(
             '<resources><style name="YonderTheme" parent="android:style/Theme.Material.NoActionBar">'
