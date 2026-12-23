@@ -581,3 +581,20 @@ include = "FieldOverlay.java、InsetsBridge.java、纯 std field_overlay.rs 与 
 exclude = "lib.rs/pages.rs/ui/login.rs/ui/controls.rs/field_ime.rs 接入、远端键盘非模态输入条与单 IMM 通道收口（随 W-09 后续提交补充来源）。"
 reason = "原生 EditText 覆盖层、IMM 通道、WindowInsets 动画监听与非模态远端输入条均绑定 Android 平台与 winit/egui 窗口行为，上游 Farwing 不维护本仓库 Android 主控，按 ownership.md §1 第 2 类归 fork-core。"
 verify = "field_overlay+insets 独立 rustc 1.96 -D warnings --test 49 项全过；javap 验证 InsetsBridge 外层无高 API 类引用；全量 java/*.java javac --release 8 与 D8 --min-api 28 退出码 0。"
+
+[[patch]]
+id = "YD-015"
+title = "Android 生命周期、旋转连续性与控制权恢复/四态胶囊"
+layer = "fork-core"
+status = "downstream-only"
+depends_on = ["YD-006"]
+source_commits = [
+  "a6f635e67be38247ad97cdb9eb53d314f2354d50",
+]
+paths = [
+  "android/native/src/lifecycle_core.rs",
+]
+include = "纯 std lifecycle_core.rs（恢复 epoch 门禁、交还顺序、四态胶囊与 RefusalLatch）。"
+exclude = "lib.rs Drop/ui()/pages.rs/control.rs/viewer.rs/layout.rs 集成与尺寸变化不重连（随 W-11 后续提交补充来源）。"
+reason = "NativeActivity 生命周期、requestedOrientation 会话锁、StreamControlHandle 控制权契约与 Android HUD 胶囊均绑定 Android 主控，上游 Farwing 不维护本仓库 Android 工程，按 ownership.md §1 第 2 类归 fork-core。"
+verify = "lifecycle_core.rs 独立 rustc 1.96 -D warnings --test 7 项全过。"
