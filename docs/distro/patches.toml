@@ -544,10 +544,30 @@ title = "Android 麦克风权限状态机与统一分级通知队列核心"
 layer = "fork-core"
 status = "downstream-only"
 depends_on = ["YD-009"]
-source_commits = ["5fe2965986afb5d65cb27caef3a9d8dd4c9ed832"]
+source_commits = [
+  "5fe2965986afb5d65cb27caef3a9d8dd4c9ed832",
+  "52f060497aa5fc145453029916c6555e21bdbe42",
+]
 paths = [
   "android/native/src/notices.rs",
   "android/native/src/permission.rs",
+  "android/README.md",
+  "android/native/src/back.rs",
+  "android/native/src/clipboard.rs",
+  "android/native/src/control.rs",
+  "android/native/src/lib.rs",
+  "android/native/src/net.rs",
+  "android/native/src/net/rtc.rs",
+  "android/native/src/pages.rs",
+  "android/native/src/perm_bridge.rs",
+  "android/native/src/session_actions.rs",
+  "android/native/src/ui/controls.rs",
+  "android/native/src/ui/devices.rs",
+  "android/native/src/ui/mod.rs",
+  "android/native/src/ui/notices_ui.rs",
+  "android/native/src/ui/viewer.rs",
+  "android/native/src/w12_integration_tests.rs",
+  "android/native/tools/ui-preview/src/main.rs",
 ]
 include = "纯 std 无 JNI 状态机核心：NoticeQueue（TTL 5/8/12s 与 persistent、upsert 同 key 同 code/level 不刷新 created 防续命、sync_condition 条件消失即删、手动 dismiss 压制同 key+code 至条件解除、容量 8 淘汰非持久项、dismiss_session 不误删 session_gen=0 全局 prefs 项、展开详情、32 个中英成对 NoticeCode 主文案+原始错误进 detail，及剪贴板 Expanded/Capsule 阻断与 Back 纯函数）；PermissionMachine 与 classify_mic_capability（被控 SDP 麦克风编码/caps 权限/会话就绪门先于系统 RECORD_AUDIO 权限、未就绪挂起意图 10s 协商超时、允许自动 EnableMic 无需再点、普通拒绝清 pending 不自动重弹、永久拒绝去设置不循环弹窗、弹框失焦不判拒绝、设置页返回已授权自动开未授权不循环、通知级别永不映射红色 Error）。"
 exclude = "lib.rs mod 声明与 JNI checkSelfPermission/requestPermissions/设置页跳转封装、StreamControlHandle 取值适配、UI 通知栈/常驻胶囊/剪贴板卡片容器与设备列表空态接线（后续 W-12 集成提交追加来源）。"
