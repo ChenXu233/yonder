@@ -634,3 +634,39 @@ include = "src/back.rs 纯函数 compute_back 24 分支优先级、预测性返�
 exclude = "真机 Android 12/13/14 手势与按键返回回归、上游桌面端键盘 Esc 行为"
 reason = "Android NativeActivity 的返回优先级、预测性返回桥与后台文件传输离开保护属于本发行分支的触屏外壳策略"
 verify = "cargo test --locked --manifest-path android/native/Cargo.toml --features host-preview --lib（含 back 模块测试）；默认 cargo check --locked；ui-preview cargo check --locked；arm64 debug cargo apk 与 android_manifest.py dev 后处理（javac/D8 含 BackBridge 描述符）；真机 Android 12 与 Android 13+ 返回手势回归"
+
+[[patch]]
+id = "YD-011"
+title = "Android 软件触控板与直接触控独立状态机、输入源四分流与光标合成去重"
+layer = "fork-core"
+status = "downstream-only"
+depends_on = [
+  "YD-006",
+  "YD-007",
+]
+source_commits = [
+  "5eb9658c1d3cc44d2ff781bd5c4407dc7e38f333",
+]
+paths = [
+  "android/README.md",
+  "android/native/src/android_input.rs",
+  "android/native/src/control.rs",
+  "android/native/src/i18n/viewer.rs",
+  "android/native/src/input_router.rs",
+  "android/native/src/lib.rs",
+  "android/native/src/pages.rs",
+  "android/native/src/prefs.rs",
+  "android/native/src/settings_extra.rs",
+  "android/native/src/ui/direct_touch.rs",
+  "android/native/src/ui/gesture.rs",
+  "android/native/src/ui/layout.rs",
+  "android/native/src/ui/mod.rs",
+  "android/native/src/ui/panels.rs",
+  "android/native/src/ui/trackpad.rs",
+  "android/native/src/ui/viewer.rs",
+  "android/native/tools/ui-preview/src/main.rs",
+]
+include = "trackpad.rs/direct_touch.rs 显式状态机与 eventTime 确定性推进、ViewConfiguration slop/超时参数、单指零延迟轻点与 slop 残差、双击无锁拖拽、长按零点击与 Direct 长按单次右键、双指末抬零延迟右键与点积+2slop 锁滚/捏、三指呼出键盘、Trackpad 采集端光标合成去重与触点圈、屏幕鼠标键小组件（左键显式按住）、鼠标/外接触控板/手写笔/裸触点四分流、trackpad_sensitivity/trackpad_accel/trackpad_natural_scroll 持久化"
+exclude = "远端 PEN 压感原生注入协议扩展、真机触控手感/掌触/外接触控板 source 回归、上游桌面输入路径"
+reason = "手机软件触控板手势语义、Direct 放大平移/双击拖与输入源分流是本发行分支 Android 触控体验策略，上游桌面/网页输入模型不同"
+verify = "cargo test --locked --manifest-path android/native/Cargo.toml --features host-preview --lib（含 trackpad/direct_touch/input_router/viewer 测试矩阵）；默认与 ui-preview cargo check --locked；arm64 cargo apk 与 android_manifest.py dev 后处理；真机 Android 触控板手感、外接触控板与手写笔回归"
