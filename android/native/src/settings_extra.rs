@@ -28,6 +28,9 @@ pub struct ExtraSettings {
     pub color_filter: u8,
     pub crosshair: bool,
     pub grid: bool,
+    pub trackpad_sensitivity: f32,
+    pub trackpad_accel: u8,
+    pub trackpad_natural_scroll: bool,
 }
 
 impl ExtraSettings {
@@ -48,6 +51,11 @@ impl ExtraSettings {
             color_filter: prefs.color_filter,
             crosshair: prefs.crosshair,
             grid: prefs.grid,
+            trackpad_sensitivity: crate::prefs::clean_trackpad_sensitivity(
+                prefs.trackpad_sensitivity,
+            ),
+            trackpad_accel: prefs.trackpad_accel.min(2),
+            trackpad_natural_scroll: prefs.trackpad_natural_scroll,
         }
     }
 
@@ -64,6 +72,10 @@ impl ExtraSettings {
         prefs.color_filter = self.color_filter.min(4);
         prefs.crosshair = self.crosshair;
         prefs.grid = self.grid;
+        prefs.trackpad_sensitivity =
+            crate::prefs::clean_trackpad_sensitivity(self.trackpad_sensitivity);
+        prefs.trackpad_accel = self.trackpad_accel.min(2);
+        prefs.trackpad_natural_scroll = self.trackpad_natural_scroll;
 
         stream.codec = self.codec;
         stream.hdr = self.hdr;
@@ -293,6 +305,65 @@ pub fn show_extra_category(
 ) -> ExtraSettingsAction {
     let mut out = ExtraSettingsAction::default();
 
+    crate::ui::settings::settings_group(
+        ui,
+        "触控板",
+        "软件触控板模式的指针手感与双指滚动方向；直接触控不受影响",
+        |ui| {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!("灵敏度 {:.2}×", s.trackpad_sensitivity))
+                    .size(theme::SMALL)
+                    .color(theme::TEXT),
+            );
+            ui.add_sized(
+                [ui.available_width(), 40.0],
+                egui::Slider::new(&mut s.trackpad_sensitivity, 0.5..=3.0)
+                    .step_by(0.05)
+                    .show_value(false),
+            );
+            ui::row_separator(ui);
+            ui.label(
+                egui::RichText::new("加速曲线")
+                    .size(theme::SMALL)
+                    .color(theme::MUTED),
+            );
+            for (code, label, detail) in [
+                (0u8, "线性", "指针移动速度与手指滑动严格成比例"),
+                (1u8, "标准", "慢滑精确、快滑略有加速（默认）"),
+                (2u8, "高速", "大幅跨屏滑动更省力，最高 2× 加速"),
+            ] {
+                if ui::menu_row(
+                    ui,
+                    label,
+                    detail,
+                    Some(s.trackpad_accel == code),
+                    true,
+                    false,
+                )
+                .clicked()
+                {
+                    s.trackpad_accel = code;
+                }
+            }
+            ui::row_separator(ui);
+            ui::switch_row(
+                ui,
+                "自然滚动（Mac 方向）",
+                "关闭（默认 Windows）：手指上滑时屏幕内容向下移动；开启：内容朝手指方向移动（手指上滑、内容向上移）",
+                &mut s.trackpad_natural_scroll,
+                true,
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("双指轻点右键立即触发；三指轻点开/关远端键盘；锁定的修饰键会包在画面点击上；2.5× 缩放请用「操作 → 画面缩放」按钮。")
+                    .size(theme::TINY)
+                    .color(theme::MUTED),
+            )
+            .on_hover_text("触控板提示");
+        },
+    );
+
     crate::ui::settings::settings_group(ui, "剪贴板", "", |ui| {
         ui::switch_row(
             ui,
@@ -427,6 +498,9 @@ mod tests {
         draft.audio_muted = true;
         draft.color_filter = 2;
         draft.crosshair = true;
+        draft.trackpad_sensitivity = 2.4;
+        draft.trackpad_accel = 2;
+        draft.trackpad_natural_scroll = true;
         // Lossless stays off while lossless444 switch is off.
         draft.quality_lossless = true;
         draft.apply_to(&mut prefs, &mut stream);
@@ -446,6 +520,9 @@ mod tests {
         let reloaded = ExtraSettings::from_preferences(&prefs, stream);
         assert!(reloaded.quality_lossless);
         assert_eq!(reloaded.color_filter, 2);
+        assert_eq!(prefs.trackpad_sensitivity, 2.4);
+        assert_eq!(prefs.trackpad_accel, 2);
+        assert!(prefs.trackpad_natural_scroll);
         assert_eq!(reloaded, draft);
     }
 

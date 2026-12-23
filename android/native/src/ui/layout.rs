@@ -158,7 +158,7 @@ impl Layout {
     }
 
     /// The rectangles currently drawn by the viewer.
-    fn regions(&self) -> impl Iterator<Item = Rect> {
+    pub fn regions(&self) -> impl Iterator<Item = Rect> {
         [self.bar, self.rail, self.handle, self.sheet, self.readout]
             .into_iter()
             .flatten()

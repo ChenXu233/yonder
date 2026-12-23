@@ -202,6 +202,7 @@ struct ControllerApp {
     control: Option<Arc<control::ControlChannel>>,
     /// The fingers on the picture while the token is held.
     gesture: ui::gesture::Gesture,
+    trackpad: ui::trackpad::Trackpad,
     /// Modifiers latched by the key bar: a chord is Alt, then Tab.
     latched: latched::Latched,
     editor: Option<editor::Editor>,
@@ -359,6 +360,7 @@ impl ControllerApp {
             transport: None,
             control: None,
             gesture: ui::gesture::Gesture::default(),
+            trackpad: ui::trackpad::Trackpad::default(),
             latched: latched::Latched::default(),
             editor: None,
             field_ime: field_ime::LocalIme::default(),
@@ -666,11 +668,34 @@ impl ControllerApp {
             cert_pin::canonical_origin(&self.form.server).unwrap_or_default();
     }
 
+    pub(crate) fn take_raw_batch(&mut self) -> ui::trackpad::RawBatch {
+        #[cfg(target_os = "android")]
+        {
+            self.viewer_input.borrow_mut().take_raw_batch()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            ui::trackpad::RawBatch::default()
+        }
+    }
+
+    pub(crate) fn request_touch_params_refresh(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            self.viewer_input.borrow_mut().touch_params_need_load = true;
+        }
+    }
+
     /// Unified local + remote input release; also runs when `self.control` is
     /// already gone so local gesture/mouse/latch state never survives a session.
     pub(crate) fn release_remote_inputs(&mut self) {
         let mut local = self.gesture.release();
+        local.extend(self.trackpad.release());
         self.viewer.release_mouse(&mut local);
+        #[cfg(target_os = "android")]
+        {
+            self.viewer_input.borrow_mut().clear_raw();
+        }
         self.latched.clear();
         if let Some(control) = self.control.as_ref() {
             control.release_remote_inputs(&local);
@@ -1419,6 +1444,8 @@ impl ControllerApp {
                     // 触控板 keeps working in it on the next device.
                     self.gesture
                         .set_mode(ui::gesture::Mode::of(self.preferences.trackpad));
+                    self.trackpad.release();
+                    self.request_touch_params_refresh();
                     // The picture is live: the HUD gets out of the way on its
                     // own countdown.
                     self.chrome.show();
@@ -1876,6 +1903,9 @@ impl eframe::App for ControllerApp {
                 .filter(|_| active && self.video_texture.is_some() && !self.annotation_open)
                 .map(Arc::downgrade)
                 .unwrap_or_default();
+            if !active {
+                route.raw_touch.clear();
+            }
         }
         // Presence connects on a background task; keep the status line fresh
         // without waiting for the next pointer event. A viewer repaints on
@@ -1984,7 +2014,9 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
             app,
             viewer,
             buttons: 0,
+            pen_buttons: 0,
             touches: Default::default(),
+            sources: Default::default(),
         })
         .expect("eframe Android event loop");
 }

@@ -470,7 +470,6 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                 held_by: None,
                 mode: ui::gesture::Mode::Trackpad,
             };
-            let cursor = state.controlling.then(|| egui::pos2(0.62, 0.44));
             let preview_zoom = state.viewer.viewport.zoom;
             ui::viewer::picture(
                 ui,
@@ -492,16 +491,20 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                     chrome: state.chrome,
                     alias,
                     control,
-                    cursor,
                     zoom: preview_zoom,
                     smart_gestures: true,
                     two_finger_right: true,
                     haptics: true,
+                    trackpad_sensitivity: 1.0,
+                    trackpad_natural_scroll: false,
+                    trackpad_accel: 1,
                     latched: &latched,
                 },
                 &mut action,
                 &mut tapped,
                 Some(&mut gesture),
+                None,
+                &[],
                 &mut |_| {},
             );
             if let Some(label) = state.click_tool {

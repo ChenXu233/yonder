@@ -56,6 +56,10 @@ pub enum Slot {
     Zoom(ZoomPreset),
     SmartGestures,
     TwoFingerRight,
+    NaturalScroll,
+    SensLow,
+    SensStd,
+    SensHigh,
     Haptics,
     Settings,
     Reconnect,
@@ -77,6 +81,10 @@ impl Slot {
             Self::Zoom(preset) => preset.label(),
             Self::SmartGestures => "智能双指",
             Self::TwoFingerRight => "双指右键",
+            Self::NaturalScroll => "自然滚动",
+            Self::SensLow => "灵敏度 0.8×",
+            Self::SensStd => "灵敏度 1.0×",
+            Self::SensHigh => "灵敏度 1.5×",
             Self::Haptics => "震动反馈",
             Self::Settings => "观看设置",
             Self::Reconnect => "重新连接",
@@ -166,6 +174,15 @@ const GESTURE_OPTIONS: Section = Section {
     ])],
 };
 
+const TRACKPAD: Section = Section {
+    title: "触控板",
+    readout: Readout::None,
+    rows: &[
+        row(&[Slot::SensLow, Slot::SensStd, Slot::SensHigh]),
+        row(&[Slot::NaturalScroll]),
+    ],
+};
+
 pub const HOLDING: &[Section] = &[
     Section {
         title: "控制与输入",
@@ -180,6 +197,7 @@ pub const HOLDING: &[Section] = &[
     },
     ZOOM,
     GESTURE_OPTIONS,
+    TRACKPAD,
     DISPLAY,
     SESSION_TOOLS,
     SESSION,
@@ -188,11 +206,7 @@ pub const HOLDING: &[Section] = &[
 pub const WATCHING: &[Section] = &[ZOOM, GESTURE_OPTIONS, DISPLAY, SESSION_TOOLS, SESSION];
 
 pub fn operations(holding: bool) -> &'static [Section] {
-    if holding {
-        HOLDING
-    } else {
-        WATCHING
-    }
+    if holding { HOLDING } else { WATCHING }
 }
 
 #[cfg(test)]

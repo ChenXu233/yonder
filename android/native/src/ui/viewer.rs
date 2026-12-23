@@ -11,14 +11,16 @@ use egui::{
     StrokeKind, TouchPhase, Vec2, pos2, vec2,
 };
 
-use super::gesture::{self, Action, Gesture};
+use super::gesture::{self, Action, Gesture, LocalEvent};
 use super::icons::{Icon, paint_icon};
 use super::keys;
 use super::layout::{self, Layout, Sheet};
 use super::panels::{self, Section, Slot, Typing};
 use super::theme::{self, ACCENT_LIGHT, MUTED, SMALL, TEXT, TINY};
+use super::trackpad::{self, Trackpad};
 use super::transport::Tier;
 use super::viewport::{Viewport, ZoomPreset};
+use std::collections::BTreeMap;
 
 /// What the viewer's controls asked for.
 #[derive(Default)]
@@ -38,6 +40,9 @@ pub struct ViewerAction {
     pub toggle_smart_gestures: bool,
     pub toggle_two_finger_right: bool,
     pub toggle_haptics: bool,
+    pub toggle_natural_scroll: bool,
+    pub trackpad_sensitivity: Option<f32>,
+    pub consumed_latch: bool,
     pub haptic_events: Vec<gesture::Haptic>,
     /// The other way of getting text across, from the 直输 / 整段输入 chip.
     pub typing: Option<Typing>,
@@ -79,13 +84,13 @@ pub struct Picture<'a> {
     pub alias: String,
     /// What the host granted and who holds the control token.
     pub control: Control,
-    /// The 触控板 pointer, normalized to the picture. Drawn only while the
-    /// token is held in that mode: a finger cannot see where it is aiming.
-    pub cursor: Option<egui::Pos2>,
     pub zoom: f32,
     pub smart_gestures: bool,
     pub two_finger_right: bool,
     pub haptics: bool,
+    pub trackpad_sensitivity: f32,
+    pub trackpad_natural_scroll: bool,
+    pub trackpad_accel: u8,
     /// The modifiers latched on the key bar, so the chips can say so.
     pub latched: &'a [u32],
 }
@@ -199,10 +204,15 @@ fn drive(
     holding: bool,
     hud: &Layout,
     blocked: Option<Rect>,
+    extra_ui: &[Rect],
+    touch_owners: &mut BTreeMap<u64, TouchOwner>,
+    trackpad_active: bool,
 ) -> Vec<Action> {
-    let outside_hud =
-        |pos: Pos2| !hud.contains(pos) && !blocked.is_some_and(|rect| rect.contains(pos));
-    let free_touch = |pos: Pos2| area.contains(pos) && outside_hud(pos);
+    let outside_hud = |pos: Pos2| {
+        !hud.contains(pos)
+            && !blocked.is_some_and(|rect| rect.contains(pos))
+            && !extra_ui.iter().any(|rect| rect.contains(pos))
+    };
     let free_mouse = |pos: Pos2| picture.contains(pos) && outside_hud(pos);
     let now = std::time::Instant::now();
     let mut out = Vec::new();
@@ -210,6 +220,9 @@ fn drive(
     while let Some(event) = events.next() {
         match *event {
             Event::Touch { id, phase, pos, .. } => {
+                // Always skip egui-winit's primary-pointer mirror, including the
+                // displaced Cancel release appended by `TouchRouter`. Never let a
+                // mirror fall into the physical mouse arms below.
                 if matches!(phase, TouchPhase::Start | TouchPhase::Move) {
                     events.next_if(|e| matches!(e, Event::PointerMoved(p) if *p == pos));
                 }
@@ -223,11 +236,6 @@ fn drive(
                     events.next_if(|e| matches!(e, Event::PointerGone));
                 }
                 if matches!(phase, TouchPhase::Cancel) {
-                    // For the mirrored finger, `TouchRouter` appends a displaced
-                    // move + primary release + PointerGone after egui-winit's own
-                    // `Touch(Cancel)` + `PointerGone` so egui clears `pointer.down`
-                    // without a click. Skip that mirror locally so it never moves
-                    // the remote cursor or releases a physical mouse button.
                     events.next_if(|e| matches!(e, Event::PointerGone));
                     let release_at = crate::input_router::cancel_release_pos(pos);
                     if events
@@ -247,23 +255,58 @@ fn drive(
                 }
                 let local = (pos - picture.min).to_pos2();
                 match phase {
-                    TouchPhase::Start if free_touch(pos) && mouse.held == 0 => {
-                        out.extend(gesture.down(id.0, local, picture.size(), now));
+                    TouchPhase::Start => {
+                        let owner = if !area.contains(pos) || !outside_hud(pos) {
+                            TouchOwner::UiHud
+                        } else if mouse.held != 0 {
+                            TouchOwner::LocalViewport
+                        } else {
+                            TouchOwner::Remote
+                        };
+                        touch_owners.insert(id.0, owner);
+                        if owner == TouchOwner::Remote && gesture.mode() == gesture::Mode::Direct {
+                            out.extend(gesture.down(id.0, local, picture.size(), now));
+                        }
                     }
-                    TouchPhase::Start => {}
-                    TouchPhase::Move => out.extend(gesture.moved(id.0, local, picture.size(), now)),
-                    TouchPhase::End => out.extend(gesture.up(id.0, local, picture.size(), now)),
-                    TouchPhase::Cancel => out.extend(gesture.cancel(id.0)),
+                    TouchPhase::Move => {
+                        if touch_owners.get(&id.0) == Some(&TouchOwner::Remote)
+                            && gesture.mode() == gesture::Mode::Direct
+                        {
+                            out.extend(gesture.moved(id.0, local, picture.size(), now));
+                        }
+                    }
+                    TouchPhase::End => {
+                        let owner = touch_owners.remove(&id.0);
+                        if owner == Some(TouchOwner::Remote)
+                            && gesture.mode() == gesture::Mode::Direct
+                        {
+                            out.extend(gesture.up(id.0, local, picture.size(), now));
+                        }
+                    }
+                    TouchPhase::Cancel => {
+                        let owner = touch_owners.remove(&id.0);
+                        if owner == Some(TouchOwner::Remote)
+                            && gesture.mode() == gesture::Mode::Direct
+                        {
+                            out.extend(gesture.cancel(id.0));
+                        }
+                    }
                 }
             }
             Event::WindowFocused(false) => {
                 mouse.release(&mut out);
                 out.extend(gesture.release());
+                touch_owners.clear();
                 break;
             }
             Event::PointerMoved(pos) if holding => {
                 mouse.at = Some(pos);
-                if mouse.held != 0 || (free_mouse(pos) && mouse.local == 0 && !gesture.active()) {
+                if mouse.held != 0
+                    || (free_mouse(pos)
+                        && mouse.local == 0
+                        && !gesture.active()
+                        && !trackpad_active)
+                {
                     Mouse::aim(pos, picture, gesture, &mut out);
                 }
             }
@@ -279,7 +322,7 @@ fn drive(
                     if (mouse.held | mouse.local) & button != 0 {
                         continue;
                     }
-                    if !free_mouse(pos) || gesture.active() {
+                    if !free_mouse(pos) || gesture.active() || trackpad_active {
                         mouse.local |= button;
                         continue;
                     }
@@ -302,7 +345,8 @@ fn drive(
                 if holding
                     && mouse.at.is_some_and(free_mouse)
                     && mouse.local == 0
-                    && !gesture.active() =>
+                    && !gesture.active()
+                    && !trackpad_active =>
             {
                 let units = match unit {
                     egui::MouseWheelUnit::Point => gesture::WHEEL_UNITS_PER_POINT,
@@ -318,8 +362,18 @@ fn drive(
             _ => {}
         }
     }
-    out.extend(gesture.tick(now));
+    if gesture.mode() == gesture::Mode::Direct {
+        out.extend(gesture.tick(now));
+    }
     out
+}
+
+/// Per-pointer ownership decided at touch Start and kept until Up/Cancel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchOwner {
+    Remote,
+    UiHud,
+    LocalViewport,
 }
 
 /// Per-session state shared with the system back handler.
@@ -327,6 +381,10 @@ fn drive(
 pub struct ViewerState {
     sheet: Option<Sheet>,
     mouse: Mouse,
+    touch_owners: BTreeMap<u64, TouchOwner>,
+    holding_prev: bool,
+    pub mouse_pad_open: bool,
+    pad_left_held: bool,
     pub viewport: Viewport,
     screen_key: Option<i32>,
     aspect: f32,
@@ -336,7 +394,20 @@ pub struct ViewerState {
 
 impl ViewerState {
     pub fn release_mouse(&mut self, out: &mut Vec<Action>) {
+        self.touch_owners.clear();
         self.mouse.release(out);
+        if self.pad_left_held {
+            out.push(Action::Button {
+                button: gesture::LEFT,
+                down: false,
+            });
+            self.pad_left_held = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn touch_owner(&self, touch_id: u64) -> Option<TouchOwner> {
+        self.touch_owners.get(&touch_id).copied()
     }
 
     pub fn sheet_open(&self) -> bool {
@@ -350,6 +421,7 @@ impl ViewerState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn trigger_zoom_hint(&mut self) {
         self.hint_shown = true;
         self.hint_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
@@ -416,6 +488,196 @@ fn sheet_height(sheet: Sheet, view: &Picture<'_>) -> f32 {
 /// `tapped` says a tap landed on the picture and the controls should toggle:
 /// a viewer who wants a clean picture should not have to wait the countdown
 /// out. `gesture` is the fingers on the picture while the token is held.
+fn apply_local_events(
+    ops: Vec<LocalEvent>,
+    viewport: &mut Viewport,
+    pre_full: Rect,
+    area: Rect,
+    size: Vec2,
+    action: &mut ViewerAction,
+) {
+    for op in ops {
+        match op {
+            LocalEvent::Pinch { from, to, factor } => viewport.pinch(
+                pre_full.min + from.to_vec2(),
+                pre_full.min + to.to_vec2(),
+                factor,
+                area,
+                size,
+            ),
+            LocalEvent::Pan { delta } => viewport.pan_by(delta, area, size),
+            LocalEvent::SmartZoom { pivot } => {
+                viewport.smart_zoom(pre_full.min + pivot.to_vec2(), area, size)
+            }
+            LocalEvent::ToggleKeyboard => action.keyboard = true,
+        }
+    }
+}
+
+/// Public egui id salt for the collapsible on-screen mouse-button widget.
+pub const MOUSE_PAD_ID_SALT: &str = "viewer-mouse-pad";
+
+/// Id of the collapsed toggle button (`mouse_pad_id().with(label)` for pad keys).
+pub fn mouse_pad_id() -> egui::Id {
+    egui::Id::new(MOUSE_PAD_ID_SALT)
+}
+
+/// Bounding box of the mouse-pad widget: excluded from remote canvas touch even
+/// while the 4s HUD auto-hide countdown runs.
+pub fn mouse_pad_bounds(area: Rect, open: bool) -> Rect {
+    let (size, y_off) = if open {
+        (vec2(176.0, 120.0), 132.0)
+    } else {
+        (vec2(56.0, 48.0), 58.0)
+    };
+    let top = (area.bottom() - y_off).max(area.top() + 4.0);
+    Rect::from_min_size(pos2(area.left() + 10.0, top), size)
+}
+
+fn pad_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: egui::Id,
+    label: &str,
+    picked: bool,
+    enabled: bool,
+) -> bool {
+    let response = ui.interact(
+        rect,
+        id,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, picked, label)
+    });
+    let fill = if picked {
+        theme::SELECTION
+    } else if response.hovered() && enabled {
+        theme::HOVER
+    } else {
+        theme::SURFACE
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    ui.painter().rect_stroke(
+        rect,
+        8.0,
+        Stroke::new(1.0, if picked { theme::ACCENT } else { theme::LINE }),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(SMALL),
+        if enabled { TEXT } else { MUTED },
+    );
+    enabled && response.clicked()
+}
+
+fn draw_mouse_pad(
+    ui: &mut egui::Ui,
+    area: Rect,
+    state: &mut ViewerState,
+    holding: bool,
+    action: &mut ViewerAction,
+    send: &mut dyn FnMut(&[Action]),
+) {
+    let click_pair = |b: u32| {
+        [
+            Action::Button {
+                button: b,
+                down: true,
+            },
+            Action::Button {
+                button: b,
+                down: false,
+            },
+        ]
+    };
+    if !state.mouse_pad_open {
+        let rect = mouse_pad_bounds(area, false);
+        if pad_button(ui, rect, mouse_pad_id(), "鼠标键", false, true) {
+            state.mouse_pad_open = true;
+            action.interacting = true;
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+    let bounds = mouse_pad_bounds(area, true);
+    ui.painter().rect_filled(
+        bounds,
+        10.0,
+        Color32::from_rgba_unmultiplied(19, 25, 35, 240),
+    );
+    ui.painter().rect_stroke(
+        bounds,
+        10.0,
+        Stroke::new(1.0, theme::ACCENT),
+        StrokeKind::Inside,
+    );
+    let origin = bounds.min + vec2(6.0, 6.0);
+    let cell = |col: f32, row: f32| {
+        Rect::from_min_size(origin + vec2(col * 56.0, row * 54.0), vec2(52.0, 48.0))
+    };
+    let entries = [
+        ("左键", cell(0.0, 0.0), false, holding),
+        (
+            "按住",
+            cell(1.0, 0.0),
+            state.pad_left_held,
+            holding || state.pad_left_held,
+        ),
+        ("右键", cell(2.0, 0.0), false, holding),
+        ("中键", cell(0.0, 1.0), false, holding),
+        ("收起", cell(1.0, 1.0), false, true),
+    ];
+    for (label, rect, picked, enabled) in entries {
+        if !pad_button(ui, rect, mouse_pad_id().with(label), label, picked, enabled) {
+            continue;
+        }
+        action.interacting = true;
+        ui.ctx().request_repaint();
+        match label {
+            "左键" => send(&click_pair(gesture::LEFT)),
+            "右键" => send(&click_pair(gesture::RIGHT)),
+            "中键" => send(&click_pair(16)),
+            "按住" => {
+                let mut one = Vec::new();
+                if state.pad_left_held {
+                    state.pad_left_held = false;
+                    one.push(Action::Button {
+                        button: gesture::LEFT,
+                        down: false,
+                    });
+                } else {
+                    state.pad_left_held = true;
+                    one.push(Action::Button {
+                        button: gesture::LEFT,
+                        down: true,
+                    });
+                }
+                send(&one);
+            }
+            "收起" => {
+                if state.pad_left_held {
+                    state.pad_left_held = false;
+                    send(&[Action::Button {
+                        button: gesture::LEFT,
+                        down: false,
+                    }]);
+                }
+                state.mouse_pad_open = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The viewer's picture, its controls and the sheet they open.
 pub fn picture(
     ui: &mut egui::Ui,
     state: &mut ViewerState,
@@ -423,6 +685,8 @@ pub fn picture(
     action: &mut ViewerAction,
     tapped: &mut bool,
     gesture: Option<&mut Gesture>,
+    trackpad: Option<&mut Trackpad>,
+    raw_touches: &[trackpad::RawTouch],
     send: &mut dyn FnMut(&[gesture::Action]),
 ) {
     let sheet_at_entry = state.sheet;
@@ -433,6 +697,7 @@ pub fn picture(
     }
     let background = ui.allocate_rect(area, Sense::click());
     let holding = view.control.holding();
+    let is_trackpad = view.control.mode == gesture::Mode::Trackpad;
     if !view.chrome || (!holding && state.sheet == Some(Sheet::Shortcuts)) {
         state.sheet = None;
     }
@@ -478,25 +743,54 @@ pub fn picture(
         .texture
         .filter(|_| view.size.x > 0.0 && view.size.y > 0.0);
     let mut gesture = gesture;
+    let mut trackpad = trackpad;
     if view.chrome {
         hud.readout = readout(ui, &hud, &view, false);
     }
 
-    let mut touch_acted = false;
-    let mut pill_rect = None;
-    if state.viewport.is_zoomed() && texture.is_some() && gesture.is_some() {
-        pill_rect = Some(zoom_pill_rect(area));
+    if !is_trackpad {
+        state.mouse_pad_open = false;
+        if state.pad_left_held {
+            state.pad_left_held = false;
+            send(&[Action::Button {
+                button: gesture::LEFT,
+                down: false,
+            }]);
+        }
     }
+
+    let pre_full = state.viewport.full_rect(area, view.size);
+    let focused = ui.input(|i| i.focused);
+    let can_drive = texture.is_some() && focused && state.sheet.is_none();
+    let pad_rect = if is_trackpad && texture.is_some() && state.sheet.is_none() {
+        Some(mouse_pad_bounds(area, state.mouse_pad_open))
+    } else {
+        None
+    };
+    let pad_slice: Vec<Rect> = pad_rect.into_iter().collect();
+    let pill_rect = if state.viewport.is_zoomed() && texture.is_some() && gesture.is_some() {
+        Some(zoom_pill_rect(area))
+    } else {
+        None
+    };
+    let mut ui_rects: Vec<Rect> = hud.regions().collect();
+    ui_rects.extend(pill_rect);
+    ui_rects.extend(pad_rect);
+
+    let mut out = Vec::new();
+    let mut touch_acted = false;
+    let mut trackpad_active_now = false;
+    let mut tp_sent_remote = false;
+    let cursor_before_g = gesture.as_deref().map(|g| g.cursor());
+    let mut had_local = false;
+    let was_zoomed_before = state.viewport.is_zoomed();
+
     if let Some(g) = gesture.as_deref_mut() {
-        let mut out = g.set_holding(holding);
+        out.extend(g.set_mode(view.control.mode));
+        out.extend(g.set_holding(holding));
         g.set_zoomed(state.viewport.is_zoomed());
         g.set_gesture_options(view.smart_gestures, view.two_finger_right, view.haptics);
-        let focused = ui.input(|i| i.focused);
-        let opened_now = state.sheet;
-        let can_drive =
-            texture.is_some() && focused && opened_now.is_none() && state.sheet.is_none();
-        let pre_full = state.viewport.full_rect(area, view.size);
-        let cursor_before = g.cursor();
+        let trackpad_busy = trackpad.as_deref().is_some_and(|tp| tp.active());
         if can_drive {
             out.extend(ui.input(|i| {
                 drive(
@@ -508,71 +802,131 @@ pub fn picture(
                     holding,
                     &hud,
                     pill_rect,
+                    &pad_slice,
+                    &mut state.touch_owners,
+                    trackpad_busy,
                 )
             }));
         } else {
             out.extend(g.release());
-            state.mouse.release(&mut out);
+            state.release_mouse(&mut out);
         }
         if !holding {
             state.mouse.release(&mut out);
-        }
-        let was_zoomed = state.viewport.is_zoomed();
-        let ops = g.take_local();
-        let had_local = !ops.is_empty();
-        for op in ops {
-            match op {
-                gesture::LocalEvent::Pinch { from, to, factor } => state.viewport.pinch(
-                    pre_full.min + from.to_vec2(),
-                    pre_full.min + to.to_vec2(),
-                    factor,
-                    area,
-                    view.size,
-                ),
-                gesture::LocalEvent::Pan { delta } => state.viewport.pan_by(delta, area, view.size),
-                gesture::LocalEvent::SmartZoom { pivot } => {
-                    state
-                        .viewport
-                        .smart_zoom(pre_full.min + pivot.to_vec2(), area, view.size)
-                }
+            if state.holding_prev {
+                state.release_mouse(&mut out);
             }
         }
-        // Follow the trackpad cursor when the cursor itself moved (or while
-        // pinch-zooming around it), but never yank a double-tap smart zoom
-        // back away from the spot the user just aimed at.
-        if holding
-            && view.control.mode == gesture::Mode::Trackpad
-            && state.viewport.is_zoomed()
-            && (cursor_before != g.cursor() || had_local)
-        {
-            state.viewport.keep_in_view(g.cursor(), area, view.size);
-        }
-        state.note_zoom_change(was_zoomed);
-        for h in g.take_haptics() {
-            action.haptic_events.push(h);
-        }
-        if had_local {
-            ui.ctx().request_repaint();
-        }
-        let now = std::time::Instant::now();
-        if let Some(delay) = g.next_repaint_in(now) {
-            ui.ctx().request_repaint_after(delay);
-        }
-        touch_acted = g.acted() || g.multi_touched() || (holding && !out.is_empty());
-        if !out.is_empty() {
-            send(&out);
+        state.holding_prev = holding;
+    }
+
+    if is_trackpad {
+        if let Some(tp) = trackpad.as_deref_mut() {
+            tp.set_config(trackpad::TrackpadConfig {
+                sensitivity: view.trackpad_sensitivity,
+                accel: trackpad::AccelCurve::of(view.trackpad_accel),
+                natural_scroll: view.trackpad_natural_scroll,
+                two_finger_right: view.two_finger_right,
+                haptics: view.haptics,
+            });
+            tp.set_latched(view.latched);
+            out.extend(tp.set_holding(holding));
+            // External physical mouse moved `g.cursor` in `drive`: re-anchor estimate.
+            if let (Some(g), Some(before)) = (gesture.as_deref(), cursor_before_g)
+                && g.cursor() != before
+            {
+                tp.set_cursor(g.cursor());
+            }
+            let now = std::time::Instant::now();
+            if can_drive {
+                let geom = trackpad::Geom {
+                    area,
+                    picture: pre_full,
+                    ui_rects: ui_rects.clone(),
+                    ppp: ui.ctx().pixels_per_point(),
+                };
+                let before_len = out.len();
+                out.extend(tp.feed(raw_touches, now, &geom));
+                tp_sent_remote = out.len() > before_len;
+            } else {
+                out.extend(tp.release());
+            }
+            out.extend(tp.tick(now));
+            let ops = tp.take_local();
+            had_local |= !ops.is_empty();
+            apply_local_events(ops, &mut state.viewport, pre_full, area, view.size, action);
+            for h in tp.take_haptics() {
+                action.haptic_events.push(h);
+            }
+            if tp.take_latch_consumed() {
+                action.consumed_latch = true;
+            }
+            if let Some(g) = gesture.as_deref_mut() {
+                g.set_cursor(tp.cursor());
+            }
+            if holding && state.viewport.is_zoomed() {
+                state.viewport.keep_in_view(tp.cursor(), area, view.size);
+            }
+            touch_acted |=
+                tp.acted() || tp.multi_touched() || (holding && (tp.active() || tp_sent_remote));
+            trackpad_active_now = tp.active();
+            if let Some(delay) = tp.next_repaint_in(now) {
+                ui.ctx().request_repaint_after(delay);
+            }
+            if !tp.rings().is_empty() {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(32));
+            }
         }
     }
 
-    let full_rect = state.viewport.full_rect(area, view.size);
+    // Direct local ops (take after trackpad too, never mixed in Trackpad mode).
+    if let Some(g) = gesture.as_deref_mut() {
+        if !is_trackpad {
+            let ops = g.take_local();
+            had_local |= !ops.is_empty();
+            apply_local_events(ops, &mut state.viewport, pre_full, area, view.size, action);
+        }
+        for h in g.take_haptics() {
+            action.haptic_events.push(h);
+        }
+        if !is_trackpad {
+            let now = std::time::Instant::now();
+            if let Some(delay) = g.next_repaint_in(now) {
+                ui.ctx().request_repaint_after(delay);
+            }
+            touch_acted |=
+                g.acted() || g.multi_touched() || (holding && !out.is_empty()) || g.active();
+        }
+    }
+
     if let Some(texture) = texture {
         if let Some((vis, uv)) = state.viewport.draw_quad(area, view.size) {
             ui.painter().image(texture.id(), vis, uv, Color32::WHITE);
         }
-        let cursor_at = gesture.as_deref().map(|g| g.cursor()).or(view.cursor);
-        if view.cursor.is_some() {
-            if let Some(at) = cursor_at {
-                draw_cursor(ui, full_rect, at);
+        if is_trackpad && let Some(tp) = trackpad.as_deref() {
+            for (pos, alpha) in tp.rings() {
+                if alpha <= 0.01 {
+                    continue;
+                }
+                ui.painter().circle_filled(
+                    pos,
+                    13.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (alpha * 120.0) as u8),
+                );
+                ui.painter().circle_stroke(
+                    pos,
+                    13.0,
+                    Stroke::new(
+                        1.5,
+                        Color32::from_rgba_unmultiplied(
+                            130,
+                            230,
+                            220,
+                            ((alpha / 0.38) * 210.0).min(255.0) as u8,
+                        ),
+                    ),
+                );
             }
         }
     } else {
@@ -597,6 +951,15 @@ pub fn picture(
             ui.put(rect, egui::Spinner::new().color(theme::ACCENT));
         }
     }
+
+    state.note_zoom_change(was_zoomed_before);
+    if had_local {
+        ui.ctx().request_repaint();
+    }
+    if !out.is_empty() {
+        send(&out);
+    }
+
     let opened = state.sheet;
     if view.chrome {
         hud.readout = readout(ui, &hud, &view, true);
@@ -642,23 +1005,27 @@ pub fn picture(
     }
 
     if let Some(preset) = action.zoom_preset.take() {
-        let was_zoomed = state.viewport.is_zoomed();
-        let anchor = match (&gesture, view.control.mode) {
-            (Some(g), gesture::Mode::Trackpad) => {
-                state.viewport.to_screen(g.cursor(), area, view.size)
-            }
-            _ => area.center(),
+        let anchor = if is_trackpad {
+            trackpad
+                .as_deref()
+                .map(|tp| state.viewport.to_screen(tp.cursor(), area, view.size))
+                .unwrap_or(area.center())
+        } else {
+            area.center()
         };
         state
             .viewport
             .set_zoom(preset.factor(), anchor, area, view.size);
-        state.note_zoom_change(was_zoomed);
+        state.note_zoom_change(false);
         state.sheet = None;
         let mut rel = Vec::new();
         if let Some(g) = gesture.as_deref_mut() {
             rel.extend(g.release());
         }
-        state.mouse.release(&mut rel);
+        if let Some(tp) = trackpad.as_deref_mut() {
+            rel.extend(tp.release());
+        }
+        state.release_mouse(&mut rel);
         if !rel.is_empty() {
             send(&rel);
         }
@@ -669,6 +1036,7 @@ pub fn picture(
         && let Some(pos) = background.interact_pointer_pos()
         && !hud.contains(pos)
         && !pill_rect.is_some_and(|r| r.contains(pos))
+        && !pad_rect.is_some_and(|r| r.contains(pos))
         && !touch_acted
     {
         if opened.is_some() {
@@ -683,7 +1051,10 @@ pub fn picture(
         if let Some(g) = gesture.as_deref_mut() {
             rel.extend(g.release());
         }
-        state.mouse.release(&mut rel);
+        if let Some(tp) = trackpad.as_deref_mut() {
+            rel.extend(tp.release());
+        }
+        state.release_mouse(&mut rel);
         if !rel.is_empty() {
             send(&rel);
         }
@@ -696,19 +1067,30 @@ pub fn picture(
         if let Some(g) = gesture.as_deref_mut() {
             rel.extend(g.release());
         }
-        state.mouse.release(&mut rel);
+        if let Some(tp) = trackpad.as_deref_mut() {
+            rel.extend(tp.release());
+        }
+        state.release_mouse(&mut rel);
         if !rel.is_empty() {
             send(&rel);
         }
     }
     action.interacting = opened.is_some()
         || state.sheet.is_some()
+        || trackpad_active_now
+        || state.mouse_pad_open
+        || state.pad_left_held
         || gesture.as_deref().is_some_and(|g| g.active())
         || ui.input(|i| {
             i.pointer.press_origin().is_some_and(|p| hud.contains(p))
                 || (i.pointer.any_released()
                     && i.pointer.interact_pos().is_some_and(|p| hud.contains(p)))
         });
+
+    if pad_rect.is_some() {
+        draw_mouse_pad(ui, area, state, holding, action, send);
+    }
+
     if opened != state.sheet || *tapped {
         ui.ctx().request_repaint();
     }
@@ -738,7 +1120,10 @@ pub fn picture(
             if let Some(g) = gesture.as_deref_mut() {
                 rel.extend(g.release());
             }
-            state.mouse.release(&mut rel);
+            if let Some(tp) = trackpad.as_deref_mut() {
+                rel.extend(tp.release());
+            }
+            state.release_mouse(&mut rel);
             if !rel.is_empty() {
                 send(&rel);
             }
@@ -749,10 +1134,10 @@ pub fn picture(
         if let Some(until) = state.hint_until {
             let now = std::time::Instant::now();
             if now < until && state.sheet.is_none() {
-                let text = if view.control.mode == gesture::Mode::Trackpad {
-                    "以光标为中心缩放 · 视野自动跟随光标 · 双指双击还原"
+                let text = if is_trackpad {
+                    "以光标为中心捏合缩放 · 双指轻点右键 · 点胶囊还原"
                 } else {
-                    "单指拨动画面 · 双指滑滚轮 · 双指双击还原"
+                    "单指平移画面 · 双击按住拖远端 · 长按右键"
                 };
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     text.to_owned(),
@@ -779,59 +1164,6 @@ pub fn picture(
             }
         }
     }
-}
-/// The arrow drawn for the 触控板 pointer, in the pointer's own units: the
-/// tip is the click point, and the shaft joins the arrowhead's lower edge.
-const ARROW: [Vec2; 7] = [
-    Vec2::new(0.0, 0.0),
-    Vec2::new(0.0, 14.6),
-    Vec2::new(3.9, 13.2),
-    Vec2::new(6.2, 19.1),
-    Vec2::new(9.2, 18.0),
-    Vec2::new(6.9, 12.1),
-    Vec2::new(11.2, 10.6),
-];
-
-/// The trackpad pointer: an ordinary mouse arrow whose tip sits on the host's
-/// cursor position, so it reads the same way as the cursor drawn into the
-/// picture. The host still draws the real cursor into the stream; this one
-/// stands in for a finger that cannot see it.
-fn draw_cursor(ui: &mut egui::Ui, target: Rect, at: egui::Pos2) {
-    let tip = pos2(
-        target.left() + at.x * target.width(),
-        target.top() + at.y * target.height(),
-    );
-    let scale = 1.0;
-    let points = |offset: Vec2| -> Vec<Pos2> {
-        ARROW
-            .iter()
-            .map(|point| tip + *point * scale + offset)
-            .collect()
-    };
-    let fill = |points: &[Pos2], color: Color32| -> egui::Mesh {
-        let mut mesh = egui::Mesh::default();
-        for point in points {
-            mesh.colored_vertex(*point, color);
-        }
-        // The arrowhead, then the shaft where its corners meet the head's
-        // lower edge. The mesh has no seams inside the fill; the outline below
-        // covers the outside.
-        for [a, b, c] in [[0, 1, 6], [2, 3, 4], [2, 4, 5]] {
-            mesh.add_triangle(a, b, c);
-        }
-        mesh
-    };
-    let arrow = points(Vec2::ZERO);
-    let painter = ui.painter();
-    painter.add(egui::Shape::mesh(fill(
-        &points(vec2(1.0, 1.5)),
-        Color32::from_black_alpha(70),
-    )));
-    painter.add(egui::Shape::mesh(fill(&arrow, Color32::WHITE)));
-    painter.add(egui::Shape::closed_line(
-        arrow,
-        Stroke::new(1.05, Color32::from_black_alpha(220)),
-    ));
 }
 
 const OUTLINE: Stroke = Stroke {
@@ -1091,7 +1423,7 @@ fn section(ui: &mut egui::Ui, section: &Section, view: &Picture<'_>, action: &mu
             let picked = picked(*slot, view);
             let is_toggle = matches!(
                 slot,
-                Slot::SmartGestures | Slot::TwoFingerRight | Slot::Haptics
+                Slot::SmartGestures | Slot::TwoFingerRight | Slot::NaturalScroll | Slot::Haptics
             );
             let color = if *slot == Slot::Close {
                 theme::RED
@@ -1106,6 +1438,10 @@ fn section(ui: &mut egui::Ui, section: &Section, view: &Picture<'_>, action: &mu
                 Slot::Zoom(preset) => action.zoom_preset = Some(preset),
                 Slot::SmartGestures => action.toggle_smart_gestures = true,
                 Slot::TwoFingerRight => action.toggle_two_finger_right = true,
+                Slot::NaturalScroll => action.toggle_natural_scroll = true,
+                Slot::SensLow => action.trackpad_sensitivity = Some(0.8),
+                Slot::SensStd => action.trackpad_sensitivity = Some(1.0),
+                Slot::SensHigh => action.trackpad_sensitivity = Some(1.5),
                 Slot::Haptics => action.toggle_haptics = true,
                 Slot::Typing(typing) => action.typing = Some(typing),
                 Slot::Settings => action.settings = true,
@@ -1133,6 +1469,10 @@ fn picked(slot: Slot, view: &Picture<'_>) -> bool {
         Slot::Zoom(preset) => preset.matches(view.zoom),
         Slot::SmartGestures => view.smart_gestures,
         Slot::TwoFingerRight => view.two_finger_right,
+        Slot::NaturalScroll => view.trackpad_natural_scroll,
+        Slot::SensLow => (view.trackpad_sensitivity - 0.8).abs() < 0.05,
+        Slot::SensStd => (view.trackpad_sensitivity - 1.0).abs() < 0.05,
+        Slot::SensHigh => (view.trackpad_sensitivity - 1.5).abs() < 0.05,
         Slot::Haptics => view.haptics,
         _ => false,
     }
@@ -1320,7 +1660,20 @@ mod tests {
         target: Rect,
         hud: &Layout,
     ) -> Vec<Action> {
-        super::drive(events, gesture, mouse, hud.area, target, true, hud, None)
+        let mut owners = std::collections::BTreeMap::new();
+        super::drive(
+            events,
+            gesture,
+            mouse,
+            hud.area,
+            target,
+            true,
+            hud,
+            None,
+            &[],
+            &mut owners,
+            false,
+        )
     }
     use crate::ui::layout::Style;
 
@@ -1550,11 +1903,13 @@ mod tests {
             chrome: true,
             alias: "Workstation".to_owned(),
             control,
-            cursor: None,
             zoom: 1.0,
             smart_gestures: true,
             two_finger_right: true,
             haptics: false,
+            trackpad_sensitivity: 1.0,
+            trackpad_natural_scroll: false,
+            trackpad_accel: 1,
             latched: &[],
         }
     }
@@ -1617,6 +1972,8 @@ mod tests {
         screen: Rect,
         state: ViewerState,
         gesture: Gesture,
+        trackpad: Trackpad,
+        raw_ns: i64,
         control: Control,
         sent: Vec<Action>,
         toggles: usize,
@@ -1642,6 +1999,8 @@ mod tests {
                 screen,
                 state: ViewerState::default(),
                 gesture: Gesture::default(),
+                trackpad: Trackpad::default(),
+                raw_ns: 1_000_000_000,
                 control: Control {
                     state: if holding {
                         ControlState::Holding
@@ -1680,6 +2039,32 @@ mod tests {
             } else {
                 None
             };
+            let mut raw: Vec<trackpad::RawTouch> = Vec::new();
+            for ev in &input.events {
+                if let Event::Touch { id, phase, pos, .. } = ev {
+                    let kind = match phase {
+                        TouchPhase::Start => trackpad::RawKind::Down,
+                        TouchPhase::Move => trackpad::RawKind::Move,
+                        TouchPhase::End => trackpad::RawKind::Up,
+                        TouchPhase::Cancel => trackpad::RawKind::Cancel,
+                    };
+                    self.raw_ns += 16_000_000;
+                    raw.push(trackpad::RawTouch {
+                        id: id.0,
+                        kind,
+                        px: *pos,
+                        time_ns: self.raw_ns,
+                    });
+                }
+            }
+            if !self.pass_gesture {
+                let _ = self.trackpad.release();
+            }
+            let mut trackpad_arg = if self.pass_gesture {
+                Some(&mut self.trackpad)
+            } else {
+                None
+            };
             let state = &mut self.state;
             let sent = &mut self.sent;
             let wire_held = &mut self.wire_held;
@@ -1695,6 +2080,8 @@ mod tests {
                     &mut action,
                     &mut tapped,
                     gesture.as_deref_mut(),
+                    trackpad_arg.as_deref_mut(),
+                    &raw,
                     &mut |events: &[Action]| {
                         for event in events {
                             if let Action::Button { button, down } = *event {
@@ -2065,21 +2452,37 @@ mod tests {
     }
 
     #[test]
-    fn two_finger_double_tap_zooms_without_right_click_and_back_resets_zoom() {
+    fn two_finger_tap_right_clicks_immediately_and_preset_zoom_and_reset_still_work() {
         let screen = area(411.0, 891.0);
         let mut h = Harness::new(screen, true);
-        let c = screen.center();
+        let c = clean_point(screen, &h.state, &h.control);
         h.tap_two(c - vec2(20.0, 0.0), c + vec2(20.0, 0.0));
         h.tap_two(c - vec2(20.0, 0.0), c + vec2(20.0, 0.0));
+        assert!(!h.state.viewport.is_zoomed());
+        let right_downs = h
+            .sent
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    Action::Button {
+                        button: gesture::RIGHT,
+                        down: true
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            right_downs, 2,
+            "two two-finger taps each right click immediately, no 280ms/SmartZoom: {:?}",
+            h.sent
+        );
+
+        let mut act = ViewerAction::default();
+        act.zoom_preset = Some(ZoomPreset::Detail);
+        h.tick_action(vec![], act);
         assert!(h.state.viewport.is_zoomed());
         assert!((h.state.viewport.zoom - 2.5).abs() < 1e-3);
-        assert!(h.sent.iter().all(|a| !matches!(
-            a,
-            Action::Button {
-                button: gesture::RIGHT,
-                ..
-            }
-        )));
         h.state.reset_zoom();
         assert!(!h.state.viewport.is_zoomed());
     }
@@ -2113,23 +2516,68 @@ mod tests {
         assert_eq!(w.toggles, 1);
     }
     #[test]
-    fn trackpad_double_tap_zoom_keeps_target_spot_until_cursor_moves() {
+    fn trackpad_two_finger_double_tap_right_clicks_without_zoom_and_button_zooms_2_5x() {
         let screen = area(891.0, 411.0);
         let mut h = Harness::new(screen, true);
         h.gesture.set_mode(gesture::Mode::Trackpad);
         h.control.mode = gesture::Mode::Trackpad;
-        h.gesture.set_cursor(pos2(0.5, 0.5));
-        // Two-finger double tap near left third of screen, far from center cursor.
+        h.trackpad.set_cursor(pos2(0.5, 0.5));
         let spot = pos2(screen.left() + 200.0, screen.center().y);
         h.tap_two(pos2(spot.x - 20.0, spot.y), pos2(spot.x + 20.0, spot.y));
         h.tap_two(pos2(spot.x - 20.0, spot.y), pos2(spot.x + 20.0, spot.y));
-        assert!(h.state.viewport.is_zoomed());
-        let center_after_zoom = h.state.viewport.center;
-        h.tick(vec![]);
-        h.tick(vec![]);
+        assert!(
+            !h.state.viewport.is_zoomed(),
+            "trackpad two-finger double tap never 2.5x zooms"
+        );
+        let right_downs = h
+            .sent
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    Action::Button {
+                        button: gesture::RIGHT,
+                        down: true
+                    }
+                )
+            })
+            .count();
+        let right_ups = h
+            .sent
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    Action::Button {
+                        button: gesture::RIGHT,
+                        down: false
+                    }
+                )
+            })
+            .count();
         assert_eq!(
-            h.state.viewport.center, center_after_zoom,
-            "idle frames do not yank viewport away from double-tap spot"
+            (right_downs, right_ups),
+            (2, 2),
+            "two immediate right clicks: {:?}",
+            h.sent
+        );
+        assert!(!h.sent.iter().any(|a| matches!(
+            a,
+            Action::Button {
+                button: gesture::LEFT,
+                ..
+            }
+        )));
+
+        // Panel 2.5x preset still works in trackpad mode.
+        let mut act = ViewerAction::default();
+        act.zoom_preset = Some(ZoomPreset::Detail);
+        h.tick_action(vec![], act);
+        assert!(h.state.viewport.is_zoomed());
+        assert!(
+            (h.state.viewport.zoom - 2.5).abs() < 1e-3,
+            "zoom={}",
+            h.state.viewport.zoom
         );
     }
 
@@ -2176,6 +2624,14 @@ mod tests {
         assert!(
             h.gesture.local_contacts_empty(),
             "{label}: gesture contacts remain"
+        );
+        assert!(
+            h.trackpad.local_contacts_empty(),
+            "{label}: trackpad contacts remain"
+        );
+        assert!(
+            h.state.touch_owners.is_empty(),
+            "{label}: touch_owners remain"
         );
         assert_eq!(h.state.mouse.held, 0, "{label}: mouse.held nonzero");
         assert_eq!(h.state.mouse.local, 0, "{label}: mouse.local nonzero");
@@ -2224,6 +2680,7 @@ mod tests {
             let mut h = Harness::new(area(800.0, 360.0), true);
             h.gesture.set_mode(gesture::Mode::Trackpad);
             h.control.mode = gesture::Mode::Trackpad;
+            h.trackpad.set_cursor(cursor);
             h.gesture.set_cursor(cursor);
             let pos = clean_point(h.screen, &h.state, &h.control);
             h.sent.clear();
@@ -2233,7 +2690,7 @@ mod tests {
                 vec![LEFT_DOWN, LEFT_UP],
                 "first tap cursor {cursor:?} sends only one pair"
             );
-            assert_eq!(h.gesture.cursor(), cursor, "tap did not move cursor");
+            assert_eq!(h.trackpad.cursor(), cursor, "tap did not move cursor");
             assert_eq!(h.toggles, 0, "tap did not toggle HUD");
             assert_h_clean(&h, "trackpad first tap");
 
@@ -2504,6 +2961,7 @@ mod tests {
                         // App-level unified release equivalent after picture.
                         let mut local = h.gesture.release();
                         h.state.release_mouse(&mut local);
+                        local.extend(h.trackpad.release());
                         for a in local {
                             if let Action::Button {
                                 button,
@@ -2521,6 +2979,7 @@ mod tests {
                         h.state.release_mouse(&mut local);
                         let extra = h.gesture.set_mode(h.gesture.mode().other());
                         local.extend(extra);
+                        local.extend(h.trackpad.release());
                         for a in local {
                             if let Action::Button {
                                 button,
@@ -2720,6 +3179,8 @@ mod tests {
         screen: Rect,
         state: ViewerState,
         gesture: Gesture,
+        trackpad: Trackpad,
+        raw_ns: i64,
         control: Control,
         chrome: bool,
         chrome_hud: super::super::hud::Hud,
@@ -2748,6 +3209,8 @@ mod tests {
                 screen,
                 state: ViewerState::default(),
                 gesture: Gesture::default(),
+                trackpad: Trackpad::default(),
+                raw_ns: 5_000_000_000,
                 control: Control {
                     state: ControlState::Holding,
                     ..Default::default()
@@ -2772,6 +3235,7 @@ mod tests {
             // Identical composition to ControllerApp::release_remote_inputs +
             // ControlChannel::release_remote_inputs (OWNER == 1).
             let mut local = self.gesture.release();
+            local.extend(self.trackpad.release());
             self.state.release_mouse(&mut local);
             crate::control::release_remote_inputs_to(&self.mouse, &self.ledger, &local);
         }
@@ -2791,6 +3255,28 @@ mod tests {
             if gate_released {
                 self.full_release();
             }
+            let pass_gesture = !self.overlay_blocked;
+            if !pass_gesture {
+                let _ = self.trackpad.release();
+            }
+            let mut raw: Vec<trackpad::RawTouch> = Vec::new();
+            for ev in &events {
+                if let Event::Touch { id, phase, pos, .. } = ev {
+                    let kind = match phase {
+                        TouchPhase::Start => trackpad::RawKind::Down,
+                        TouchPhase::Move => trackpad::RawKind::Move,
+                        TouchPhase::End => trackpad::RawKind::Up,
+                        TouchPhase::Cancel => trackpad::RawKind::Cancel,
+                    };
+                    self.raw_ns += 16_000_000;
+                    raw.push(trackpad::RawTouch {
+                        id: id.0,
+                        kind,
+                        px: *pos,
+                        time_ns: self.raw_ns,
+                    });
+                }
+            }
             let input = egui::RawInput {
                 screen_rect: Some(self.screen),
                 events,
@@ -2802,10 +3288,14 @@ mod tests {
             view_control.mode = self.gesture.mode();
             let view_chrome = self.chrome;
             let allow_remote = control_holding && !self.overlay_blocked;
-            let pass_gesture = !self.overlay_blocked;
             let state = &mut self.state;
             let mut gesture = if pass_gesture {
                 Some(&mut self.gesture)
+            } else {
+                None
+            };
+            let mut tp_arg = if pass_gesture {
+                Some(&mut self.trackpad)
             } else {
                 None
             };
@@ -2823,6 +3313,8 @@ mod tests {
                     &mut action,
                     &mut tapped,
                     gesture.as_deref_mut(),
+                    tp_arg.as_deref_mut(),
+                    &raw,
                     &mut |actions: &[Action]| {
                         crate::control::send_mouse_actions(mouse, ledger, allow_remote, 0, actions);
                     },
@@ -2852,7 +3344,11 @@ mod tests {
             );
             assert!(
                 self.gesture.local_contacts_empty(),
-                "{ctx}: local gesture contacts/press/two/pending remain"
+                "{ctx}: local gesture contacts/press remain"
+            );
+            assert!(
+                self.trackpad.local_contacts_empty(),
+                "{ctx}: trackpad local contacts remain"
             );
             assert_eq!(self.state.mouse.held, 0, "{ctx}: viewer mouse.held != 0");
             assert_eq!(self.state.mouse.local, 0, "{ctx}: viewer mouse.local != 0");
@@ -3268,6 +3764,7 @@ mod tests {
                     // Pure local-only release path (still unions sender ledger + pause_owner).
                     20 => {
                         let mut local = world.gesture.release();
+                        local.extend(world.trackpad.release());
                         world.state.release_mouse(&mut local);
                         crate::control::release_remote_inputs_to(
                             &world.mouse,
@@ -3295,5 +3792,273 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn touch_ownership_routes_hud_start_nowhere_and_cleans_on_up() {
+        let screen = area(891.0, 411.0);
+        let hud = Layout::new(layout::Input {
+            area: screen,
+            size: vec2(1920.0, 1080.0),
+            chrome: true,
+            tools: 4,
+            sheet: None,
+            sheet_height: 0.0,
+        });
+        let mut g = Gesture::default();
+        g.set_mode(gesture::Mode::Direct);
+        let mut mouse = Mouse::default();
+        let mut owners = BTreeMap::new();
+        let rail = hud.rail.expect("rail").center();
+        let remote = hud.target.center();
+        let t = |id: u64, phase, pos: Pos2| Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+
+        // A) Finger starting on HUD is UiHud forever, never feeds remote, cleans on End.
+        let out = drive(
+            &[t(10, TouchPhase::Start, rail)],
+            &mut g,
+            &mut mouse,
+            screen,
+            hud.target,
+            true,
+            &hud,
+            None,
+            &[],
+            &mut owners,
+            false,
+        );
+        assert_eq!(owners.get(&10), Some(&TouchOwner::UiHud));
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::Button { down: true, .. }))
+        );
+        let out = drive(
+            &[t(10, TouchPhase::Move, rail + vec2(160.0, 60.0))],
+            &mut g,
+            &mut mouse,
+            screen,
+            hud.target,
+            true,
+            &hud,
+            None,
+            &[],
+            &mut owners,
+            false,
+        );
+        assert!(
+            out.is_empty(),
+            "UiHud drag emits zero remote actions: {out:?}"
+        );
+        drive(
+            &[t(10, TouchPhase::End, rail + vec2(160.0, 60.0))],
+            &mut g,
+            &mut mouse,
+            screen,
+            hud.target,
+            true,
+            &hud,
+            None,
+            &[],
+            &mut owners,
+            false,
+        );
+        assert!(owners.is_empty());
+
+        // B) Touch starting while a physical mouse button is held is LocalViewport:
+        // moves/ends do not release or move remote buttons.
+        mouse.held = gesture::LEFT;
+        drive(
+            &[t(11, TouchPhase::Start, remote)],
+            &mut g,
+            &mut mouse,
+            screen,
+            hud.target,
+            true,
+            &hud,
+            None,
+            &[],
+            &mut owners,
+            false,
+        );
+        assert_eq!(owners.get(&11), Some(&TouchOwner::LocalViewport));
+        let out = drive(
+            &[t(11, TouchPhase::Move, remote + vec2(50.0, 0.0))],
+            &mut g,
+            &mut mouse,
+            screen,
+            hud.target,
+            true,
+            &hud,
+            None,
+            &[],
+            &mut owners,
+            false,
+        );
+        assert!(
+            out.is_empty(),
+            "LocalViewport touch emits nothing remote: {out:?}"
+        );
+        drive(
+            &[t(11, TouchPhase::End, remote + vec2(50.0, 0.0))],
+            &mut g,
+            &mut mouse,
+            screen,
+            hud.target,
+            true,
+            &hud,
+            None,
+            &[],
+            &mut owners,
+            false,
+        );
+        assert!(owners.is_empty());
+        assert_eq!(
+            mouse.held,
+            gesture::LEFT,
+            "touch end never releases physical mouse button"
+        );
+        mouse.held = 0;
+
+        // C) Canvas finger is Remote, Cancel removes ownership and contact cleanly.
+        drive(
+            &[t(12, TouchPhase::Start, remote)],
+            &mut g,
+            &mut mouse,
+            screen,
+            hud.target,
+            true,
+            &hud,
+            None,
+            &[],
+            &mut owners,
+            false,
+        );
+        assert_eq!(owners.get(&12), Some(&TouchOwner::Remote));
+        drive(
+            &[t(12, TouchPhase::Cancel, remote)],
+            &mut g,
+            &mut mouse,
+            screen,
+            hud.target,
+            true,
+            &hud,
+            None,
+            &[],
+            &mut owners,
+            false,
+        );
+        assert!(owners.is_empty());
+        assert!(g.local_contacts_empty());
+    }
+
+    #[test]
+    fn trackpad_hud_tap_triggers_tool_only_and_drag_keeps_interacting() {
+        let screen = area(891.0, 411.0);
+        let mut h = Harness::new(screen, true);
+        h.gesture.set_mode(gesture::Mode::Trackpad);
+        h.control.mode = gesture::Mode::Trackpad;
+        h.tick(vec![]);
+        // Tap the first rail tool (Operations) via touch: opens sheet, zero remote LEFT click.
+        let layout = Layout::new(layout::Input {
+            area: screen,
+            size: vec2(1920.0, 1080.0),
+            chrome: true,
+            tools: 4,
+            sheet: None,
+            sheet_height: 0.0,
+        });
+        let rail_center = layout.tool(0, 4).center();
+        h.touch(1, TouchPhase::Start, rail_center);
+        h.touch(1, TouchPhase::End, rail_center);
+        assert_eq!(h.state.sheet, Some(Sheet::Operations));
+        assert!(
+            !h.sent.iter().any(|a| matches!(
+                a,
+                Action::Button {
+                    button: gesture::LEFT,
+                    ..
+                }
+            )),
+            "HUD touch never reaches trackpad left click: {:?}",
+            h.sent
+        );
+
+        // Drag > 4s keeps interacting true (tool auto-hide held).
+        let mut h2 = Harness::new(screen, true);
+        h2.gesture.set_mode(gesture::Mode::Trackpad);
+        h2.control.mode = gesture::Mode::Trackpad;
+        let p = clean_point(screen, &h2.state, &h2.control);
+        h2.touch(2, TouchPhase::Start, p);
+        h2.touch(2, TouchPhase::Move, p + vec2(80.0, 20.0));
+        let mut last = ViewerAction::default();
+        for _ in 0..25 {
+            last = h2.tick(vec![]);
+        }
+        assert!(
+            last.interacting,
+            "active trackpad contact keeps interacting"
+        );
+        h2.touch(2, TouchPhase::End, p + vec2(80.0, 20.0));
+        assert_h_clean(&h2, "after long trackpad drag");
+    }
+
+    #[test]
+    fn trackpad_mouse_pad_hit_excluded_and_buttons_work_without_passthrough() {
+        let screen = area(891.0, 411.0);
+        let mut h = Harness::new(screen, true);
+        h.gesture.set_mode(gesture::Mode::Trackpad);
+        h.control.mode = gesture::Mode::Trackpad;
+        h.tick(vec![]);
+        // Open via collapsed mouse_pad_id() button.
+        let collapsed = mouse_pad_bounds(h.screen, false);
+        h.pointer_click(collapsed.center());
+        assert!(h.state.mouse_pad_open, "collapsed mouse pad opened");
+        h.sent.clear();
+        // Tap on a point inside expanded mouse pad but NOT on a button (container padding) sends nothing remote.
+        let bounds = mouse_pad_bounds(h.screen, true);
+        h.tap(pos2(bounds.left() + 2.0, bounds.top() + 2.0));
+        assert!(
+            h.sent.is_empty(),
+            "touch inside mouse pad never leaks to canvas: {:?}",
+            h.sent
+        );
+
+        // Click the Left button inside pad: exactly one left pair and pad stays open.
+        let origin = bounds.min + vec2(6.0, 6.0);
+        let left_btn = Rect::from_min_size(origin, vec2(52.0, 48.0));
+        assert!(left_btn.width() >= 48.0 && left_btn.height() >= 48.0);
+        h.tap(left_btn.center());
+        assert_eq!(
+            h.sent,
+            vec![LEFT_DOWN, LEFT_UP],
+            "mouse pad left click: {:?}",
+            h.sent
+        );
+        assert!(h.state.mouse_pad_open);
+
+        // Explicit hold toggles left down then left up.
+        let hold_btn = Rect::from_min_size(origin + vec2(56.0, 0.0), vec2(52.0, 48.0));
+        h.sent.clear();
+        h.tap(hold_btn.center());
+        assert_eq!(h.sent, vec![LEFT_DOWN]);
+        assert!(h.state.pad_left_held);
+        h.sent.clear();
+        // Releasing via unified release_mouse (W-01 release path) also frees explicit hold.
+        let mut rel = Vec::new();
+        h.state.release_mouse(&mut rel);
+        assert_eq!(rel, vec![LEFT_UP]);
+        assert!(!h.state.pad_left_held);
+
+        // Collapse via 收起 button.
+        let collapse_btn = Rect::from_min_size(origin + vec2(56.0, 54.0), vec2(52.0, 48.0));
+        h.pointer_click(collapse_btn.center());
+        assert!(!h.state.mouse_pad_open);
+        assert!(h.state.touch_owners.is_empty());
     }
 }

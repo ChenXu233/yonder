@@ -107,6 +107,29 @@ impl TouchRouter {
         pixels_per_point: f32,
         emit: &mut impl FnMut(WindowEvent),
     ) {
+        self.motion_except(
+            action,
+            flags,
+            pointer_index,
+            pointers,
+            &[],
+            device_id,
+            pixels_per_point,
+            emit,
+        );
+    }
+
+    pub fn motion_except(
+        &mut self,
+        action: RawTouchAction,
+        flags: u32,
+        pointer_index: usize,
+        pointers: &[TouchPoint],
+        skip_ids: &[u64],
+        device_id: DeviceId,
+        pixels_per_point: f32,
+        emit: &mut impl FnMut(WindowEvent),
+    ) {
         self.palm_ids
             .retain(|id| pointers.iter().any(|point| point.id == *id));
         let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
@@ -116,7 +139,7 @@ impl TouchRouter {
         };
         for (index, phase) in plan_touch(action, flags, pointer_index, pointers.len()) {
             let point = &pointers[index];
-            if point.palm || self.palm_ids.contains(&point.id) {
+            if point.palm || self.palm_ids.contains(&point.id) || skip_ids.contains(&point.id) {
                 match phase {
                     TouchPhase::Started => self.palm_ids.push(point.id),
                     TouchPhase::Ended | TouchPhase::Cancelled => {
@@ -723,16 +746,20 @@ mod tests {
                         chrome: true,
                         alias: "w02".to_owned(),
                         control: control.clone(),
-                        cursor: None,
                         zoom: 1.0,
                         smart_gestures: false,
                         two_finger_right: true,
                         haptics: false,
+                        trackpad_sensitivity: 1.0,
+                        trackpad_natural_scroll: false,
+                        trackpad_accel: 1,
                         latched: &[],
                     },
                     &mut action,
                     &mut tapped,
                     gesture.as_deref_mut(),
+                    None,
+                    &[],
                     &mut |actions: &[Action]| channel.send_actions(actions),
                 );
             });
@@ -1104,5 +1131,480 @@ mod tests {
             world.clean_tap_sends_exact_pair();
             let _ = world.gesture.local_contacts_empty();
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W-07 physical source routing (mouse / external touchpad / stylus / palm / finger)
+// ---------------------------------------------------------------------------
+
+pub const SOURCE_MOUSE: u32 = 0x0000_2002;
+pub const SOURCE_MOUSE_RELATIVE: u32 = 0x0002_0004;
+pub const SOURCE_TOUCHSCREEN: u32 = 0x0000_1002;
+pub const SOURCE_STYLUS: u32 = 0x0000_4002;
+pub const SOURCE_TOUCHPAD: u32 = 0x0010_0008;
+pub const TOOL_FINGER: u32 = 1;
+pub const TOOL_STYLUS: u32 = 2;
+pub const TOOL_MOUSE: u32 = 3;
+pub const TOOL_ERASER: u32 = 4;
+pub const TOOL_PALM: u32 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionClass {
+    PhysicalMouse,
+    ExternalTouchpad,
+    Stylus,
+    ScreenFinger,
+    Palm,
+    Other,
+}
+
+pub fn classify_motion(source: u32, tool: u32) -> MotionClass {
+    if tool == TOOL_MOUSE || source == SOURCE_MOUSE || source == SOURCE_MOUSE_RELATIVE {
+        MotionClass::PhysicalMouse
+    } else if source == SOURCE_TOUCHPAD {
+        MotionClass::ExternalTouchpad
+    } else if tool == TOOL_PALM {
+        MotionClass::Palm
+    } else if tool == TOOL_STYLUS || tool == TOOL_ERASER || source == SOURCE_STYLUS {
+        MotionClass::Stylus
+    } else if source == SOURCE_TOUCHSCREEN || tool == TOOL_FINGER {
+        MotionClass::ScreenFinger
+    } else {
+        MotionClass::Other
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GateEmission {
+    /// Emit pointer position + button-state diff + wheel (physical mouse or degraded stylus).
+    pub mouse_like: bool,
+}
+
+/// Tracks stylus priority, palm rejection, cancelled-id suppression and raw
+/// `Trackpad` events with identical `plan_touch` cancel semantics (`0x20`, CANCEL).
+#[derive(Default, Debug)]
+pub struct SourceGate {
+    stylus_active: bool,
+    pen_swallowing: bool,
+    tracked: Vec<TouchPoint>,
+    suppressed: Vec<u64>,
+}
+
+impl SourceGate {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[cfg(test)]
+    pub fn stylus_active(&self) -> bool {
+        self.stylus_active
+    }
+
+    fn remove_suppressed(&mut self, id: u64) {
+        self.suppressed.retain(|x| *x != id);
+    }
+
+    fn cancel_tracked(
+        &mut self,
+        touches: &mut TouchRouter,
+        device_id: DeviceId,
+        ppp: f32,
+        time_ns: i64,
+        raw: &mut Vec<crate::ui::trackpad::RawTouch>,
+        emit: &mut impl FnMut(WindowEvent),
+    ) {
+        if !self.tracked.is_empty() {
+            let tracked = self.tracked.clone();
+            touches.motion(RawTouchAction::Cancel, 0, 0, &tracked, device_id, ppp, emit);
+            for point in &tracked {
+                if !self.suppressed.contains(&point.id) {
+                    self.suppressed.push(point.id);
+                }
+            }
+            self.tracked.clear();
+        }
+        touches.reset();
+        raw.push(crate::ui::trackpad::RawTouch {
+            id: 0,
+            kind: crate::ui::trackpad::RawKind::CancelAll,
+            px: egui::pos2(0.0, 0.0),
+            time_ns,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process(
+        &mut self,
+        class: MotionClass,
+        action: RawTouchAction,
+        flags: u32,
+        pointer_index: usize,
+        pointers: &[TouchPoint],
+        has_palm: bool,
+        time_ns: i64,
+        touches: &mut TouchRouter,
+        device_id: DeviceId,
+        pixels_per_point: f32,
+        raw: &mut Vec<crate::ui::trackpad::RawTouch>,
+        emit: &mut impl FnMut(WindowEvent),
+    ) -> GateEmission {
+        use crate::ui::trackpad::RawKind as R;
+        let mut emit_win = |e: WindowEvent| emit(e);
+        match class {
+            MotionClass::PhysicalMouse => {
+                return GateEmission { mouse_like: true };
+            }
+            MotionClass::ExternalTouchpad => {
+                return GateEmission::default();
+            }
+            MotionClass::Stylus => {
+                if matches!(action, RawTouchAction::Down | RawTouchAction::PointerDown) {
+                    self.stylus_active = true;
+                    self.cancel_tracked(
+                        touches,
+                        device_id,
+                        pixels_per_point,
+                        time_ns,
+                        raw,
+                        &mut emit_win,
+                    );
+                    self.pen_swallowing = true;
+                } else if matches!(action, RawTouchAction::Up | RawTouchAction::Cancel) {
+                    self.stylus_active = false;
+                    self.pen_swallowing = false;
+                }
+                // Caller maps Stylus -> HoverEnter/HoverExit/Move explicitly via stylus_action helper.
+                return GateEmission { mouse_like: true };
+            }
+            _ => {}
+        }
+
+        if class == MotionClass::Palm || has_palm {
+            self.cancel_tracked(
+                touches,
+                device_id,
+                pixels_per_point,
+                time_ns,
+                raw,
+                &mut emit_win,
+            );
+            for point in pointers {
+                if !point.palm && !self.suppressed.contains(&point.id) {
+                    self.suppressed.push(point.id);
+                }
+            }
+            return GateEmission::default();
+        }
+
+        if class != MotionClass::ScreenFinger {
+            return GateEmission::default();
+        }
+
+        if self.stylus_active {
+            if !self.pen_swallowing {
+                self.pen_swallowing = true;
+                self.cancel_tracked(
+                    touches,
+                    device_id,
+                    pixels_per_point,
+                    time_ns,
+                    raw,
+                    &mut emit_win,
+                );
+            }
+            for point in pointers {
+                if !point.palm && !self.suppressed.contains(&point.id) {
+                    self.suppressed.push(point.id);
+                }
+            }
+            return GateEmission::default();
+        }
+        self.pen_swallowing = false;
+
+        // Drop suppressed ids once their terminal phase passes.
+        for (index, phase) in plan_touch(action, flags, pointer_index, pointers.len()) {
+            if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                let id = pointers[index].id;
+                self.remove_suppressed(id);
+            }
+        }
+        let skip: Vec<u64> = pointers
+            .iter()
+            .filter(|p| self.suppressed.contains(&p.id))
+            .map(|p| p.id)
+            .collect();
+
+        touches.motion_except(
+            action,
+            flags,
+            pointer_index,
+            pointers,
+            &skip,
+            device_id,
+            pixels_per_point,
+            &mut emit_win,
+        );
+
+        for (index, phase) in plan_touch(action, flags, pointer_index, pointers.len()) {
+            let point = pointers[index];
+            if point.palm || skip.contains(&point.id) {
+                continue;
+            }
+            let kind = match phase {
+                TouchPhase::Started => R::Down,
+                TouchPhase::Moved => R::Move,
+                TouchPhase::Ended => R::Up,
+                TouchPhase::Cancelled => R::Cancel,
+            };
+            raw.push(crate::ui::trackpad::RawTouch {
+                id: point.id,
+                kind,
+                px: egui::pos2(point.x as f32, point.y as f32),
+                time_ns,
+            });
+            match phase {
+                TouchPhase::Started => {
+                    if let Some(existing) = self.tracked.iter_mut().find(|p| p.id == point.id) {
+                        *existing = point;
+                    } else {
+                        self.tracked.push(point);
+                    }
+                }
+                TouchPhase::Moved => {
+                    if let Some(existing) = self.tracked.iter_mut().find(|p| p.id == point.id) {
+                        *existing = point;
+                    }
+                }
+                TouchPhase::Ended | TouchPhase::Cancelled => {
+                    self.tracked.retain(|p| p.id != point.id);
+                }
+            }
+        }
+
+        GateEmission::default()
+    }
+
+    /// Stylus-specific entry point that knows hover enter/exit vs tip contact.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_stylus_hover(
+        &mut self,
+        action_is_hover_end: bool,
+        action_is_hover: bool,
+        time_ns: i64,
+        touches: &mut TouchRouter,
+        device_id: DeviceId,
+        pixels_per_point: f32,
+        raw: &mut Vec<crate::ui::trackpad::RawTouch>,
+        emit: &mut impl FnMut(WindowEvent),
+    ) {
+        if action_is_hover_end {
+            self.stylus_active = false;
+            self.pen_swallowing = false;
+        } else if action_is_hover {
+            if !self.stylus_active {
+                self.stylus_active = true;
+                self.cancel_tracked(touches, device_id, pixels_per_point, time_ns, raw, emit);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod w07_source_tests {
+    use super::*;
+    use crate::ui::trackpad::{RawKind, RawTouch};
+    use winit::event::TouchPhase as WPhase;
+
+    fn pts(list: &[(u64, f64, f64, bool)]) -> Vec<TouchPoint> {
+        list.iter()
+            .map(|&(id, x, y, palm)| TouchPoint { id, x, y, palm })
+            .collect()
+    }
+
+    #[test]
+    fn four_way_classify_motion_matrix() {
+        assert_eq!(
+            classify_motion(SOURCE_MOUSE, TOOL_FINGER),
+            MotionClass::PhysicalMouse
+        );
+        assert_eq!(
+            classify_motion(SOURCE_TOUCHSCREEN, TOOL_MOUSE),
+            MotionClass::PhysicalMouse
+        );
+        assert_eq!(
+            classify_motion(SOURCE_TOUCHPAD, TOOL_FINGER),
+            MotionClass::ExternalTouchpad
+        );
+        assert_eq!(
+            classify_motion(SOURCE_TOUCHSCREEN, TOOL_STYLUS),
+            MotionClass::Stylus
+        );
+        assert_eq!(
+            classify_motion(SOURCE_STYLUS, TOOL_STYLUS),
+            MotionClass::Stylus
+        );
+        assert_eq!(
+            classify_motion(SOURCE_TOUCHSCREEN, TOOL_PALM),
+            MotionClass::Palm
+        );
+        assert_eq!(
+            classify_motion(SOURCE_TOUCHSCREEN, TOOL_FINGER),
+            MotionClass::ScreenFinger
+        );
+    }
+
+    #[test]
+    fn stylus_priority_cancels_finger_and_blocks_palm_clicks() {
+        let mut gate = SourceGate::default();
+        let mut touches = TouchRouter::default();
+        let mut mirror = test_mirror::EguiWinitWindowMirror::default();
+        let mut raw = Vec::<RawTouch>::new();
+        let mut win = Vec::new();
+
+        // Finger down goes to egui and raw.
+        gate.process(
+            MotionClass::ScreenFinger,
+            RawTouchAction::Down,
+            0,
+            0,
+            &pts(&[(1, 100.0, 100.0, false)]),
+            false,
+            1_000_000_000,
+            &mut touches,
+            DeviceId::dummy(),
+            1.0,
+            &mut raw,
+            &mut |e| win.push(e),
+        );
+        for e in &win {
+            for ev in mirror.window_event(e) {
+                if let egui::Event::PointerButton { pressed, .. } = ev {
+                    assert!(pressed);
+                }
+            }
+        }
+        assert!(raw.iter().any(|r| r.kind == RawKind::Down));
+
+        // Stylus hover/down cancels tracked finger, pushes raw CancelAll, no click on release.
+        win.clear();
+        raw.clear();
+        let p_st = pts(&[(9, 120.0, 120.0, false)]);
+        gate.process(
+            MotionClass::Stylus,
+            RawTouchAction::Down,
+            0,
+            0,
+            &p_st,
+            false,
+            1_010_000_000,
+            &mut touches,
+            DeviceId::dummy(),
+            1.0,
+            &mut raw,
+            &mut |e| win.push(e),
+        );
+        gate.process_stylus_hover(
+            false,
+            true,
+            1_010_000_000,
+            &mut touches,
+            DeviceId::dummy(),
+            1.0,
+            &mut raw,
+            &mut |e| win.push(e),
+        );
+        assert!(raw.iter().any(|r| r.kind == RawKind::CancelAll));
+        assert!(
+            win.iter()
+                .any(|e| matches!(e, WindowEvent::Touch(t) if t.phase == WPhase::Cancelled))
+        );
+
+        // Palm/finger touch while stylus active is swallowed: zero egui Touch, zero Down raw.
+        win.clear();
+        raw.clear();
+        gate.process(
+            MotionClass::ScreenFinger,
+            RawTouchAction::Down,
+            0,
+            0,
+            &pts(&[(1, 100.0, 100.0, false), (5, 10.0, 10.0, true)]),
+            true,
+            1_020_000_000,
+            &mut touches,
+            DeviceId::dummy(),
+            1.0,
+            &mut raw,
+            &mut |e| win.push(e),
+        );
+        assert!(win.iter().all(|e| !matches!(e, WindowEvent::Touch(_))));
+        assert!(raw.iter().all(|r| r.kind != RawKind::Down));
+        assert!(gate.stylus_active());
+    }
+
+    #[test]
+    fn palm_cancel_all_and_flag_0x20_emit_raw_cancel_never_up() {
+        let mut gate = SourceGate::default();
+        let mut touches = TouchRouter::default();
+        let mut raw = Vec::new();
+        // Finger down then FLAG_CANCELED pointer up: raw gets Cancel, never Up.
+        gate.process(
+            MotionClass::ScreenFinger,
+            RawTouchAction::Down,
+            0,
+            0,
+            &pts(&[(1, 50.0, 50.0, false)]),
+            false,
+            10_000_000,
+            &mut touches,
+            DeviceId::dummy(),
+            1.0,
+            &mut raw,
+            &mut |_| {},
+        );
+        raw.clear();
+        gate.process(
+            MotionClass::ScreenFinger,
+            RawTouchAction::PointerUp,
+            FLAG_CANCELED,
+            0,
+            &pts(&[(1, 50.0, 50.0, false)]),
+            false,
+            20_000_000,
+            &mut touches,
+            DeviceId::dummy(),
+            1.0,
+            &mut raw,
+            &mut |_| {},
+        );
+        assert_eq!(raw.len(), 1);
+        assert_eq!(
+            raw[0].kind,
+            RawKind::Cancel,
+            "FLAG_CANCELED never becomes raw Up"
+        );
+
+        // Palm alone is cancelled without egui Touch.
+        raw.clear();
+        let mut win = Vec::new();
+        gate.process(
+            MotionClass::Palm,
+            RawTouchAction::Down,
+            0,
+            0,
+            &pts(&[(7, 10.0, 10.0, true)]),
+            true,
+            30_000_000,
+            &mut touches,
+            DeviceId::dummy(),
+            1.0,
+            &mut raw,
+            &mut |e| win.push(e),
+        );
+        assert!(
+            win.iter()
+                .all(|e| !matches!(e, WindowEvent::Touch(t) if t.phase == WPhase::Started))
+        );
+        assert!(raw.iter().any(|r| r.kind == RawKind::CancelAll));
     }
 }

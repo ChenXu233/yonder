@@ -116,6 +116,12 @@ pub struct Preferences {
     /// pointer where it was and moves it by the finger's delta. Remembered
     /// across sessions, because it is a habit, not a per-device setting.
     pub trackpad: bool,
+    /// Trackpad cursor sensitivity multiplier (0.5..=3.0, default 1.0).
+    pub trackpad_sensitivity: f32,
+    /// Trackpad acceleration curve code (0 linear, 1 standard, 2 high).
+    pub trackpad_accel: u8,
+    /// Trackpad two-finger scroll direction: false = Windows (default), true = Mac natural.
+    pub trackpad_natural_scroll: bool,
     /// Smart two-finger recognition (pinch local zoom vs parallel scroll);
     /// false keeps legacy two-finger drag = wheel and instant two-finger tap.
     pub smart_gestures: bool,
@@ -167,6 +173,10 @@ pub struct Preferences {
 /// The transport a phone starts at: automatic quality, the link decides the
 /// tier and re-decides as its estimate moves; frames give way before pixels,
 /// which reads better on a small screen than a stutter.
+pub fn clean_trackpad_sensitivity(v: f32) -> f32 {
+    crate::ui::trackpad::clean_sensitivity(v)
+}
+
 pub fn default_stream() -> StreamSettings {
     StreamSettings {
         quality: Quality::Auto,
@@ -188,6 +198,9 @@ impl Default for Preferences {
             stream: default_stream(),
             devices: BTreeMap::new(),
             trackpad: false,
+            trackpad_sensitivity: 1.0,
+            trackpad_accel: 1,
+            trackpad_natural_scroll: false,
             smart_gestures: true,
             two_finger_right: true,
             gesture_haptics: true,
@@ -598,6 +611,39 @@ pub(crate) mod tempdir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod trackpad_pref_tests {
+    use super::*;
+
+    #[test]
+    fn trackpad_prefs_default_clamp_and_roundtrip() {
+        let old: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.trackpad_sensitivity, 1.0);
+        assert_eq!(old.trackpad_accel, 1);
+        assert!(!old.trackpad_natural_scroll);
+        assert_eq!(clean_trackpad_sensitivity(f32::NAN), 1.0);
+        assert_eq!(clean_trackpad_sensitivity(9.0), 3.0);
+        assert_eq!(clean_trackpad_sensitivity(0.1), 0.5);
+
+        let mut p = Preferences::default();
+        p.trackpad_sensitivity = 1.85;
+        p.trackpad_accel = 2;
+        p.trackpad_natural_scroll = true;
+        let json = serde_json::to_string(&p).unwrap();
+        let back: Preferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.trackpad_sensitivity, 1.85);
+        assert_eq!(back.trackpad_accel, 2);
+        assert!(back.trackpad_natural_scroll);
+
+        let dir = tempdir::Dir::new();
+        let store = Store::new(dir.path());
+        store.save(&p).unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded.trackpad_sensitivity, 1.85);
+        assert!(loaded.trackpad_natural_scroll);
     }
 }
 

@@ -142,6 +142,7 @@ pub struct ControlChannel {
     held_mouse_buttons: AtomicU32,
     /// A blocking overlay pauses remote presses/moves/text while releases pass.
     input_blocked: AtomicBool,
+    cursor_remote_active: AtomicBool,
     /// Unified serial keyboard FIFO (text/keys/paste) owned by this channel.
     keyboard_queue: std::sync::Mutex<KeyboardQueue>,
 }
@@ -154,6 +155,7 @@ impl ControlChannel {
             viewed_screen: std::sync::atomic::AtomicI32::new(-1),
             held_mouse_buttons: AtomicU32::new(0),
             input_blocked: AtomicBool::new(false),
+            cursor_remote_active: AtomicBool::new(false),
             keyboard_queue: std::sync::Mutex::new(KeyboardQueue::default()),
         }
     }
@@ -164,6 +166,43 @@ impl ControlChannel {
 
     /// Open or close the unified overlay input gate. The rising edge owes one
     /// remote release so nothing already held on the host survives behind the overlay.
+    /// In software trackpad mode keep host cursor composition on (`StreamRequest.cursor=true`)
+    /// without remote relative mode, so `mouse.absolute` still delivers positions while the
+    /// host draws the single real cursor into the picture. Releases precede mode switches
+    /// because switching `RemoteInput` modes runs `release_locked`.
+    pub fn sync_trackpad_cursor_policy(&self, want_cursor_capture: bool) {
+        let active = self.cursor_remote_active.load(Ordering::Acquire);
+        if want_cursor_capture {
+            if self.state() != State::Holding {
+                return;
+            }
+            let mouse = self.handle.mouse();
+            if mouse.mode() != MouseMode::Remote {
+                self.release_remote_inputs(&[]);
+                if let Err(error) = self.handle.set_mouse_mode(MouseMode::Remote) {
+                    log::warn!("trackpad cursor policy could not switch to Remote: {error:#}");
+                    return;
+                }
+                mouse.set_relative_mode(false);
+                self.cursor_remote_active.store(true, Ordering::Release);
+            } else {
+                if mouse.relative_mode() {
+                    mouse.set_relative_mode(false);
+                }
+                self.cursor_remote_active.store(true, Ordering::Release);
+            }
+        } else if active {
+            self.release_remote_inputs(&[]);
+            if self.state() == State::Holding
+                && let Err(error) = self.handle.set_mouse_mode(MouseMode::Local)
+            {
+                log::warn!("trackpad cursor policy could not restore Local: {error:#}");
+            }
+            self.handle.mouse().set_relative_mode(false);
+            self.cursor_remote_active.store(false, Ordering::Release);
+        }
+    }
+
     pub fn set_input_blocked(&self, blocked: bool) {
         if self.input_blocked.swap(blocked, Ordering::AcqRel) != blocked && blocked {
             self.release_remote_inputs(&[]);
@@ -249,6 +288,20 @@ impl ControlChannel {
                 log::warn!("control could not be taken: {error:#}");
                 false
             }
+        }
+    }
+
+    pub fn remote_cursor_unit(&self) -> Option<(f32, f32)> {
+        let cursor = self.handle.remote_cursor()?;
+        let pos = cursor.sampled_position?;
+        if pos[0].is_finite()
+            && pos[1].is_finite()
+            && (0.0..=1.0).contains(&pos[0])
+            && (0.0..=1.0).contains(&pos[1])
+        {
+            Some((pos[0] as f32, pos[1] as f32))
+        } else {
+            None
         }
     }
 
@@ -758,6 +811,12 @@ pub(crate) fn send_mouse_actions(
             Action::Wheel { dx, dy } if allow_remote => {
                 mouse.wheel(OWNER, dx, dy);
             }
+            Action::Key { usage, down: true } if allow_remote => {
+                mouse.key(OWNER, usage, true);
+            }
+            Action::Key { usage, down: false } => {
+                mouse.key(OWNER, usage, false);
+            }
             Action::Button { button, down: true } if allow_remote => {
                 if BUTTONS.contains(&button) {
                     ledger.fetch_or(button, Ordering::AcqRel);
@@ -802,6 +861,11 @@ pub(crate) fn release_remote_inputs_to(
     for button in BUTTONS {
         if buttons & button != 0 {
             mouse.button(OWNER, button, false);
+        }
+    }
+    for action in local_unsent {
+        if let crate::ui::gesture::Action::Key { usage, down: false } = *action {
+            mouse.key(OWNER, usage, false);
         }
     }
     mouse.pause_owner(OWNER);
@@ -1552,16 +1616,20 @@ mod tests {
                         held_by: None,
                         mode: app.gesture.mode(),
                     },
-                    cursor: None,
                     zoom: 1.0,
                     smart_gestures: true,
                     two_finger_right: true,
                     haptics: false,
+                    trackpad_sensitivity: 1.0,
+                    trackpad_natural_scroll: false,
+                    trackpad_accel: 1,
                     latched: &[],
                 },
                 &mut action,
                 &mut tapped,
                 Some(&mut app.gesture),
+                Some(&mut app.trackpad),
+                &[],
                 &mut |actions| {
                     if let Some(control) = &control {
                         control.send_actions(actions);
@@ -2380,5 +2448,168 @@ mod keyboard_fifo_tests {
         assert!(!ch.keyboard_queue_busy());
         assert_eq!(ch.keyboard_status_text(), "");
         assert!(ch.enqueue_tap(usage::BACKSPACE, &[]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod w07_trackpad_send_tests {
+    use super::*;
+    use crate::control::test_support::{Session, active_mouse_input, drain, poll_next};
+    use crate::ui::gesture::Action;
+    use farwing_client_core::features::stream_control::wire;
+
+    #[test]
+    fn key_actions_obey_gate_pierce_release_and_stay_fifo_with_buttons() {
+        let ctrl = crate::ui::keys::usage::CTRL_LEFT;
+        let input = active_mouse_input();
+        let ledger = AtomicU32::new(0);
+        let chord = [
+            Action::Key {
+                usage: ctrl,
+                down: true,
+            },
+            Action::Button {
+                button: 1,
+                down: true,
+            },
+            Action::Move { x: 0.4, y: 0.6 },
+            Action::Button {
+                button: 1,
+                down: false,
+            },
+            Action::Key {
+                usage: ctrl,
+                down: false,
+            },
+        ];
+        send_mouse_actions(&input, &ledger, true, 0, &chord);
+        let mut tags = Vec::new();
+        while let Some(queued) = poll_next(&input) {
+            match queued.event {
+                farwing_client_core::features::remote_input::InputEvent::Key { key, down } => {
+                    let farwing_client_core::features::remote_input::KeyInput::Usage {
+                        usage, ..
+                    } = key
+                    else {
+                        panic!("usage")
+                    };
+                    assert_eq!(usage, ctrl);
+                    tags.push(if down { "kd" } else { "ku" });
+                }
+                farwing_client_core::features::remote_input::InputEvent::Button {
+                    down, ..
+                } => {
+                    tags.push(if down { "bd" } else { "bu" });
+                }
+                farwing_client_core::features::remote_input::InputEvent::Absolute { .. } => {
+                    tags.push("mv")
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            input.complete(&queued, Ok(()));
+        }
+        assert_eq!(
+            tags,
+            ["kd", "bd", "mv", "bu", "ku"],
+            "strict FIFO chord order (or move before edge, never after click)"
+        );
+
+        // Blocked gate drops downs, lets ups through.
+        send_mouse_actions(&input, &ledger, false, 0, &chord);
+        while let Some(queued) = poll_next(&input) {
+            if let farwing_client_core::features::remote_input::InputEvent::Button {
+                down, ..
+            } = queued.event
+            {
+                assert!(!down, "blocked button down never queued");
+            }
+            input.complete(&queued, Ok(()));
+        }
+
+        // Unsent Key release in release_remote_inputs_to pairs held modifiers before pause.
+        input.key(1, ctrl, true);
+        release_remote_inputs_to(
+            &input,
+            &ledger,
+            &[Action::Key {
+                usage: ctrl,
+                down: false,
+            }],
+        );
+        let mut host = crate::control::test_support::WireHost::default();
+        drain(&input, &mut host);
+        assert!(
+            host.keys.is_empty(),
+            "no orphaned modifier key after release"
+        );
+    }
+
+    #[test]
+    fn cursor_policy_enables_capture_without_relative_and_restores_local() {
+        let mut s = Session::new();
+        // Force held cursor=false so cursor=true becomes a real delta request.
+        let st = farwing_protocol::session::StreamSettings {
+            cursor: false,
+            ..crate::prefs::default_stream()
+        };
+        let opts = farwing_protocol::session::ConnectOptions {
+            stream: Some(st),
+            ..Default::default()
+        };
+        s.handle.set_offer(&opts);
+        s.flush();
+
+        let mut saw_cursor_true = false;
+        s.channel.sync_trackpad_cursor_policy(true);
+        // Drain outgoing control messages, recording StreamRequest.cursor, then ack via flush pattern.
+        while let Ok(msg) = s.outgoing.try_recv() {
+            if let Ok(Some(received)) = wire::decode(&msg.payload) {
+                if let Some(wire::SessionBody::StreamRequest(req)) = &received.body
+                    && req.cursor == Some(true)
+                {
+                    saw_cursor_true = true;
+                }
+                if !received.response && received.request_id != 0 {
+                    s.handle
+                        .handle_protocol_message(&wire::answer(received.request_id, Ok(())))
+                        .unwrap();
+                }
+            }
+        }
+        s.flush();
+        s.channel.sync_trackpad_cursor_policy(true); // idempotent
+        assert!(
+            saw_cursor_true,
+            "trackpad policy requested StreamRequest.cursor=true"
+        );
+        assert!(
+            !s.handle.snapshot().cursor_pending,
+            "cursor request acknowledged"
+        );
+        assert_eq!(s.mouse.mode(), MouseMode::Remote);
+        assert!(
+            !s.mouse.relative_mode(),
+            "relative disabled so absolute works"
+        );
+        assert_eq!(s.channel.state(), State::Holding);
+
+        let before = s.host.moves;
+        s.channel.send_actions(&[Action::Move { x: 0.3, y: 0.7 }]);
+        drain(&s.mouse, &mut s.host);
+        assert!(
+            s.host.moves > before,
+            "absolute move delivered while Remote+relative=false"
+        );
+
+        s.handle.poll_timeouts();
+        s.channel.sync_trackpad_cursor_policy(true);
+        assert_eq!(s.mouse.mode(), MouseMode::Remote);
+        assert!(!s.mouse.relative_mode());
+
+        s.channel.sync_trackpad_cursor_policy(false);
+        s.flush();
+        assert_eq!(s.mouse.mode(), MouseMode::Local);
+        assert!(!s.mouse.relative_mode());
+        s.channel.sync_trackpad_cursor_policy(false); // idempotent
     }
 }

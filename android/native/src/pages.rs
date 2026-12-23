@@ -268,9 +268,6 @@ impl crate::ControllerApp {
                     mode: self.gesture.mode(),
                 };
                 let preview_zoom = self.viewer.viewport.zoom;
-                let cursor = (control.state == ui::viewer::ControlState::Holding
-                    && control.mode == ui::gesture::Mode::Trackpad)
-                    .then(|| self.gesture.cursor());
                 let mut tapped = false;
                 let stats = self
                     .counters
@@ -307,6 +304,26 @@ impl crate::ControllerApp {
                         channel.set_input_blocked(hard_overlay);
                     }
                     let control_holding = control.holding();
+                    let is_trackpad = control.mode == ui::gesture::Mode::Trackpad;
+                    if let Some(channel) = token.as_ref() {
+                        channel.sync_trackpad_cursor_policy(control_holding && is_trackpad);
+                    }
+                    let raw_batch = self.take_raw_batch();
+                    if let Some(params) = raw_batch.params {
+                        self.trackpad.set_touch_params(params);
+                    }
+                    if raw_batch.overflowed {
+                        self.release_remote_inputs();
+                    }
+                    let tp_drive = is_trackpad && !hard_overlay;
+                    if !tp_drive {
+                        let rel = self.trackpad.release();
+                        if !rel.is_empty()
+                            && let Some(channel) = token.as_ref()
+                        {
+                            channel.send_actions(&rel);
+                        }
+                    }
                     if self
                         .remote_input_gate
                         .update(crate::control::InputGateState {
@@ -338,11 +355,13 @@ impl crate::ControllerApp {
                             chrome: self.chrome.visible(),
                             alias,
                             control,
-                            cursor,
                             zoom: preview_zoom,
                             smart_gestures: self.preferences.smart_gestures,
                             two_finger_right: self.preferences.two_finger_right,
                             haptics: self.preferences.gesture_haptics,
+                            trackpad_sensitivity: self.preferences.trackpad_sensitivity,
+                            trackpad_natural_scroll: self.preferences.trackpad_natural_scroll,
+                            trackpad_accel: self.preferences.trackpad_accel,
                             latched: &latched,
                         },
                         &mut action,
@@ -352,6 +371,12 @@ impl crate::ControllerApp {
                         } else {
                             Some(&mut self.gesture)
                         },
+                        if tp_drive {
+                            Some(&mut self.trackpad)
+                        } else {
+                            None
+                        },
+                        if tp_drive { &raw_batch.events } else { &[] },
                         &mut send,
                     );
                 }
@@ -374,6 +399,22 @@ impl crate::ControllerApp {
                 if action.toggle_haptics {
                     self.preferences.gesture_haptics = !self.preferences.gesture_haptics;
                     self.save_preferences();
+                    self.chrome.hold();
+                }
+                if action.toggle_natural_scroll {
+                    self.preferences.trackpad_natural_scroll =
+                        !self.preferences.trackpad_natural_scroll;
+                    self.save_preferences();
+                    self.chrome.hold();
+                }
+                if let Some(sens) = action.trackpad_sensitivity {
+                    self.preferences.trackpad_sensitivity =
+                        crate::prefs::clean_trackpad_sensitivity(sens);
+                    self.save_preferences();
+                    self.chrome.hold();
+                }
+                if action.consumed_latch {
+                    self.latched.clear();
                     self.chrome.hold();
                 }
 
@@ -592,34 +633,57 @@ impl crate::ControllerApp {
                     self.save_preferences();
                     self.chrome.hold();
                 }
-                if action.keyboard
-                    && let Some(control) = token.as_ref()
-                    && control.state() == crate::control::State::Holding
-                {
-                    self.clipboard_dismissed = true;
-                    self.stop_input();
-                    self.typing.clear();
-                    control.clear_keyboard_queue();
-                    let typing = ui::panels::Typing::of(self.preferences.direct_typing);
-                    self.editor = crate::editor::Editor::open(
-                        self.native,
-                        control.can_paste(),
-                        typing == ui::panels::Typing::Direct,
-                    );
-                    if self.editor.is_none() {
-                        self.input_error = "无法打开系统输入法".to_owned();
+                if action.keyboard {
+                    let holding = token
+                        .as_ref()
+                        .is_some_and(|c| c.state() == crate::control::State::Holding);
+                    match keyboard_toggle_target(self.editor.is_some(), holding) {
+                        KeyboardToggle::Close => {
+                            self.typing.clear();
+                            self.stop_input();
+                            self.chrome.hold();
+                            ui.ctx().request_repaint();
+                        }
+                        KeyboardToggle::Open => {
+                            if let Some(control) = token.as_ref() {
+                                self.clipboard_dismissed = true;
+                                self.stop_input();
+                                self.typing.clear();
+                                control.clear_keyboard_queue();
+                                let typing = ui::panels::Typing::of(self.preferences.direct_typing);
+                                self.editor = crate::editor::Editor::open(
+                                    self.native,
+                                    control.can_paste(),
+                                    typing == ui::panels::Typing::Direct,
+                                );
+                                if self.editor.is_none() {
+                                    self.input_error = "无法打开系统输入法".to_owned();
+                                }
+                                self.chrome.show();
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        KeyboardToggle::Ignore => {}
                     }
-                    self.chrome.show();
-                    ui.ctx().request_repaint();
                 }
                 if action.toggle_mode {
                     self.stop_input();
                     let mode = self.gesture.mode().other();
                     let released = self.gesture.set_mode(mode);
+                    let mut released = released;
+                    released.extend(self.trackpad.release());
                     if !released.is_empty()
                         && let Some(control) = token.as_ref()
                     {
                         control.release_remote_inputs(&released);
+                    }
+                    if mode == ui::gesture::Mode::Trackpad {
+                        self.request_touch_params_refresh();
+                        if let Some(control) = token.as_ref()
+                            && let Some((x, y)) = control.remote_cursor_unit()
+                        {
+                            self.trackpad.set_cursor(egui::pos2(x, y));
+                        }
                     }
                     self.preferences.trackpad = mode.code();
                     self.save_preferences();
@@ -1105,7 +1169,10 @@ impl crate::ControllerApp {
                         || next_prefs.sharpen != self.preferences.sharpen
                         || next_prefs.color_filter != self.preferences.color_filter
                         || next_prefs.crosshair != self.preferences.crosshair
-                        || next_prefs.grid != self.preferences.grid;
+                        || next_prefs.grid != self.preferences.grid
+                        || next_prefs.trackpad_sensitivity != self.preferences.trackpad_sensitivity
+                        || next_prefs.trackpad_accel != self.preferences.trackpad_accel
+                        || next_prefs.trackpad_natural_scroll != self.preferences.trackpad_natural_scroll;
 
                     if audio_changed {
                         self.audio.set_volume(next_prefs.audio_volume);
@@ -1489,5 +1556,34 @@ pub(crate) fn transport_summary(state: Option<&crate::session::StreamState>) -> 
     match state.effective_fps() {
         Some(fps) => format!("{quality} · {fps} FPS"),
         None => quality.to_owned(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyboardToggle {
+    Open,
+    Close,
+    Ignore,
+}
+
+pub(crate) fn keyboard_toggle_target(editor_open: bool, holding: bool) -> KeyboardToggle {
+    if editor_open {
+        KeyboardToggle::Close
+    } else if holding {
+        KeyboardToggle::Open
+    } else {
+        KeyboardToggle::Ignore
+    }
+}
+
+#[cfg(test)]
+mod w07_keyboard_tests {
+    #[test]
+    fn keyboard_toggle_target_table() {
+        use super::{KeyboardToggle as K, keyboard_toggle_target};
+        assert_eq!(keyboard_toggle_target(false, true), K::Open);
+        assert_eq!(keyboard_toggle_target(true, true), K::Close);
+        assert_eq!(keyboard_toggle_target(false, false), K::Ignore);
+        assert_eq!(keyboard_toggle_target(true, false), K::Close);
     }
 }

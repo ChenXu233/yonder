@@ -5,6 +5,7 @@
 pub mod branding;
 pub mod controls;
 pub mod devices;
+pub mod direct_touch;
 pub mod gesture;
 pub mod hud;
 pub mod icons;
@@ -14,6 +15,7 @@ pub mod login;
 pub mod panels;
 pub mod settings;
 pub mod theme;
+pub mod trackpad;
 pub mod transport;
 pub mod viewer;
 pub mod viewport;
