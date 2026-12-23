@@ -238,6 +238,7 @@ def apply_manifest_policy(
     has_code: bool | None = None,
     extra_permissions: list[str] | tuple[str, ...] = (),
     extra_services: list[dict] | tuple[dict, ...] = (),
+    extra_activities: list[dict] | tuple[dict, ...] = (),
 ) -> ET.Element:
     """Mutate and return the parsed plain-text manifest tree."""
     app = root.find("application")
@@ -300,6 +301,45 @@ def apply_manifest_policy(
         if spec.get("stop_with_task") is not None:
             attrs[_android_attr("stopWithTask")] = "true" if spec["stop_with_task"] else "false"
         app.append(ET.Element("service", attrs))
+
+    existing_acts = {a.get(_android_attr("name")): a for a in app.findall("activity")}
+    for spec in extra_activities:
+        name = spec.get("name")
+        if not name:
+            raise RuntimeError(f"extra activity without name: {spec!r}")
+        if name in existing_acts:
+            app.remove(existing_acts[name])
+        attrs = {_android_attr("name"): name}
+        attrs[_android_attr("exported")] = "true" if spec.get("exported", False) else "false"
+        key_map = {
+            "theme": "theme",
+            "launch_mode": "launchMode",
+            "orientation": "screenOrientation",
+            "task_affinity": "taskAffinity",
+            "exclude_from_recents": "excludeFromRecents",
+            "no_history": "noHistory",
+            "config_changes": "configChanges",
+        }
+        for spec_key, xml_key in key_map.items():
+            val = spec.get(spec_key)
+            if val is None:
+                continue
+            if isinstance(val, bool):
+                attrs[_android_attr(xml_key)] = "true" if val else "false"
+            elif spec_key == "config_changes" and isinstance(val, (list, tuple)):
+                attrs[_android_attr(xml_key)] = "|".join(val)
+            else:
+                attrs[_android_attr(xml_key)] = str(val)
+        el = ET.Element("activity", attrs)
+        for ifilter in spec.get("intent_filters", ()):
+            filt = ET.SubElement(el, "intent-filter")
+            for action in ifilter.get("actions", ()):
+                ET.SubElement(filt, "action", {_android_attr("name"): action})
+            for cat in ifilter.get("categories", ()):
+                ET.SubElement(filt, "category", {_android_attr("name"): cat})
+            for scheme in ifilter.get("data_schemes", ()):
+                ET.SubElement(filt, "data", {_android_attr("scheme"): scheme})
+        app.append(el)
     return root
 
 
@@ -361,6 +401,7 @@ def postprocess_apk_manifest(
     extra_files: dict[str, Path] | None = None,
     extra_permissions: list[str] | tuple[str, ...] = (),
     extra_services: list[dict] | tuple[dict, ...] = (),
+    extra_activities: list[dict] | tuple[dict, ...] = (),
 ) -> Path:
     """Post-process `apk_path` in place, leaving it aligned, signed and verified."""
     env = env if env is not None else os.environ
@@ -414,6 +455,7 @@ def postprocess_apk_manifest(
         has_code=has_code,
         extra_permissions=extra_permissions,
         extra_services=extra_services,
+        extra_activities=extra_activities,
     )
     augmented_xml = ET.tostring(tree, encoding="utf-8", xml_declaration=True)
 
@@ -513,7 +555,9 @@ def postprocess_apk_manifest(
             expected_activity_name=activity_name,
             expected_has_code=has_code,
             expected_extra_files=extra_files,
+            expected_extra_permissions=extra_permissions,
             expected_services=extra_services,
+            expected_extra_activities=extra_activities,
         )
         shutil.copyfile(aligned_apk, apk_path)
     return apk_path
@@ -584,7 +628,9 @@ def assert_manifest_policy(
     expected_activity_name: str | None = None,
     expected_has_code: bool | None = None,
     expected_extra_files: dict[str, Path] | None = None,
+    expected_extra_permissions: list[str] | tuple[str, ...] = (),
     expected_services: list[dict] | tuple[dict, ...] = (),
+    expected_extra_activities: list[dict] | tuple[dict, ...] = (),
 ) -> XmlNode:
     apk_path = Path(apk_path)
     if aapt2 is None:
@@ -646,6 +692,36 @@ def assert_manifest_policy(
                 f"configChanges {activity.attr('configChanges')!r} is missing required flags mask {hex(missing)}"
             )
 
+    activities_by_name = {a.attr("name"): a for a in activities}
+    for spec in expected_extra_activities:
+        name = spec["name"]
+        act = activities_by_name.get(name)
+        if act is None:
+            raise RuntimeError(f"expected <activity android:name=\"{name}\"> is missing")
+        if (act.attr("exported", "false") == "true") != bool(spec.get("exported", False)):
+            raise RuntimeError(f"extra activity {name} exported mismatch")
+        if spec.get("theme") and act.attr("theme") is None:
+            raise RuntimeError(f"extra activity {name} missing theme resource reference")
+        if spec.get("launch_mode"):
+            got_lm = decode_enum(act.attr("launchMode"), LAUNCH_MODE_VALUES)
+            want_lm = decode_enum(spec["launch_mode"], LAUNCH_MODE_VALUES)
+            if got_lm != want_lm:
+                raise RuntimeError(f"extra activity {name} launchMode {act.attr('launchMode')} != {spec['launch_mode']}")
+        for flag_key, attr_name in (("no_history", "noHistory"), ("exclude_from_recents", "excludeFromRecents")):
+            if flag_key in spec:
+                got_flag = act.attr(attr_name) == "true"
+                if got_flag != bool(spec[flag_key]):
+                    raise RuntimeError(f"extra activity {name} {attr_name}={got_flag} != {spec[flag_key]}")
+
+    declared_permissions = {
+        p.attr("name")
+        for tag in ("uses-permission", "uses-permission-sdk-23")
+        for p in root.children_named(tag)
+    }
+    for perm in expected_extra_permissions:
+        if perm not in declared_permissions:
+            raise RuntimeError(f"expected <uses-permission android:name=\"{perm}\"> is missing")
+
     services = {s.attr("name"): s for s in app.children_named("service")}
     for spec in expected_services:
         name = spec["name"]
@@ -681,6 +757,31 @@ def assert_manifest_policy(
     return root
 
 
+def find_built_classes_dex(
+    target_dir: Path,
+    *,
+    profile: str = "dev",
+    triple: str | None = None,
+) -> Path:
+    """Locate the newest classes.dex produced by build.rs (javac + D8) for a profile/triple."""
+    target_dir = Path(target_dir)
+    roots: list[Path] = []
+    if triple is not None:
+        roots.append(target_dir / triple / profile)
+    else:
+        roots.extend(p for p in target_dir.glob(f"*/{profile}") if p.is_dir())
+        roots.append(target_dir / profile)
+    candidates: list[Path] = []
+    for root in roots:
+        if root.is_dir():
+            candidates.extend(p for p in root.glob("build/farwing-android/*/out/classes.dex") if p.is_file())
+    if not candidates:
+        raise RuntimeError(
+            f"no build output classes.dex found under {target_dir} for profile={profile} triple={triple}"
+        )
+    return max(candidates, key=lambda p: p.stat().st_mtime_ns)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apk", type=Path, required=True, help="built APK to post-process in place")
@@ -694,7 +795,12 @@ def main() -> int:
     parser.add_argument("--theme", default=None)
     parser.add_argument("--orientation", default=None)
     parser.add_argument("--config-changes", default=None)
+    parser.add_argument("--classes-dex", type=Path, default=None, help="compiled classes.dex to package into APK zip root")
+    parser.add_argument("--activity-name", default=None, help="override main activity android:name (e.g. custom NativeActivity subclass)")
+    parser.add_argument("--has-code", action="store_true", help="set android:hasCode=true on application")
     args = parser.parse_args()
+    extra_files = {"classes.dex": args.classes_dex} if args.classes_dex else None
+    has_code = True if args.has_code or args.classes_dex else None
     postprocess_apk_manifest(
         args.apk,
         manifest_xml=args.manifest_xml,
@@ -707,6 +813,9 @@ def main() -> int:
         theme=args.theme,
         orientation=args.orientation,
         config_changes=args.config_changes,
+        activity_name=args.activity_name,
+        has_code=has_code,
+        extra_files=extra_files,
     )
     print(f"post-processed and verified AndroidManifest.xml in {args.apk}")
     return 0

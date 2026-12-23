@@ -288,6 +288,48 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
             am.assert_manifest_policy(
                 apk, sdk_dir=self.tools["sdk"], expected_theme_style="style/OtherTheme"
             )
+        # Extra transparent activity for SAF/permission bridge compiles and asserts.
+        extra_act = [{
+            "name": "cool.cnb.yonder.BridgeActivity",
+            "exported": False,
+            "theme": "@android:style/Theme.Translucent.NoTitleBar",
+            "launch_mode": "standard",
+            "no_history": True,
+        }]
+        am.postprocess_apk_manifest(
+            apk,
+            **{
+                **kwargs,
+                "extra_activities": extra_act,
+                "extra_permissions": ["android.permission.POST_NOTIFICATIONS", "android.permission.FOREGROUND_SERVICE"],
+            },
+        )
+        am.assert_manifest_policy(
+            apk,
+            sdk_dir=self.tools["sdk"],
+            expected_activity_name="cool.cnb.yonder.YonderActivity",
+            expected_extra_activities=extra_act,
+            expected_extra_permissions=["android.permission.POST_NOTIFICATIONS", "android.permission.FOREGROUND_SERVICE"],
+        )
+        with self.assertRaises(RuntimeError):
+            am.assert_manifest_policy(
+                apk,
+                sdk_dir=self.tools["sdk"],
+                expected_extra_permissions=["android.permission.SEND_SMS"],
+            )
+        # find_built_classes_dex picks newest matching triple/profile build output.
+        out_dir = self.dir / "target" / "aarch64-linux-android" / "release" / "build" / "farwing-android" / "abc123" / "out"
+        out_dir.mkdir(parents=True)
+        dex_path = out_dir / "classes.dex"
+        dex_path.write_bytes(b"newest")
+        other = self.dir / "target" / "aarch64-linux-android" / "debug" / "build" / "farwing-android" / "zzz" / "out" / "classes.dex"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"older-other-profile")
+        os.utime(other, ns=(dex_path.stat().st_mtime_ns + 10_000_000, dex_path.stat().st_mtime_ns + 10_000_000))
+        found = am.find_built_classes_dex(self.dir / "target", profile="release", triple="aarch64-linux-android")
+        self.assertEqual(found, dex_path)
+        with self.assertRaises(RuntimeError):
+            am.find_built_classes_dex(self.dir / "empty_target", profile="release", triple="aarch64-linux-android")
 
     def test_refuses_to_swap_when_resources_table_differs(self):
         apk = self.build_plain_apk()
