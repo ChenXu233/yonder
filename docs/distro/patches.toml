@@ -541,9 +541,11 @@ status = "downstream-only"
 depends_on = ["YD-006"]
 source_commits = [
   "ea4b1871508a0c5fe78dba5ccf0cae33c4c95ab0",
+  "580864dcbe7326c9abba1c675a523011adf6de06",
 ]
 paths = [
   "android/native/src/contrast.rs",
+  "android/native/src/metrics.rs",
 ]
 include = "src/contrast.rs WCAG 纯函数与深/浅主题 19 色令牌（禁改桌面主题）。"
 exclude = "ui/theme.rs 及面板/ Viewer 控件替换、退后台音频与 TransferService Java 集成（随 W-13 后续提交补充来源）。"
