@@ -172,11 +172,18 @@ impl ControlChannel {
     /// because switching `RemoteInput` modes runs `release_locked`.
     pub fn sync_trackpad_cursor_policy(&self, want_cursor_capture: bool) {
         let active = self.cursor_remote_active.load(Ordering::Acquire);
+        let mouse = self.handle.mouse();
         if want_cursor_capture {
-            if self.state() != State::Holding {
+            // Never resurrect a suspended (`View`) session into Remote cursor capture.
+            if mouse.mode() == MouseMode::View || self.state() != State::Holding {
+                if mouse.mode() == MouseMode::View {
+                    if mouse.relative_mode() {
+                        mouse.set_relative_mode(false);
+                    }
+                    self.cursor_remote_active.store(false, Ordering::Release);
+                }
                 return;
             }
-            let mouse = self.handle.mouse();
             if mouse.mode() != MouseMode::Remote {
                 self.release_remote_inputs(&[]);
                 if let Err(error) = self.handle.set_mouse_mode(MouseMode::Remote) {
@@ -193,12 +200,15 @@ impl ControlChannel {
             }
         } else if active {
             self.release_remote_inputs(&[]);
-            if self.state() == State::Holding
+            // Only restore Local when still genuinely holding control and NOT
+            // suspended to View (`suspend_mouse_control` leaves state Viewing).
+            if mouse.mode() != MouseMode::View
+                && self.state() == State::Holding
                 && let Err(error) = self.handle.set_mouse_mode(MouseMode::Local)
             {
                 log::warn!("trackpad cursor policy could not restore Local: {error:#}");
             }
-            self.handle.mouse().set_relative_mode(false);
+            mouse.set_relative_mode(false);
             self.cursor_remote_active.store(false, Ordering::Release);
         }
     }
@@ -313,6 +323,78 @@ impl ControlChannel {
     pub fn release(&self) {
         if let Err(error) = self.handle.set_mouse_mode(MouseMode::View) {
             log::warn!("control could not be released: {error:#}");
+        }
+    }
+
+    /// Read-only access to the shared handle (same underlying `StreamControlHandle`).
+    pub(crate) fn handle(&self) -> &StreamControlHandle {
+        &self.handle
+    }
+
+    /// Session-local give-back ("交还控制") that preserves the user's in-memory
+    /// control intent:
+    /// `StreamControlHandle::suspend_mouse_control()` runs
+    /// `change_mouse_mode(View, user_choice=false, ask=false)` — it does NOT touch
+    /// `device_preferences.control_enabled`, does NOT `publish_device_preferences`,
+    /// and never writes Android `prefs.rs` to disk. Also disarms trackpad cursor
+    /// synthesis so no later policy tick switches back to `Local`/`Remote`.
+    pub(crate) fn suspend_control_session(&self) -> bool {
+        self.cursor_remote_active.store(false, Ordering::Release);
+        self.handle.mouse().set_relative_mode(false);
+        match self.handle.suspend_mouse_control() {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("control could not be suspended: {error:#}");
+                false
+            }
+        }
+    }
+
+    /// One upstream restore attempt (`StreamControlHandle::restore_input_control`).
+    /// Callers MUST gate this with `lifecycle_core::RestoreGate` and
+    /// `RestoreEpochGate` (at most once per connection epoch, never while menus,
+    /// annotation or IME transitions are active).
+    pub(crate) fn restore_input_control_once(&self) -> bool {
+        self.handle.restore_input_control().is_ok()
+    }
+
+    /// Live transport state from the shared viewer (`transport_connected`).
+    pub(crate) fn handle_transport_connected(&self) -> bool {
+        self.handle.transport_connected()
+    }
+
+    /// Whether the shared input channel is recovering from a transport loss.
+    pub(crate) fn transport_recovering(&self) -> bool {
+        self.handle.mouse().transport_recovering()
+    }
+
+    /// Raw `granted()` mapped to CONTROL capability (`None` until PERMISSIONS).
+    pub(crate) fn control_granted_opt(&self) -> Option<bool> {
+        self.handle.granted().map(|grants| {
+            grants
+                .iter()
+                .any(|cap| cap == farwing_protocol::caps::CONTROL)
+        })
+    }
+
+    pub(crate) fn mouse_mode(&self) -> MouseMode {
+        self.handle.mouse().mode()
+    }
+
+    pub(crate) fn holds_turn(&self) -> bool {
+        self.handle.participants().holds_control()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_control_enabled(&self) -> bool {
+        self.handle.device_preferences().control_enabled
+    }
+
+    /// Active refusal notice (upstream keeps `remote_notice` for 3s).
+    pub(crate) fn current_refusal(&self) -> Option<String> {
+        match self.state() {
+            State::Refused(why) if !why.trim().is_empty() => Some(why),
+            _ => None,
         }
     }
 

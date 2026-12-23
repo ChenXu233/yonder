@@ -442,7 +442,8 @@ async fn connect(
     let hud_counters = counters.clone();
     let hud_performance = initial_video.performance.clone();
     let hud_rtc = connection.session_peer().rtc.core().connection.clone();
-    let hud_task = tokio::spawn(async move {
+    // Guard binding lives to scope end and aborts `hud_task` if this future is aborted.
+    let _hud_task = AbortTaskOnDrop(tokio::spawn(async move {
         use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -460,7 +461,7 @@ async fn connect(
                 *hud = format!("{network}\n显示 {fps:.0} fps");
             }
         }
-    });
+    }));
     let videos_for_cleanup = videos.clone();
     let ui = ControllerSessionInfo {
         video: Some(initial_video.video),
@@ -471,13 +472,22 @@ async fn connect(
         performance: initial_video.performance.clone(),
     };
     if sender.send(Ok(ui)).is_err() {
-        hud_task.abort();
         connection.close().await?;
         return Ok(());
     }
     let result = connection.keep_alive(shutdown_rx).await;
-    hud_task.abort();
     videos_for_cleanup.shutdown();
     result?;
     Ok(())
+}
+
+/// Aborts the inner task when dropped (including when an outer `session_task`
+/// awaiting `keep_alive` is aborted on `ControllerApp::Drop`, where a bare
+/// `JoinHandle` would otherwise detach and leave the HUD loop running).
+struct AbortTaskOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }

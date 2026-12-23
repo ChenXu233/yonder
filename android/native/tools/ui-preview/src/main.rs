@@ -25,6 +25,9 @@ mod field_overlay;
 #[path = "../../../src/native_fields.rs"]
 mod native_fields;
 
+#[path = "../../../src/lifecycle_core.rs"]
+mod lifecycle_core;
+
 mod input_router {
     pub fn cancel_release_pos(pos: egui::Pos2) -> egui::Pos2 {
         pos
@@ -472,6 +475,26 @@ fn draw(ui: &mut egui::Ui, state: &mut State) {
                 held_by: None,
                 mode: ui::gesture::Mode::Trackpad,
             };
+            let preview_capsule = if state.controlling {
+                lifecycle_core::CapsuleView {
+                    kind: lifecycle_core::CapsuleKind::Controlling,
+                    tap: lifecycle_core::CapsuleTapAction::SuspendControl,
+                    reason_code: None,
+                    detail: None,
+                }
+            } else {
+                lifecycle_core::CapsuleView {
+                    kind: lifecycle_core::CapsuleKind::ViewOnly,
+                    tap: lifecycle_core::CapsuleTapAction::RequestControl,
+                    reason_code: None,
+                    detail: None,
+                }
+            };
+            ui::viewer::set_capsule_overlay(ui.ctx(), Some(preview_capsule));
+            ui::viewer::set_orientation_choice_for_ui(
+                ui.ctx(),
+                lifecycle_core::ViewerOrientationChoice::FollowSystem,
+            );
             let preview_zoom = state.viewer.viewport.zoom;
             ui::viewer::picture(
                 ui,

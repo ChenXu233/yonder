@@ -56,8 +56,10 @@ Android 当前只提供主控。
 - **观看页返回不直接断开会话**：连接中按返回取消连接；本地画面放大时先「还原缩放」回到 1× 全图；随后按 HUD 当前显隐唤出或收起工具栏（HUD 隐藏时按返回优先唤出工具栏）。显式离开观看页（离开入口或面板中的离开/断开操作）走统一离开门禁 `request_leave_session`：若 `FileManager` 有活动传输任务，弹出固定三按钮模态框——「继续后台」（保留会话与 `FileManager` 后台传输、释放远端输入并回设备详情页）、「取消传输并退出」（取消全部活动传输任务并结束会话）、「取消离开」（关闭弹窗留在当前画面，再按返回、Esc 或点遮罩也只关弹窗）；无活动传输时立即结束会话并按目标返回设备详情页或设备列表。
 - 设备根页（Devices）与登录页（SignIn）按返回调用系统 `moveTaskToBack` 将任务退到后台，不销毁会话、不清除已保存登录状态。设备详情页（Device）返回设备列表（若有该会话的活动后台传输同样先经离开确认门禁）；声音、屏幕/摄像头、显示与拓扑子页面按返回回来源页；设置页有未提交数值草稿先强制按草稿 Id 提交、有分类子页先回分类列表、再离开设置；文件页弹窗/表单与来源导航同上。
 
-- 触控板指针显示在画面内。失去控制权时快捷键面板关闭。
-- 屏幕旋转和外接键盘变化由 Activity 接管，观看中横竖屏互换会按新尺寸发起重连。
+- 触控板模式显示远端画面内的合成光标与本地淡出触点圈（不画独立本地白箭头）。失去控制权时快捷键面板关闭。
+- **旋转与配置变化不拆会话**：Activity 在 `config_changes` 中接管 `orientation`/`screenSize`/`screenLayout`/`smallestScreenSize`/`uiMode`/`density`/`fontScale`/`locale`/`layoutDirection`/`colorMode` 等变化，不销毁重建 Activity。观看中横竖屏互换只按新视野更新本地 letterbox/视图，**绝不调用 `start_connect` 重连、不重建 `transport` 或 `FileManager`、不中断文件传输、不丢未提交草稿**；本地缩放比例与中心语义保持（切换被控屏幕仍自动回全图）。
+- **Viewer 临时方向锁**：观看页操作面板首段提供「屏幕方向」三选项（`跟随系统` / `锁定横屏` / `锁定竖屏`），分别对应 `ActivityInfo` 的 `FULL_USER`(13) / `LANDSCAPE`(0) / `PORTRAIT`(1)。该选择只在当前会话内存中有效（`orientation_choice`，不写入 `Preferences`），离开观看页、结束会话或应用销毁时立即恢复 `13`（`fullUser`，尊重系统旋转锁）。
+- **资源与任务析构兜底**：`Drop for ControllerApp` 先取消全部取消令牌再 `abort` 所有后台任务句柄（presence/login/restore/refresh/probe/session），随后释放远端输入与本地触控板/latch 按住态，执行 `FileManager::shutdown`、`videos.shutdown`、`transport.close_gracefully`、控制挂起与音频释放，幂等 `overlay_bridge.cleanup()`（销毁原生 `FieldOverlay` 并 detach `InsetsBridge`），Android 上恢复系统栏/清除常亮/方向恢复 13 并清弱 Activity 引用。**`Drop` 绝不写偏好磁盘（`DROP_SAVES_PREFERENCES = false`）、绝不 `block_on`**。`net/rtc.rs` 的 HUD 指标循环用 `AbortTaskOnDrop` 守卫，外层会话任务被 abort 时自动一并停止，不会残留每秒空转的僵尸任务。
 
 观看设置的人体工程学参照电脑端（左侧分类导航 + `menu_row` / `switch_row` / 子页选择列表），按触屏尺寸放大：
 顶部是单行四分类栏「画质 / 编码 / 声音 / 扩展」，切换分类时内容区各自保留独立的滚动位置；分组卡片内行与行用细分隔线相连，
@@ -81,8 +83,13 @@ Android 当前只提供主控。
 没有权限；申请被拒的原因（`not_allowed`、`held`、`shared`、`declined`、`unavailable`）会翻成
 中文显示在读数行。
 
-两种方式在整个连接期间保持不变，不能中途切换：观看页不提供取权或交还控制的入口。要换一种
-方式，先「断开连接」回到设备页重新选择；横竖屏切换或「重连」沿用本次的方式。
+初始连接意图由设备页「控制」（自动申请控制权）或「观看」（只看不申请）决定；**同一会话内可以
+不拆连接地申请或交还控制**（不结束视频、不中断 `FileManager` 文件传输）：
+
+- **四态常驻控制胶囊**：Viewer 在安全区内显示常驻控制胶囊并加入 `Layout.capsules`（自动纳入 `Layout::regions()`，所有画布触点归属与 `ui_rects` 命中均排除它，点击不穿透远端），高度 ≥48dp，**不随 HUD 4 秒自动隐藏而消失**。胶囊由 `lifecycle_core::classify_capsule` 输出四态：控制中（点击交还）、仅观看（点击申请控制）、取权中（等待应答/连接恢复）、控制不可用或被拒（显示具体原因如被他人持有、无控制权限、传输恢复中，附允许的「重试申请」）。被拒原因由 `RefusalLatch` 跨 HUD 隐藏与通知 TTL 保留，拿到控制权或离开会话才清除；顶栏控制状态标签与胶囊同源。
+- **申请控制**：按 `plan_request_strategy` 决策——无 `CONTROL` 能力（`granted == Some(false)`）直接禁用申请并显示原因；默认 `TakeLocal` 走 `control.take()`（`MouseMode::Local` 绝对指针 + neutral 光标确认，与触屏坐标模型一致）并把会话内控制标记置为控制态；深链等外部入口不调用申请接口。触控板光标合成策略在持权且触控板模式下重新生效。
+- **交还控制**：严格按 `release_control_steps()` 顺序——先 `release_remote_inputs` 在仍持令牌时把线上全部已按鼠标键/键盘/触点释放（并清触控板本地按住态），再 `suspend_control_session()`（`suspend_mouse_control()`）。`suspend_mouse_control` 不会把内存 `device_preferences.control_enabled` 改为 `false`、也不触发偏好 publish，Android 侧也不写磁盘 `Preferences`；同时清理 Trackpad 光标合成状态但**不会把鼠标模式改回 `Local`**，保证交还后真正处于观看态。后续同会话内可再次点击申请控制。
+- **瞬断恢复控制权（`restore_input_control`）**：每个恢复连接周期（按会话代次变化或 `transport_connected` `false→true` 边沿划分的 epoch，由 `RestoreEpochGate` 计数）最多调用一次上游 `StreamControlHandle::restore_input_control()`。调用前必须通过 `RestoreGate` 全部门禁：会话活跃、传输已连接、会话 ready、已出首帧、窗口有焦点，且没有打开菜单/工具面板/sheet、画笔标注开启或切换中（上游在此态会清 pending 甚至禁用鼠标）、剪贴板阻断卡片或输入法切换过渡。门禁暂不满足时不消费本 epoch 机会，条件满足后再尝试；上游内部已保证多人房间不自动夺权，若未恢复则常驻胶囊提供一键手动申请。
 
 画面支持本地放大观看（只改变手机上的视野缩放与位置，不修改被控端分辨率、不触发重连或改协议坐标）。拿到控制权后两种操作方式：
 

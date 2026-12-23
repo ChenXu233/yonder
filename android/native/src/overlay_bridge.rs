@@ -1070,12 +1070,28 @@ impl OverlayBridge {
     }
 }
 
-impl Drop for OverlayBridge {
-    fn drop(&mut self) {
+impl OverlayBridge {
+    /// Idempotent teardown for `ControllerApp::Drop`: drops the native Android
+    /// overlay (whose `Drop` calls `FieldOverlay.destroy()` and
+    /// `InsetsBridge.detach(Activity)`), clears focus/touch blocks and queues.
+    pub fn cleanup(&mut self) {
+        self.focused_key = None;
+        self.focused_keys.clear();
+        self.touch_block_rects_pt.clear();
+        self.field_rects_px.clear();
+        self.actions.clear();
+        self.ops.clear();
         #[cfg(target_os = "android")]
         {
             self.android = None;
+            self.android_activity_ptr = std::ptr::null_mut();
         }
+    }
+}
+
+impl Drop for OverlayBridge {
+    fn drop(&mut self) {
+        self.cleanup();
     }
 }
 

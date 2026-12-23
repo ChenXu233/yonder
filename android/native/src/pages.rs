@@ -384,6 +384,9 @@ impl crate::ControllerApp {
                             control.send_actions(actions);
                         }
                     };
+                    let capsule_view = self.capsule_view_for_app(self.chrome.visible());
+                    ui::viewer::set_capsule_overlay(ui.ctx(), capsule_view);
+                    ui::viewer::set_orientation_choice_for_ui(ui.ctx(), self.orientation_choice);
                     ui::viewer::picture(
                         ui,
                         &mut self.viewer,
@@ -548,6 +551,25 @@ impl crate::ControllerApp {
                 if action.consumed_latch {
                     self.latched.clear();
                     self.chrome.hold();
+                }
+                if let Some(choice) = action.orientation_choice {
+                    self.set_orientation_choice(choice);
+                    self.chrome.hold();
+                    ui.ctx().request_repaint();
+                }
+                if let Some(tap) = action.capsule_tap {
+                    match tap {
+                        crate::lifecycle_core::CapsuleTapAction::SuspendControl => {
+                            self.release_control_session();
+                        }
+                        crate::lifecycle_core::CapsuleTapAction::RequestControl
+                        | crate::lifecycle_core::CapsuleTapAction::RetryRequest => {
+                            let _ = self.request_control_session();
+                        }
+                        crate::lifecycle_core::CapsuleTapAction::None => {}
+                    }
+                    self.chrome.hold();
+                    ui.ctx().request_repaint();
                 }
 
                 let target = self.viewer.viewport.full_rect(area, self.video_size);

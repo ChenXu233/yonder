@@ -20,6 +20,7 @@ use super::theme::{self, ACCENT_LIGHT, MUTED, SMALL, TEXT, TINY};
 use super::trackpad::{self, Trackpad};
 use super::transport::Tier;
 use super::viewport::{Viewport, ZoomPreset};
+use crate::lifecycle_core::{CapsuleKind, CapsuleTapAction, CapsuleView, ViewerOrientationChoice};
 use std::collections::BTreeMap;
 
 /// What the viewer's controls asked for.
@@ -60,6 +61,10 @@ pub struct ViewerAction {
     pub files: bool,
     /// Keep the HUD timer alive while a control is in use.
     pub interacting: bool,
+    /// Session-local orientation choice picked in the operations sheet (memory only).
+    pub orientation_choice: Option<ViewerOrientationChoice>,
+    /// Tap on the resident control capsule.
+    pub capsule_tap: Option<CapsuleTapAction>,
 }
 
 /// Everything the viewer draws from.
@@ -147,6 +152,52 @@ impl Control {
             ControlState::Asking => "请求中…",
             _ => "观看中",
         }
+    }
+
+    /// Control label kept in sync with the four-state capsule when present so a
+    /// refusal or denied capability never masquerades as plain "观看中".
+    fn word_for(&self, capsule: Option<&CapsuleView>, lang_en: bool) -> String {
+        if let Some(cv) = capsule {
+            match cv.kind {
+                CapsuleKind::Controlling => {
+                    return (if lang_en { "Controlling" } else { "控制中" }).to_owned();
+                }
+                CapsuleKind::Requesting => {
+                    return (if cv.reason_code == Some("transport_recovering") {
+                        if lang_en {
+                            "Recovering…"
+                        } else {
+                            "恢复中…"
+                        }
+                    } else if lang_en {
+                        "Requesting…"
+                    } else {
+                        "请求中…"
+                    })
+                    .to_owned();
+                }
+                CapsuleKind::Unavailable => {
+                    return (if cv.reason_code == Some("capability_denied") {
+                        if lang_en {
+                            "No permission"
+                        } else {
+                            "无权限"
+                        }
+                    } else if cv.reason_code == Some("disconnected") {
+                        if lang_en { "Offline" } else { "未连接" }
+                    } else if lang_en {
+                        "Refused"
+                    } else {
+                        "被拒"
+                    })
+                    .to_owned();
+                }
+                CapsuleKind::ViewOnly => {
+                    return (if lang_en { "View only" } else { "仅观看" }).to_owned();
+                }
+            }
+        }
+        self.word().to_owned()
     }
 }
 
@@ -442,6 +493,11 @@ impl ViewerState {
         self.sheet = None;
     }
 
+    #[cfg(test)]
+    pub fn set_sheet_for_test(&mut self, sheet: Option<Sheet>) {
+        self.sheet = sheet;
+    }
+
     pub fn reset_zoom(&mut self) {
         self.viewport.reset();
         self.hint_until = None;
@@ -459,13 +515,251 @@ pub(crate) fn zoom_pill_rect(area: Rect) -> Rect {
 
 const KEY_COLUMNS: usize = 5;
 
+#[derive(Clone, Copy, Debug)]
+struct CapsuleStrings {
+    controlling_give_back: &'static str,
+    view_only_request: &'static str,
+    acquiring: &'static str,
+    transport_recovering: &'static str,
+    no_permission: &'static str,
+    disconnected: &'static str,
+    refused_prefix: &'static str,
+    retry: &'static str,
+    orientation_title: &'static str,
+    orient_follow: &'static str,
+    orient_landscape: &'static str,
+    orient_portrait: &'static str,
+}
+
+fn capsule_strings(lang_en: bool) -> CapsuleStrings {
+    if lang_en {
+        CapsuleStrings {
+            controlling_give_back: "Controlling · Give back",
+            view_only_request: "View only · Request",
+            acquiring: "Acquiring control…",
+            transport_recovering: "Transport recovering…",
+            no_permission: "No control permission",
+            disconnected: "Offline · control unavailable",
+            refused_prefix: "Control refused",
+            retry: "Retry",
+            orientation_title: "Screen orientation",
+            orient_follow: "System",
+            orient_landscape: "Landscape",
+            orient_portrait: "Portrait",
+        }
+    } else {
+        CapsuleStrings {
+            controlling_give_back: "控制中 · 点击交还",
+            view_only_request: "仅观看 · 申请控制",
+            acquiring: "正在获取控制权…",
+            transport_recovering: "传输恢复中…",
+            no_permission: "无控制权限",
+            disconnected: "未连接 · 控制不可用",
+            refused_prefix: "控制权被拒",
+            retry: "重试申请",
+            orientation_title: "屏幕方向",
+            orient_follow: "跟随系统",
+            orient_landscape: "锁定横屏",
+            orient_portrait: "锁定竖屏",
+        }
+    }
+}
+
+/// Display text for a capsule; structured branching uses `kind`/`reason_code`
+/// and tap handling uses `tap`, never this text.
+pub(crate) fn capsule_label(view: &CapsuleView, lang_en: bool) -> String {
+    let s = capsule_strings(lang_en);
+    match view.kind {
+        CapsuleKind::Controlling => s.controlling_give_back.to_owned(),
+        CapsuleKind::ViewOnly => s.view_only_request.to_owned(),
+        CapsuleKind::Requesting => {
+            if view.reason_code == Some("transport_recovering") {
+                s.transport_recovering.to_owned()
+            } else {
+                s.acquiring.to_owned()
+            }
+        }
+        CapsuleKind::Unavailable => match view.reason_code {
+            Some("capability_denied") => s.no_permission.to_owned(),
+            Some("disconnected") => s.disconnected.to_owned(),
+            Some("transport_recovering") => s.transport_recovering.to_owned(),
+            _ if view.tap == CapsuleTapAction::RetryRequest => {
+                let reason = view
+                    .detail
+                    .as_deref()
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or(s.refused_prefix);
+                format!("{reason} · {}", s.retry)
+            }
+            _ => s.refused_prefix.to_owned(),
+        },
+    }
+}
+
+fn capsule_overlay_id() -> egui::Id {
+    egui::Id::new("yonder-viewer-control-capsule-overlay")
+}
+
+fn orientation_choice_id() -> egui::Id {
+    egui::Id::new("yonder-viewer-orientation-choice")
+}
+
+/// Publish the current frame's capsule view to `picture` (same-pass temp data,
+/// like `set_safe_top_margin`). `None` hides the capsule.
+pub fn set_capsule_overlay(ctx: &egui::Context, view: Option<CapsuleView>) {
+    ctx.data_mut(|d| d.insert_temp(capsule_overlay_id(), view));
+}
+
+fn capsule_overlay(ctx: &egui::Context) -> Option<CapsuleView> {
+    ctx.data(|d| {
+        d.get_temp::<Option<CapsuleView>>(capsule_overlay_id())
+            .flatten()
+    })
+}
+
+pub fn set_orientation_choice_for_ui(ctx: &egui::Context, choice: ViewerOrientationChoice) {
+    ctx.data_mut(|d| d.insert_temp(orientation_choice_id(), choice));
+}
+
+fn orientation_choice_for_ui(ctx: &egui::Context) -> ViewerOrientationChoice {
+    ctx.data(|d| {
+        d.get_temp::<ViewerOrientationChoice>(orientation_choice_id())
+            .unwrap_or_default()
+    })
+}
+
+/// Picks a slot inside `hud.safe` for a 48dp-high capsule of `size` that never
+/// intersects HUD chrome (`bar`/`rail`/`handle`/`sheet`/`readout`), the screen
+/// mouse pad, the zoom pill or an already-placed capsule, keeping ≥8dp clearance
+/// (4dp expansion on each side) where a free slot exists.
+pub(crate) fn control_capsule_rect(
+    hud: &Layout,
+    pad: Option<Rect>,
+    pill: Option<Rect>,
+    size: Vec2,
+) -> Rect {
+    let safe = hud.safe;
+    if !safe.is_positive() {
+        return Rect::NOTHING;
+    }
+    let w = size.x.max(1.0).min(safe.width());
+    let h = size.y.max(1.0).min(safe.height());
+    let mut occupied: Vec<Rect> = hud.regions().collect();
+    if let Some(p) = pad {
+        occupied.push(p);
+    }
+    if let Some(p) = pill {
+        occupied.push(p);
+    }
+    let occupied: Vec<Rect> = occupied
+        .into_iter()
+        .filter(|r| r.is_positive())
+        .map(|r| r.expand(4.0))
+        .collect();
+
+    let pad_top = pad.filter(|p| p.is_positive()).map(|p| p.top());
+    let y_above_pad = pad_top.map_or(safe.bottom() - h - 8.0, |pt| pt - 8.0 - h);
+    let y_under_bar = hud.bar.map_or(safe.top() + 8.0, |b| b.bottom() + 8.0);
+    let y_below_readout = hud
+        .readout
+        .map_or(y_under_bar, |r| (r.bottom() + 8.0).max(y_under_bar));
+    let raw_cands = [
+        pos2(safe.left() + 8.0, y_above_pad),
+        pos2(safe.right() - w - 8.0, y_under_bar),
+        pos2(safe.left() + 8.0, y_below_readout),
+        pos2(safe.left() + 8.0, safe.bottom() - h - 8.0),
+        pos2(safe.right() - w - 8.0, safe.bottom() - h - 8.0),
+    ];
+    let clamp_in_safe = |pos: Pos2| {
+        let x = pos
+            .x
+            .clamp(safe.left(), (safe.right() - w).max(safe.left()));
+        let y = pos.y.clamp(safe.top(), (safe.bottom() - h).max(safe.top()));
+        Rect::from_min_size(pos2(x, y), vec2(w, h))
+    };
+    for c in raw_cands {
+        let rect = clamp_in_safe(c);
+        if occupied.iter().all(|o| rect.intersect(*o).area() <= 0.0) {
+            return rect;
+        }
+    }
+    clamp_in_safe(raw_cands[0])
+}
+
+#[cfg(test)]
+fn capsule_rect_id() -> egui::Id {
+    egui::Id::new("yonder-viewer-last-capsule-rect")
+}
+
+/// Last painted capsule rect (test inspection).
+#[cfg(test)]
+pub fn last_capsule_rect(ctx: &egui::Context) -> Option<Rect> {
+    ctx.data(|d| d.get_temp::<Rect>(capsule_rect_id()))
+}
+
+fn paint_control_capsule(ui: &mut egui::Ui, rect: Rect, view: &CapsuleView, lang_en: bool) -> bool {
+    #[cfg(test)]
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(capsule_rect_id(), rect));
+    let label = capsule_label(view, lang_en);
+    let response = ui.interact(rect, ui.id().with("viewer-control-capsule"), Sense::click());
+    let a11y_label = label.clone();
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            a11y_label.clone(),
+        )
+    });
+    if ui.is_rect_visible(rect) {
+        let (fill, accent) = match view.kind {
+            CapsuleKind::Controlling => (Color32::from_rgb(18, 62, 54), theme::GREEN),
+            CapsuleKind::ViewOnly => (
+                Color32::from_rgba_unmultiplied(19, 25, 35, 245),
+                ACCENT_LIGHT,
+            ),
+            CapsuleKind::Requesting => (
+                Color32::from_rgba_unmultiplied(24, 28, 36, 245),
+                theme::AMBER,
+            ),
+            CapsuleKind::Unavailable => {
+                (Color32::from_rgba_unmultiplied(30, 24, 30, 245), theme::RED)
+            }
+        };
+        ui.painter().rect_filled(rect, 10.0, fill);
+        ui.painter()
+            .rect_stroke(rect, 10.0, Stroke::new(1.2, accent), StrokeKind::Inside);
+        ui.painter()
+            .circle_filled(pos2(rect.left() + 14.0, rect.center().y), 3.5, accent);
+        let text_clip = Rect::from_min_max(
+            pos2(rect.left() + 24.0, rect.top() + 2.0),
+            pos2(
+                (rect.right() - 8.0).max(rect.left() + 25.0),
+                rect.bottom() - 2.0,
+            ),
+        );
+        let p = ui.painter().with_clip_rect(text_clip);
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(label, FontId::proportional(12.5), TEXT);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(text_clip.width());
+        let galley = p.layout_job(job);
+        p.galley(
+            pos2(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            TEXT,
+        );
+    }
+    response.clicked()
+}
+
 /// The sheet's content height, so the layout can keep it on screen: one
 /// caption per section, one row per row of chips, and the gaps between.
 fn sheet_height(sheet: Sheet, view: &Picture<'_>) -> f32 {
     match sheet {
         Sheet::Operations => {
             let sections = panels::operations(view.control.holding());
-            let mut height = 0.0;
+            // Orientation section (caption + 48dp row), placed first.
+            let mut height = layout::CAPTION + layout::GAP + 48.0 + layout::GAP;
             for section in sections {
                 height += layout::GAP; // the space after the previous section
                 height += layout::CAPTION; // the heading
@@ -783,6 +1077,22 @@ pub fn picture(
     } else {
         None
     };
+    // Resident control capsule: registered in `hud` BEFORE `ui_rects` and `drive`
+    // so `hud.regions()`/`contains()` exclude it from remote touches and clicks.
+    let capsule_overlay_view = capsule_overlay(ui.ctx());
+    let capsule_lang_en = crate::native_fields::lang_en(ui.ctx());
+    if let Some(cv) = capsule_overlay_view.as_ref() {
+        let label = capsule_label(cv, capsule_lang_en);
+        let text_w = ui
+            .painter()
+            .layout_no_wrap(label, FontId::proportional(12.5), TEXT)
+            .size()
+            .x;
+        let max_w = (hud.safe.width() - 8.0).max(48.0);
+        let width = (text_w + 40.0).clamp(132.0, 280.0).min(max_w);
+        let cr = control_capsule_rect(&hud, pad_rect, pill_rect, vec2(width, 48.0));
+        hud.add_capsule(cr);
+    }
     // Native bar bounds + egui status strip + native field rects: never reach remote.
     let block_extra = crate::native_fields::all_touch_block_rects(ui.ctx());
     let mut drive_extra: Vec<Rect> = pad_slice.clone();
@@ -1017,6 +1327,13 @@ pub fn picture(
                 *tapped = true;
             }
         }
+    }
+
+    if let (Some(cv), Some(&cr)) = (capsule_overlay_view.as_ref(), hud.capsules.last())
+        && paint_control_capsule(ui, cr, cv, capsule_lang_en)
+    {
+        action.capsule_tap = Some(cv.tap);
+        action.interacting = true;
     }
 
     if let Some(preset) = action.zoom_preset.take() {
@@ -1291,13 +1608,16 @@ fn bar_tools(
     let left = back.map_or(bar.left() + 12.0, |rect| rect.right() + 4.0);
     let mut right = bar.right() - 12.0;
     // The control word goes on the right, in the colour of what it means.
-    let word = view.control.word();
-    let color = if view.control.holding() {
-        theme::GREEN
-    } else if view.control.state == ControlState::Asking {
-        theme::AMBER
-    } else {
-        ACCENT_LIGHT
+    let capsule = capsule_overlay(ui.ctx());
+    let lang_en = crate::native_fields::lang_en(ui.ctx());
+    let word = view.control.word_for(capsule.as_ref(), lang_en);
+    let color = match capsule.as_ref().map(|c| c.kind) {
+        Some(CapsuleKind::Controlling) => theme::GREEN,
+        Some(CapsuleKind::Requesting) | Some(CapsuleKind::Unavailable) => theme::AMBER,
+        Some(CapsuleKind::ViewOnly) => ACCENT_LIGHT,
+        None if view.control.holding() => theme::GREEN,
+        None if view.control.state == ControlState::Asking => theme::AMBER,
+        None => ACCENT_LIGHT,
     };
     let note = p.text(
         pos2(right, bar.center().y),
@@ -1415,7 +1735,10 @@ fn section(ui: &mut egui::Ui, section: &Section, view: &Picture<'_>, action: &mu
     let note = match section.readout {
         panels::Readout::None => String::new(),
         panels::Readout::Zoom => format!("{:.1}×", view.zoom),
-        panels::Readout::Control => view.control.word().to_owned(),
+        panels::Readout::Control => view.control.word_for(
+            capsule_overlay(ui.ctx()).as_ref(),
+            crate::native_fields::lang_en(ui.ctx()),
+        ),
         panels::Readout::Stream => {
             if view.limit.is_empty() {
                 view.summary.to_owned()
@@ -1493,12 +1816,47 @@ fn picked(slot: Slot, view: &Picture<'_>) -> bool {
     }
 }
 
+/// Session-local screen orientation row (≥48dp chips, ≥8dp gaps), top of sheet.
+fn orientation_section(ui: &mut egui::Ui, action: &mut ViewerAction) {
+    let strings = capsule_strings(crate::native_fields::lang_en(ui.ctx()));
+    caption(ui, strings.orientation_title, "", MUTED);
+    let choice = orientation_choice_for_ui(ui.ctx());
+    let labels = [
+        strings.orient_follow,
+        strings.orient_landscape,
+        strings.orient_portrait,
+    ];
+    let choices = [
+        ViewerOrientationChoice::FollowSystem,
+        ViewerOrientationChoice::Landscape,
+        ViewerOrientationChoice::Portrait,
+    ];
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+    let stride = (rect.width() + 8.0) / 3.0;
+    let cell_w = (stride - 8.0).max(1.0);
+    for (i, (label, c)) in labels.iter().zip(choices.iter()).enumerate() {
+        let r = Rect::from_min_size(rect.min + vec2(i as f32 * stride, 0.0), vec2(cell_w, 48.0));
+        let picked = choice == *c;
+        if chip(
+            ui,
+            r,
+            label,
+            picked,
+            if picked { ACCENT_LIGHT } else { TEXT },
+        ) {
+            action.orientation_choice = Some(*c);
+            action.interacting = true;
+        }
+    }
+}
+
 fn operations_sheet(ui: &mut egui::Ui, rect: Rect, view: &Picture<'_>, action: &mut ViewerAction) {
     let sections = panels::operations(view.control.holding());
     let reserve = layout::ROW + layout::GAP;
     let body_bottom = (rect.bottom() - reserve).max(rect.top());
     let body_rect = Rect::from_min_max(rect.min, pos2(rect.max.x, body_bottom));
     sheet(ui, body_rect, "operations", |ui| {
+        orientation_section(ui, action);
         for piece in sections {
             section(ui, piece, view, action);
         }
@@ -2343,6 +2701,7 @@ mod tests {
                 let before = ui.cursor().top();
                 match sheet {
                     Sheet::Operations => {
+                        orientation_section(ui, &mut action);
                         for piece in panels::operations(holding) {
                             section(ui, piece, view, &mut action);
                         }
@@ -4160,5 +4519,377 @@ mod tests {
         h.pointer_click(collapse_btn.center());
         assert!(!h.state.mouse_pad_open);
         assert!(h.state.touch_owners.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod w11_capsule_tests {
+    use super::*;
+    use crate::lifecycle_core::{
+        CapsuleKind, CapsuleTapAction, CapsuleView, ViewerOrientationChoice,
+    };
+
+    fn sample_view(kind: CapsuleKind) -> CapsuleView {
+        let (tap, reason_code) = match kind {
+            CapsuleKind::Controlling => (CapsuleTapAction::SuspendControl, None),
+            CapsuleKind::ViewOnly => (CapsuleTapAction::RequestControl, None),
+            CapsuleKind::Requesting => (CapsuleTapAction::None, Some("asking_token")),
+            CapsuleKind::Unavailable => (CapsuleTapAction::RetryRequest, Some("refused")),
+        };
+        CapsuleView {
+            kind,
+            tap,
+            reason_code,
+            detail: if kind == CapsuleKind::Unavailable {
+                Some("他人持有控制权".to_owned())
+            } else {
+                None
+            },
+        }
+    }
+
+    #[test]
+    fn capsule_regions_and_geometry_never_overlap_hud_across_sizes() {
+        let picture_size = vec2(1920.0, 1080.0);
+        for (w, h) in [(640.0, 360.0), (1080.0, 2400.0), (411.0, 891.0)] {
+            let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+            for chrome in [true, false] {
+                for sheet in [None, Some(Sheet::Operations)] {
+                    let mut hud = Layout::new_in_safe_area(
+                        layout::Input {
+                            area,
+                            size: picture_size,
+                            chrome,
+                            tools: if chrome { 4 } else { 0 },
+                            sheet,
+                            sheet_height: 420.0,
+                        },
+                        area.shrink(4.0),
+                    );
+                    if chrome {
+                        hud.readout = Some(Rect::from_min_size(
+                            pos2(
+                                hud.safe.left(),
+                                hud.bar.map_or(hud.safe.top(), |b| b.bottom()) + 5.0,
+                            ),
+                            vec2(180.0, 60.0),
+                        ));
+                    }
+                    let pad = Some(mouse_pad_bounds(hud.safe, false));
+                    let pill = Some(zoom_pill_rect(hud.safe));
+                    let cr = control_capsule_rect(&hud, pad, pill, vec2(216.0, 48.0));
+                    hud.add_capsule(cr);
+
+                    assert!((cr.height() - 48.0).abs() < 1e-3, "48dp height: {cr:?}");
+                    assert!(cr.width() >= 48.0);
+                    assert!(hud.regions().any(|r| r == cr), "capsule in regions()");
+                    assert!(hud.contains(cr.center()), "capsule center owned by UI");
+                    assert!(
+                        hud.safe.contains(cr.min) && hud.safe.contains(cr.max),
+                        "inside safe: {cr:?} in {}",
+                        hud.safe
+                    );
+                    for r in [hud.bar, hud.rail, hud.handle, hud.sheet, hud.readout]
+                        .into_iter()
+                        .flatten()
+                    {
+                        assert!(
+                            cr.intersect(r).area() <= 0.0,
+                            "capsule {cr:?} overlaps hud part {r:?} on {w}x{h} chrome={chrome}"
+                        );
+                    }
+                    if let Some(p) = pad {
+                        assert!(cr.intersect(p).area() <= 0.0, "capsule overlaps mouse pad");
+                    }
+                    if let Some(p) = pill {
+                        assert!(cr.intersect(p).area() <= 0.0, "capsule overlaps zoom pill");
+                    }
+
+                    // Touch start/move/end strictly inside capsule never drives remote.
+                    let mut g = Gesture::default();
+                    g.set_mode(gesture::Mode::Direct);
+                    let _ = g.set_holding(true);
+                    let mut mouse = Mouse::default();
+                    let p = cr.center();
+                    let touch = |phase| Event::Touch {
+                        device_id: egui::TouchDeviceId(0),
+                        id: egui::TouchId(7),
+                        phase,
+                        pos: p,
+                        force: None,
+                    };
+                    let events = [
+                        touch(TouchPhase::Start),
+                        touch(TouchPhase::Move),
+                        touch(TouchPhase::End),
+                    ];
+                    let mut owners = BTreeMap::new();
+                    let out = super::drive(
+                        &events,
+                        &mut g,
+                        &mut mouse,
+                        hud.area,
+                        hud.target,
+                        true,
+                        &hud,
+                        None,
+                        &[],
+                        &mut owners,
+                        false,
+                    );
+                    assert!(
+                        out.is_empty(),
+                        "capsule touch never emits remote actions: {out:?}"
+                    );
+                    assert!(!g.active(), "touch on capsule never starts canvas gesture");
+                }
+            }
+        }
+    }
+
+    fn walk_texts(sh: &egui::Shape, label: &str, out: &mut Vec<Rect>) {
+        match sh {
+            egui::Shape::Text(t) if t.galley.job.text.contains(label) => {
+                out.push(t.visual_bounding_rect());
+            }
+            egui::Shape::Vec(v) => {
+                for x in v {
+                    walk_texts(x, label, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn find_text_rect(out: &egui::FullOutput, label: &str) -> Option<Rect> {
+        let mut found = Vec::new();
+        for c in &out.shapes {
+            walk_texts(&c.shape, label, &mut found);
+        }
+        found.into_iter().next()
+    }
+
+    fn run_picture(
+        ctx: &egui::Context,
+        size: Vec2,
+        events: Vec<Event>,
+        state: &mut ViewerState,
+        action: &mut ViewerAction,
+        tapped: &mut bool,
+        gesture: &mut Gesture,
+        sent: &mut Vec<Action>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.set_pixels_per_point(1.0);
+        let tex = ctx.load_texture(
+            "w11-test-picture",
+            egui::ColorImage::filled([8, 8], Color32::GRAY),
+            egui::TextureOptions::LINEAR,
+        );
+        let mut out = ctx.run_ui(input, |ui| {
+            let view = Picture {
+                texture: Some(&tex),
+                size: vec2(1920.0, 1080.0),
+                connecting: false,
+                status: "status",
+                stats: "stats",
+                summary: "summary",
+                limit: "",
+                held: Tier::High,
+                typing: Typing::Direct,
+                error: "",
+                chrome: true,
+                alias: "PC".to_owned(),
+                control: Control {
+                    state: ControlState::Viewing,
+                    granted: true,
+                    held_by: None,
+                    mode: gesture::Mode::Direct,
+                },
+                zoom: 1.0,
+                smart_gestures: true,
+                two_finger_right: true,
+                haptics: true,
+                trackpad_sensitivity: 1.0,
+                trackpad_natural_scroll: false,
+                trackpad_accel: 1,
+                latched: &[],
+            };
+            let mut send = |a: &[Action]| sent.extend_from_slice(a);
+            picture(
+                ui,
+                state,
+                view,
+                action,
+                tapped,
+                Some(gesture),
+                None,
+                &[],
+                &mut send,
+            );
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn picture_capsule_click_emits_capsule_tap_not_canvas_or_hud_toggle() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        crate::native_fields::set_lang_en(&ctx, false);
+        let cv = sample_view(CapsuleKind::ViewOnly);
+        set_capsule_overlay(&ctx, Some(cv.clone()));
+        let size = vec2(640.0, 360.0);
+        let mut state = ViewerState::default();
+        let mut action = ViewerAction::default();
+        let mut tapped = false;
+        let mut gesture = Gesture::default();
+        let mut sent = Vec::new();
+
+        let _ = run_picture(
+            &ctx,
+            size,
+            vec![],
+            &mut state,
+            &mut action,
+            &mut tapped,
+            &mut gesture,
+            &mut sent,
+        );
+        let cr = last_capsule_rect(&ctx).expect("capsule drawn");
+        let c = cr.center();
+        let btn = |pressed: bool| Event::PointerButton {
+            pos: c,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_picture(
+            &ctx,
+            size,
+            vec![Event::PointerMoved(c), btn(true)],
+            &mut state,
+            &mut action,
+            &mut tapped,
+            &mut gesture,
+            &mut sent,
+        );
+        let _ = run_picture(
+            &ctx,
+            size,
+            vec![btn(false)],
+            &mut state,
+            &mut action,
+            &mut tapped,
+            &mut gesture,
+            &mut sent,
+        );
+        assert_eq!(action.capsule_tap, Some(CapsuleTapAction::RequestControl));
+        assert!(!tapped, "capsule click never toggles canvas HUD tap");
+        assert!(sent.is_empty(), "capsule click never sends remote actions");
+    }
+
+    #[test]
+    fn orientation_row_labels_bilingual_and_tap_sets_choice() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        crate::native_fields::set_lang_en(&ctx, false);
+        set_capsule_overlay(&ctx, None);
+        set_orientation_choice_for_ui(&ctx, ViewerOrientationChoice::FollowSystem);
+        let size = vec2(411.0, 891.0);
+        for (lang_en, label, expected) in [
+            (false, "锁定横屏", ViewerOrientationChoice::Landscape),
+            (true, "Portrait", ViewerOrientationChoice::Portrait),
+        ] {
+            crate::native_fields::set_lang_en(&ctx, lang_en);
+            let mut state = ViewerState::default();
+            state.set_sheet_for_test(Some(Sheet::Operations));
+            let mut action = ViewerAction::default();
+            let mut tapped = false;
+            let mut gesture = Gesture::default();
+            let mut sent = Vec::new();
+            let out0 = run_picture(
+                &ctx,
+                size,
+                vec![],
+                &mut state,
+                &mut action,
+                &mut tapped,
+                &mut gesture,
+                &mut sent,
+            );
+            let r = find_text_rect(&out0, label).unwrap_or_else(|| {
+                let mut all = Vec::new();
+                fn dump(sh: &egui::Shape, out: &mut Vec<String>) {
+                    match sh {
+                        egui::Shape::Text(t) => out.push(format!(
+                            "{:?}@{:?}",
+                            t.galley.job.text,
+                            t.visual_bounding_rect().center()
+                        )),
+                        egui::Shape::Vec(v) => {
+                            for x in v {
+                                dump(x, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for c in &out0.shapes {
+                    dump(&c.shape, &mut all);
+                }
+                panic!(
+                    "label {label} not drawn; state.sheet={:?} all texts: {all:?}",
+                    state.sheet
+                );
+            });
+            let pos = r.center();
+            let btn = |pressed: bool| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            // Keep choice published like pages.rs does between frames.
+            set_orientation_choice_for_ui(&ctx, ViewerOrientationChoice::FollowSystem);
+            let _ = run_picture(
+                &ctx,
+                size,
+                vec![Event::PointerMoved(pos), btn(true)],
+                &mut state,
+                &mut action,
+                &mut tapped,
+                &mut gesture,
+                &mut sent,
+            );
+            set_orientation_choice_for_ui(&ctx, ViewerOrientationChoice::FollowSystem);
+            let _ = run_picture(
+                &ctx,
+                size,
+                vec![btn(false)],
+                &mut state,
+                &mut action,
+                &mut tapped,
+                &mut gesture,
+                &mut sent,
+            );
+            assert_eq!(action.orientation_choice, Some(expected), "label {label}");
+            assert!(sent.is_empty(), "orientation row tap never reaches remote");
+        }
+        // Pure label sanity: all four kinds map to non-empty readable strings.
+        for kind in [
+            CapsuleKind::Controlling,
+            CapsuleKind::ViewOnly,
+            CapsuleKind::Requesting,
+            CapsuleKind::Unavailable,
+        ] {
+            assert!(!capsule_label(&sample_view(kind), false).is_empty());
+            assert!(!capsule_label(&sample_view(kind), true).is_empty());
+        }
     }
 }

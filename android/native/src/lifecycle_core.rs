@@ -314,6 +314,12 @@ pub enum ViewerOrientationChoice {
     Portrait,
 }
 
+impl Default for ViewerOrientationChoice {
+    fn default() -> Self {
+        Self::FollowSystem
+    }
+}
+
 pub fn session_orientation_lock(choice: ViewerOrientationChoice, screen_is_viewer: bool) -> i32 {
     if !screen_is_viewer {
         return 13; // SCREEN_ORIENTATION_FULL_USER

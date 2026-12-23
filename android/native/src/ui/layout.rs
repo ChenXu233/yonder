@@ -102,7 +102,7 @@ pub struct Input {
 }
 
 /// Everything the viewer draws, in points.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Layout {
     pub area: Rect,
     /// Safe rectangle (in points, `area`'s coordinate space) that chrome
@@ -126,6 +126,10 @@ pub struct Layout {
     /// The readout drawn over the picture (the connection's own numbers). Not
     /// a control, but a tap on it must not reach the desktop behind it.
     pub readout: Option<Rect>,
+    /// Resident status capsules (W-11 control capsule; W-12 may add more).
+    /// Every rect here is part of `regions()`/`contains()` so touches never
+    /// pass through to the remote canvas.
+    pub capsules: Vec<Rect>,
 }
 
 /// One unified safe rectangle for HUD chrome from four edge inset thicknesses
@@ -187,6 +191,7 @@ impl Layout {
             handle: None,
             sheet: None,
             readout: None,
+            capsules: Vec::new(),
         };
         if !input.area.is_positive() || !safe.is_positive() {
             return layout;
@@ -204,11 +209,20 @@ impl Layout {
         layout
     }
 
-    /// The rectangles currently drawn by the viewer.
-    pub fn regions(&self) -> impl Iterator<Item = Rect> {
+    /// Register a resident capsule rect so `regions()`, `contains()` and
+    /// `covers()` (and therefore `drive()` and trackpad `ui_rects`) exclude it.
+    pub fn add_capsule(&mut self, rect: Rect) {
+        if rect.is_positive() {
+            self.capsules.push(rect);
+        }
+    }
+
+    /// The rectangles currently drawn by the viewer (including capsules).
+    pub fn regions(&self) -> impl Iterator<Item = Rect> + '_ {
         [self.bar, self.rail, self.handle, self.sheet, self.readout]
             .into_iter()
             .flatten()
+            .chain(self.capsules.iter().copied())
     }
 
     /// Whether any visible control overlaps the given rectangle.

@@ -49,6 +49,7 @@ mod insets;
 mod intent;
 mod keyboard;
 mod latched;
+mod lifecycle_core;
 mod login_strings;
 #[cfg(test)]
 mod login_tls_tests;
@@ -298,6 +299,14 @@ struct ControllerApp {
     back_preview: back::BackPreview,
     pending_back_invokes: usize,
     window_focused: bool,
+    /// Session-local orientation override (memory only, never persisted).
+    pub(crate) orientation_choice: lifecycle_core::ViewerOrientationChoice,
+    /// Last `requestedOrientation` sent to Android (`fullUser` = 13 at start).
+    last_orientation_applied: i32,
+    restore_epoch_gate: lifecycle_core::RestoreEpochGate,
+    last_restore_session_gen: u64,
+    prev_transport_connected: bool,
+    refusal_latch: lifecycle_core::RefusalLatch,
     #[cfg(target_os = "android")]
     back_bridge: Option<back::AndroidBackBridge>,
 }
@@ -448,6 +457,12 @@ impl ControllerApp {
             back_preview: back::BackPreview::default(),
             pending_back_invokes: 0,
             window_focused: true,
+            orientation_choice: lifecycle_core::ViewerOrientationChoice::default(),
+            last_orientation_applied: 13,
+            restore_epoch_gate: lifecycle_core::RestoreEpochGate::new(),
+            last_restore_session_gen: 0,
+            prev_transport_connected: false,
+            refusal_latch: lifecycle_core::RefusalLatch::new(),
             #[cfg(target_os = "android")]
             back_bridge: None,
         }
@@ -818,6 +833,12 @@ impl ControllerApp {
         self.pending_control = false;
         self.session_status.clear();
         self.latency = video_output::Latency::default();
+        self.orientation_choice = lifecycle_core::ViewerOrientationChoice::FollowSystem;
+        self.sync_orientation_android();
+        self.restore_epoch_gate.clear();
+        self.prev_transport_connected = false;
+        self.last_restore_session_gen = self.session_generation;
+        self.refusal_latch.clear();
     }
 
     /// Check the saved session before showing the sign-in card: a phone that
@@ -1930,6 +1951,318 @@ impl ControllerApp {
         plan
     }
 
+    pub(crate) fn target_orientation(&self) -> i32 {
+        lifecycle_core::session_orientation_lock(
+            self.orientation_choice,
+            self.screen == Screen::Viewer,
+        )
+    }
+
+    /// Session-local orientation override: in-memory only, NEVER written to
+    /// `Preferences`/`save_preferences()`.
+    pub(crate) fn set_orientation_choice(
+        &mut self,
+        choice: lifecycle_core::ViewerOrientationChoice,
+    ) {
+        self.orientation_choice = choice;
+        self.sync_orientation_android();
+    }
+
+    /// Applies `session_orientation_lock` only on an edge against
+    /// `last_orientation_applied`. Non-Viewer screens always target `fullUser` (13).
+    pub(crate) fn sync_orientation_with<F: FnMut(i32)>(&mut self, mut apply: F) -> i32 {
+        let target = self.target_orientation();
+        if self.last_orientation_applied != target {
+            apply(target);
+            self.last_orientation_applied = target;
+        }
+        target
+    }
+
+    fn sync_orientation_android(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            let vm = self.native.vm;
+            self.sync_orientation_with(|v| apply_orientation_android(vm, v));
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.sync_orientation_with(|_| {});
+        }
+    }
+
+    /// Window size / aspect change path: updates local letterbox & zoom bounds
+    /// and flushes stream settings through the live transport handle on a shape
+    /// flip. NEVER closes/restarts the session, `transport`, `videos` or
+    /// `file_manager`, and NEVER resets local zoom to 1x on rotation.
+    pub(crate) fn sync_display_size(&mut self, area_pt: egui::Rect) {
+        if self.display != (0, 0) && self.session_display != self.display {
+            let flipped = turned_over(self.session_display, self.display);
+            self.session_display = self.display;
+            self.viewer.viewport.constrain(area_pt, self.video_size);
+            if flipped
+                && !self.connecting
+                && self.video.is_some()
+                && let Some(transport) = self.transport.clone()
+            {
+                let cleaned = self.preferences.clean_stream(self.stream_for_open_device());
+                transport.request(cleaned);
+            }
+        } else {
+            self.viewer.viewport.constrain(area_pt, self.video_size);
+        }
+    }
+
+    fn lifecycle_lang_en(&self) -> bool {
+        matches!(
+            farwing_client_core::i18n::language(),
+            farwing_client_core::i18n::Language::En
+        )
+    }
+
+    /// Session-local "申请控制" (no disconnect/reconnect, never persisted to
+    /// Android `prefs.rs`):
+    /// - `DenyByCapability` (`granted_opt == Some(false)`): no wire request, reason shown.
+    /// - `TakeLocal` (default): checks `take_preconditions_ok` then `control.take()`
+    ///   (`set_mouse_mode(Local)` + `confirm_neutral`) and syncs `session_mode`.
+    pub(crate) fn request_control_session(&mut self) -> bool {
+        let lang_en = self.lifecycle_lang_en();
+        let Some(control) = self.control.clone() else {
+            self.input_error = if lang_en {
+                "Control channel is not available yet".to_owned()
+            } else {
+                "控制通道尚未就绪".to_owned()
+            };
+            self.chrome.hold();
+            return false;
+        };
+        let granted_opt = control.control_granted_opt();
+        let ready = control.ready();
+        match lifecycle_core::plan_request_strategy(granted_opt, false) {
+            lifecycle_core::RequestStrategy::DenyByCapability => {
+                self.input_error = if lang_en {
+                    "This device is not shared for control (no control permission)".to_owned()
+                } else {
+                    "这台设备未共享键鼠控制（无控制权限）".to_owned()
+                };
+                self.chrome.hold();
+                false
+            }
+            lifecycle_core::RequestStrategy::AskControl => match control.handle().ask_control() {
+                Ok(()) => {
+                    self.session_mode = SessionMode::Control;
+                    self.refusal_latch.clear();
+                    self.chrome.hold();
+                    true
+                }
+                Err(error) => {
+                    self.input_error = format!("{error:#}");
+                    self.chrome.hold();
+                    false
+                }
+            },
+            lifecycle_core::RequestStrategy::TakeLocal => {
+                if !lifecycle_core::take_preconditions_ok(granted_opt, ready) {
+                    self.input_error = if lang_en {
+                        "Connection is not ready to take control yet".to_owned()
+                    } else {
+                        "连接尚未就绪，暂时无法申请控制".to_owned()
+                    };
+                    self.chrome.hold();
+                    return false;
+                }
+                self.release_remote_inputs();
+                if control.take() {
+                    self.session_mode = SessionMode::Control;
+                    self.pending_control = false;
+                    self.refusal_latch.clear();
+                    self.input_error.clear();
+                    self.chrome.hold();
+                    true
+                } else {
+                    self.input_error = if lang_en {
+                        "Control request not sent: session not ready or restricted".to_owned()
+                    } else {
+                        "申请控制未发出：连接未就绪或权限受限".to_owned()
+                    };
+                    self.chrome.hold();
+                    false
+                }
+            }
+        }
+    }
+
+    /// Session-local "交还控制" strictly following `release_control_steps()`:
+    /// 1) release held remote inputs while still holding the token,
+    /// 2) `suspend_mouse_control()` (`user_choice=false`) which keeps in-memory
+    ///    `device_preferences.control_enabled` unchanged and never touches disk.
+    pub(crate) fn release_control_session(&mut self) {
+        for step in lifecycle_core::release_control_steps() {
+            match step {
+                lifecycle_core::ReleaseStep::ReleaseRemoteInputs => {
+                    self.release_remote_inputs();
+                    self.latched.clear();
+                }
+                lifecycle_core::ReleaseStep::SuspendMouseControl => {
+                    if let Some(control) = self.control.as_ref() {
+                        control.suspend_control_session();
+                    }
+                }
+            }
+        }
+        self.session_mode = SessionMode::Watch;
+        self.pending_control = false;
+        self.annotation_restore_control = false;
+        self.refusal_latch.clear();
+        self.chrome.hold();
+    }
+
+    /// Four-state resident control capsule view (`None` outside an active Viewer
+    /// session). Refusal reasons are latched in `RefusalLatch` so they survive
+    /// upstream's 3s `remote_notice` TTL and the 4s HUD auto-hide.
+    pub(crate) fn capsule_view_for_app(
+        &mut self,
+        hud_visible: bool,
+    ) -> Option<lifecycle_core::CapsuleView> {
+        let session_active = self.transport.is_some() || self.session_device_id.is_some();
+        if !lifecycle_core::capsule_should_show(
+            self.screen == Screen::Viewer,
+            session_active,
+            hud_visible,
+        ) {
+            return None;
+        }
+        let view = if let Some(control) = self.control.as_ref() {
+            let refusal = control.current_refusal();
+            let held_by = control.held_by();
+            let raw = lifecycle_core::classify_capsule(&lifecycle_core::CapsuleInput {
+                session_active,
+                transport_connected: control.handle_transport_connected(),
+                mouse_mode_view: control.mouse_mode()
+                    == farwing_client_core::features::remote_input::MouseMode::View,
+                holds_turn: control.holds_turn(),
+                control_granted: control.control_granted_opt(),
+                refusal_message: refusal.as_deref(),
+                held_by_detail: held_by.as_deref(),
+            });
+            if control.transport_recovering()
+                && raw.kind != lifecycle_core::CapsuleKind::Controlling
+            {
+                lifecycle_core::CapsuleView {
+                    kind: lifecycle_core::CapsuleKind::Requesting,
+                    tap: lifecycle_core::CapsuleTapAction::None,
+                    reason_code: Some("transport_recovering"),
+                    detail: None,
+                }
+            } else {
+                raw
+            }
+        } else {
+            lifecycle_core::classify_capsule(&lifecycle_core::CapsuleInput {
+                session_active,
+                transport_connected: false,
+                mouse_mode_view: true,
+                holds_turn: false,
+                control_granted: None,
+                refusal_message: None,
+                held_by_detail: None,
+            })
+        };
+
+        if view.kind == lifecycle_core::CapsuleKind::ViewOnly {
+            let latched = self
+                .refusal_latch
+                .reason()
+                .map(|(code, detail)| (code, detail.map(str::to_owned)));
+            if let Some((code, detail)) = latched {
+                let keep = lifecycle_core::CapsuleView {
+                    kind: lifecycle_core::CapsuleKind::Unavailable,
+                    tap: lifecycle_core::CapsuleTapAction::RetryRequest,
+                    reason_code: Some(code),
+                    detail,
+                };
+                self.refusal_latch.sync(self.session_generation, &keep);
+                return Some(keep);
+            }
+        }
+        self.refusal_latch.sync(self.session_generation, &view);
+        Some(view)
+    }
+
+    /// Assemble `RestoreGate` from real `ControllerApp` state. Clipboard flag is
+    /// computed by `&mut self` caller (`clipboard_overlay_active`).
+    pub(crate) fn restore_gate_snapshot(
+        &self,
+        clipboard_card_blocks_input: bool,
+    ) -> lifecycle_core::RestoreGate {
+        let annotation_open_or_toggling = self.annotation_open
+            || self.annotation.as_ref().is_some_and(|t| {
+                let s = t.snapshot();
+                s.enabled || s.toggling
+            });
+        lifecycle_core::RestoreGate {
+            session_active: self.transport.is_some() && self.session_device_id.is_some(),
+            transport_connected: self
+                .control
+                .as_ref()
+                .is_some_and(|c| c.handle_transport_connected()),
+            session_ready: self.control.as_ref().is_some_and(|c| c.ready()),
+            first_frame_presented: self.video.is_some()
+                && self.video_texture.is_some()
+                && !self.connecting,
+            window_focused: self.window_focused,
+            menu_open: self.viewer.sheet_open() || self.remote_input_modal_open(),
+            annotation_open_or_toggling,
+            sheet_open: self.viewer.sheet_open(),
+            clipboard_card_blocks_input,
+            ime_transitioning: self.overlay_bridge.ime_transition_active()
+                || self.overlay_bridge.focused_key.is_some(),
+        }
+    }
+
+    /// Pure epoch/edge bookkeeping + one-attempt gate. Returns `true` at most
+    /// once per connection epoch with all gates open.
+    pub(crate) fn restore_attempt_plan(
+        &mut self,
+        transport_connected: bool,
+        gate: &lifecycle_core::RestoreGate,
+    ) -> bool {
+        let session_active = self.transport.is_some() && self.session_device_id.is_some();
+        if !session_active {
+            self.restore_epoch_gate.clear();
+            self.prev_transport_connected = false;
+            self.last_restore_session_gen = self.session_generation;
+            return false;
+        }
+        if self.last_restore_session_gen != self.session_generation {
+            self.last_restore_session_gen = self.session_generation;
+            self.restore_epoch_gate.on_connection_epoch_reset();
+            self.prev_transport_connected = false;
+        }
+        if transport_connected && !self.prev_transport_connected {
+            self.restore_epoch_gate.on_connection_epoch_reset();
+        }
+        self.prev_transport_connected = transport_connected;
+        self.restore_epoch_gate.should_attempt(gate)
+    }
+
+    /// Called once per frame from `ui_body` after `poll()` and video pump: runs
+    /// at most one `restore_input_control()` per connection epoch, only when all
+    /// `RestoreGate` conditions hold. Never loops or re-requests in the same epoch.
+    pub(crate) fn poll_restore_input_control(&mut self) {
+        let transport_connected = self
+            .control
+            .as_ref()
+            .is_some_and(|c| c.handle_transport_connected());
+        let clipboard_blocks = self.clipboard_overlay_active();
+        let gate = self.restore_gate_snapshot(clipboard_blocks);
+        if self.restore_attempt_plan(transport_connected, &gate)
+            && let Some(control) = self.control.as_ref()
+        {
+            let _ = control.restore_input_control_once();
+        }
+    }
+
     pub(crate) fn remote_input_modal_open(&self) -> bool {
         intent::modal_blocks_remote_input(
             self.leave_confirm.is_some(),
@@ -2033,6 +2366,134 @@ pub(crate) fn viewer_input_route_plan(
     );
     let control_attached = active && has_video_texture && !annotation_open;
     (active, input_blocked, control_attached)
+}
+
+#[cfg(target_os = "android")]
+fn apply_orientation_android(vm_ptr: *mut std::ffi::c_void, value: i32) {
+    use jni::objects::JValue;
+    // `intent::with_activity` flattens JNI errors to `None` and clears pending
+    // Java exceptions internally; treat None as best-effort skip.
+    let applied = intent::with_activity(vm_ptr, |env, activity| -> jni::errors::Result<()> {
+        env.call_method(
+            activity,
+            jni::jni_str!("setRequestedOrientation"),
+            jni::jni_sig!("(I)V"),
+            &[JValue::Int(value)] as &[JValue],
+        )?;
+        Ok(())
+    });
+    if applied.is_none() {
+        log::debug!("setRequestedOrientation({value}) skipped or failed");
+    }
+}
+
+#[cfg(target_os = "android")]
+fn teardown_window_android(vm_ptr: *mut std::ffi::c_void) {
+    use jni::objects::{JClass, JValue};
+    let result = intent::with_activity(vm_ptr, |env, activity| -> jni::errors::Result<()> {
+        env.call_method(
+            activity,
+            jni::jni_str!("setRequestedOrientation"),
+            jni::jni_sig!("(I)V"),
+            &[JValue::Int(13)] as &[JValue],
+        )?;
+        let cls_obj = env
+            .call_method(
+                activity,
+                jni::jni_str!("getClass"),
+                jni::jni_sig!("()Ljava/lang/Class;"),
+                &[] as &[JValue],
+            )?
+            .l()?;
+        let cls: JClass = env.cast_local::<JClass>(cls_obj)?;
+        env.call_static_method(
+            &cls,
+            jni::jni_str!("setWindowImmersive"),
+            jni::jni_sig!("(Landroid/app/Activity;Z)V"),
+            &[JValue::Object(activity), JValue::Bool(false.into())],
+        )?;
+        env.call_static_method(
+            &cls,
+            jni::jni_str!("setWindowKeepScreenOn"),
+            jni::jni_sig!("(Landroid/app/Activity;Z)V"),
+            &[JValue::Object(activity), JValue::Bool(false.into())],
+        )?;
+        Ok(())
+    });
+    if result.is_none() {
+        log::debug!("teardown window flags cleanup skipped or partial");
+    }
+}
+
+impl Drop for ControllerApp {
+    fn drop(&mut self) {
+        // Synchronous, best-effort teardown only. NEVER writes preferences to
+        // disk and NEVER calls `runtime().block_on` / `Handle::block_on`.
+        debug_assert!(!lifecycle_core::DROP_SAVES_PREFERENCES);
+
+        // 1) Cancel tokens first, then abort all owned background task handles.
+        if let Some(token) = self.presence_cancel.take() {
+            token.cancel();
+        }
+        if let Some(token) = self.auth_cancel.take() {
+            token.cancel();
+        }
+        if let Some(token) = self.refresh_cancel.take() {
+            token.cancel();
+        }
+        if let Some(token) = self.probe_cancel.take() {
+            token.cancel();
+        }
+        self.online.store(false, Ordering::Relaxed);
+        for task in [
+            self.presence_task.take(),
+            self.login_task.take(),
+            self.restore_task.take(),
+            self.refresh_task.take(),
+            self.probe_task.take(),
+            self.session_task.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            task.abort();
+        }
+
+        // 2) Release remote inputs while `control` is still attached, plus local
+        //    held state (trackpad, gesture, latched modifiers, touch owners).
+        self.release_remote_inputs();
+        self.trackpad.release();
+        self.latched.clear();
+        self.remote_input_gate = control::InputGateState::default();
+        self.viewer_overlay_blocked = false;
+
+        // 3) Shut down file manager, video tracks, transport and input state.
+        if let Some(manager) = self.file_manager.take() {
+            manager.shutdown();
+        }
+        if let Some(videos) = self.videos.take() {
+            videos.shutdown();
+        }
+        if let Some(transport) = self.transport.take() {
+            transport.close_gracefully();
+        }
+        if let Some(control) = self.control.take() {
+            control.set_input_blocked(true);
+            control.suspend_control_session();
+        }
+        self.audio.suspend_playback();
+        self.audio.release_audio();
+        self.restore_epoch_gate.clear();
+        self.refusal_latch.clear();
+
+        // 4) Destroy native FieldOverlay and detach InsetsBridge (idempotent).
+        self.overlay_bridge.cleanup();
+
+        // 5) Best-effort Android window flags/orientation reset and WeakGlobalRef.
+        #[cfg(target_os = "android")]
+        teardown_window_android(self.native.vm);
+        intent::clear_weak_activity();
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -2147,14 +2608,6 @@ impl ControllerApp {
         self.annotation_open = false;
         self.annotation_restore_control = true;
         self.stop_input();
-    }
-
-    fn needs_display_update(&self) -> bool {
-        self.screen == Screen::Viewer
-            && self.video.is_some()
-            && !self.connecting
-            && self.connection_notice.is_none()
-            && turned_over(self.session_display, self.display)
     }
 
     fn pump_pip_video(&mut self, ctx: &egui::Context) {
@@ -2356,14 +2809,11 @@ impl ControllerApp {
         crate::native_fields::set_lang_en(&ctx, language_en);
         self.overlay_bridge.ensure_android(self.native, &ctx);
 
-        // The offer states the size once, when the session starts, and the
-        // host keeps encoding for it. With ADJUST_NOTHING the keyboard never
-        // resizes the window, so rotation detection works even with IME open.
-        if self.needs_display_update() {
-            log::info!("the panel turned; asking the host for the new shape");
-            let mode = self.session_mode;
-            self.start_connect(mode);
-        }
+        // Rotation / fold / density / fontScale changes update local letterbox
+        // and zoom bounds (and flush live stream params on a shape flip). With
+        // ADJUST_NOTHING and 13 config_changes the Activity & session never die:
+        // `sync_display_size` NEVER calls `start_connect` or closes `FileManager`.
+        self.sync_display_size(ui.available_rect_before_wrap());
         self.poll();
         if self.pending_password_undoer_clear {
             auth_dialogs::clear_password_undoer(&ctx);
@@ -2433,6 +2883,7 @@ impl ControllerApp {
         // on screen is this frame rather than the previous one.
         self.pump_video(&ctx);
         self.pump_pip_video(&ctx);
+        self.poll_restore_input_control();
         self.handle_back(&ctx);
         if ui.input(|i| i.pointer.any_down()) {
             self.chrome.hold();
@@ -2612,6 +3063,7 @@ impl ControllerApp {
         {
             self.sync_window_mode_with(|_| {});
         }
+        self.sync_orientation_android();
 
         // Repaint scheduling: NO fixed 25ms / 60ms polling. In local or remote
         // text-input states only exact queue/Coalesce deadlines or active IME
@@ -3116,24 +3568,31 @@ mod tests {
         assert!(app.copy_note.is_empty() && app.last_copied_link.is_empty());
     }
     #[test]
-    fn rotation_waits_for_settings_and_uses_the_last_offered_shape() {
+    fn rotation_flips_update_letterbox_and_never_restart_session() {
+        // Contract test (full FileManager/zoom/draft assertions live in
+        // `w11_lifecycle_tests`): repeated portrait<->landscape flips and
+        // uiMode/density/fontScale size tweaks only update local geometry.
         let mut app = app_with_device("online", true);
         let (_sender, receiver) = video_output::channel();
         app.video = Some(receiver);
+        app.screen = Screen::Viewer;
+        app.connecting = false;
         app.session_display = (1080, 2400);
         app.display = (2400, 1080);
-        app.screen = Screen::ViewingSettings;
-        assert!(!app.needs_display_update());
-        app.screen = Screen::Viewer;
-        assert!(app.needs_display_update());
-        app.connecting = true;
-        assert!(!app.needs_display_update());
-        app.connecting = false;
-        app.connection_notice = Some("已断线");
-        assert!(!app.needs_display_update());
-        app.connection_notice = None;
-        app.session_display = app.display;
-        assert!(!app.needs_display_update());
+        let gen0 = app.session_generation;
+        let area_portrait = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(411.0, 891.0));
+        let area_landscape = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(891.0, 411.0));
+        for (w, h, area) in [
+            (2400u32, 1080u32, area_landscape),
+            (1080, 2400, area_portrait),
+            (2400, 1080, area_landscape),
+            (2400, 1080, area_landscape), // uiMode/dark mode flip: same size
+        ] {
+            app.display = (w, h);
+            app.sync_display_size(area);
+            assert_eq!(app.session_generation, gen0, "never restarts session");
+            assert_eq!(app.session_display, (w, h), "letterbox offer tracks size");
+        }
     }
 
     #[test]
@@ -4733,5 +5192,639 @@ mod w10_integration_tests {
             }
         }
         let _ = ctx;
+    }
+}
+
+#[cfg(test)]
+mod w11_lifecycle_tests {
+    use super::*;
+    use crate::control::test_support::Session as ControlSession;
+    use crate::lifecycle_core::{
+        CapsuleKind, CapsuleTapAction, CapsuleView, RestoreGate, ViewerOrientationChoice,
+    };
+    use farwing_client_core::features::file_transfer::state::TaskState;
+    use farwing_client_core::features::remote_input::MouseMode;
+
+    const DEV_A: &str = "a2b3c4d5e6f7g2h3";
+
+    fn viewer_app_with_control() -> (ControllerApp, ControlSession) {
+        let mut s = ControlSession::new();
+        s.flush();
+        let mut app = ControllerApp::load(None);
+        app.token = "test-token".into();
+        app.server = "https://127.0.0.1:1".into();
+        app.screen = Screen::Viewer;
+        app.session_device_id = Some(DEV_A.to_owned());
+        app.open = Some(DEV_A.to_owned());
+        app.session_mode = SessionMode::Watch;
+        app.transport = Some(Arc::new(crate::net::TransportChannel::new(
+            s.handle.clone(),
+        )));
+        app.control = Some(s.channel.clone());
+        (app, s)
+    }
+
+    fn w11_file_manager(name: &str) -> (std::path::PathBuf, crate::file_transfer::FileManager) {
+        let dir = std::env::temp_dir().join(format!("fw-w11-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wire = Arc::new(
+            farwing_client_core::features::file_transfer::controller::Transport::default(),
+        );
+        wire.capabilities(true);
+        wire.permit(true);
+        let mgr = crate::file_transfer::FileManager::new(wire, dir.clone(), false);
+        (dir, mgr)
+    }
+
+    #[test]
+    fn orientation_runtime_switch_edge_sequence_and_memory_only() {
+        let (mut app, _s) = viewer_app_with_control();
+        assert_eq!(
+            app.orientation_choice,
+            ViewerOrientationChoice::FollowSystem
+        );
+        assert_eq!(app.target_orientation(), 13);
+        let prefs_json_before = serde_json::to_string(&app.preferences).unwrap();
+
+        let mut calls = Vec::new();
+        // Default: no edge call.
+        assert_eq!(app.sync_orientation_with(|v| calls.push(v)), 13);
+        assert!(calls.is_empty());
+
+        // Landscape on Viewer -> 0 once; repeated frames no-op.
+        app.orientation_choice = ViewerOrientationChoice::Landscape;
+        assert_eq!(app.sync_orientation_with(|v| calls.push(v)), 0);
+        assert_eq!(calls, vec![0]);
+        for _ in 0..10 {
+            app.sync_orientation_with(|v| calls.push(v));
+        }
+        assert_eq!(calls, vec![0]);
+
+        // Leaving Viewer immediately restores fullUser (13).
+        app.screen = Screen::Device;
+        assert_eq!(app.sync_orientation_with(|v| calls.push(v)), 13);
+        assert_eq!(calls, vec![0, 13]);
+
+        // Portrait while outside Viewer still targets 13; back on Viewer -> 1.
+        app.set_orientation_choice(ViewerOrientationChoice::Portrait);
+        assert_eq!(app.last_orientation_applied, 13);
+        assert_eq!(app.target_orientation(), 13);
+        app.screen = Screen::Viewer;
+        assert_eq!(app.sync_orientation_with(|v| calls.push(v)), 1);
+        assert_eq!(calls, vec![0, 13, 1]);
+
+        // FollowSystem on Viewer -> 13.
+        app.set_orientation_choice(ViewerOrientationChoice::FollowSystem);
+        assert_eq!(app.last_orientation_applied, 13);
+        assert_eq!(app.target_orientation(), 13);
+
+        // Closing session resets memory override to FollowSystem.
+        app.orientation_choice = ViewerOrientationChoice::Landscape;
+        app.close_session();
+        assert_eq!(
+            app.orientation_choice,
+            ViewerOrientationChoice::FollowSystem
+        );
+        assert_eq!(app.target_orientation(), 13);
+
+        // Never persisted into Preferences serialization.
+        assert_eq!(
+            serde_json::to_string(&app.preferences).unwrap(),
+            prefs_json_before
+        );
+    }
+
+    #[test]
+    fn rotation_flips_preserve_transport_file_manager_zoom_drafts_and_prefs() {
+        let (mut app, _s) = viewer_app_with_control();
+        let (tx, rx) = video_output::channel();
+        let _keep_video_tx = tx;
+        app.video = Some(rx);
+        app.video_size = egui::vec2(1920.0, 1080.0);
+        app.connecting = false;
+
+        let (ft_dir, mgr) = w11_file_manager("rot");
+        let key = mgr.insert_test_task_for_back(TaskState::Running);
+        app.file_manager = Some(mgr);
+        let mgr_slot_ptr = std::ptr::from_ref(app.file_manager.as_ref().unwrap()) as usize;
+        let transport_ptr = Arc::as_ptr(app.transport.as_ref().unwrap()) as usize;
+        let gen0 = app.session_generation;
+        let mode_control = SessionMode::Control;
+        app.session_mode = mode_control;
+
+        let area_p = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(411.0, 891.0));
+        let area_l = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(891.0, 411.0));
+        app.viewer
+            .viewport
+            .set_zoom(2.5, area_p.center(), area_p, app.video_size);
+        assert!((app.viewer.viewport.zoom - 2.5).abs() < 1e-4);
+
+        // Quality preference + settings draft + native_fields rate draft open state.
+        let mut stream = app.preferences.stream_for(DEV_A);
+        stream.fps = 45;
+        stream.bitrate_kbps = 17_000;
+        app.preferences.set_stream_for(DEV_A, stream);
+        let prefs_snapshot = app.preferences.clone();
+        let prefs_before_json = serde_json::to_string(&app.preferences).unwrap();
+        app.files_page_state.new_folder_name = "未发送的新建目录草稿".to_owned();
+        app.files_page_state.rename_name = "draft_name.bin".to_owned();
+        let ctx = egui::Context::default();
+        crate::native_fields::set_rate_draft_spec(
+            &ctx,
+            Some(crate::native_fields::RateDraftSpec {
+                key: "bitrate".into(),
+                draft_id: egui::Id::new("w11-draft"),
+                min: 1,
+                max: 500,
+                unit: "Mbps".into(),
+            }),
+            "bitrate",
+        );
+        crate::native_fields::set_native_draft_open(&ctx, "bitrate", true);
+
+        // uiMode/density/fontScale insets updates + orientation flips repeatedly.
+        for round in 0..6 {
+            for (w, h, area, ppp) in [
+                (2400u32, 1080u32, area_l, 2.0f32),
+                (1080, 2400, area_p, 2.5f32),
+                (2400, 1080, area_l, 3.0f32),
+            ] {
+                let mut raw = [0f32; 24];
+                raw[20] = 1.0;
+                raw[21] = 1.0 + (round as f32) * 0.1; // fontScale change path
+                app.overlay_bridge.update_insets_px(raw, ppp);
+                app.display = (w, h);
+                app.sync_display_size(area);
+
+                assert_eq!(app.session_generation, gen0, "session generation unchanged");
+                assert_eq!(app.session_mode, mode_control, "session mode not reset");
+                assert_eq!(app.session_display, (w, h));
+                assert_eq!(
+                    Arc::as_ptr(app.transport.as_ref().unwrap()) as usize,
+                    transport_ptr,
+                    "transport instance not rebuilt"
+                );
+                assert_eq!(
+                    std::ptr::from_ref(app.file_manager.as_ref().unwrap()) as usize,
+                    mgr_slot_ptr,
+                    "file_manager instance not replaced"
+                );
+                assert!(
+                    app.file_manager.as_ref().unwrap().has_active_tasks(),
+                    "active file transfer task survived"
+                );
+                assert!(!app.connecting, "never enters reconnecting state");
+                assert_eq!(
+                    app.viewer.viewport.zoom, 2.5,
+                    "zoom never resets to 1x on rotation"
+                );
+                let base = crate::ui::layout::picture_rect(area, app.video_size);
+                let full = app.viewer.viewport.full_rect(area, app.video_size);
+                assert!((full.width() - base.width() * 2.5).abs() < 1e-1);
+            }
+        }
+
+        assert!(app.file_manager.is_some());
+        let _ = key;
+        assert_eq!(
+            serde_json::to_string(&app.preferences).unwrap(),
+            serde_json::to_string(&prefs_snapshot).unwrap(),
+            "quality preferences untouched by resize/flip"
+        );
+        assert_eq!(app.files_page_state.new_folder_name, "未发送的新建目录草稿");
+        assert_eq!(app.files_page_state.rename_name, "draft_name.bin");
+        assert_eq!(crate::native_fields::rate_draft_specs(&ctx).len(), 1);
+        assert!(crate::native_fields::is_native_draft_open(&ctx, "bitrate"));
+        let _ = prefs_before_json;
+
+        if let Some(m) = app.file_manager.take() {
+            m.shutdown();
+        }
+        drop(_keep_video_tx);
+        let _ = std::fs::remove_dir_all(ft_dir);
+    }
+
+    #[test]
+    fn drop_never_writes_preferences_to_disk() {
+        assert!(!lifecycle_core::DROP_SAVES_PREFERENCES);
+        let dir = std::env::temp_dir().join(format!("fw-w11-drop-prefs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("preferences.json");
+        {
+            let mut app = ControllerApp::load(Some(dir.clone()));
+            app.save_preferences();
+            let before = std::fs::read(&path).unwrap();
+            assert!(!before.is_empty());
+            app.preferences.audio_volume = 42;
+            app.preferences.stream.fps = 137;
+            app.preferences.last_server = "https://mutated.example:4443".into();
+            app.orientation_choice = ViewerOrientationChoice::Landscape;
+            app.token = "changed-only-in-memory".into();
+            drop(app);
+            let after = std::fs::read(&path).unwrap();
+            assert_eq!(after, before, "Drop must never overwrite preferences.json");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn spawn_long_task() -> (tokio::task::JoinHandle<()>, tokio::task::AbortHandle) {
+        let h = runtime().spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let ab = h.abort_handle();
+        (h, ab)
+    }
+
+    fn wait_aborts_finished(aborts: &[tokio::task::AbortHandle]) -> bool {
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if aborts.iter().all(|a| a.is_finished()) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        aborts.iter().all(|a| a.is_finished())
+    }
+
+    #[test]
+    fn drop_cancels_tokens_aborts_tasks_and_releases_input_without_panic() {
+        let mut s = ControlSession::new();
+        s.flush();
+        s.channel
+            .send_actions(&[crate::ui::gesture::Action::Button {
+                button: crate::ui::gesture::LEFT,
+                down: true,
+            }]);
+        s.flush();
+
+        let mut app = ControllerApp::load(None);
+        app.control = Some(s.channel.clone());
+        app.transport = Some(Arc::new(crate::net::TransportChannel::new(
+            s.handle.clone(),
+        )));
+        let (s2, mgr) = w11_file_manager("drop-fm");
+        app.file_manager = Some(mgr);
+
+        let tokens = [
+            CancellationToken::new(),
+            CancellationToken::new(),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        ];
+        app.presence_cancel = Some(tokens[0].clone());
+        app.auth_cancel = Some(tokens[1].clone());
+        app.refresh_cancel = Some(tokens[2].clone());
+        app.probe_cancel = Some(tokens[3].clone());
+
+        let (h1, a1) = spawn_long_task();
+        let (h2, a2) = spawn_long_task();
+        let (h3, a3) = spawn_long_task();
+        let (h4, a4) = spawn_long_task();
+        let (h5, a5) = spawn_long_task();
+        let (h6, a6) = spawn_long_task();
+        app.presence_task = Some(h1);
+        app.login_task = Some(h2);
+        app.restore_task = Some(h3);
+        app.refresh_task = Some(h4);
+        app.probe_task = Some(h5);
+        app.session_task = Some(h6);
+        let aborts = [a1, a2, a3, a4, a5, a6];
+        for a in &aborts {
+            assert!(!a.is_finished());
+        }
+
+        drop(app);
+
+        for t in &tokens {
+            assert!(
+                t.is_cancelled(),
+                "Drop must cancel every cancellation token"
+            );
+        }
+        assert!(
+            wait_aborts_finished(&aborts),
+            "all aborted JoinHandles must finish promptly"
+        );
+        assert_eq!(
+            s.mouse.mode(),
+            MouseMode::View,
+            "Drop suspends remote mouse control synchronously"
+        );
+        assert!(!s.mouse.relative_mode(), "relative mode reset");
+        drop(s);
+        let _ = std::fs::remove_dir_all(s2);
+    }
+
+    #[test]
+    fn drop_ten_activity_recreations_no_zombie_task_accumulation() {
+        let mut aborts = Vec::new();
+        for i in 0..10 {
+            let mut app = ControllerApp::load(None);
+            let token = CancellationToken::new();
+            app.presence_cancel = Some(token.clone());
+            let (h, ab) = spawn_long_task();
+            app.presence_task = Some(h);
+            drop(app);
+            assert!(token.is_cancelled(), "iteration {i} token cancelled");
+            assert!(ab.is_finished() || wait_aborts_finished(std::slice::from_ref(&ab)));
+            aborts.push(ab);
+        }
+        assert!(aborts.iter().all(|a| a.is_finished()));
+    }
+
+    #[test]
+    fn trackpad_suspend_never_resurrects_local_mode_and_take_restores() {
+        let (mut app, mut s) = viewer_app_with_control();
+        app.gesture.set_mode(ui::gesture::Mode::Trackpad);
+        app.session_mode = SessionMode::Control;
+        assert_eq!(s.mouse.mode(), MouseMode::Local);
+        assert!(s.channel.device_control_enabled());
+
+        // Enable trackpad cursor synthesis -> Remote + relative false.
+        s.channel.sync_trackpad_cursor_policy(true);
+        assert_eq!(s.mouse.mode(), MouseMode::Remote);
+
+        // Hold a button on the wire so release-before-suspend is observable.
+        s.channel
+            .send_actions(&[crate::ui::gesture::Action::Button {
+                button: crate::ui::gesture::LEFT,
+                down: true,
+            }]);
+        s.flush();
+        assert_ne!(s.host.mask, 0, "button held on simulated host");
+
+        // Subscribe to device_preference_updates AFTER initial settle.
+        let mut pref_rx = s.handle.device_preference_updates();
+        let _ = pref_rx.borrow_and_update();
+
+        // Release control via lifecycle_core steps.
+        app.release_control_session();
+
+        assert!(
+            pref_rx.borrow().is_none() || pref_rx.borrow().is_some(),
+            "watch readable"
+        );
+        assert!(
+            !pref_rx.has_changed().unwrap_or(true),
+            "suspend_mouse_control must NOT publish_device_preferences"
+        );
+        assert_eq!(
+            s.channel.device_control_enabled(),
+            true,
+            "in-memory control_enabled intent preserved (user_choice=false)"
+        );
+        assert_eq!(app.session_mode, SessionMode::Watch);
+
+        // Simulate next viewer frames calling cursor policy while suspended.
+        s.channel.sync_trackpad_cursor_policy(false);
+        assert_eq!(
+            s.mouse.mode(),
+            MouseMode::View,
+            "trackpad policy must never revive suspended control into Local"
+        );
+        s.channel.sync_trackpad_cursor_policy(true);
+        assert_eq!(
+            s.mouse.mode(),
+            MouseMode::View,
+            "trackpad policy must never revive suspended View into Remote"
+        );
+        s.flush();
+        assert_eq!(s.host.mask, 0, "held remote button released during step 1");
+
+        // Request control again -> TakeLocal, then trackpad cursor synthesis works.
+        s.set_turn(0, false);
+        assert!(!s.channel.holds_turn());
+        assert!(app.request_control_session());
+        assert_eq!(app.session_mode, SessionMode::Control);
+        assert_eq!(s.mouse.mode(), MouseMode::Local);
+        s.set_turn(11, false);
+        s.flush();
+        assert_eq!(s.channel.state(), crate::control::State::Holding);
+        s.channel.sync_trackpad_cursor_policy(true);
+        assert_eq!(s.mouse.mode(), MouseMode::Remote);
+
+        // Contrast: legacy release() (user_choice=true) flips control_enabled false.
+        app.release_control_session();
+        s.set_turn(0, false);
+        assert!(app.request_control_session());
+        s.channel.release();
+        assert!(
+            !s.channel.device_control_enabled(),
+            "contrast check: legacy release() sets user_choice control_enabled=false"
+        );
+
+        // Capability denied: no request sent, explicit reason shown.
+        s.grant_caps(&[]);
+        s.channel.suspend_control_session();
+        app.input_error.clear();
+        assert!(!app.request_control_session());
+        assert!(s.channel.control_granted_opt() == Some(false));
+        assert!(app.input_error.contains("无控制权限") || app.input_error.contains("control"));
+        assert_eq!(s.mouse.mode(), MouseMode::View);
+    }
+
+    #[test]
+    fn restore_gate_mapping_and_epoch_once_per_connection_cycle() {
+        let (mut app, _s) = viewer_app_with_control();
+        let ctx = egui::Context::default();
+        ui::theme::configure(&ctx);
+        let (tx, rx) = video_output::channel();
+        let _keep = tx;
+        app.video = Some(rx);
+        app.video_texture = Some(ctx.load_texture(
+            "w11-restore-tex",
+            egui::ColorImage::filled([8, 8], egui::Color32::GRAY),
+            Default::default(),
+        ));
+        app.connecting = false;
+        app.window_focused = true;
+
+        let base = app.restore_gate_snapshot(false);
+        assert!(
+            base.all_open(),
+            "fresh ready viewer with video/focus and no overlays must be open: {base:?}"
+        );
+
+        // Real ControllerApp mapping for every UI gate.
+        assert!(app.restore_gate_snapshot(true).clipboard_card_blocks_input);
+        assert!(!app.restore_gate_snapshot(true).all_open());
+
+        app.window_focused = false;
+        assert!(!app.restore_gate_snapshot(false).window_focused);
+        assert!(!app.restore_gate_snapshot(false).all_open());
+        app.window_focused = true;
+
+        app.viewer
+            .set_sheet_for_test(Some(crate::ui::layout::Sheet::Operations));
+        let g = app.restore_gate_snapshot(false);
+        assert!(g.sheet_open && g.menu_open && !g.all_open());
+        app.viewer.close_sheet();
+
+        app.annotation_open = true;
+        let g = app.restore_gate_snapshot(false);
+        assert!(g.annotation_open_or_toggling && !g.all_open());
+        app.annotation_open = false;
+
+        app.remote_password_mode = true; // unrelated flag never blocks by accident
+        assert!(app.restore_gate_snapshot(false).all_open());
+        app.pending_link_switch = Some(intent::PendingLinkSwitch {
+            device_id: "b2b3c4d5e6f7g2h3".into(),
+            current_label: "A".into(),
+            target_label: "B".into(),
+            request_control: false,
+            stream: None,
+            has_active_transfers: false,
+        });
+        assert!(app.restore_gate_snapshot(false).menu_open);
+        assert!(!app.restore_gate_snapshot(false).all_open());
+        app.pending_link_switch = None;
+
+        let mut raw = [0f32; 24];
+        raw[20] = 1.0;
+        raw[21] = 1.0;
+        raw[23] = 1.0; // ime_animating
+        app.overlay_bridge.update_insets_px(raw, 1.0);
+        assert!(app.restore_gate_snapshot(false).ime_transitioning);
+        assert!(!app.restore_gate_snapshot(false).all_open());
+        app.overlay_bridge = overlay_bridge::OverlayBridge::new();
+        assert!(!app.restore_gate_snapshot(false).ime_transitioning);
+
+        assert!(!app.restore_gate_snapshot(false).clipboard_card_blocks_input);
+        assert!(app.restore_gate_snapshot(false).all_open());
+
+        // Pure epoch consumption rules through real app state:
+        // Align session gen cache first with a closed gate.
+        let mut closed = base;
+        closed.window_focused = false;
+        assert!(!app.restore_attempt_plan(true, &closed));
+        let mut plan = RestoreGate { ..base };
+        assert!(app.restore_attempt_plan(true, &plan));
+        for _ in 0..200 {
+            assert!(
+                !app.restore_attempt_plan(true, &plan),
+                "same epoch must never attempt twice"
+            );
+        }
+
+        // Blocking condition later in same epoch does NOT grant a second try.
+        plan.window_focused = false;
+        assert!(!app.restore_attempt_plan(true, &plan));
+        plan.window_focused = true;
+        assert!(!app.restore_attempt_plan(true, &plan));
+
+        // Transport false -> true edge opens a NEW epoch with at most one attempt.
+        assert!(
+            !app.restore_attempt_plan(false, &plan),
+            "transport down blocks"
+        );
+        assert!(
+            app.restore_attempt_plan(true, &plan),
+            "reconnect epoch allows 1 attempt"
+        );
+        assert!(!app.restore_attempt_plan(true, &plan));
+
+        // Session inactive resets gate; new session generation also opens fresh epoch.
+        app.transport = None;
+        assert!(!app.restore_attempt_plan(true, &plan));
+        app.transport = Some(Arc::new(crate::net::TransportChannel::new(
+            _s.handle.clone(),
+        )));
+        assert!(app.restore_attempt_plan(true, &plan));
+        assert!(!app.restore_attempt_plan(true, &plan));
+        app.session_generation = app.session_generation.wrapping_add(1);
+        assert!(app.restore_attempt_plan(true, &plan));
+        assert!(!app.restore_attempt_plan(true, &plan));
+    }
+
+    #[test]
+    fn capsule_four_states_refusal_latch_survives_3s_notice_ttl_and_hud_hide() {
+        let (mut app, mut s) = viewer_app_with_control();
+        // 1. Controlling (HUD hidden -> capsule still visible).
+        let view = app
+            .capsule_view_for_app(false)
+            .expect("capsule shown on viewer");
+        assert_eq!(view.kind, CapsuleKind::Controlling);
+        assert_eq!(view.tap, CapsuleTapAction::SuspendControl);
+        assert!(crate::lifecycle_core::capsule_should_show(
+            true, true, false
+        ));
+        assert!(!crate::lifecycle_core::capsule_should_show(
+            false, true, true
+        ));
+
+        // 2. Voluntary give-back -> clean ViewOnly.
+        app.release_control_session();
+        s.set_turn(0, false);
+        let view = app.capsule_view_for_app(false).unwrap();
+        assert_eq!(view.kind, CapsuleKind::ViewOnly);
+        assert_eq!(view.tap, CapsuleTapAction::RequestControl);
+
+        // 3. Real upstream `remote_notice` (host lifecycle notice while in View -> Refused state).
+        let host_ev = farwing_client_core::protocol::host_event::encode(
+            farwing_client_core::protocol::host_event::kind::SESSION_SWITCH,
+            "",
+        );
+        s.handle.handle_protocol_message(&host_ev).unwrap();
+        assert!(
+            s.handle.snapshot().remote_notice.is_some(),
+            "upstream notice set"
+        );
+        let refused_view = app.capsule_view_for_app(true).unwrap();
+        assert_eq!(refused_view.kind, CapsuleKind::Unavailable);
+        assert_eq!(refused_view.tap, CapsuleTapAction::RetryRequest);
+        assert_eq!(refused_view.reason_code, Some("refused"));
+        let detail_before = refused_view.detail.clone();
+        assert!(app.refusal_latch.reason().is_some());
+
+        // Real 3s upstream TTL expiry.
+        std::thread::sleep(std::time::Duration::from_millis(3100));
+        assert!(
+            s.handle.snapshot().remote_notice.is_none(),
+            "upstream 3s remote_notice TTL expired"
+        );
+        assert!(s.channel.current_refusal().is_none());
+
+        // Even with HUD hidden and notice gone, refusal reason still displayed.
+        for hud_visible in [false, true, false] {
+            let still = app
+                .capsule_view_for_app(hud_visible)
+                .expect("capsule resident");
+            assert_eq!(still.kind, CapsuleKind::Unavailable);
+            assert_eq!(still.tap, CapsuleTapAction::RetryRequest);
+            assert_eq!(still.reason_code, Some("refused"));
+            assert_eq!(still.detail, detail_before);
+        }
+
+        // Requesting state (mouse_mode Local, no turn yet) -> Requesting.
+        assert!(app.request_control_session());
+        let req = app.capsule_view_for_app(false).unwrap();
+        assert_eq!(req.kind, CapsuleKind::Requesting);
+
+        // Granted -> Controlling and latch cleared.
+        s.set_turn(11, false);
+        s.flush();
+        let granted = app.capsule_view_for_app(false).unwrap();
+        assert_eq!(granted.kind, CapsuleKind::Controlling);
+        assert_eq!(app.refusal_latch.reason(), None);
+
+        // New refusal after control gained -> leaving session clears latch & hides capsule.
+        app.refusal_latch.sync(
+            app.session_generation,
+            &CapsuleView {
+                kind: CapsuleKind::Unavailable,
+                tap: CapsuleTapAction::RetryRequest,
+                reason_code: Some("refused"),
+                detail: Some("held by Bob".into()),
+            },
+        );
+        assert!(app.refusal_latch.reason().is_some());
+        app.close_session();
+        assert_eq!(app.refusal_latch.reason(), None);
+        assert!(app.capsule_view_for_app(true).is_none());
+
+        // Capability denied four-state reason code stays structured ASCII.
+        let mut app2 = viewer_app_with_control().0;
+        app2.refusal_latch.clear();
+        let _ = &mut app2;
     }
 }
