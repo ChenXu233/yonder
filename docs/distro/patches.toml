@@ -372,6 +372,7 @@ status = "downstream-only"
 source_commits = [
   "1169da6af9fc3f044baa6f39158f8df770daa9ac",
   "cc8922c58444ac6181263f482b67a5bacb0db009",
+  "cd46b597324a12e9084df9037904e10e98d2bf4d",
 ]
 paths = [
   "THIRD_PARTY_NOTICES",
@@ -382,6 +383,13 @@ paths = [
   "android/native/java/UiStrings.java",
   "scripts/ci/subset_android_fonts.py",
   "scripts/ci/test_subset_android_fonts.py",
+  "android/native/src/i18n/clipboard.rs",
+  "android/native/src/i18n/devices.rs",
+  "android/native/src/i18n/files.rs",
+  "android/native/src/i18n/mod.rs",
+  "android/native/src/i18n/settings.rs",
+  "android/native/src/i18n/sysmsg.rs",
+  "android/native/src/i18n/viewer.rs",
 ]
 include = "内置 Noto Sans SC 静态 Regular（usWeightClass 400）与 Bold（700）TrueType 子集字体及 OFL 许可证，覆盖全部 6763 个 GB2312 汉字、符号行、常用西文/箭头/符号/假名与当前源码全部 BMP 非 ASCII 字符；附固定源 SHA-256 与固定 head.modified 的可复现子集脚本与覆盖/字重/许可证/体积测试，THIRD_PARTY_NOTICES 追加完整 OFL 文本。；Java UiStrings 双语资源类（49 组中英成对、语言标签覆盖与系统 Locale 回退、英文分支零非 ASCII）与 RemoteEditor 界面文案抽离（localErrorKind 枚举键、refreshStrings/refreshOpenDialogs 保正文选区掩码，JNI 签名与协议码不变）。"
 exclude = "lib.rs 运行时字体加载与西文优先回退顺序、fontScale 字体缩放与浅色主题接入、Rust 侧全量 i18n 资源表与 language 偏好、A11y 无障碍桥、SAF 默认上传与文件双栏（归 W-14 后续集成提交后追加来源）。"
