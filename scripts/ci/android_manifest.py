@@ -535,8 +535,7 @@ def postprocess_apk_manifest(
                     if info.filename not in new_names or new_zip.read(info.filename) != orig_zip.read(info.filename):
                         raise RuntimeError(f"recompiled resource {info.filename} differs from built APK")
 
-        extra_files = extra_files or {}
-        for entry_name, src_file in extra_files.items():
+        for entry_name, src_file in resolved_extra_files.items():
             if not Path(src_file).is_file():
                 raise RuntimeError(f"extra APK entry source missing: {src_file} for {entry_name}")
 
@@ -546,7 +545,7 @@ def postprocess_apk_manifest(
                 for info in orig_zip.infolist():
                     if (
                         info.filename == "AndroidManifest.xml"
-                        or info.filename in extra_files
+                        or info.filename in resolved_extra_files
                         or _strip_signature_entries(info.filename)
                     ):
                         continue
@@ -563,7 +562,7 @@ def postprocess_apk_manifest(
                 clone.compress_type = manifest_info.compress_type
                 clone.external_attr = manifest_info.external_attr
                 out_zip.writestr(clone, new_zip.read("AndroidManifest.xml"))
-                for entry_name, src_file in extra_files.items():
+                for entry_name, src_file in resolved_extra_files.items():
                     out_zip.writestr(entry_name, Path(src_file).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
 
         aligned_apk = tmp / "patched-aligned.apk"
@@ -794,7 +793,10 @@ def assert_manifest_policy(
 
     if expected_extra_files:
         with zipfile.ZipFile(apk_path) as z:
+            names = set(z.namelist())
             for entry_name, src_file in expected_extra_files.items():
+                if entry_name not in names:
+                    raise RuntimeError(f"APK is missing expected entry {entry_name}")
                 if z.read(entry_name) != Path(src_file).read_bytes():
                     raise RuntimeError(f"APK extra entry {entry_name} content mismatch")
 

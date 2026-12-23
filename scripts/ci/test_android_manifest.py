@@ -376,6 +376,63 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             am.resolve_classes_dex(manifest_xml, profile="dev")
 
+    def test_postprocess_auto_resolves_classes_dex_when_extra_files_omitted(self):
+        # Regression: auto-resolved classes.dex must be written into the zip and asserted,
+        # not dropped when the caller leaves extra_files=None.
+        (self.res / "values" / "styles.xml").write_text(
+            '<resources><style name="YonderTheme" parent="android:style/Theme.Material.NoActionBar">'
+            '<item name="android:windowBackground">#FF161A21</item></style></resources>',
+            encoding="utf-8",
+        )
+        target_root = self.dir / "auto_target"
+        apk_dir = target_root / "debug" / "apk"
+        apk_dir.mkdir(parents=True)
+        manifest_xml = apk_dir / "AndroidManifest.xml"
+        manifest_xml.write_text(
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cool.cnb.yonder">'
+            '<uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>'
+            '<application android:label="@string/app_name">'
+            '<activity android:name="android.app.NativeActivity" android:exported="true"/>'
+            "</application></manifest>",
+            encoding="utf-8",
+        )
+        dex_out = target_root / "aarch64-linux-android" / "debug" / "build" / "farwing-android" / "hauto" / "out"
+        dex_out.mkdir(parents=True)
+        auto_dex = dex_out / "classes.dex"
+        dex_bytes = b"dex\n035\x00auto" + b"\x00" * 32 + b"Lcool/cnb/yonder/YonderActivity;"
+        auto_dex.write_bytes(dex_bytes)
+
+        apk = apk_dir / "Yonder.apk"
+        am._run(
+            am._aapt_package_args(
+                self.tools, manifest_xml, apk, res_dir=self.res, assets_dir=None, disable_aapt_compression=True
+            ),
+            cwd=apk_dir,
+        )
+        with zipfile.ZipFile(apk, "a") as z:
+            z.writestr("lib/arm64-v8a/libfarwing_android.so", b"\x7fELF")
+        am.postprocess_apk_manifest(
+            apk,
+            manifest_xml=manifest_xml,
+            res_dir=self.res,
+            profile="dev",
+            keystore=self.keystore,
+            keystore_password="testpass123",
+            sdk_dir=self.tools["sdk"],
+            build_tools_version=self.tools["build_tools"].name,
+            theme="@style/YonderTheme",
+            # extra_files deliberately omitted -> auto-resolution path.
+        )
+        with zipfile.ZipFile(apk) as z:
+            self.assertEqual(z.read("classes.dex"), dex_bytes)
+        am.assert_manifest_policy(
+            apk,
+            sdk_dir=self.tools["sdk"],
+            expected_theme_style="style/YonderTheme",
+            expected_activity_name="cool.cnb.yonder.YonderActivity",
+            expected_has_code=True,
+        )
+
     def test_refuses_to_swap_when_resources_table_differs(self):
         apk = self.build_plain_apk()
         before = apk.read_bytes()
