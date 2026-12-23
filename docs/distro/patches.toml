@@ -627,9 +627,19 @@ status = "downstream-only"
 depends_on = ["YD-006"]
 source_commits = [
   "a6f635e67be38247ad97cdb9eb53d314f2354d50",
+  "377f6d6e82f5ab8d7d5be834ec926b8a5e761971",
 ]
 paths = [
   "android/native/src/lifecycle_core.rs",
+  "android/README.md",
+  "android/native/src/control.rs",
+  "android/native/src/lib.rs",
+  "android/native/src/net/rtc.rs",
+  "android/native/src/overlay_bridge.rs",
+  "android/native/src/pages.rs",
+  "android/native/src/ui/layout.rs",
+  "android/native/src/ui/viewer.rs",
+  "android/native/tools/ui-preview/src/main.rs",
 ]
 include = "纯 std lifecycle_core.rs（恢复 epoch 门禁、交还顺序、四态胶囊与 RefusalLatch）。"
 exclude = "lib.rs Drop/ui()/pages.rs/control.rs/viewer.rs/layout.rs 集成与尺寸变化不重连（随 W-11 后续提交补充来源）。"
