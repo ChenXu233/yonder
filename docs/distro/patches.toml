@@ -505,3 +505,19 @@ include = "登录页「服务器证书与指纹」面板：纯类型与 TLS 探�
 exclude = "安卓原生用户 CA 证书导入界面、Keystore 身份自愈与登录任务取消（归 YD-009）、清单 allowBackup 后处理实现（归 YD-019）。"
 reason = "证书 pin 复用上游公开 ServerConfig/probe 接口但 UI 入口、Preferences 持久化、TLS 预检拦截与 reqwest/rustls 错误分类均在 Android 主控侧实现，上游不维护本仓库 android/ 主控，归 fork-core。"
 verify = "host-preview 全量 365 项通过（含本地自签 HTTPS 服务端全链路：首次不受信->探测指纹->确认保存 pin->重登免确认->服务端换证书后拦截且断言零登录 HTTP 请求/密码零发送->显式更新 pin 后恢复；非法 pin/非规范 origin 拒存、非 https 地址拒绝、local-test-tls 未开启时回环不自动 pin、英文/中文词条成对）；arm64 cargo apk 正式默认特性（无 local-test-tls）交叉构建通过；无连接 ARM 真机，真机自签服务端与不同系统根环境未执行。"
+
+[[patch]]
+id = "YD-016"
+title = "Android 麦克风权限状态机与统一分级通知队列核心"
+layer = "fork-core"
+status = "downstream-only"
+depends_on = ["YD-009"]
+source_commits = ["5fe2965986afb5d65cb27caef3a9d8dd4c9ed832"]
+paths = [
+  "android/native/src/notices.rs",
+  "android/native/src/permission.rs",
+]
+include = "纯 std 无 JNI 状态机核心：NoticeQueue（TTL 5/8/12s 与 persistent、upsert 同 key 同 code/level 不刷新 created 防续命、sync_condition 条件消失即删、手动 dismiss 压制同 key+code 至条件解除、容量 8 淘汰非持久项、dismiss_session 不误删 session_gen=0 全局 prefs 项、展开详情、32 个中英成对 NoticeCode 主文案+原始错误进 detail，及剪贴板 Expanded/Capsule 阻断与 Back 纯函数）；PermissionMachine 与 classify_mic_capability（被控 SDP 麦克风编码/caps 权限/会话就绪门先于系统 RECORD_AUDIO 权限、未就绪挂起意图 10s 协商超时、允许自动 EnableMic 无需再点、普通拒绝清 pending 不自动重弹、永久拒绝去设置不循环弹窗、弹框失焦不判拒绝、设置页返回已授权自动开未授权不循环、通知级别永不映射红色 Error）。"
+exclude = "lib.rs mod 声明与 JNI checkSelfPermission/requestPermissions/设置页跳转封装、StreamControlHandle 取值适配、UI 通知栈/常驻胶囊/剪贴板卡片容器与设备列表空态接线（后续 W-12 集成提交追加来源）。"
+reason = "Android 运行时权限交互语义与主控通知生命周期绑定 Android 平台与主控会话代次，上游不维护本仓库 android/ 主控工程，归 fork-core。"
+verify = "rustc 1.96 --edition 2024 --test -D warnings 独立编译运行零警告：notices.rs 16 项、permission.rs 21 项全部通过（主代理独立复跑一致）；rustfmt 1.96 --check 通过；本提交尚未挂入 lib.rs，不改变既有编译行为；无连接 ARM 真机，权限弹窗与系统设置返回实机未执行。"
