@@ -574,12 +574,35 @@ status = "downstream-only"
 depends_on = ["YD-012"]
 source_commits = [
   "0d3150b8775f76bd60b9fc9f765ebeb4a75a7849",
+  "bd5ee68fd57900667115a680a1c2a924b7e568d8",
 ]
 paths = [
   "android/native/java/FieldOverlay.java",
   "android/native/java/InsetsBridge.java",
   "android/native/src/field_overlay.rs",
   "android/native/src/insets.rs",
+  "android/README.md",
+  "android/native/java/RemoteEditor.java",
+  "android/native/src/android_input.rs",
+  "android/native/src/auth_dialogs.rs",
+  "android/native/src/back.rs",
+  "android/native/src/control.rs",
+  "android/native/src/editor.rs",
+  "android/native/src/files_page.rs",
+  "android/native/src/input_router.rs",
+  "android/native/src/intent.rs",
+  "android/native/src/lib.rs",
+  "android/native/src/login_tls_tests.rs",
+  "android/native/src/native_fields.rs",
+  "android/native/src/overlay_bridge.rs",
+  "android/native/src/pages.rs",
+  "android/native/src/prefs.rs",
+  "android/native/src/settings_extra.rs",
+  "android/native/src/ui/controls.rs",
+  "android/native/src/ui/login.rs",
+  "android/native/src/ui/settings.rs",
+  "android/native/src/ui/viewer.rs",
+  "android/native/tools/ui-preview/src/main.rs",
 ]
 include = "FieldOverlay.java、InsetsBridge.java、纯 std field_overlay.rs 与 insets.rs 预构建核心。"
 exclude = "lib.rs/pages.rs/ui/login.rs/ui/controls.rs/field_ime.rs 接入、远端键盘非模态输入条与单 IMM 通道收口（随 W-09 后续提交补充来源）。"
