@@ -81,9 +81,9 @@ BRIDGE_ACTIVITY_SPEC: dict = {
     "config_changes": ["orientation", "screenSize", "keyboardHidden", "uiMode"],
 }
 
-POLICY_EXTRA_PERMISSIONS: tuple[str, ...] = ()
-POLICY_EXTRA_SERVICES: tuple[dict, ...] = ()
-POLICY_EXTRA_ACTIVITIES: tuple[dict, ...] = ()
+POLICY_EXTRA_PERMISSIONS: tuple[str, ...] = FGS_DATA_SYNC_PERMISSIONS
+POLICY_EXTRA_SERVICES: tuple[dict, ...] = (TRANSFER_SERVICE_SPEC,)
+POLICY_EXTRA_ACTIVITIES: tuple[dict, ...] = (BRIDGE_ACTIVITY_SPEC,)
 
 LAUNCH_MODE_VALUES = {
     "standard": 0,
@@ -511,6 +511,29 @@ def postprocess_apk_manifest(
                 profile=profile,
                 activity_name=activity_name,
             )
+
+    # Fail before touching the APK if classes.dex is missing or lacks any class
+    # declared in <activity>/<service> (main activity + extra components). This
+    # guarantees PathClassLoader can load every declared component on-device.
+    if "classes.dex" in resolved_extra_files:
+        dex_path = Path(resolved_extra_files["classes.dex"])
+        if not dex_path.is_file():
+            raise RuntimeError(f"extra APK entry source missing: {dex_path} for classes.dex")
+        dex_bytes = dex_path.read_bytes()
+        if not dex_bytes.startswith(b"dex\n"):
+            raise RuntimeError(f"classes.dex source is not a DEX file: {dex_path}")
+        component_names: list[str] = []
+        if activity_name and activity_name != "android.app.NativeActivity":
+            component_names.append(activity_name)
+        component_names.extend(spec["name"] for spec in merged_services)
+        component_names.extend(spec["name"] for spec in merged_activities)
+        for comp_name in component_names:
+            resolved_name = expected_package + comp_name if (comp_name.startswith(".") and expected_package) else comp_name
+            descriptor = ("L" + resolved_name.replace(".", "/") + ";").encode("utf-8")
+            if descriptor not in dex_bytes:
+                raise RuntimeError(
+                    f"classes.dex {dex_path} lacks declared component {resolved_name} descriptor {descriptor!r}"
+                )
 
     apply_manifest_policy(
         tree,

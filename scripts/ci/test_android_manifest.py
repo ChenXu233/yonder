@@ -217,7 +217,7 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
             extra_services=services,
             sdk_dir=self.tools["sdk"],
             build_tools_version=self.tools["build_tools"].name,
-            extra_files={"classes.dex": self.make_fake_dex(b"main-test")},
+            extra_files={"classes.dex": self.make_fake_dex(b"main-test", extra_descriptors=(b"Lcool/cnb/yonder/test/SyncService;",))},
         )
         am.postprocess_apk_manifest(apk, **kwargs)
         # Idempotent second run on the already-processed APK.
@@ -268,7 +268,12 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
             p.unlink()
         apk = self.build_plain_apk()
         dex_src = self.dir / "classes.dex"
-        dex_src.write_bytes(b"dex\n035\x00" + b"fake-dex-payload" * 32)
+        dex_src.write_bytes(
+            b"dex\n035\x00" + b"fake-dex-payload" * 32
+            + b"Lcool/cnb/yonder/YonderActivity;"
+            + b"Lcool/cnb/yonder/BridgeActivity;"
+            + b"Lcool/cnb/yonder/TransferService;"
+        )
         kwargs = dict(
             manifest_xml=apk.parent / "AndroidManifest.xml",
             res_dir=self.res,
@@ -396,12 +401,66 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
                 expected_services=[{**am.TRANSFER_SERVICE_SPEC, "stop_with_task": True}],
             )
 
-    def make_fake_dex(self, tag: bytes, descriptor: bytes = b"Lcool/cnb/yonder/YonderActivity;") -> Path:
+    def make_fake_dex(
+        self,
+        tag: bytes,
+        descriptor: bytes = b"Lcool/cnb/yonder/YonderActivity;",
+        extra_descriptors: tuple[bytes, ...] = (),
+    ) -> Path:
         d = self.dir / "dex_fixtures"
         d.mkdir(parents=True, exist_ok=True)
         p = d / (tag.decode("ascii", errors="ignore").replace("/", "_") + ".dex")
-        p.write_bytes(b"dex\n035\x00" + tag + b"\x00" * 64 + descriptor)
+        defaults = (
+            b"Lcool/cnb/yonder/BridgeActivity;"
+            b"Lcool/cnb/yonder/TransferService;"
+        )
+        p.write_bytes(b"dex\n035\x00" + tag + b"\x00" * 64 + descriptor + defaults + b"".join(extra_descriptors))
         return p
+
+    def test_default_policy_declares_fgs_bridge_and_requires_dex_classes(self):
+        (self.res / "values" / "styles.xml").write_text(
+            '<resources><style name="YonderTheme" parent="android:style/Theme.Material.NoActionBar">'
+            '<item name="android:windowBackground">#FF161A21</item></style></resources>',
+            encoding="utf-8",
+        )
+        apk = self.build_plain_apk()
+        good_dex = self.make_fake_dex(b"default-policy")
+        kwargs = dict(
+            manifest_xml=apk.parent / "AndroidManifest.xml",
+            res_dir=self.res,
+            profile="dev",
+            keystore=self.keystore,
+            keystore_password="testpass123",
+            sdk_dir=self.tools["sdk"],
+            build_tools_version=self.tools["build_tools"].name,
+            theme="@style/YonderTheme",
+            extra_files={"classes.dex": good_dex},
+        )
+        # Defaults must declare FGS/POST_NOTIFICATIONS permissions, TransferService
+        # and BridgeActivity (noHistory=False) without caller extras, and assert them.
+        am.postprocess_apk_manifest(apk, **kwargs)
+        am.assert_manifest_policy(
+            apk,
+            sdk_dir=self.tools["sdk"],
+            expected_activity_name="cool.cnb.yonder.YonderActivity",
+            expected_has_code=True,
+            expected_theme_style="style/YonderTheme",
+        )
+
+        # Missing declared component class in classes.dex must fail before touching APK.
+        bad_dex = self.dir / "bad_missing_bridge.dex"
+        bad_dex.write_bytes(b"dex\n035\x00bad" + b"Lcool/cnb/yonder/YonderActivity;")
+        before = apk.read_bytes()
+        with self.assertRaises(RuntimeError):
+            am.postprocess_apk_manifest(apk, **{**kwargs, "extra_files": {"classes.dex": bad_dex}})
+        self.assertEqual(apk.read_bytes(), before, "APK must remain untouched when DEX lacks components")
+
+        # Non-DEX file under classes.dex entry name must also fail loudly.
+        fake = self.dir / "not_dex.bin"
+        fake.write_bytes(b"ELF" + b"x" * 64)
+        with self.assertRaises(RuntimeError):
+            am.postprocess_apk_manifest(apk, **{**kwargs, "extra_files": {"classes.dex": fake}})
+        self.assertEqual(apk.read_bytes(), before)
 
     def test_resolve_classes_dex_matches_apk_abi_and_rejects_wrong_dex(self):
         # Realistic cargo-apk layout: target/<profile>/apk/Yonder.apk and
@@ -461,7 +520,12 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
         dex_out = target_root / "aarch64-linux-android" / "debug" / "build" / "farwing-android" / "hauto" / "out"
         dex_out.mkdir(parents=True)
         auto_dex = dex_out / "classes.dex"
-        dex_bytes = b"dex\n035\x00auto" + b"\x00" * 32 + b"Lcool/cnb/yonder/YonderActivity;"
+        dex_bytes = (
+            b"dex\n035\x00auto" + b"\x00" * 32
+            + b"Lcool/cnb/yonder/YonderActivity;"
+            + b"Lcool/cnb/yonder/BridgeActivity;"
+            + b"Lcool/cnb/yonder/TransferService;"
+        )
         auto_dex.write_bytes(dex_bytes)
 
         apk = apk_dir / "Yonder.apk"
