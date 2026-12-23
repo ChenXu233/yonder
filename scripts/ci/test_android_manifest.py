@@ -454,6 +454,7 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
                 keystore_password="testpass123",
                 sdk_dir=self.tools["sdk"],
                 activity_name="android.app.NativeActivity",
+                theme="@android:style/Theme.Material.NoActionBar",
             )
         self.assertEqual(apk.read_bytes(), before, "APK left untouched when preconditions fail")
 

@@ -219,8 +219,8 @@ def _android_attr(name: str) -> str:
     return f"{{{ANDROID_NS}}}{name}"
 
 
-def parse_config_changes(value: str | list[str]) -> int:
-    if isinstance(value, list):
+def parse_config_changes(value: str | list[str] | tuple[str, ...]) -> int:
+    if isinstance(value, (list, tuple)):
         names = value
     elif isinstance(value, str) and ("|" in value):
         names = [part.strip() for part in value.split("|") if part.strip()]
@@ -259,7 +259,7 @@ def apply_manifest_policy(
     *,
     theme: str | None = None,
     orientation: str | None = None,
-    config_changes: str | list[str] | None = None,
+    config_changes: str | list[str] | tuple[str, ...] | None = None,
     launch_mode: str = "singleTask",
     activity_name: str | None = None,
     has_code: bool | None = None,
@@ -303,7 +303,7 @@ def apply_manifest_policy(
     if orientation is not None:
         main_activity.set(_android_attr("screenOrientation"), orientation)
     if config_changes is not None:
-        if isinstance(config_changes, list):
+        if isinstance(config_changes, (list, tuple)):
             main_activity.set(_android_attr("configChanges"), "|".join(config_changes))
         else:
             main_activity.set(_android_attr("configChanges"), config_changes)
@@ -420,9 +420,9 @@ def postprocess_apk_manifest(
     keystore_password: str | None = None,
     key_alias: str | None = None,
     env: dict[str, str] | None = None,
-    theme: str | None = None,
-    orientation: str | None = None,
-    config_changes: str | list[str] | None = None,
+    theme: str | None = DEFAULT_THEME,
+    orientation: str | None = DEFAULT_ORIENTATION,
+    config_changes: str | list[str] | tuple[str, ...] | None = DEFAULT_CONFIG_CHANGES,
     activity_name: str | None = None,
     has_code: bool | None = None,
     extra_files: dict[str, Path] | None = None,
