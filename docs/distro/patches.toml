@@ -294,6 +294,7 @@ source_commits = [
   "179bf5334fc8b1a3f27b4fe54a856ab7f0322c6d",
   "0b439ee630b3f2567bbee7537d27266f6dd16c4e",
   "b9e8bc12a78bb5e629d98e5b91b60a80d0d96dcc",
+  "f4d5a28a17385d1163ab0908f56b67041c8e83dd",
 ]
 depends_on = ["YD-004"]
 paths = [
@@ -476,7 +477,10 @@ title = "Android 登录取消与生命周期、Keystore 自愈、离线与登出
 layer = "fork-core"
 status = "downstream-only"
 depends_on = ["YD-007"]
-source_commits = ["f15ef8fafc310a14a704c7fb3a8f5b2433140293"]
+source_commits = [
+  "f15ef8fafc310a14a704c7fb3a8f5b2433140293",
+  "d4d962a43de93ab8a95bf69feed427c6b30ba9d4",
+]
 paths = [
   "android/README.md",
   "android/native/Cargo.lock",
@@ -598,3 +602,35 @@ include = "纯 std lifecycle_core.rs（恢复 epoch 门禁、交还顺序、四�
 exclude = "lib.rs Drop/ui()/pages.rs/control.rs/viewer.rs/layout.rs 集成与尺寸变化不重连（随 W-11 后续提交补充来源）。"
 reason = "NativeActivity 生命周期、requestedOrientation 会话锁、StreamControlHandle 控制权契约与 Android HUD 胶囊均绑定 Android 主控，上游 Farwing 不维护本仓库 Android 工程，按 ownership.md §1 第 2 类归 fork-core。"
 verify = "lifecycle_core.rs 独立 rustc 1.96 -D warnings --test 7 项全过。"
+
+[[patch]]
+id = "YD-008"
+title = "Android 统一返回状态机、预测性返回与离开会话传输保护"
+layer = "fork-core"
+status = "downstream-only"
+depends_on = [
+  "YD-007",
+  "YD-009",
+]
+source_commits = [
+  "04f7371da173b5f416944ba91acb0b17f1ceb825",
+]
+paths = [
+  "android/README.md",
+  "android/native/java/BackBridge.java",
+  "android/native/java/FieldIme.java",
+  "android/native/src/android_input.rs",
+  "android/native/src/back.rs",
+  "android/native/src/control.rs",
+  "android/native/src/field_ime.rs",
+  "android/native/src/file_transfer.rs",
+  "android/native/src/lib.rs",
+  "android/native/src/pages.rs",
+  "android/native/src/ui/hud.rs",
+  "android/native/src/ui/settings.rs",
+  "android/native/src/ui/viewer.rs",
+]
+include = "src/back.rs 纯函数 compute_back 24 分支优先级、预测性返回 BackPreview 与 BackBridge（API 33/34 隔离回调）联动、Viewer 返回不直接断开会话、活动文件传输三按钮离开确认、Devices/SignIn 根页 moveTaskToBack、设置草稿按 Id 强制提交"
+exclude = "真机 Android 12/13/14 手势与按键返回回归、上游桌面端键盘 Esc 行为"
+reason = "Android NativeActivity 的返回优先级、预测性返回桥与后台文件传输离开保护属于本发行分支的触屏外壳策略"
+verify = "cargo test --locked --manifest-path android/native/Cargo.toml --features host-preview --lib（含 back 模块测试）；默认 cargo check --locked；ui-preview cargo check --locked；arm64 debug cargo apk 与 android_manifest.py dev 后处理（javac/D8 含 BackBridge 描述符）；真机 Android 12 与 Android 13+ 返回手势回归"
