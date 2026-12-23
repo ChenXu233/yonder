@@ -438,11 +438,21 @@ title = "Android 窗口外壳 YonderActivity、主题与深链/弱引用基础"
 layer = "fork-core"
 status = "downstream-only"
 depends_on = ["YD-006"]
-source_commits = ["d28cfc10e833edfe3196874c8d8d364a2fdcb5b4"]
+source_commits = [
+  "d28cfc10e833edfe3196874c8d8d364a2fdcb5b4",
+  "e82f3ebbd34e33d0a0a8b5cc8925102aaa00fec6",
+]
 paths = [
   "android/native/java/YonderActivity.java",
   "android/native/res/values/styles.xml",
   "android/native/src/intent.rs",
+  "android/README.md",
+  "android/native/Cargo.toml",
+  "android/native/src/back.rs",
+  "android/native/src/lib.rs",
+  "android/native/src/pages.rs",
+  "android/native/src/ui/layout.rs",
+  "android/native/src/ui/viewer.rs",
 ]
 include = "YonderActivity extends NativeActivity：onNewIntent 调 setIntent 并把非空深链 URL 入 ConcurrentLinkedQueue 供 Rust pollDeepLink 消费（冷启动由 getIntent 读一次不入队防双消费）、softInputMode=ADJUST_NOTHING、静态 setWindowImmersive/setWindowKeepScreenOn；YonderTheme 深色 NoActionBar 主题（背景/强调色对齐 Android ui/theme.rs）；intent.rs 弱全局 Activity 引用与 with_activity 存活校验（isDestroyed/isFinishing、锁外调用、不回退裸指针）及 poll_deep_links，纯函数 decide_deep_link（空 id/未加载延后/同会话不升级控制/跨设备确认/OpenDevice/短链）、window_mode_plan 与 requested_orientation（fullUser=13），保留全部原有公开签名。"
 exclude = "Cargo.toml theme/has_code/activity.name 元数据接入、lib.rs 深链路由/确认弹窗/沉浸常亮沿触发接线与 HUD 安全区布局（随后续 W-09/W-10 集成提交补充来源）、BackBridge 返回回调（归 YD-008）。"
