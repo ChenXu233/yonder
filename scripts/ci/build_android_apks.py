@@ -23,6 +23,11 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
+if __package__:
+    from . import android_manifest
+else:
+    import android_manifest
+
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE_LIB = "libfarwing_android.so"
 ABI_SPECS = {
@@ -106,6 +111,20 @@ def run_cargo_apk(command: list[str], cwd: Path, env: dict[str, str]) -> None:
     subprocess.run(command, cwd=cwd, env=env, check=True)
 
 
+def postprocess_release_manifest(apk_path: Path, root: Path, env: dict[str, str]) -> None:
+    """Patch allowBackup/launchMode etc., re-sign with the release key and assert via aapt2."""
+    native_dir = root / "android" / "native"
+    assets_dir = native_dir / "assets"
+    android_manifest.postprocess_apk_manifest(
+        apk_path,
+        manifest_xml=apk_path.parent / "AndroidManifest.xml",
+        res_dir=native_dir / "res" if (native_dir / "res").is_dir() else None,
+        assets_dir=assets_dir if assets_dir.is_dir() else None,
+        profile="release",
+        env=env,
+    )
+
+
 def build_apks(
     *,
     root: Path = ROOT,
@@ -114,6 +133,7 @@ def build_apks(
     only: str | None = None,
     env: dict[str, str] | None = None,
     run=run_cargo_apk,
+    postprocess=postprocess_release_manifest,
 ) -> list[Path]:
     if out_dir is None:
         out_dir = root / "target" / "dist"
@@ -147,6 +167,9 @@ def build_apks(
             run(command, root / "android" / "native", build_env)
             if not produced_apk.is_file():
                 raise RuntimeError(f"cargo-apk did not produce {produced_apk}")
+            # Post-process + aapt2 manifest assertions run on the shared cargo-apk output
+            # before copying, while it is not overwritten by the next ABI build.
+            postprocess(produced_apk, root, build_env)
             destination = out_dir / f"Yonder-v{version}-android-{label}.apk"
             # Copy immediately: the next ABI build overwrites cargo-apk's output path.
             shutil.copyfile(produced_apk, destination)

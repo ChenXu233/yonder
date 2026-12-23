@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+"""Deterministic AndroidManifest post-processing and `aapt2` policy assertions.
+
+cargo-apk 0.10 / ndk-build 0.10 only serialize a fixed subset of manifest fields
+(no `allowBackup`, no `<service>`, etc.). ndk-build writes a plain-text
+`AndroidManifest.xml` next to the APK and compiles it with legacy `aapt package`
+plus the same `-I android.jar`, `-0 ""` (debug), `-S res`, `-A assets` arguments.
+
+This module reuses that untouched plain-text manifest as input, applies the
+Yonder policy on an XML tree, recompiles with `aapt` using the exact same
+arguments, verifies that `resources.arsc` (and `res/*` entries) are byte-for-byte
+identical to the built APK so every resource ID still matches, swaps only
+`AndroidManifest.xml` inside the APK zip (dropping stale v1 signature entries),
+then runs `zipalign` and `apksigner sign`/`verify` and asserts the compiled binary
+manifest through `aapt2 dump xmltree --file AndroidManifest.xml`.
+
+Only Python stdlib and Android SDK build-tools are used. Running it repeatedly is
+idempotent because the original plain-text `AndroidManifest.xml` is never edited.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ANDROID_NS = "http://schemas.android.com/apk/res/android"
+ET.register_namespace("android", ANDROID_NS)
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_NATIVE_DIR = ROOT / "android" / "native"
+
+LAUNCH_MODE_VALUES = {
+    "standard": 0,
+    "singleTop": 1,
+    "singleTask": 2,
+    "singleInstance": 3,
+    "singleInstancePerTask": 4,
+}
+
+SCREEN_ORIENTATION_VALUES = {
+    "unspecified": -1,
+    "landscape": 0,
+    "portrait": 1,
+    "user": 2,
+    "behind": 3,
+    "sensorLandscape": 4,
+    "sensorPortrait": 5,
+    "reverseLandscape": 6,
+    "reversePortrait": 7,
+    "sensor": 8,
+    "fullSensor": 10,
+    "userLandscape": 11,
+    "userPortrait": 12,
+    "fullUser": 13,
+    "locked": 14,
+}
+
+CONFIG_CHANGE_BITS = {
+    "mcc": 0x00000001,
+    "mnc": 0x00000002,
+    "locale": 0x00000004,
+    "touchscreen": 0x00000008,
+    "keyboard": 0x00000010,
+    "keyboardHidden": 0x00000020,
+    "navigation": 0x00000040,
+    "orientation": 0x00000080,
+    "screenLayout": 0x00000100,
+    "uiMode": 0x00000200,
+    "screenSize": 0x00000400,
+    "smallestScreenSize": 0x00000800,
+    "density": 0x00001000,
+    "layoutDirection": 0x00002000,
+    "colorMode": 0x00004000,
+    "fontScale": 0x40000000,
+}
+
+FOREGROUND_SERVICE_BITS = {
+    "dataSync": 0x00000001,
+    "mediaPlayback": 0x00000002,
+    "phoneCall": 0x00000004,
+    "location": 0x00000008,
+    "connectedDevice": 0x00000010,
+    "mediaProjection": 0x00000020,
+    "camera": 0x00000040,
+    "microphone": 0x00000080,
+    "health": 0x00000100,
+    "remoteMessaging": 0x00000200,
+    "shortService": 0x00000800,
+    "systemExempted": 0x00000400,
+    "specialUse": 0x40000000,
+}
+
+
+def _run(command: list[str], *, cwd: Path | None = None, secret: str | None = None) -> subprocess.CompletedProcess:
+    display = [("pass:***" if secret and arg == f"pass:{secret}" else arg) for arg in command]
+    proc = subprocess.run(command, cwd=cwd, capture_output=True)
+    if proc.returncode != 0:
+        out = proc.stdout.decode("utf-8", errors="replace")
+        err = proc.stderr.decode("utf-8", errors="replace")
+        if secret:
+            out = out.replace(secret, "***")
+            err = err.replace(secret, "***")
+        raise RuntimeError(
+            f"command failed ({proc.returncode}): {' '.join(display)}\n{out}\n{err}"
+        )
+    return proc
+
+
+def _version_key(name: str) -> tuple:
+    parts = re.split(r"[.-]", name)
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts)
+
+
+def resolve_sdk_dir(sdk_dir: Path | None = None, env: dict[str, str] | None = None) -> Path:
+    env = env if env is not None else os.environ
+    candidate = sdk_dir or env.get("ANDROID_HOME") or env.get("ANDROID_SDK_ROOT")
+    if not candidate:
+        raise RuntimeError("ANDROID_HOME / ANDROID_SDK_ROOT is not set and sdk_dir was not given")
+    path = Path(candidate)
+    if not path.is_dir():
+        raise RuntimeError(f"Android SDK directory not found: {path}")
+    return path
+
+
+def find_sdk_tools(
+    sdk_dir: Path | None = None,
+    *,
+    build_tools_version: str | None = None,
+    target_sdk_version: int | None = None,
+    env: dict[str, str] | None = None,
+) -> dict:
+    sdk = resolve_sdk_dir(sdk_dir, env)
+    bt_root = sdk / "build-tools"
+    if build_tools_version:
+        bt = bt_root / build_tools_version
+    else:
+        candidates = [p for p in bt_root.iterdir() if p.is_dir()] if bt_root.is_dir() else []
+        if not candidates:
+            raise RuntimeError(f"no build-tools installed under {bt_root}")
+        bt = max(candidates, key=lambda p: _version_key(p.name))
+
+    exe = ".exe" if os.name == "nt" else ""
+    tool_names = {
+        "aapt": f"aapt{exe}",
+        "aapt2": f"aapt2{exe}",
+        "zipalign": f"zipalign{exe}",
+        "apksigner": "apksigner.bat" if os.name == "nt" else "apksigner",
+    }
+    tools = {"sdk": sdk, "build_tools": bt}
+    missing = []
+    for key, filename in tool_names.items():
+        path = bt / filename
+        if path.is_file():
+            tools[key] = path
+        else:
+            missing.append(str(path))
+    if missing:
+        raise RuntimeError(f"missing Android build-tools binaries: {missing}")
+
+    platforms = sdk / "platforms"
+    jar = None
+    if target_sdk_version is not None:
+        candidate = platforms / f"android-{target_sdk_version}" / "android.jar"
+        if candidate.is_file():
+            jar = candidate
+    if jar is None:
+        jars = sorted(
+            (p for p in platforms.glob("android-*/android.jar") if p.is_file()),
+            key=lambda p: int(p.parent.name.split("-", 1)[1]) if p.parent.name.split("-", 1)[1].isdigit() else 0,
+        )
+        jar = jars[-1] if jars else None
+    if jar is None:
+        raise RuntimeError(f"no android.jar found under {platforms}")
+    tools["android_jar"] = jar
+    return tools
+
+
+def _cmd_prefix(tool: Path) -> list[str]:
+    if os.name == "nt" and tool.suffix.lower() in {".bat", ".cmd"}:
+        return ["cmd.exe", "/c", str(tool)]
+    return [str(tool)]
+
+
+def _android_attr(name: str) -> str:
+    return f"{{{ANDROID_NS}}}{name}"
+
+
+def parse_config_changes(value: str | list[str]) -> int:
+    if isinstance(value, list):
+        names = value
+    elif isinstance(value, str) and ("|" in value):
+        names = [part.strip() for part in value.split("|") if part.strip()]
+    elif isinstance(value, str):
+        text = value.strip()
+        if text.startswith("0x") or text.lstrip("-").isdigit():
+            return int(text, 0)
+        if not text:
+            return 0
+        if text not in CONFIG_CHANGE_BITS:
+            raise RuntimeError(f"unknown configChanges flag: {text}")
+        return CONFIG_CHANGE_BITS[text]
+    else:
+        raise RuntimeError(f"unsupported configChanges value: {value!r}")
+    mask = 0
+    for name in names:
+        if name not in CONFIG_CHANGE_BITS:
+            raise RuntimeError(f"unknown configChanges flag: {name}")
+        mask |= CONFIG_CHANGE_BITS[name]
+    return mask
+
+
+def decode_enum(value: str | None, table: dict[str, int]) -> int | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if text.startswith("0x") or text.lstrip("-").isdigit():
+        return int(text, 0)
+    if text in table:
+        return table[text]
+    raise RuntimeError(f"cannot decode enum value: {value!r}")
+
+
+def apply_manifest_policy(
+    root: ET.Element,
+    *,
+    theme: str | None = None,
+    orientation: str | None = None,
+    config_changes: str | list[str] | None = None,
+    launch_mode: str = "singleTask",
+    extra_permissions: list[str] | tuple[str, ...] = (),
+    extra_services: list[dict] | tuple[dict, ...] = (),
+) -> ET.Element:
+    """Mutate and return the parsed plain-text manifest tree."""
+    app = root.find("application")
+    if app is None:
+        raise RuntimeError("AndroidManifest has no <application> element")
+    app.set(_android_attr("allowBackup"), "false")
+    if theme is not None:
+        app.set(_android_attr("theme"), theme)
+
+    existing_permissions = {
+        p.get(_android_attr("name"))
+        for p in root.findall("uses-permission")
+        if p.get(_android_attr("name"))
+    }
+    insert_at = list(root).index(app)
+    for perm in extra_permissions:
+        if perm not in existing_permissions:
+            element = ET.Element("uses-permission", {_android_attr("name"): perm})
+            root.insert(insert_at, element)
+            insert_at += 1
+            existing_permissions.add(perm)
+
+    activities = app.findall("activity")
+    if not activities:
+        raise RuntimeError("AndroidManifest has no <activity> element")
+    main_activity = next(
+        (a for a in activities if a.get(_android_attr("name")) == "android.app.NativeActivity"),
+        activities[0],
+    )
+    main_activity.set(_android_attr("launchMode"), launch_mode)
+    if orientation is not None:
+        main_activity.set(_android_attr("screenOrientation"), orientation)
+    if config_changes is not None:
+        if isinstance(config_changes, list):
+            main_activity.set(_android_attr("configChanges"), "|".join(config_changes))
+        else:
+            main_activity.set(_android_attr("configChanges"), config_changes)
+
+    existing_services = {
+        s.get(_android_attr("name")): s for s in app.findall("service")
+    }
+    for spec in extra_services:
+        name = spec.get("name")
+        if not name:
+            raise RuntimeError(f"extra service without name: {spec!r}")
+        if name in existing_services:
+            app.remove(existing_services[name])
+        attrs = {_android_attr("name"): name}
+        exported = spec.get("exported", False)
+        attrs[_android_attr("exported")] = "true" if exported else "false"
+        if spec.get("foreground_service_type"):
+            fst = spec["foreground_service_type"]
+            attrs[_android_attr("foregroundServiceType")] = "|".join(fst) if isinstance(fst, (list, tuple)) else fst
+        if spec.get("permission"):
+            attrs[_android_attr("permission")] = spec["permission"]
+        if spec.get("stop_with_task") is not None:
+            attrs[_android_attr("stopWithTask")] = "true" if spec["stop_with_task"] else "false"
+        app.append(ET.Element("service", attrs))
+    return root
+
+
+def _aapt_package_args(
+    tools: dict,
+    manifest_path: Path,
+    out_apk: Path,
+    *,
+    res_dir: Path | None,
+    assets_dir: Path | None,
+    disable_aapt_compression: bool,
+) -> list[str]:
+    args = [
+        str(tools["aapt"]),
+        "package",
+        "-f",
+        "-F",
+        str(out_apk),
+        "-M",
+        str(manifest_path),
+        "-I",
+        str(tools["android_jar"]),
+    ]
+    if disable_aapt_compression:
+        args += ["-0", ""]
+    if res_dir is not None:
+        args += ["-S", str(res_dir)]
+    if assets_dir is not None:
+        args += ["-A", str(assets_dir)]
+    return args
+
+
+def _strip_signature_entries(name: str) -> bool:
+    upper = name.upper()
+    if not upper.startswith("META-INF/"):
+        return False
+    tail = upper[len("META-INF/"):]
+    return tail == "MANIFEST.MF" or tail.endswith((".SF", ".RSA", ".DSA", ".EC"))
+
+
+def postprocess_apk_manifest(
+    apk_path: Path,
+    *,
+    manifest_xml: Path | None = None,
+    res_dir: Path | None = None,
+    assets_dir: Path | None = None,
+    profile: str = "dev",
+    sdk_dir: Path | None = None,
+    build_tools_version: str | None = None,
+    keystore: Path | None = None,
+    keystore_password: str | None = None,
+    key_alias: str | None = None,
+    env: dict[str, str] | None = None,
+    theme: str | None = None,
+    orientation: str | None = None,
+    config_changes: str | list[str] | None = None,
+    extra_permissions: list[str] | tuple[str, ...] = (),
+    extra_services: list[dict] | tuple[dict, ...] = (),
+) -> Path:
+    """Post-process `apk_path` in place, leaving it aligned, signed and verified."""
+    env = env if env is not None else os.environ
+    apk_path = Path(apk_path)
+    manifest_xml = Path(manifest_xml) if manifest_xml else apk_path.parent / "AndroidManifest.xml"
+    if not manifest_xml.is_file():
+        raise RuntimeError(f"plain-text manifest not found: {manifest_xml}")
+
+    source = manifest_xml.read_bytes()
+    source_text = source.decode("utf-8")
+    target_sdk_match = re.search(r'android:targetSdkVersion="(\d+)"', source_text)
+    target_sdk = int(target_sdk_match.group(1)) if target_sdk_match else None
+    tools = find_sdk_tools(
+        sdk_dir, build_tools_version=build_tools_version, target_sdk_version=target_sdk, env=env
+    )
+
+    if res_dir is None and (DEFAULT_NATIVE_DIR / "res").is_dir():
+        res_dir = DEFAULT_NATIVE_DIR / "res"
+
+    profile_env_prefix = f"CARGO_APK_{profile.upper().replace('-', '_')}_KEYSTORE"
+    ks = keystore or (Path(env[profile_env_prefix]) if env.get(profile_env_prefix) else None)
+    ks_pw = keystore_password
+    if ks_pw is None:
+        ks_pw = env.get(f"{profile_env_prefix}_PASSWORD")
+    if ks is None:
+        if profile != "dev":
+            raise RuntimeError("release manifest post-processing requires release keystore and password")
+        ks = Path.home() / ".android" / "debug.keystore"
+    if ks_pw is None:
+        if profile != "dev":
+            raise RuntimeError(f"missing {profile_env_prefix}_PASSWORD for release signing")
+        ks_pw = "android"
+    ks = Path(ks)
+    if not ks.is_file():
+        raise RuntimeError(f"keystore file not found: {ks}")
+
+    tree = ET.fromstring(source)
+    expected_package = tree.get("package")
+    apply_manifest_policy(
+        tree,
+        theme=theme,
+        orientation=orientation,
+        config_changes=config_changes,
+        extra_permissions=extra_permissions,
+        extra_services=extra_services,
+    )
+    augmented_xml = ET.tostring(tree, encoding="utf-8", xml_declaration=True)
+
+    with tempfile.TemporaryDirectory(prefix="yonder-manifest-") as tmp_name:
+        tmp = Path(tmp_name)
+        patched_xml = tmp / "AndroidManifest.xml"
+        patched_xml.write_bytes(augmented_xml)
+        recompiled_apk = tmp / "recompiled.apk"
+        _run(
+            _aapt_package_args(
+                tools,
+                patched_xml,
+                recompiled_apk,
+                res_dir=res_dir,
+                assets_dir=assets_dir,
+                disable_aapt_compression=(profile == "dev"),
+            ),
+            cwd=tmp,
+        )
+
+        with zipfile.ZipFile(apk_path) as orig_zip, zipfile.ZipFile(recompiled_apk) as new_zip:
+            orig_names = set(orig_zip.namelist())
+            for required in ("AndroidManifest.xml", "resources.arsc"):
+                if required not in orig_names:
+                    raise RuntimeError(f"original APK is missing {required}: {apk_path}")
+            if new_zip.read("resources.arsc") != orig_zip.read("resources.arsc"):
+                raise RuntimeError(
+                    "recompiled resources.arsc differs from built APK; refusing to swap manifest"
+                )
+            new_names = set(new_zip.namelist())
+            for info in orig_zip.infolist():
+                if info.filename.startswith("res/") or (assets_dir is not None and info.filename.startswith("assets/")):
+                    if info.filename not in new_names or new_zip.read(info.filename) != orig_zip.read(info.filename):
+                        raise RuntimeError(f"recompiled resource {info.filename} differs from built APK")
+
+            unaligned_apk = tmp / "patched-unaligned.apk"
+            with zipfile.ZipFile(unaligned_apk, "w") as out_zip:
+                for info in orig_zip.infolist():
+                    if info.filename == "AndroidManifest.xml" or _strip_signature_entries(info.filename):
+                        continue
+                    clone = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+                    clone.compress_type = info.compress_type
+                    clone.comment = info.comment
+                    clone.extra = info.extra
+                    clone.internal_attr = info.internal_attr
+                    clone.external_attr = info.external_attr
+                    clone.create_system = info.create_system
+                    out_zip.writestr(clone, orig_zip.read(info.filename))
+                manifest_info = orig_zip.getinfo("AndroidManifest.xml")
+                clone = zipfile.ZipInfo("AndroidManifest.xml", date_time=manifest_info.date_time)
+                clone.compress_type = manifest_info.compress_type
+                clone.external_attr = manifest_info.external_attr
+                out_zip.writestr(clone, new_zip.read("AndroidManifest.xml"))
+
+        aligned_apk = tmp / "patched-aligned.apk"
+        _run([str(tools["zipalign"]), "-f", "4", str(unaligned_apk), str(aligned_apk)], cwd=tmp)
+
+        sign_cmd = [
+            *_cmd_prefix(tools["apksigner"]),
+            "sign",
+            "--ks",
+            str(ks),
+            "--ks-pass",
+            f"pass:{ks_pw}",
+        ]
+        if key_alias:
+            sign_cmd += ["--ks-key-alias", key_alias]
+        sign_cmd.append(str(aligned_apk))
+        _run(sign_cmd, cwd=tmp, secret=ks_pw)
+        _run(
+            [*_cmd_prefix(tools["apksigner"]), "verify", str(aligned_apk)],
+            cwd=tmp,
+            secret=ks_pw,
+        )
+
+        assert_manifest_policy(
+            aligned_apk,
+            aapt2=tools["aapt2"],
+            expected_package=expected_package,
+            expected_launch_mode="singleTask",
+            expected_orientation=orientation,
+            required_config_changes=config_changes if config_changes is not None else (),
+            expected_theme_present=(theme is not None),
+            expected_services=extra_services,
+        )
+        shutil.copyfile(aligned_apk, apk_path)
+    return apk_path
+
+
+@dataclass
+class XmlNode:
+    tag: str
+    attrs: dict[str, str] = field(default_factory=dict)
+    children: list["XmlNode"] = field(default_factory=list)
+
+    def child(self, tag: str) -> "XmlNode | None":
+        return next((c for c in self.children if c.tag == tag), None)
+
+    def children_named(self, tag: str) -> list["XmlNode"]:
+        return [c for c in self.children if c.tag == tag]
+
+    def attr(self, name: str, default: str | None = None) -> str | None:
+        return self.attrs.get(name, default)
+
+
+def parse_xmltree(text: str) -> XmlNode:
+    """Parse `aapt2 dump xmltree --file AndroidManifest.xml` output into a tree."""
+    root = XmlNode(tag="__root__")
+    stack: list[tuple[int, XmlNode]] = [(-1, root)]
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r")
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if stripped.startswith("E: "):
+            tag = stripped[3:].split(" ", 1)[0]
+            node = XmlNode(tag=tag)
+            while len(stack) > 1 and stack[-1][0] >= indent:
+                stack.pop()
+            stack[-1][1].children.append(node)
+            stack.append((indent, node))
+        elif stripped.startswith("A: ") and len(stack) > 1:
+            body = stripped[3:]
+            if "=" not in body:
+                continue
+            left, right = body.split("=", 1)
+            left = left.split("(0x", 1)[0]
+            name = left.rsplit(":", 1)[-1]
+            right = right.strip()
+            main_part = right.split(" (Raw: ", 1)[0].strip()
+            if main_part.startswith('"') and main_part.endswith('"') and len(main_part) >= 2:
+                value = main_part[1:-1]
+            else:
+                value = main_part
+            stack[-1][1].attrs[name] = value
+    manifests = root.children_named("manifest")
+    if not manifests:
+        raise RuntimeError("aapt2 xmltree dump contains no <manifest> element")
+    return manifests[0]
+
+
+def assert_manifest_policy(
+    apk_path: Path,
+    *,
+    aapt2: Path | None = None,
+    sdk_dir: Path | None = None,
+    expected_package: str | None = None,
+    expected_launch_mode: str = "singleTask",
+    expected_orientation: str | None = None,
+    required_config_changes: str | list[str] | tuple[str, ...] = (),
+    expected_theme_present: bool = True,
+    expected_services: list[dict] | tuple[dict, ...] = (),
+) -> XmlNode:
+    apk_path = Path(apk_path)
+    if aapt2 is None:
+        tools = find_sdk_tools(sdk_dir)
+        aapt2 = tools["aapt2"]
+    dump = _run([str(aapt2), "dump", "xmltree", "--file", "AndroidManifest.xml", str(apk_path)])
+    root = parse_xmltree(dump.stdout.decode("utf-8", errors="replace"))
+
+    if expected_package is not None and root.attr("package") != expected_package:
+        raise RuntimeError(f"manifest package {root.attr('package')!r} != {expected_package!r}")
+    app = root.child("application")
+    if app is None:
+        raise RuntimeError("compiled manifest has no <application>")
+    if app.attr("allowBackup") != "false":
+        raise RuntimeError(f"expected android:allowBackup=false, got {app.attr('allowBackup')!r}")
+    if expected_theme_present and not (app.attr("theme") or "").startswith("@"):
+        raise RuntimeError(f"expected custom android:theme resource reference, got {app.attr('theme')!r}")
+
+    activities = app.children_named("activity")
+    activity = next(
+        (a for a in activities if a.attr("name") == "android.app.NativeActivity"),
+        app.child("activity"),
+    )
+    if activity is None:
+        raise RuntimeError("compiled manifest has no <activity>")
+    got_launch = decode_enum(activity.attr("launchMode"), LAUNCH_MODE_VALUES)
+    want_launch = decode_enum(expected_launch_mode, LAUNCH_MODE_VALUES)
+    if got_launch != want_launch:
+        raise RuntimeError(f"expected launchMode {expected_launch_mode}, got {activity.attr('launchMode')!r}")
+
+    if expected_orientation is not None:
+        got_orient = decode_enum(activity.attr("screenOrientation"), SCREEN_ORIENTATION_VALUES)
+        want_orient = decode_enum(expected_orientation, SCREEN_ORIENTATION_VALUES)
+        if got_orient != want_orient:
+            raise RuntimeError(f"expected screenOrientation {expected_orientation}, got {activity.attr('screenOrientation')!r}")
+
+    if required_config_changes:
+        got_mask = parse_config_changes(activity.attr("configChanges") or "0")
+        want_mask = parse_config_changes(
+            list(required_config_changes) if isinstance(required_config_changes, tuple) else required_config_changes
+        )
+        missing = want_mask & ~got_mask
+        if missing:
+            raise RuntimeError(
+                f"configChanges {activity.attr('configChanges')!r} is missing required flags mask {hex(missing)}"
+            )
+
+    services = {s.attr("name"): s for s in app.children_named("service")}
+    for spec in expected_services:
+        name = spec["name"]
+        svc = services.get(name)
+        if svc is None:
+            raise RuntimeError(f"expected <service android:name=\"{name}\"> is missing")
+        exported = svc.attr("exported", "false") == "true"
+        want_exported = bool(spec.get("exported", False))
+        if exported != want_exported:
+            raise RuntimeError(f"service {name} exported={exported}, expected {want_exported}")
+        if spec.get("foreground_service_type"):
+            got_fst = decode_enum(svc.attr("foregroundServiceType"), FOREGROUND_SERVICE_BITS) or 0
+            raw_fst = spec["foreground_service_type"]
+            if isinstance(raw_fst, (list, tuple)):
+                want_fst = 0
+                for item in raw_fst:
+                    want_fst |= FOREGROUND_SERVICE_BITS[item]
+            else:
+                want_fst = (
+                    decode_enum(raw_fst, FOREGROUND_SERVICE_BITS)
+                    if "|" not in raw_fst
+                    else sum(FOREGROUND_SERVICE_BITS[p] for p in raw_fst.split("|"))
+                )
+            if (got_fst & want_fst) != want_fst:
+                raise RuntimeError(f"service {name} foregroundServiceType {hex(got_fst)} missing {hex(want_fst)}")
+
+    return root
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apk", type=Path, required=True, help="built APK to post-process in place")
+    parser.add_argument("--manifest-xml", type=Path, default=None, help="plain-text AndroidManifest.xml from cargo-apk")
+    parser.add_argument("--profile", choices=["dev", "release"], default="dev")
+    parser.add_argument("--sdk-dir", type=Path, default=None)
+    parser.add_argument("--res-dir", type=Path, default=DEFAULT_NATIVE_DIR / "res")
+    parser.add_argument("--assets-dir", type=Path, default=None)
+    parser.add_argument("--keystore", type=Path, default=None)
+    parser.add_argument("--keystore-password", default=None)
+    parser.add_argument("--theme", default=None)
+    parser.add_argument("--orientation", default=None)
+    parser.add_argument("--config-changes", default=None)
+    args = parser.parse_args()
+    postprocess_apk_manifest(
+        args.apk,
+        manifest_xml=args.manifest_xml,
+        res_dir=args.res_dir,
+        assets_dir=args.assets_dir,
+        profile=args.profile,
+        sdk_dir=args.sdk_dir,
+        keystore=args.keystore,
+        keystore_password=args.keystore_password,
+        theme=args.theme,
+        orientation=args.orientation,
+        config_changes=args.config_changes,
+    )
+    print(f"post-processed and verified AndroidManifest.xml in {args.apk}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

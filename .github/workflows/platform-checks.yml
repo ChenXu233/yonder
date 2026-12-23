@@ -78,3 +78,23 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           cargo build --manifest-path android/native/Cargo.toml --locked --lib --target aarch64-linux-android
           test -s android/native/target/aarch64-linux-android/debug/libfarwing_android.so
+      - name: Build debug APK and assert manifest policy via aapt2
+        shell: bash
+        run: |
+          if ! cargo apk --version >/dev/null 2>&1; then
+            cargo install cargo-apk --version 0.10.0 --locked
+          fi
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export PATH="$ANDROID_HOME/cmake/3.31.5/bin:$PATH"
+          export ANDROID_PLATFORM=android-28
+          export ANDROID_STL=c++_static
+          bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android28-clang"
+          export CXX_aarch64_linux_android="$bin/aarch64-linux-android28-clang++"
+          export AR_aarch64_linux_android="$bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          (cd android/native && cargo apk build --lib --target aarch64-linux-android)
+          python3 scripts/ci/android_manifest.py \
+            --apk android/native/target/debug/apk/Yonder.apk \
+            --manifest-xml android/native/target/debug/apk/AndroidManifest.xml \
+            --profile dev

@@ -1,0 +1,273 @@
+"""Tests for scripts/ci/android_manifest.py (pure logic + real SDK end-to-end)."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+if __package__:
+    from . import android_manifest as am
+else:
+    import android_manifest as am
+
+
+class ManifestPolicyPureTests(unittest.TestCase):
+    def setUp(self):
+        self.xml = (
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cool.cnb.yonder">'
+            '<uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>'
+            '<uses-permission android:name="android.permission.INTERNET"/>'
+            '<application android:label="Yonder">'
+            '<activity android:name="android.app.NativeActivity" android:exported="true"/>'
+            '</application></manifest>'
+        )
+
+    def test_apply_manifest_policy_sets_expected_fields_and_dedupes(self):
+        tree = ET.fromstring(self.xml)
+        am.apply_manifest_policy(
+            tree,
+            theme="@style/YonderTheme",
+            orientation="fullUser",
+            config_changes=["orientation", "uiMode", "fontScale"],
+            extra_permissions=["android.permission.INTERNET", "android.permission.FOREGROUND_SERVICE"],
+            extra_services=[
+                {
+                    "name": "cool.cnb.yonder.SyncService",
+                    "exported": False,
+                    "foreground_service_type": "dataSync",
+                }
+            ],
+        )
+        out = ET.tostring(tree, encoding="unicode")
+        reparsed = ET.fromstring(out)
+        app = reparsed.find("application")
+        self.assertEqual(app.get(f"{{{am.ANDROID_NS}}}allowBackup"), "false")
+        self.assertEqual(app.get(f"{{{am.ANDROID_NS}}}theme"), "@style/YonderTheme")
+        act = app.find("activity")
+        self.assertEqual(act.get(f"{{{am.ANDROID_NS}}}launchMode"), "singleTask")
+        self.assertEqual(act.get(f"{{{am.ANDROID_NS}}}screenOrientation"), "fullUser")
+        self.assertEqual(act.get(f"{{{am.ANDROID_NS}}}configChanges"), "orientation|uiMode|fontScale")
+
+        perms = [p.get(f"{{{am.ANDROID_NS}}}name") for p in reparsed.findall("uses-permission")]
+        self.assertEqual(perms.count("android.permission.INTERNET"), 1)
+        self.assertIn("android.permission.FOREGROUND_SERVICE", perms)
+        # uses-permission must stay before <application> for manifest schema order.
+        self.assertLess(list(reparsed).index(reparsed.findall("uses-permission")[-1]), list(reparsed).index(app))
+
+        # Running policy twice replaces the same service instead of duplicating it.
+        am.apply_manifest_policy(tree, extra_services=[
+            {"name": "cool.cnb.yonder.SyncService", "exported": False, "foreground_service_type": "mediaPlayback"}
+        ])
+        services = tree.find("application").findall("service")
+        self.assertEqual(len(services), 1)
+        self.assertEqual(services[0].get(f"{{{am.ANDROID_NS}}}foregroundServiceType"), "mediaPlayback")
+
+    def test_config_change_and_enum_decoding(self):
+        self.assertEqual(
+            am.parse_config_changes("orientation|uiMode|density|fontScale|locale|layoutDirection|colorMode|screenSize"),
+            0x40007684,
+        )
+        self.assertEqual(am.parse_config_changes("0x00000df0"), 0x00000DF0)
+        with self.assertRaises(RuntimeError):
+            am.parse_config_changes("notAFlag")
+        self.assertEqual(am.decode_enum("2", am.LAUNCH_MODE_VALUES), 2)
+        self.assertEqual(am.decode_enum("singleTask", am.LAUNCH_MODE_VALUES), 2)
+        self.assertEqual(am.decode_enum("fullUser", am.SCREEN_ORIENTATION_VALUES), 13)
+        self.assertEqual(am.decode_enum("fullSensor", am.SCREEN_ORIENTATION_VALUES), 10)
+        with self.assertRaises(RuntimeError):
+            am.decode_enum("bogusMode", am.LAUNCH_MODE_VALUES)
+
+    def test_parse_xmltree_handles_indentation_attrs_and_hex_flags(self):
+        dump = (
+            "N: android=http://schemas.android.com/apk/res/android (line=1)\n"
+            "  E: manifest (line=1)\n"
+            '    A: package="cool.cnb.yonder" (Raw: "cool.cnb.yonder")\n'
+            "      E: application (line=2)\n"
+            "        A: http://schemas.android.com/apk/res/android:allowBackup(0x01010280)=false\n"
+            "        A: http://schemas.android.com/apk/res/android:theme(0x01010000)=@0x7f030001\n"
+            "          E: activity (line=3)\n"
+            '            A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.app.NativeActivity" (Raw: "android.app.NativeActivity")\n'
+            "            A: http://schemas.android.com/apk/res/android:launchMode(0x0101001d)=2\n"
+            "            A: http://schemas.android.com/apk/res/android:screenOrientation(0x0101001e)=13\n"
+            "            A: http://schemas.android.com/apk/res/android:configChanges(0x0101001f)=0x40007684\n"
+            "          E: service (line=4)\n"
+            '            A: http://schemas.android.com/apk/res/android:name(0x01010003)="a.b.Svc" (Raw: "a.b.Svc")\n'
+            "            A: http://schemas.android.com/apk/res/android:foregroundServiceType(0x01010599)=0x00000081\n"
+        )
+        root = am.parse_xmltree(dump)
+        self.assertEqual(root.attr("package"), "cool.cnb.yonder")
+        app = root.child("application")
+        self.assertEqual(app.attr("allowBackup"), "false")
+        self.assertEqual(app.attr("theme"), "@0x7f030001")
+        act = app.child("activity")
+        self.assertEqual(act.attr("name"), "android.app.NativeActivity")
+        self.assertEqual(act.attr("configChanges"), "0x40007684")
+        self.assertEqual(len(app.children_named("service")), 1)
+
+
+def _sdk_available() -> bool:
+    try:
+        tools = am.find_sdk_tools()
+    except Exception:
+        return False
+    keytool = _find_keytool()
+    return keytool is not None and tools.get("aapt") is not None
+
+
+def _find_keytool() -> Path | None:
+    java_home = os.environ.get("JAVA_HOME")
+    exe = "keytool.exe" if os.name == "nt" else "keytool"
+    if java_home:
+        candidate = Path(java_home) / "bin" / exe
+        if candidate.is_file():
+            return candidate
+    found = shutil.which("keytool")
+    return Path(found) if found else None
+
+
+@unittest.skipUnless(_sdk_available(), "Android SDK build-tools or JDK keytool not available")
+class ManifestPostprocessRealSdkTests(unittest.TestCase):
+    def setUp(self):
+        self.tools = am.find_sdk_tools()
+        self.tmp_ctx = tempfile.TemporaryDirectory(prefix="am-test-")
+        self.addCleanup(self.tmp_ctx.cleanup)
+        self.dir = Path(self.tmp_ctx.name)
+        self.res = self.dir / "res"
+        (self.res / "values").mkdir(parents=True)
+        (self.res / "values" / "strings.xml").write_text(
+            '<resources><string name="app_name">Yonder</string></resources>', encoding="utf-8"
+        )
+        self.keystore = self.dir / "test.keystore"
+        subprocess.run(
+            [
+                str(_find_keytool()), "-genkeypair", "-noprompt",
+                "-keystore", str(self.keystore), "-storetype", "PKCS12",
+                "-storepass", "testpass123", "-keypass", "testpass123",
+                "-alias", "testkey", "-keyalg", "RSA", "-keysize", "2048",
+                "-validity", "2", "-dname", "CN=ManifestTest",
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+    def build_plain_apk(self, package: str = "cool.cnb.yonder") -> Path:
+        work = self.dir / package.replace(".", "_")
+        work.mkdir(parents=True, exist_ok=True)
+        manifest = work / "AndroidManifest.xml"
+        manifest.write_text(
+            f'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{package}">'
+            '<uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>'
+            '<application android:label="@string/app_name">'
+            '<activity android:name="android.app.NativeActivity" android:exported="true" '
+            'android:launchMode="standard" android:screenOrientation="fullSensor" '
+            'android:configChanges="orientation|keyboard"/>'
+            "</application></manifest>",
+            encoding="utf-8",
+        )
+        apk = work / "Yonder.apk"
+        args = am._aapt_package_args(
+            self.tools, manifest, apk, res_dir=self.res, assets_dir=None, disable_aapt_compression=True
+        )
+        am._run(args, cwd=work)
+        with zipfile.ZipFile(apk, "a") as z:
+            z.writestr("lib/arm64-v8a/libdummy.so", b"\x7fELF dummy native payload")
+        # Mirror cargo-apk: align + sign before post-processing.
+        aligned = work / "aligned.apk"
+        am._run([str(self.tools["zipalign"]), "-f", "4", str(apk), str(aligned)], cwd=work)
+        am._run(
+            [
+                *am._cmd_prefix(self.tools["apksigner"]), "sign",
+                "--ks", str(self.keystore), "--ks-pass", "pass:testpass123", str(aligned),
+            ],
+            cwd=work,
+            secret="testpass123",
+        )
+        return aligned
+
+    def test_real_postprocess_signs_aligns_and_asserts_and_is_idempotent(self):
+        apk = self.build_plain_apk()
+        services = [{
+            "name": "cool.cnb.yonder.test.SyncService",
+            "exported": False,
+            "foreground_service_type": ["dataSync", "microphone"],
+        }]
+        kwargs = dict(
+            manifest_xml=apk.parent / "AndroidManifest.xml",
+            res_dir=self.res,
+            profile="dev",
+            keystore=self.keystore,
+            keystore_password="testpass123",
+            theme="@android:style/Theme.Material.NoActionBar",
+            orientation="fullUser",
+            config_changes=["orientation", "uiMode", "density", "fontScale", "locale", "layoutDirection", "colorMode", "screenSize"],
+            extra_services=services,
+            sdk_dir=self.tools["sdk"],
+            build_tools_version=self.tools["build_tools"].name,
+        )
+        am.postprocess_apk_manifest(apk, **kwargs)
+        # Idempotent second run on the already-processed APK.
+        am.postprocess_apk_manifest(apk, **kwargs)
+
+        # zipalign check must pass (exit 0).
+        subprocess.run(
+            [str(self.tools["zipalign"]), "-c", "-v", "4", str(apk)],
+            check=True, capture_output=True,
+        )
+        with zipfile.ZipFile(apk) as z:
+            self.assertEqual(z.read("lib/arm64-v8a/libdummy.so"), b"\x7fELF dummy native payload")
+            self.assertEqual(z.namelist().count("AndroidManifest.xml"), 1)
+        certs = subprocess.run(
+            [*am._cmd_prefix(self.tools["apksigner"]), "verify", "--print-certs", str(apk)],
+            check=True, capture_output=True,
+        ).stdout.decode("utf-8", errors="replace")
+        self.assertIn("CN=ManifestTest", certs, "APK must be re-signed with the supplied keystore")
+
+        am.assert_manifest_policy(
+            apk,
+            sdk_dir=self.tools["sdk"],
+            expected_package="cool.cnb.yonder",
+            expected_launch_mode="singleTask",
+            expected_orientation="fullUser",
+            required_config_changes=["orientation", "uiMode", "fontScale", "density"],
+            expected_theme_present=True,
+            expected_services=services,
+        )
+        # Negative assertion paths must fail loudly.
+        with self.assertRaises(RuntimeError):
+            am.assert_manifest_policy(apk, sdk_dir=self.tools["sdk"], expected_orientation="landscape")
+        with self.assertRaises(RuntimeError):
+            am.assert_manifest_policy(apk, sdk_dir=self.tools["sdk"], expected_package="wrong.package")
+        with self.assertRaises(RuntimeError):
+            am.assert_manifest_policy(apk, sdk_dir=self.tools["sdk"], expected_services=[{"name": "missing.Service"}])
+
+    def test_refuses_to_swap_when_resources_table_differs(self):
+        apk = self.build_plain_apk()
+        before = apk.read_bytes()
+        # Original was built with plain label string in resources.arsc? Original references
+        # @string/app_name; build a conflicting APK whose arsc has different content by
+        # passing a different res directory with modified string value.
+        other_res = self.dir / "other_res"
+        (other_res / "values").mkdir(parents=True)
+        (other_res / "values" / "strings.xml").write_text(
+            '<resources><string name="app_name">Different</string></resources>', encoding="utf-8"
+        )
+        with self.assertRaises(RuntimeError):
+            am.postprocess_apk_manifest(
+                apk,
+                manifest_xml=apk.parent / "AndroidManifest.xml",
+                res_dir=other_res,
+                profile="dev",
+                keystore=self.keystore,
+                keystore_password="testpass123",
+                sdk_dir=self.tools["sdk"],
+            )
+        self.assertEqual(apk.read_bytes(), before, "APK left untouched when preconditions fail")
+
+
+if __name__ == "__main__":
+    unittest.main()

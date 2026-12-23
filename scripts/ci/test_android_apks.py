@@ -80,11 +80,21 @@ class AndroidReleaseApkTests(unittest.TestCase):
             # Simulate cargo-apk overwriting the shared release/apk/Yonder.apk path.
             write_apk(target_dir / "release" / "apk" / "Yonder.apk", [b.ABI_SPECS["arm64" if triple.startswith("aarch64") else "arm32"][1]])
 
+        postprocessed = []
+
+        def fake_postprocess(apk, root_arg, env_arg):
+            postprocessed.append((apk, root_arg, env_arg["CARGO_APK_RELEASE_KEYSTORE_PASSWORD"]))
+            # Mirror real post-process keeping the ABI libs intact.
+            self.assertTrue(Path(apk).is_file())
+
         results = b.build_apks(
             root=self.dir, out_dir=out_dir, target_dir=target_dir,
             env={"CARGO_APK_RELEASE_KEYSTORE": str(ks), "CARGO_APK_RELEASE_KEYSTORE_PASSWORD": "pw"},
             run=fake_run,
+            postprocess=fake_postprocess,
         )
+        self.assertEqual(len(postprocessed), 2, "post-process runs before copy for every ABI")
+        self.assertTrue(all(pw == "pw" for _, _, pw in postprocessed))
         self.assertEqual([p.name for p in results], [
             "Yonder-v1.2.3-android-arm64.apk",
             "Yonder-v1.2.3-android-arm32.apk",
