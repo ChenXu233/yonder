@@ -234,6 +234,8 @@ def apply_manifest_policy(
     orientation: str | None = None,
     config_changes: str | list[str] | None = None,
     launch_mode: str = "singleTask",
+    activity_name: str | None = None,
+    has_code: bool | None = None,
     extra_permissions: list[str] | tuple[str, ...] = (),
     extra_services: list[dict] | tuple[dict, ...] = (),
 ) -> ET.Element:
@@ -244,6 +246,8 @@ def apply_manifest_policy(
     app.set(_android_attr("allowBackup"), "false")
     if theme is not None:
         app.set(_android_attr("theme"), theme)
+    if has_code is not None:
+        app.set(_android_attr("hasCode"), "true" if has_code else "false")
 
     existing_permissions = {
         p.get(_android_attr("name"))
@@ -266,6 +270,8 @@ def apply_manifest_policy(
         activities[0],
     )
     main_activity.set(_android_attr("launchMode"), launch_mode)
+    if activity_name is not None:
+        main_activity.set(_android_attr("name"), activity_name)
     if orientation is not None:
         main_activity.set(_android_attr("screenOrientation"), orientation)
     if config_changes is not None:
@@ -350,6 +356,9 @@ def postprocess_apk_manifest(
     theme: str | None = None,
     orientation: str | None = None,
     config_changes: str | list[str] | None = None,
+    activity_name: str | None = None,
+    has_code: bool | None = None,
+    extra_files: dict[str, Path] | None = None,
     extra_permissions: list[str] | tuple[str, ...] = (),
     extra_services: list[dict] | tuple[dict, ...] = (),
 ) -> Path:
@@ -390,11 +399,19 @@ def postprocess_apk_manifest(
 
     tree = ET.fromstring(source)
     expected_package = tree.get("package")
+    if activity_name is None:
+        main_act = next(iter(tree.findall("application/activity")), None)
+        if main_act is not None:
+            current_name = main_act.get(_android_attr("name"))
+            if current_name and current_name != "android.app.NativeActivity":
+                activity_name = current_name
     apply_manifest_policy(
         tree,
         theme=theme,
         orientation=orientation,
         config_changes=config_changes,
+        activity_name=activity_name,
+        has_code=has_code,
         extra_permissions=extra_permissions,
         extra_services=extra_services,
     )
@@ -432,10 +449,20 @@ def postprocess_apk_manifest(
                     if info.filename not in new_names or new_zip.read(info.filename) != orig_zip.read(info.filename):
                         raise RuntimeError(f"recompiled resource {info.filename} differs from built APK")
 
+        extra_files = extra_files or {}
+        for entry_name, src_file in extra_files.items():
+            if not Path(src_file).is_file():
+                raise RuntimeError(f"extra APK entry source missing: {src_file} for {entry_name}")
+
+        with zipfile.ZipFile(apk_path) as orig_zip, zipfile.ZipFile(recompiled_apk) as new_zip:
             unaligned_apk = tmp / "patched-unaligned.apk"
             with zipfile.ZipFile(unaligned_apk, "w") as out_zip:
                 for info in orig_zip.infolist():
-                    if info.filename == "AndroidManifest.xml" or _strip_signature_entries(info.filename):
+                    if (
+                        info.filename == "AndroidManifest.xml"
+                        or info.filename in extra_files
+                        or _strip_signature_entries(info.filename)
+                    ):
                         continue
                     clone = zipfile.ZipInfo(info.filename, date_time=info.date_time)
                     clone.compress_type = info.compress_type
@@ -450,6 +477,8 @@ def postprocess_apk_manifest(
                 clone.compress_type = manifest_info.compress_type
                 clone.external_attr = manifest_info.external_attr
                 out_zip.writestr(clone, new_zip.read("AndroidManifest.xml"))
+                for entry_name, src_file in extra_files.items():
+                    out_zip.writestr(entry_name, Path(src_file).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
 
         aligned_apk = tmp / "patched-aligned.apk"
         _run([str(tools["zipalign"]), "-f", "4", str(unaligned_apk), str(aligned_apk)], cwd=tmp)
@@ -480,6 +509,10 @@ def postprocess_apk_manifest(
             expected_orientation=orientation,
             required_config_changes=config_changes if config_changes is not None else (),
             expected_theme_present=(theme is not None),
+            expected_theme_style=(f"style/{theme.removeprefix('@style/')}" if theme and theme.startswith("@style/") else None),
+            expected_activity_name=activity_name,
+            expected_has_code=has_code,
+            expected_extra_files=extra_files,
             expected_services=extra_services,
         )
         shutil.copyfile(aligned_apk, apk_path)
@@ -547,6 +580,10 @@ def assert_manifest_policy(
     expected_orientation: str | None = None,
     required_config_changes: str | list[str] | tuple[str, ...] = (),
     expected_theme_present: bool = True,
+    expected_theme_style: str | None = None,
+    expected_activity_name: str | None = None,
+    expected_has_code: bool | None = None,
+    expected_extra_files: dict[str, Path] | None = None,
     expected_services: list[dict] | tuple[dict, ...] = (),
 ) -> XmlNode:
     apk_path = Path(apk_path)
@@ -565,6 +602,18 @@ def assert_manifest_policy(
         raise RuntimeError(f"expected android:allowBackup=false, got {app.attr('allowBackup')!r}")
     if expected_theme_present and not (app.attr("theme") or "").startswith("@"):
         raise RuntimeError(f"expected custom android:theme resource reference, got {app.attr('theme')!r}")
+    if expected_has_code is not None and (app.attr("hasCode") == "true") != expected_has_code:
+        raise RuntimeError(f"expected hasCode={expected_has_code}, got {app.attr('hasCode')!r}")
+    if expected_theme_style is not None:
+        res_dump = _run([str(aapt2), "dump", "resources", str(apk_path)]).stdout.decode("utf-8", errors="replace")
+        style_ref = expected_theme_style if "/" in expected_theme_style else f"style/{expected_theme_style}"
+        match = re.search(rf"resource\s+(0x[0-9a-fA-F]+)\s+{re.escape(style_ref)}\b", res_dump)
+        if not match:
+            raise RuntimeError(f"resource {style_ref} not found in aapt2 dump resources")
+        want_ref = f"@{match.group(1).lower()}"
+        got_ref = (app.attr("theme") or "").lower()
+        if got_ref != want_ref:
+            raise RuntimeError(f"theme resource ref {got_ref} != {style_ref} id {want_ref}")
 
     activities = app.children_named("activity")
     activity = next(
@@ -573,6 +622,8 @@ def assert_manifest_policy(
     )
     if activity is None:
         raise RuntimeError("compiled manifest has no <activity>")
+    if expected_activity_name is not None and activity.attr("name") != expected_activity_name:
+        raise RuntimeError(f"activity name {activity.attr('name')!r} != {expected_activity_name!r}")
     got_launch = decode_enum(activity.attr("launchMode"), LAUNCH_MODE_VALUES)
     want_launch = decode_enum(expected_launch_mode, LAUNCH_MODE_VALUES)
     if got_launch != want_launch:
@@ -620,6 +671,12 @@ def assert_manifest_policy(
                 )
             if (got_fst & want_fst) != want_fst:
                 raise RuntimeError(f"service {name} foregroundServiceType {hex(got_fst)} missing {hex(want_fst)}")
+
+    if expected_extra_files:
+        with zipfile.ZipFile(apk_path) as z:
+            for entry_name, src_file in expected_extra_files.items():
+                if z.read(entry_name) != Path(src_file).read_bytes():
+                    raise RuntimeError(f"APK extra entry {entry_name} content mismatch")
 
     return root
 

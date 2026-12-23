@@ -245,6 +245,50 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             am.assert_manifest_policy(apk, sdk_dir=self.tools["sdk"], expected_services=[{"name": "missing.Service"}])
 
+    def test_theme_style_id_and_classes_dex_packaging(self):
+        (self.res / "values" / "styles.xml").write_text(
+            '<resources><style name="YonderTheme" parent="android:style/Theme.Material.NoActionBar">'
+            '<item name="android:windowBackground">#FF000000</item></style></resources>',
+            encoding="utf-8",
+        )
+        # Rebuild a base APK that includes styles.xml in its resources.arsc.
+        for p in list(self.dir.glob("cool_cnb_yonder/*.apk")):
+            p.unlink()
+        apk = self.build_plain_apk()
+        dex_src = self.dir / "classes.dex"
+        dex_src.write_bytes(b"dex\n035\x00" + b"fake-dex-payload" * 32)
+        kwargs = dict(
+            manifest_xml=apk.parent / "AndroidManifest.xml",
+            res_dir=self.res,
+            profile="dev",
+            keystore=self.keystore,
+            keystore_password="testpass123",
+            theme="@style/YonderTheme",
+            activity_name="cool.cnb.yonder.YonderActivity",
+            has_code=True,
+            extra_files={"classes.dex": dex_src},
+            sdk_dir=self.tools["sdk"],
+            build_tools_version=self.tools["build_tools"].name,
+        )
+        am.postprocess_apk_manifest(apk, **kwargs)
+        am.assert_manifest_policy(
+            apk,
+            sdk_dir=self.tools["sdk"],
+            expected_package="cool.cnb.yonder",
+            expected_theme_present=True,
+            expected_theme_style="style/YonderTheme",
+            expected_activity_name="cool.cnb.yonder.YonderActivity",
+            expected_has_code=True,
+            expected_extra_files={"classes.dex": dex_src},
+        )
+        with zipfile.ZipFile(apk) as z:
+            self.assertEqual(z.read("classes.dex"), dex_src.read_bytes())
+        # Wrong theme name reference must fail the resource-ID check.
+        with self.assertRaises(RuntimeError):
+            am.assert_manifest_policy(
+                apk, sdk_dir=self.tools["sdk"], expected_theme_style="style/OtherTheme"
+            )
+
     def test_refuses_to_swap_when_resources_table_differs(self):
         apk = self.build_plain_apk()
         before = apk.read_bytes()
