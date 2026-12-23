@@ -38,6 +38,7 @@ mod file_transfer;
 mod files_page;
 mod haptics;
 mod ime;
+mod input_router;
 mod intent;
 mod keyboard;
 mod latched;
@@ -167,6 +168,8 @@ struct ControllerApp {
     viewer_input: android_input::Shared,
     input_error: String,
     remote_input_gate: control::InputGateState,
+    /// A hard viewer overlay (clipboard card, drawing canvas) is blocking remote input.
+    viewer_overlay_blocked: bool,
     /// The screen in physical pixels, as the offer reports it.
     display: (u32, u32),
     /// Size sent on the most recent offer; it may differ while editing settings.
@@ -272,6 +275,7 @@ impl ControllerApp {
             viewer_input: Default::default(),
             input_error: String::new(),
             remote_input_gate: control::InputGateState::default(),
+            viewer_overlay_blocked: false,
             // Filled in from the first frame: the context still reports a
             // placeholder rect here, before the window exists.
             display: (0, 0),
@@ -383,6 +387,10 @@ impl ControllerApp {
     fn close_session(&mut self) {
         self.release_remote_inputs();
         self.remote_input_gate = control::InputGateState::default();
+        self.viewer_overlay_blocked = false;
+        if let Some(control) = self.control.as_ref() {
+            control.set_input_blocked(false);
+        }
         self.editor = None;
         self.typing.take();
         self.input_error.clear();
@@ -1212,6 +1220,9 @@ impl eframe::App for ControllerApp {
             let active =
                 self.screen == Screen::Viewer && self.editor.is_none() && ui.input(|i| i.focused);
             route.window = _frame.winit_window().filter(|_| active).map(|w| w.id());
+            route.input_blocked =
+                active && (self.viewer_overlay_blocked || self.viewer.sheet_open());
+            route.pixels_per_point = ui.ctx().pixels_per_point();
             route.control = self
                 .control
                 .as_ref()
@@ -1305,6 +1316,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
             app,
             viewer,
             buttons: 0,
+            touches: Default::default(),
         })
         .expect("eframe Android event loop");
 }

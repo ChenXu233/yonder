@@ -234,12 +234,21 @@ impl crate::ControllerApp {
                         .is_some_and(|s| s.enabled || (s.toggling && s.supported));
                 {
                     self.viewer.sync_screen(self.current_viewed_screen());
-                    let overlay_blocked = drawing_overlay || clipboard_card_open;
+                    let gates = crate::input_router::OverlayInputs {
+                        clipboard_overlay: clipboard_card_open,
+                        drawing_overlay,
+                        sheet_open: self.viewer.sheet_open(),
+                    };
+                    let hard_overlay = gates.blocks_remote_input();
+                    self.viewer_overlay_blocked = hard_overlay;
+                    if let Some(channel) = token.as_ref() {
+                        channel.set_input_blocked(hard_overlay);
+                    }
                     let control_holding = control.holding();
                     if self
                         .remote_input_gate
                         .update(crate::control::InputGateState {
-                            overlay_blocked,
+                            overlay_blocked: gates.blocks_external_keyboard(),
                             control_holding,
                         })
                     {
@@ -276,7 +285,7 @@ impl crate::ControllerApp {
                         },
                         &mut action,
                         &mut tapped,
-                        if overlay_blocked {
+                        if hard_overlay {
                             None
                         } else {
                             Some(&mut self.gesture)

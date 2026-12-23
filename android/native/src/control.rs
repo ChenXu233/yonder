@@ -9,7 +9,7 @@
 
 use farwing_client_core::features::remote_input::{BUTTONS, MouseMode, RemoteInput};
 use farwing_client_core::features::stream_control::controller::handle::StreamControlHandle;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Edge tracker for the input-blocking overlays and effective control state:
 /// every transition of either flag owes a single unified release.
@@ -54,6 +54,8 @@ pub struct ControlChannel {
     /// Wire mouse buttons handed to `RemoteInput` (`BUTTONS` codes, never
     /// Android `button_state` masks) and not yet paired with a release.
     held_mouse_buttons: AtomicU32,
+    /// A blocking overlay pauses remote presses/moves/text while releases pass.
+    input_blocked: AtomicBool,
 }
 
 impl ControlChannel {
@@ -63,6 +65,19 @@ impl ControlChannel {
             clipboard,
             viewed_screen: std::sync::atomic::AtomicI32::new(-1),
             held_mouse_buttons: AtomicU32::new(0),
+            input_blocked: AtomicBool::new(false),
+        }
+    }
+
+    pub fn input_blocked(&self) -> bool {
+        self.input_blocked.load(Ordering::Acquire)
+    }
+
+    /// Open or close the unified overlay input gate. The rising edge owes one
+    /// remote release so nothing already held on the host survives behind the overlay.
+    pub fn set_input_blocked(&self, blocked: bool) {
+        if self.input_blocked.swap(blocked, Ordering::AcqRel) != blocked && blocked {
+            self.release_remote_inputs(&[]);
         }
     }
 
@@ -181,7 +196,10 @@ impl ControlChannel {
     /// The shared clipboard exchange is running and allowed to sync: the
     /// host negotiated it and this viewer holds control.
     pub fn can_paste(&self) -> bool {
-        self.state() == State::Holding && self.granted() && self.clipboard.can_paste()
+        self.state() == State::Holding
+            && self.granted()
+            && !self.input_blocked()
+            && self.clipboard.can_paste()
     }
 
     /// The editor's frame: once a submitted text has been offered, wait until
@@ -209,6 +227,9 @@ impl ControlChannel {
         if self.state() != State::Holding || !self.granted() {
             return Err("没有键鼠控制权");
         }
+        if self.input_blocked() {
+            return Err("输入面板已打开，远端输入已暂停");
+        }
         if let Some(strokes) = crate::keyboard::strokes(text) {
             for (usage, shift) in strokes {
                 self.tap_key(usage, if shift { &[usage::SHIFT_LEFT] } else { &[] });
@@ -231,7 +252,7 @@ impl ControlChannel {
             mouse.key(OWNER, usage, false);
             return;
         }
-        if self.state() != State::Holding || !self.granted() {
+        if self.input_blocked() || self.state() != State::Holding || !self.granted() {
             return;
         }
         let pressed = mouse.owner_holds_key(OWNER, usage);
@@ -243,7 +264,8 @@ impl ControlChannel {
 
     /// One gesture's worth of actions, as input the shared sender delivers.
     pub fn send_actions(&self, actions: &[crate::ui::gesture::Action]) {
-        let allow_remote = self.state() == State::Holding && self.granted();
+        let allow_remote =
+            self.state() == State::Holding && self.granted() && !self.input_blocked();
         let mouse = self.handle.mouse();
         let preferred = self
             .viewed_screen
@@ -268,7 +290,7 @@ impl ControlChannel {
 
     /// A key from the key bar, with `modifiers` held around it.
     pub fn tap_key(&self, usage: u32, modifiers: &[u32]) {
-        if self.state() != State::Holding || !self.granted() {
+        if self.input_blocked() || self.state() != State::Holding || !self.granted() {
             return;
         }
         let mouse = self.handle.mouse();
@@ -396,6 +418,7 @@ pub(crate) mod test_support {
         pub mask: u32,
         pub keys: BTreeSet<u32>,
         pub buttons: Vec<(u32, bool)>,
+        pub key_events: Vec<(u32, bool)>,
         pub moves: usize,
         pub wheels: usize,
     }
@@ -420,6 +443,7 @@ pub(crate) mod test_support {
                     } else {
                         self.keys.remove(usage);
                     }
+                    self.key_events.push((*usage, *down));
                 }
                 InputEvent::Absolute { .. } | InputEvent::Relative { .. } => self.moves += 1,
                 InputEvent::Wheel { .. } => self.wheels += 1,
@@ -429,6 +453,7 @@ pub(crate) mod test_support {
 
         pub fn clear_edges(&mut self) {
             self.buttons.clear();
+            self.key_events.clear();
             self.moves = 0;
             self.wheels = 0;
         }
@@ -1348,5 +1373,119 @@ mod tests {
             s.flush();
             assert_eq!(s.host.mask, 0, "wire buttons released by close_session");
         }
+    }
+}
+
+#[cfg(test)]
+mod input_blocked_tests {
+    use super::test_support::Session;
+    use super::*;
+    use crate::ui::gesture::{Action, LEFT};
+
+    #[test]
+    fn input_blocked_gate_blocks_all_sources_but_releases_pierce() {
+        let mut s = Session::new();
+        let usage_a = crate::ui::keys::key(0x04);
+        let usage_b = crate::ui::keys::key(0x05);
+
+        // Baseline: not blocked, hardware key, tap_key and ASCII submit all work.
+        s.channel.physical_key(usage_a, true, false);
+        s.channel.tap_key(usage_b, &[]);
+        s.channel.send_actions(&[Action::Button {
+            button: LEFT,
+            down: true,
+        }]);
+        s.flush();
+        assert!(s.host.keys.contains(&usage_a));
+        assert!(
+            s.host.key_events.contains(&(usage_b, true))
+                && s.host.key_events.contains(&(usage_b, false)),
+            "tap_key sends down+up before block"
+        );
+        assert_ne!(s.host.mask & LEFT, 0);
+        assert!(s.channel.submit("ok").is_ok());
+        s.flush();
+        assert_eq!(s.channel.state(), State::Holding);
+
+        // Rising edge of input_blocked releases held keys and buttons on wire.
+        s.channel.set_input_blocked(true);
+        assert!(s.channel.input_blocked());
+        s.flush();
+        assert!(s.host.keys.is_empty(), "blocked edge releases held keys");
+        assert_eq!(s.host.mask, 0, "blocked edge releases held buttons");
+        assert_eq!(s.channel.held_mouse_buttons_mask(), 0);
+
+        s.host.clear_edges();
+        // Soft keyboard text, paste path, hardware keys and canvas actions all refused.
+        assert!(s.channel.submit("abc").is_err());
+        assert!(s.channel.submit("中文").is_err());
+        assert!(!s.channel.can_paste());
+        assert!(!s.channel.pasting());
+        s.channel.physical_key(usage_a, true, false);
+        s.channel
+            .tap_key(usage_b, &[crate::ui::keys::usage::CTRL_LEFT]);
+        s.channel.send_actions(&[
+            Action::Move { x: 0.2, y: 0.3 },
+            Action::Wheel { dx: 0, dy: 120 },
+            Action::Button {
+                button: LEFT,
+                down: true,
+            },
+        ]);
+        s.flush();
+        assert!(s.host.keys.is_empty(), "no key press while blocked");
+        assert!(
+            s.host.key_events.is_empty(),
+            "no key edges at all while blocked"
+        );
+        assert!(
+            s.host.buttons.iter().all(|&(_, down)| !down),
+            "no remote button DOWN while blocked"
+        );
+        assert_eq!(s.host.mask, 0);
+        assert_eq!(s.host.moves, 0);
+        assert_eq!(s.host.wheels, 0);
+
+        // Releases pierce the block gate explicitly: place a key and button on
+        // RemoteInput without going through the gate, then release via channel.
+        s.mouse.key(OWNER, usage_a, true);
+        s.mouse.button(OWNER, LEFT, true);
+        s.flush();
+        assert!(s.host.keys.contains(&usage_a));
+        assert_ne!(s.host.mask & LEFT, 0);
+        s.channel.physical_key(usage_a, false, false);
+        s.channel.send_actions(&[Action::Button {
+            button: LEFT,
+            down: false,
+        }]);
+        s.flush();
+        assert!(s.host.keys.is_empty(), "key release pierced input_blocked");
+        assert_eq!(
+            s.host.mask & LEFT,
+            0,
+            "button release pierced input_blocked"
+        );
+
+        // Repeated set_input_blocked(true) is idempotent and does not unblock.
+        s.channel.set_input_blocked(true);
+        assert!(s.channel.input_blocked());
+
+        // Closing the gate restores clean single tap / key without stuck state.
+        s.channel.set_input_blocked(false);
+        assert!(!s.channel.input_blocked());
+        s.host.clear_edges();
+        s.channel.send_actions(&[
+            Action::Button {
+                button: LEFT,
+                down: true,
+            },
+            Action::Button {
+                button: LEFT,
+                down: false,
+            },
+        ]);
+        s.flush();
+        assert_eq!(s.host.buttons, [(LEFT, true), (LEFT, false)]);
+        assert_eq!(s.host.mask, 0);
     }
 }

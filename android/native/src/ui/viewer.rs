@@ -215,8 +215,31 @@ fn drive(
                             if *pressed == (phase == TouchPhase::Start))
                     });
                 }
-                if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+                if matches!(phase, TouchPhase::End) {
                     events.next_if(|e| matches!(e, Event::PointerGone));
+                }
+                if matches!(phase, TouchPhase::Cancel) {
+                    // For the mirrored finger, `TouchRouter` appends a displaced
+                    // move + primary release + PointerGone after egui-winit's own
+                    // `Touch(Cancel)` + `PointerGone` so egui clears `pointer.down`
+                    // without a click. Skip that mirror locally so it never moves
+                    // the remote cursor or releases a physical mouse button.
+                    events.next_if(|e| matches!(e, Event::PointerGone));
+                    let release_at = crate::input_router::cancel_release_pos(pos);
+                    if events
+                        .next_if(|e| matches!(e, Event::PointerMoved(p) if *p == release_at))
+                        .is_some()
+                    {
+                        events.next_if(|e| {
+                            matches!(e, Event::PointerButton {
+                                button: PointerButton::Primary,
+                                pressed: false,
+                                pos: p,
+                                ..
+                            } if *p == release_at)
+                        });
+                        events.next_if(|e| matches!(e, Event::PointerGone));
+                    }
                 }
                 let local = (pos - picture.min).to_pos2();
                 match phase {
@@ -310,6 +333,10 @@ pub struct ViewerState {
 impl ViewerState {
     pub fn release_mouse(&mut self, out: &mut Vec<Action>) {
         self.mouse.release(out);
+    }
+
+    pub fn sheet_open(&self) -> bool {
+        self.sheet.is_some()
     }
 
     pub fn sync_screen(&mut self, screen_id: Option<i32>) {
