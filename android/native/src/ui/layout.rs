@@ -29,12 +29,12 @@ pub const PAD: f32 = 12.0;
 pub const ROW: f32 = 39.0;
 /// A caption line, or the readout under a heading.
 pub const CAPTION: f32 = 20.0;
-/// The bar above the picture: the way out and the device's name.
-pub const BAR: f32 = 38.0;
+/// The bar above the picture: the way out and the device's name (≥48 dp touch height).
+pub const BAR: f32 = 48.0;
 /// How wide the operations sheet may grow.
 pub const SHEET_MAX: f32 = 274.0;
-/// The narrowest a tool cell may be drawn.
-pub const TOOL_MIN: f32 = 40.0;
+/// The narrowest a tool cell or handle may be drawn (≥48 dp touch target).
+pub const TOOL_MIN: f32 = 48.0;
 
 /// Which sheet is open, if any.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +105,9 @@ pub struct Input {
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     pub area: Rect,
+    /// Safe rectangle (in points, `area`'s coordinate space) that chrome
+    /// controls are laid out inside. Defaults to `area` in `Layout::new`.
+    pub safe: Rect,
     /// Where the picture is.
     pub target: Rect,
     pub style: Style,
@@ -125,12 +128,56 @@ pub struct Layout {
     pub readout: Option<Rect>,
 }
 
+/// One unified safe rectangle for HUD chrome from four edge inset thicknesses
+/// (already in points). No margin is stacked a second time: callers pass each
+/// edge's final thickness once.
+pub fn viewer_hud_safe_rect(
+    area: Rect,
+    top_pt: f32,
+    bottom_pt: f32,
+    left_pt: f32,
+    right_pt: f32,
+) -> Rect {
+    let l = (area.left() + left_pt.max(0.0)).min(area.right());
+    let t = (area.top() + top_pt.max(0.0)).min(area.bottom());
+    let r = (area.right() - right_pt.max(0.0)).max(l);
+    let b = (area.bottom() - bottom_pt.max(0.0)).max(t);
+    Rect::from_min_max(pos2(l, t), pos2(r, b))
+}
+
+fn safe_top_margin_id() -> egui::Id {
+    egui::Id::new("yonder-viewer-safe-top-margin-pt")
+}
+
+/// Stores the top safe inset (status bar / cutout, in points) for the viewer HUD.
+pub fn set_safe_top_margin(ctx: &egui::Context, top_pt: f32) {
+    ctx.data_mut(|d| d.insert_temp(safe_top_margin_id(), top_pt.max(0.0)));
+}
+
+/// Reads the top safe inset (points) for the viewer HUD; zero by default.
+pub fn safe_top_margin(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp::<f32>(safe_top_margin_id()).unwrap_or(0.0))
+}
+
 impl Layout {
+    /// Default constructor over `input.area`; production viewer uses `new_in_safe_area`.
+    #[allow(dead_code)] // Used by tests/preview and kept for downstream callers.
     pub fn new(input: Input) -> Layout {
+        Self::build(input, input.area)
+    }
+
+    /// Lays out chrome controls inside `safe` (top/left/right/bottom safe area),
+    /// while `target` and hit-test `area` stay relative to `input.area`.
+    pub fn new_in_safe_area(input: Input, safe: Rect) -> Layout {
+        Self::build(input, safe)
+    }
+
+    fn build(input: Input, safe: Rect) -> Layout {
         let target = picture_rect(input.area, input.size);
         let style = Style::of(input.area);
         let mut layout = Layout {
             area: input.area,
+            safe,
             target,
             style,
             chrome: input.chrome,
@@ -141,7 +188,7 @@ impl Layout {
             sheet: None,
             readout: None,
         };
-        if !input.area.is_positive() {
+        if !input.area.is_positive() || !safe.is_positive() {
             return layout;
         }
         if !input.chrome || input.tools == 0 {
@@ -170,66 +217,66 @@ impl Layout {
             .any(|part| part.is_positive() && part.intersect(rect).area() > 0.5)
     }
 
-    /// The pill the tools fold to: half way down the right edge, narrow enough
-    /// to leave the picture alone.
+    /// The handle shown while the tools are away: inside `safe`, ≥48 dp wide.
     fn handle_rect(&self) -> Rect {
-        let (width, height) = (26.0, 60.0);
+        let (width, height) = (TOOL_MIN, 64.0);
         Rect::from_min_size(
             pos2(
-                self.area.right() - width,
-                self.area.center().y - height * 0.5,
+                self.safe.right() - width,
+                self.safe.center().y - height * 0.5,
             ),
             vec2(width, height),
         )
     }
 
     /// The band above the picture, when there is one deep enough to hold the
-    /// bar. A panel on its side has no such band: the desktop owns the height,
-    /// and a bar across the top would sit on the remote window's title bar.
+    /// bar inside `safe`. A panel on its side has no such band: the desktop owns
+    /// the height, and a bar across the top would sit on the remote title bar.
     fn bar_rect(&self) -> Option<Rect> {
-        (self.target.top() - self.area.top() >= BAR).then(|| {
+        (self.target.top() - self.safe.top() >= BAR).then(|| {
             Rect::from_min_max(
-                self.area.left_top(),
-                pos2(self.area.right(), self.area.top() + BAR),
+                self.safe.left_top(),
+                pos2(self.safe.right(), self.safe.top() + BAR),
             )
         })
     }
 
-    /// The rail: the tools, in the band the picture leaves free.
+    /// The rail: the tools, in the band the picture leaves free, inside `safe`.
     ///
-    /// Vertically centred in the lower band (portrait) or in the whole panel
-    /// (a panel on its side), which is also where the desktop's own edge tools
-    /// sit. When the picture fills the panel edge to edge there is no band, and
-    /// the rail lies over the picture's own edge — the picture is the point,
-    /// but a viewer with no tools at all is a dead screen.
+    /// Vertically centred in the lower band (portrait) or in `safe` (a panel on
+    /// its side). When the picture fills the panel edge to edge there is no
+    /// band, and the rail lies over the picture's own edge.
     fn rail_rect(&self, tools: usize) -> Rect {
-        let length = (CELL * tools as f32).min(self.area.height());
-        let band = self.area.bottom() - self.target.bottom();
+        let length = (CELL * tools as f32).min(self.safe.height());
+        let band = (self.safe.bottom() - self.target.bottom()).max(0.0);
         let hold = band >= length;
         let center = if hold && !self.style.is_strip() {
             self.target.bottom() + band * 0.5
         } else {
-            self.area.center().y
+            self.safe.center().y
         };
         Rect::from_min_size(
             pos2(
-                self.area.right() - RAIL,
-                (center - length * 0.5).clamp(self.area.top(), self.area.bottom() - length),
+                self.safe.right() - RAIL,
+                (center - length * 0.5).clamp(
+                    self.safe.top(),
+                    (self.safe.bottom() - length).max(self.safe.top()),
+                ),
             ),
             vec2(RAIL, length),
         )
     }
 
-    /// The sheet: beside the rail, never over it, and inside the panel.
+    /// The sheet: beside the rail, never over it, and inside `safe`.
     fn sheet_rect(&self, sheet: Option<Sheet>, sheet_height: f32) -> Option<Rect> {
         sheet?;
         let rail = self.rail?;
         let right = rail.left() - GAP;
-        let width = (right - self.area.left()).clamp(0.0, SHEET_MAX);
-        let height = (sheet_height + 2.0 * PAD).min(self.area.height());
-        let top = (self.area.center().y - height * 0.5)
-            .min(self.area.bottom() - height)
-            .max(self.area.top());
+        let width = (right - self.safe.left()).clamp(0.0, SHEET_MAX);
+        let height = (sheet_height + 2.0 * PAD).min(self.safe.height());
+        let top = (self.safe.center().y - height * 0.5)
+            .min(self.safe.bottom() - height)
+            .max(self.safe.top());
         Some(Rect::from_min_size(
             pos2(right - width, top),
             vec2(width, height),

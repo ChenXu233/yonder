@@ -1348,3 +1348,181 @@ mod w09_copy_link_tests {
         ));
     }
 }
+
+// ---------------------------------------------------------------------------
+// W-10 deep-link modal payload, localized strings and pure modal input gate.
+// ---------------------------------------------------------------------------
+
+/// Payload of the deep-link switch confirmation modal. External links always
+/// carry `request_control: false` (enforced in `route_deep_link`).
+#[derive(Clone, Debug)]
+pub(crate) struct PendingLinkSwitch {
+    pub device_id: String,
+    pub current_label: String,
+    pub target_label: String,
+    pub request_control: bool,
+    pub stream: Option<farwing_protocol::session::StreamSettings>,
+    pub has_active_transfers: bool,
+}
+
+/// Pure modal gate for remote canvas input: deep-link switch confirm, leave
+/// confirm and selectable-link fallback modal block new remote input while
+/// open; releases (`up`/`cancel`) still pass through `ControlChannel`.
+pub fn modal_blocks_remote_input(
+    leave_confirm_open: bool,
+    link_switch_open: bool,
+    link_fallback_open: bool,
+) -> bool {
+    leave_confirm_open || link_switch_open || link_fallback_open
+}
+
+pub(crate) struct DeepLinkStrings {
+    pub is_en: bool,
+    pub switch_title: &'static str,
+    pub switch_cancel: &'static str,
+    pub switch_confirm: &'static str,
+    pub switch_watch_note: &'static str,
+    pub switch_transfer_note: &'static str,
+}
+
+const DL_ZH: DeepLinkStrings = DeepLinkStrings {
+    is_en: false,
+    switch_title: "切换远控会话？",
+    switch_cancel: "取消",
+    switch_confirm: "切换连接",
+    switch_watch_note: "外部链接以仅观看方式连接，不会自动取得控制权。",
+    switch_transfer_note: "注意：当前会话有文件正在传输，切换会中断这些任务。",
+};
+
+const DL_EN: DeepLinkStrings = DeepLinkStrings {
+    is_en: true,
+    switch_title: "Switch session?",
+    switch_cancel: "Cancel",
+    switch_confirm: "Switch",
+    switch_watch_note: "External links connect watch-only and never gain control automatically.",
+    switch_transfer_note: "Warning: active file transfers on the current session will be interrupted.",
+};
+
+impl DeepLinkStrings {
+    pub(crate) fn switch_body(&self, current_label: &str, target_label: &str) -> String {
+        if self.is_en {
+            format!(
+                "Connecting to {target_label} disconnects the current session ({current_label})."
+            )
+        } else {
+            format!("连接 {target_label} 将断开当前会话（{current_label}）。")
+        }
+    }
+
+    pub(crate) fn malformed_error(&self) -> String {
+        if self.is_en {
+            "Link unavailable: invalid link format or parameters".to_owned()
+        } else {
+            "链接无法使用：链接格式或参数不正确".to_owned()
+        }
+    }
+
+    pub(crate) fn empty_device_error(&self) -> String {
+        if self.is_en {
+            "Link has no target device; settings were left unchanged".to_owned()
+        } else {
+            "链接未指定目标设备，未修改任何默认设置".to_owned()
+        }
+    }
+
+    pub(crate) fn device_not_found_error(&self, device_id: &str) -> String {
+        if self.is_en {
+            format!("Link unavailable: device {device_id} is not in the device list")
+        } else {
+            format!("链接无法使用：设备列表中不存在目标设备 {device_id}")
+        }
+    }
+}
+
+pub(crate) fn deep_link_strings(
+    lang: farwing_client_core::i18n::Language,
+) -> &'static DeepLinkStrings {
+    if matches!(lang, farwing_client_core::i18n::Language::En) {
+        &DL_EN
+    } else {
+        &DL_ZH
+    }
+}
+
+/// Content height of the deep-link switch modal.
+pub(crate) const LINK_SWITCH_MODAL_CONTENT_H: f32 = 256.0;
+
+/// Fixed vertical button slots `[cancel, confirm]` inside the modal content
+/// rectangle: both 52 dp tall (≥48), 12 dp gap (≥8), fixed positions.
+pub(crate) fn link_switch_button_rects(content_rect: egui::Rect) -> [egui::Rect; 2] {
+    const H: f32 = 52.0;
+    const GAP: f32 = 12.0;
+    const TOP: f32 = 136.0;
+    std::array::from_fn(|i| {
+        egui::Rect::from_min_size(
+            egui::pos2(
+                content_rect.left(),
+                content_rect.top() + TOP + i as f32 * (H + GAP),
+            ),
+            egui::vec2(content_rect.width(), H),
+        )
+    })
+}
+
+#[cfg(test)]
+mod w10_deeplink_text_tests {
+    use super::*;
+    use farwing_client_core::i18n::Language;
+
+    #[test]
+    fn modal_button_geometry_is_fixed_and_touch_sized() {
+        let content = egui::Rect::from_min_size(
+            egui::pos2(10.0, 20.0),
+            egui::vec2(340.0, LINK_SWITCH_MODAL_CONTENT_H),
+        );
+        let [cancel, confirm] = link_switch_button_rects(content);
+        for r in [cancel, confirm] {
+            assert!(r.height() >= 48.0);
+            assert!(r.width() >= 48.0);
+            assert!(content.contains_rect(r));
+        }
+        let gap = confirm.top() - cancel.bottom();
+        assert!(gap >= 8.0);
+        assert_eq!(cancel.intersect(confirm).area(), 0.0);
+        // Fixed slots do not move when text content length changes.
+        let again = link_switch_button_rects(content);
+        assert_eq!(cancel, again[0]);
+        assert_eq!(confirm, again[1]);
+    }
+
+    #[test]
+    fn modal_strings_localize_and_include_target_id() {
+        let zh = deep_link_strings(Language::ZhCn);
+        let en = deep_link_strings(Language::En);
+        assert!(!zh.is_en && en.is_en);
+        assert_eq!(zh.switch_cancel, "取消");
+        assert_eq!(zh.switch_confirm, "切换连接");
+        assert_ne!(zh.switch_confirm, en.switch_confirm);
+        let missing = zh.device_not_found_error("a2b3c4d5e6f7g2h3");
+        assert!(missing.contains("a2b3c4d5e6f7g2h3"));
+        let missing_en = en.device_not_found_error("a2b3c4d5e6f7g2h3");
+        assert!(missing_en.contains("a2b3c4d5e6f7g2h3"));
+        assert_ne!(zh.malformed_error(), en.malformed_error());
+        assert_ne!(zh.empty_device_error(), en.empty_device_error());
+        assert!(zh.switch_body("A", "B").contains("A") && zh.switch_body("A", "B").contains("B"));
+        assert!(en.switch_body("A", "B").contains("A") && en.switch_body("A", "B").contains("B"));
+    }
+
+    #[test]
+    fn modal_input_gate_truth_table() {
+        for l in [false, true] {
+            for s in [false, true] {
+                for f in [false, true] {
+                    assert_eq!(modal_blocks_remote_input(l, s, f), l || s || f);
+                }
+            }
+        }
+        assert!(!modal_blocks_remote_input(false, false, false));
+        assert!(modal_blocks_remote_input(false, true, false));
+    }
+}

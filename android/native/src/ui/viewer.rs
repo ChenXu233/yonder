@@ -449,10 +449,11 @@ impl ViewerState {
 }
 
 /// Bottom-center pill shown while zoomed; tapping it restores the fitted view.
-fn zoom_pill_rect(area: Rect) -> Rect {
+/// 48 dp touch height, kept inside the safe `area` bottom edge.
+pub(crate) fn zoom_pill_rect(area: Rect) -> Rect {
     Rect::from_center_size(
         pos2(area.center().x, area.bottom() - 30.0),
-        vec2(118.0, 38.0),
+        vec2(132.0, 48.0),
     )
 }
 
@@ -731,30 +732,23 @@ pub fn picture(
     };
     let count = if view.chrome { tools.len() } else { 0 };
     let height = state.sheet.map_or(0.0, |sheet| sheet_height(sheet, &view));
-    let mut hud = Layout::new(layout::Input {
-        area,
-        size: view.size,
-        chrome: view.chrome,
-        tools: count,
-        sheet: state.sheet,
-        sheet_height: height,
-    });
-    // Safe area avoids IME / navigation bottom and gesture margins; HUD rects are
-    // translated (size preserved) and hit-testing reads the same fields.
+    // One unified safe rect (already in points): top from status/cutout, bottom
+    // from W-09 bottom_chrome_margin + remote-bar strip refinement, sides from
+    // gesture bands + bars/cutout. Layout places chrome directly inside it.
     let (bm, lg, rg) = crate::native_fields::hud_margins(ui.ctx());
-    let hud_safe = crate::native_fields::hud_safe_area(area, bm, lg, rg);
-    let back_w = hud.back.map(|b| b.width());
-    crate::native_fields::clamp_opt_rect(&mut hud.bar, hud_safe);
-    hud.back = match (hud.bar, back_w) {
-        (Some(bar), Some(w)) => Some(Rect::from_min_size(
-            bar.min,
-            vec2(w.min(bar.width()), bar.height()),
-        )),
-        _ => None,
-    };
-    crate::native_fields::clamp_opt_rect(&mut hud.rail, hud_safe);
-    crate::native_fields::clamp_opt_rect(&mut hud.handle, hud_safe);
-    crate::native_fields::clamp_opt_rect(&mut hud.sheet, hud_safe);
+    let top_pt = layout::safe_top_margin(ui.ctx());
+    let hud_safe = layout::viewer_hud_safe_rect(area, top_pt, bm, lg, rg);
+    let mut hud = Layout::new_in_safe_area(
+        layout::Input {
+            area,
+            size: view.size,
+            chrome: view.chrome,
+            tools: count,
+            sheet: state.sheet,
+            sheet_height: height,
+        },
+        hud_safe,
+    );
     let texture = view
         .texture
         .filter(|_| view.size.x > 0.0 && view.size.y > 0.0);
@@ -762,7 +756,6 @@ pub fn picture(
     let mut trackpad = trackpad;
     if view.chrome {
         hud.readout = readout(ui, &hud, &view, false);
-        crate::native_fields::clamp_opt_rect(&mut hud.readout, hud_safe);
     }
 
     if !is_trackpad {
@@ -985,7 +978,6 @@ pub fn picture(
     let opened = state.sheet;
     if view.chrome {
         hud.readout = readout(ui, &hud, &view, true);
-        crate::native_fields::clamp_opt_rect(&mut hud.readout, hud_safe);
         if let Some(bar) = hud.bar {
             bar_tools(ui, bar, hud.back, &view, action);
         }
@@ -1366,7 +1358,7 @@ fn readout(ui: &egui::Ui, hud: &Layout, view: &Picture<'_>, paint: bool) -> Opti
         return None;
     }
     let p = ui.painter();
-    let width = (hud.area.width() - layout::RAIL - 20.0).clamp(1.0, 226.0);
+    let width = (hud.safe.width() - layout::RAIL - 20.0).clamp(1.0, 226.0);
     let galleys: Vec<_> = lines
         .into_iter()
         .map(|(text, color)| {
@@ -1386,9 +1378,9 @@ fn readout(ui: &egui::Ui, hud: &Layout, view: &Picture<'_>, paint: bool) -> Opti
     }
     let padding = vec2(6.0, 5.0);
     // Under the bar when there is one: the bar already owns the top edge.
-    let top = hud.bar.map_or(hud.area.top(), |bar| bar.bottom()) + padding.y;
-    let rect = Rect::from_min_size(pos2(hud.area.left(), top), size + padding * 2.0);
-    let rect = rect.intersect(hud.area);
+    let top = hud.bar.map_or(hud.safe.top(), |bar| bar.bottom()) + padding.y;
+    let rect = Rect::from_min_size(pos2(hud.safe.left(), top), size + padding * 2.0);
+    let rect = rect.intersect(hud.safe);
     if rect.width() < size.x || rect.height() < size.y {
         return None;
     }

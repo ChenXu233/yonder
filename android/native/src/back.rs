@@ -30,6 +30,7 @@ pub(crate) enum BackAction {
     /// Back was already consumed by the local IME closing its keyboard.
     ConsumeBackOnly,
     CloseLeaveConfirm,
+    CloseDeepLinkConfirm,
     CloseSignOutConfirm,
     CloseResetIdentityConfirm,
     CloseCertDialog,
@@ -63,6 +64,7 @@ pub(crate) struct BackState {
     pub(crate) back_override: Option<BackAction>,
     pub(crate) ime_back_consumed: bool,
     pub(crate) leave_confirm_open: bool,
+    pub(crate) deep_link_confirm_open: bool,
     pub(crate) sign_out_confirm_open: bool,
     pub(crate) reset_identity_confirm_open: bool,
     pub(crate) cert_dialog_open: bool,
@@ -89,6 +91,7 @@ impl Default for BackState {
             back_override: None,
             ime_back_consumed: false,
             leave_confirm_open: false,
+            deep_link_confirm_open: false,
             sign_out_confirm_open: false,
             reset_identity_confirm_open: false,
             cert_dialog_open: false,
@@ -119,6 +122,9 @@ pub(crate) fn compute_back(s: &BackState) -> BackAction {
     }
     if s.ime_back_consumed {
         return BackAction::ConsumeBackOnly;
+    }
+    if s.deep_link_confirm_open {
+        return BackAction::CloseDeepLinkConfirm;
     }
     if s.leave_confirm_open {
         return BackAction::CloseLeaveConfirm;
@@ -478,6 +484,7 @@ impl ControllerApp {
             },
             ime_back_consumed: self.overlay_bridge.ime_back_consumed,
             leave_confirm_open: self.leave_confirm.is_some(),
+            deep_link_confirm_open: self.pending_link_switch.is_some(),
             sign_out_confirm_open: self.confirm_sign_out,
             reset_identity_confirm_open: self.confirm_reset_identity,
             cert_dialog_open: self.cert_dialog_open,
@@ -583,6 +590,10 @@ impl ControllerApp {
             BackAction::CloseLeaveConfirm => {
                 self.leave_confirm = None;
                 self.selectable_link_fallback = None;
+                ctx.request_repaint();
+            }
+            BackAction::CloseDeepLinkConfirm => {
+                self.pending_link_switch = None;
                 ctx.request_repaint();
             }
             BackAction::CloseSignOutConfirm => {
@@ -782,6 +793,7 @@ impl ControllerApp {
     /// foreground/focus and modal/sheet overlay state. Idempotent via cache.
     pub(crate) fn sync_back_bridge(&mut self, ctx: &egui::Context) {
         let overlay = self.leave_confirm.is_some()
+            || self.pending_link_switch.is_some()
             || self.selectable_link_fallback.is_some()
             || self.viewer.has_open_sheet()
             || (self.screen == Screen::Files && self.files_page_state.has_open_layer())
@@ -2505,5 +2517,55 @@ mod app_back_tests_c {
         // MoveTaskToBack is never reached inside Viewer via Back; explicit leave works.
         app.request_leave_session(LeaveTarget::Device, &ctx);
         assert_eq!(app.screen, Screen::Device);
+    }
+}
+
+#[cfg(test)]
+mod w10_deeplink_back_tests {
+    use super::*;
+
+    #[test]
+    fn deep_link_confirm_back_closes_modal_layer_first() {
+        let s = BackState {
+            screen: Screen::Viewer,
+            deep_link_confirm_open: true,
+            leave_confirm_open: true,
+            viewer_sheet_open: true,
+            clipboard_overlay: true,
+            zoomed: true,
+            connecting: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_back(&s), BackAction::CloseDeepLinkConfirm);
+
+        let only_sheet = BackState {
+            deep_link_confirm_open: false,
+            ..s
+        };
+        assert_ne!(compute_back(&only_sheet), BackAction::CloseDeepLinkConfirm);
+        assert_eq!(compute_back(&only_sheet), BackAction::CloseLeaveConfirm);
+
+        let none_open = BackState {
+            deep_link_confirm_open: false,
+            leave_confirm_open: false,
+            viewer_sheet_open: false,
+            clipboard_overlay: false,
+            zoomed: false,
+            connecting: false,
+            screen: Screen::Viewer,
+            ..Default::default()
+        };
+        assert_ne!(compute_back(&none_open), BackAction::CloseDeepLinkConfirm);
+        assert_eq!(compute_back(&none_open), BackAction::HideHud);
+
+        let device_screen = BackState {
+            screen: Screen::Device,
+            deep_link_confirm_open: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_back(&device_screen),
+            BackAction::CloseDeepLinkConfirm
+        );
     }
 }

@@ -89,22 +89,19 @@ name = "android.permission.MANAGE_EXTERNAL_STORAGE"
 [package.metadata.android.application]
 label = "Yonder"
 icon = "@mipmap/ic_launcher"
+theme = "@style/YonderTheme"
+has_code = true
 
-# The activity follows the device in all four positions, the way a video player
-# does: the thing being watched is a desktop, and it is wide. Naming no
-# orientation at all — which is what this had — is `unspecified`: no preference
-# of its own, so the system keeps whatever the user's rotation lock asks for,
-# and a phone with auto-rotate off never turns this app.
-#
-# The claimed configuration changes grow the two a turn and a resize bring.
-# `screenLayout` carries the long/not-long aspect bits, which flip with the
-# rotation itself; `smallestScreenSize` moves with the window size class, which
-# split screen, a foldable and a resized window all change. An activity that
-# does not claim a change it receives is destroyed and re-created, and the
-# decoder, the RTP receiver and the session go with it.
+# `fullUser` follows all four positions while respecting the system rotation
+# lock. Claiming every configuration change below (including `uiMode`,
+# `density`, `fontScale`, `locale`, `layoutDirection` and `colorMode`) keeps a
+# theme, density or font change from destroying the Activity and its session.
 [package.metadata.android.application.activity]
-orientation = "fullSensor"
-config_changes = "orientation|keyboard|keyboardHidden|navigation|screenSize|screenLayout|smallestScreenSize"
+name = "cool.cnb.yonder.YonderActivity"
+launch_mode = "singleTask"
+orientation = "fullUser"
+exported = true
+config_changes = "orientation|keyboard|keyboardHidden|navigation|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection|colorMode"
 
 # Share yonder://watch/<device>?quality=… and keep existing Farwing links usable.
 [[package.metadata.android.application.activity.intent_filter]]

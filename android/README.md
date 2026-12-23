@@ -34,6 +34,10 @@ Android 当前只提供主控。
 | 工具列 | 下方黑边：操作 / 键盘 / 快捷键 / 收起 | 右侧边缘：同上 |
 | 面板 | 贴在工具列左侧 | 贴在工具列左侧 |
 
+- **安全区布局**：`Layout.safe`（由 `Layout::new_in_safe_area` 计算）取 `InsetsSnapshot.content_safe_rect(w, h, avoid_ime=false)`，扣掉 `systemBars` 与 `displayCutout` 并避开左右 `systemGestures` 返回手势区与底部 Home 手势边距（`bottom_chrome_margin`/`back_gesture_margins`）；顶栏读数、工具列、把手、缩放还原胶囊、屏幕鼠标键和工具面板均基于安全矩形布局，交互热区 ≥48dp。向远端请求的采集尺寸 `display_pixels` 同样按安全区换算（**不扣 `ime` 软键盘 inset**，避免弹键盘触发远端采集分辨率抖动）。
+- **沉浸与屏幕常亮**：主 Activity 使用 `@style/YonderTheme`（自定义深色 `NoActionBar` 主题）并声明 `hasCode=true`。`window_mode_plan` 边沿触发窗口标志（`YonderActivity.setWindowImmersive` / `setWindowKeepScreenOn`）：仅当处于观看页且有活动视频画面时开启沉浸（经 `WindowInsetsController` 隐藏系统栏，API 30 以下走兼容标志）与 `FLAG_KEEP_SCREEN_ON`；离开确认/深链切换确认模态框打开时临时退出沉浸但不撤常亮；**工具栏/HUD 自动显隐不改变沉浸状态**（防系统栏弹跳）。离开观看页、结束会话或画面停止时立即恢复系统栏并清除 `FLAG_KEEP_SCREEN_ON`（登录、设置和设备页不再永久常亮）。
+- **返回与弹窗门禁一致**：深链切换确认、离开确认与链接复制兜底弹窗打开期间，`intent::modal_blocks_remote_input` 同时作用于 `route.input_blocked` 与 `control.set_input_blocked`（新远端按下/移动被拦截，已按下的释放 `up`/`cancel` 穿透防卡键），弹窗关闭后恢复。
+
 点「操作」打开面板。
 
 - **控制与输入** 提供直接触控、触控板、直输与整段输入，选中的方式以高亮表示。
@@ -286,9 +290,15 @@ yonder://watch/<device-id>?quality=custom&fps=30&weak=frame&cursor=1&bitrate=20
 - `bitrate`：1–500（Mbps），给出即表示 `custom` 档；单独写 `quality=custom` 而不给
   码率时按被控端接受的最小值 1 Mbps 存
 
-`yonder://<device-id>` 打开设备页，`yonder://watch/<device-id>` 进入观看。未指定设置时保留原值，未指定设备时只改默认值。
-链接里的观看页只建立观看连接，不申请控制权；要控制请在设备页点「控制」。
-无法执行的取值（超范围码率、未知档位）会被拒绝并说明原因，新增字段在旧版本上被忽略。
+`yonder://<device-id>` 打开设备页，`yonder://watch/<device-id>` 进入观看。链接里未指定的流参数保留本机已存偏好（不覆盖成默认画质），无法执行的取值（超范围码率、未知档位）会被拒绝并说明原因，新增字段在旧版本上被忽略。
+
+单实例与路由规则：
+
+- 主 Activity 声明 `launchMode="singleTask"`：应用在后台或已打开时点链接经 `YonderActivity.onNewIntent` 投递到**同一个实例**的事件队列，不会叠开第二个 Activity/会话。冷启动的 `getIntent()` 只在启动时读取一次；运行期 `poll()` 通过 `intent::poll_deep_links` 排空队列，统一进入 `route_deep_link` → `intent::decide_deep_link` 纯函数决策。
+- **不静默取权**：来自外部链接的 `watch` 一律 `want_control=false`（只建立观看连接，绝不因链接参数或状态自动升级为控制）。`SameSession`（目标就是当前会话设备）绝不重连、不拆会话、不把仅观看升级为控制，仅应用链接里显式给出的流参数。
+- **延迟补执行**：设备列表尚未完成首次加载（用显式 `devices_loaded_once` 判断，空设备账号也算已加载）或 presence 离线时，待处理的观看链接完整保留原始 URL（含画质/帧率/码率参数）在 `pending_link` 中，**只在首次列表加载完成或 presence 由离线恢复在线的边沿重试一次**，不每帧轮询重跑。
+- **切换确认**：目标观看链接指向与当前活动会话**不同**的设备时（`ConfirmSwitch`）弹出确认框，说明切换将结束当前会话连接；按返回/Esc/点遮罩（`BackAction::CloseDeepLinkConfirm`）只关确认框，不断开当前会话也不取消文件传输；明确确认「切换连接」后才切换到目标设备观看。
+- **错误隔离**：格式错误（`Malformed`）或列表加载后找不到目标设备（`DeviceNotFound`）只写入独立的 `link_error` 浮层（说明具体原因，关闭或登出即清），**绝不写进 `login_error` 冒充登录错误，也不修改全局默认画质设置**。
 
 ## 协议用法
 

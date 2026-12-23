@@ -247,8 +247,17 @@ struct ControllerApp {
     /// why it could not be.
     copy_note: String,
     last_copied_link: String,
-    /// The launch link, applied once the device list can honour it.
+    /// A deferred link awaiting device list load or presence online.
     pending_link: Option<String>,
+    /// True once a device list has loaded at least once (empty accounts count).
+    pub(crate) devices_loaded_once: bool,
+    /// Open deep-link switch confirmation modal payload.
+    pub(crate) pending_link_switch: Option<intent::PendingLinkSwitch>,
+    pending_link_switch_fresh: bool,
+    /// Last applied window mode for edge-triggered JNI.
+    last_window_mode: Option<intent::WindowModePlan>,
+    /// Last seen presence-online flag for offline→online `pending_link` retries.
+    last_presence_online: bool,
     /// The viewer's controls: whether they are up and when they hide
     /// themselves. The picture owns the screen; a tap brings the controls back
     /// and a second tap puts them away.
@@ -399,6 +408,11 @@ impl ControllerApp {
             copy_note: String::new(),
             last_copied_link: String::new(),
             pending_link: None,
+            devices_loaded_once: false,
+            pending_link_switch: None,
+            pending_link_switch_fresh: false,
+            last_window_mode: None,
+            last_presence_online: false,
             chrome: ui::hud::Hud::showing(),
             viewer: ui::viewer::ViewerState::default(),
             latency: video_output::Latency::default(),
@@ -490,6 +504,9 @@ impl ControllerApp {
         self.screen = Screen::SignIn;
         self.token.clear();
         self.devices.clear();
+        self.devices_loaded_once = false;
+        self.pending_link_switch = None;
+        self.pending_link_switch_fresh = false;
         self.open = None;
         self.status.clear();
         self.list_error.clear();
@@ -558,6 +575,7 @@ impl ControllerApp {
         let last_server = self.preferences.last_server.clone();
         let last_username = self.preferences.last_username.clone();
         self.pending_link = None;
+        self.pending_link_switch = None;
         self.sign_out_keeping_transport();
         self.preferences.sign_out_with(self.secrets.as_ref());
         if !last_server.is_empty() {
@@ -1178,11 +1196,9 @@ impl ControllerApp {
         self.start_presence();
         self.status = format!("已同步 {} 台设备", self.devices.len());
         self.screen = Screen::Devices;
-        // A link that started this launch is applied now, when the device it
-        // names can be looked up.
-        if let Some(link) = self.pending_link.take() {
-            self.apply_link(&link);
-        }
+        // A link that waited for the device list is routed once it is loaded
+        // (including an empty device list account).
+        self.mark_devices_loaded();
     }
 
     fn handle_login_error(
@@ -1427,6 +1443,7 @@ impl ControllerApp {
                                 );
                                 self.save_preferences();
                                 self.status = format!("已同步 {} 台设备", self.devices.len());
+                                self.mark_devices_loaded();
                             }
                             Err(net::ListError::AuthExpired { status }) => {
                                 let s = strings_for(lang);
@@ -1465,6 +1482,8 @@ impl ControllerApp {
 
     /// Collect the results of the background work started earlier.
     fn poll(&mut self) {
+        #[cfg(target_os = "android")]
+        self.drain_deep_link_queue(intent::poll_deep_links(self.native.vm));
         self.poll_login_results();
         if let Some(result) = self
             .session_result
@@ -1530,12 +1549,11 @@ impl ControllerApp {
         // are known; a watch-only connection never asks.
         self.ask_pending_control();
         self.refresh_connection_notice();
-        if self.screen == Screen::Device
-            && self.online.load(Ordering::Relaxed)
-            && let Some(link) = self.pending_link.take()
-        {
-            self.apply_link(&link);
+        let online_now = self.online.load(Ordering::Relaxed);
+        if online_now && !self.last_presence_online {
+            self.retry_pending_link();
         }
+        self.last_presence_online = online_now;
     }
 
     fn refresh_connection_notice(&mut self) {
@@ -1567,73 +1585,384 @@ impl ControllerApp {
         }
     }
 
-    /// Choose the device and stream named by the launch link.
-    ///
-    /// A link is applied like a tap would be — the stream it states is saved
-    /// for the device, and the viewer opens when it asked to watch — so the
-    /// link and the settings page have the same effect. A link starts a
-    /// watch-only session: taking control is an explicit choice on the device
-    /// page, not something a link does on its own.
+    /// Routes a link through `decide_deep_link` (test-only thin wrapper so older
+    /// tests share the single W-10 router and never diverge).
+    #[cfg(test)]
     fn apply_link(&mut self, text: &str) {
-        let link = match deeplink::parse(text) {
-            Ok(link) => link,
-            Err(error) => {
-                // Link failures go to their own overlay variable, never to
-                // `login_error` (which only holds sign-in/session errors).
-                self.link_error = format!("链接无法使用：{error}");
-                log::warn!("refused Yonder link: {error}");
-                return;
-            }
+        self.route_deep_link(text, true);
+    }
+
+    /// Unified deep-link entry for cold start, `onNewIntent` queue and in-app links.
+    /// External links can never request remote control (`want_control` forced false).
+    pub(crate) fn route_deep_link(&mut self, raw: &str, external: bool) {
+        self.route_deep_link_with_control(raw, external, false);
+    }
+
+    pub(crate) fn route_deep_link_with_control(
+        &mut self,
+        raw: &str,
+        external: bool,
+        want_control: bool,
+    ) {
+        let lang = farwing_client_core::i18n::language();
+        let strings = intent::deep_link_strings(lang);
+        let parsed = deeplink::parse(raw).ok();
+        let target_id = parsed
+            .as_ref()
+            .map(|l| l.device_id.clone())
+            .unwrap_or_default();
+        let device_known =
+            !target_id.is_empty() && self.devices.iter().any(|d| d.device_id == target_id);
+        let link_stream = parsed.as_ref().and_then(|l| l.stream);
+        // Security invariant: an external link never carries a control request.
+        let want_control = want_control && !external;
+        let ctx = intent::DeepLinkContext {
+            devices_loaded: self.devices_loaded_once,
+            device_known,
+            online: self.online.load(Ordering::Relaxed),
+            active_session_device: self.session_device_id.clone(),
+            want_control,
         };
-        log::info!(
-            "opening link: device={} watch={} settings={}",
-            link.device_id,
-            link.watch,
-            link.stream.is_some()
-        );
-        self.pending_link = None;
-        if link.device_id.is_empty() {
-            // No device: the link only changes the default every device
-            // starts at.
-            if let Some(stream) = link.stream {
-                if stream.quality == farwing_protocol::session::Quality::Lossless {
-                    self.preferences.lossless444 = true;
-                }
-                self.preferences.stream = self.preferences.clean_stream(stream);
-                self.save_preferences();
+        let decision = intent::decide_deep_link(raw, &ctx);
+        log::info!("deep link route (external={external}): {decision:?}");
+        match decision {
+            intent::DeepLinkDecision::EmptyDeviceId => {
+                // Never rewrite global default stream preferences or `login_error`.
+                self.pending_link = None;
+                self.link_error = strings.empty_device_error();
             }
+            intent::DeepLinkDecision::DeferUntilDevicesReady => {
+                self.save_optional_link_stream(&target_id, link_stream);
+                self.pending_link = Some(raw.to_owned());
+            }
+            intent::DeepLinkDecision::Invalid(reason) => {
+                self.pending_link = None;
+                self.link_error = match reason {
+                    intent::DeepLinkError::Malformed => {
+                        let detail = deeplink::parse(raw)
+                            .err()
+                            .map(|e| e.0)
+                            .unwrap_or_else(|| strings.malformed_error());
+                        if strings.is_en {
+                            format!("Link unavailable: {detail}")
+                        } else {
+                            format!("链接无法使用：{detail}")
+                        }
+                    }
+                    intent::DeepLinkError::DeviceNotFound => {
+                        strings.device_not_found_error(&target_id)
+                    }
+                };
+                log::warn!("refused Yonder link ({reason:?}): {raw}");
+            }
+            intent::DeepLinkDecision::OpenDevice { device_id } => {
+                self.save_optional_link_stream(&device_id, link_stream);
+                self.pending_link = None;
+                self.link_error.clear();
+                // Navigate to the detail page only; do not tear down a session.
+                self.open = Some(device_id);
+                self.screen = Screen::Device;
+            }
+            intent::DeepLinkDecision::SameSession { device_id, stream } => {
+                self.pending_link = None;
+                self.link_error.clear();
+                // Never `start_connect`, never close/reopen session, never upgrade
+                // Watch to Control. Only apply stream params when stated.
+                if let Some(stream) = stream {
+                    let cleaned = self.preferences.clean_stream(stream);
+                    self.save_optional_link_stream(&device_id, Some(cleaned));
+                    if let Some(transport) = self.transport.as_ref() {
+                        transport.request(cleaned);
+                    }
+                }
+                if self.screen == Screen::Viewer {
+                    self.chrome.show();
+                }
+            }
+            intent::DeepLinkDecision::ConfirmSwitch {
+                device_id,
+                stream,
+                request_control,
+                ..
+            } => {
+                // No side effects on prefs or the running session until confirmed.
+                self.pending_link = None;
+                self.link_error.clear();
+                let target_label = device_label(self.devices.as_slice(), &device_id);
+                let current_label = self
+                    .session_device_id
+                    .as_deref()
+                    .map(|cid| device_label(self.devices.as_slice(), cid))
+                    .unwrap_or_default();
+                self.pending_link_switch = Some(intent::PendingLinkSwitch {
+                    device_id,
+                    current_label,
+                    target_label,
+                    request_control: request_control && !external,
+                    stream,
+                    has_active_transfers: self
+                        .file_manager
+                        .as_ref()
+                        .is_some_and(|m| m.has_active_tasks()),
+                });
+                self.pending_link_switch_fresh = true;
+            }
+            intent::DeepLinkDecision::Connect {
+                device_id,
+                stream,
+                request_control,
+                ..
+            } => {
+                // `stream`/`quality` None leaves saved per-device prefs untouched.
+                self.save_optional_link_stream(&device_id, stream.or(link_stream));
+                self.pending_link = None;
+                self.link_error.clear();
+                self.open = Some(device_id);
+                self.start_link_session(request_control && !external);
+            }
+        }
+    }
+
+    fn save_optional_link_stream(
+        &mut self,
+        device_id: &str,
+        stream: Option<farwing_protocol::session::StreamSettings>,
+    ) {
+        if device_id.is_empty() {
             return;
         }
-        if let Some(stream) = link.stream {
+        if let Some(stream) = stream {
             if stream.quality == farwing_protocol::session::Quality::Lossless {
                 self.preferences.lossless444 = true;
             }
-            self.preferences.set_stream_for(&link.device_id, stream);
+            self.preferences.set_stream_for(device_id, stream);
             self.save_preferences();
         }
-        self.open = Some(link.device_id.clone());
-        // A link that names a device the list has not loaded yet still opens
-        // its page: the row comes from the list once it refreshes.
-        let known = self
-            .devices
-            .iter()
-            .any(|device| device.device_id == link.device_id);
-        if !known {
-            self.start_refresh();
-        }
-        self.screen = Screen::Device;
-        if link.watch && known {
-            if self.online.load(Ordering::Relaxed) {
-                self.start_connect(SessionMode::Watch);
-            } else {
-                self.pending_link = Some(deeplink::watch_link(&link.device_id));
+    }
+
+    fn start_link_session(&mut self, request_control: bool) {
+        let before_gen = self.session_generation;
+        let mode = if request_control {
+            SessionMode::Control
+        } else {
+            SessionMode::Watch
+        };
+        self.start_connect(mode);
+        if !self.connecting && self.session_generation == before_gen {
+            // Target offline/unreachable/blocked: `start_connect` kept the old
+            // session alive; surface the reason on the link overlay as well.
+            if !self.session_status.is_empty() {
+                self.link_error = self.session_status.clone();
             }
+        }
+    }
+
+    pub(crate) fn confirm_deep_link_switch(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_link_switch.take() else {
+            return;
+        };
+        self.pending_link_switch_fresh = false;
+        self.link_error.clear();
+        self.pending_link = None;
+        self.save_optional_link_stream(&pending.device_id, pending.stream);
+        self.open = Some(pending.device_id);
+        self.start_link_session(pending.request_control);
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn cancel_deep_link_switch(&mut self, ctx: &egui::Context) {
+        self.pending_link_switch = None;
+        self.pending_link_switch_fresh = false;
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn draw_deep_link_switch_modal(&mut self, ctx: &egui::Context) {
+        let strings = intent::deep_link_strings(farwing_client_core::i18n::language());
+        let Some(pending) = self.pending_link_switch.clone() else {
+            return;
+        };
+        let opened_this_frame = self.pending_link_switch_fresh;
+        self.pending_link_switch_fresh = false;
+
+        let mode_note = if pending.request_control {
+            if strings.is_en {
+                "The new session will ask for control permission."
+            } else {
+                "切换后的会话将申请远程控制权。"
+            }
+        } else {
+            strings.switch_watch_note
+        };
+        let body = if pending.has_active_transfers {
+            format!(
+                "{}\n{}\n{}",
+                strings.switch_body(&pending.current_label, &pending.target_label),
+                mode_note,
+                strings.switch_transfer_note
+            )
+        } else {
+            format!(
+                "{}\n{}",
+                strings.switch_body(&pending.current_label, &pending.target_label),
+                mode_note
+            )
+        };
+
+        let screen_w = ctx.content_rect().width();
+        let outer_w = ((screen_w - 32.0).max(240.0)).min(380.0);
+        let content_w = (outer_w - 34.0).max(200.0);
+        let frame = egui::Frame::new()
+            .fill(ui::theme::SURFACE)
+            .stroke(egui::Stroke::new(1.0, ui::theme::LINE))
+            .corner_radius(ui::theme::PANEL_RADIUS)
+            .inner_margin(egui::Margin::symmetric(17, 17));
+
+        fn modal_button(
+            ui: &egui::Ui,
+            rect: egui::Rect,
+            id: &str,
+            label: &str,
+            fill: egui::Color32,
+            text_color: egui::Color32,
+        ) -> egui::Response {
+            let response = ui.interact(rect, egui::Id::new(id), egui::Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+            });
+            if ui.is_rect_visible(rect) {
+                let bg = if response.is_pointer_button_down_on() {
+                    fill.gamma_multiply(0.85)
+                } else if response.hovered() {
+                    fill.gamma_multiply(1.12)
+                } else {
+                    fill
+                };
+                ui.painter().rect_filled(rect, 8.0, bg);
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(14.0),
+                    text_color,
+                );
+            }
+            response
+        }
+
+        let modal_resp = egui::Modal::new(egui::Id::new("yonder-deep-link-switch-modal"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(content_w, intent::LINK_SWITCH_MODAL_CONTENT_H),
+                    egui::Sense::hover(),
+                );
+                ui.painter().text(
+                    egui::pos2(rect.left(), rect.top() + 22.0),
+                    egui::Align2::LEFT_CENTER,
+                    strings.switch_title,
+                    egui::FontId::proportional(17.0),
+                    ui::theme::TEXT,
+                );
+                let body_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.left(), rect.top() + 42.0),
+                    egui::vec2(rect.width(), 88.0),
+                );
+                let _ = ui.put(
+                    body_rect,
+                    egui::Label::new(
+                        egui::RichText::new(body)
+                            .size(ui::theme::SMALL)
+                            .color(ui::theme::MUTED),
+                    )
+                    .wrap(),
+                );
+                let [cancel_rect, confirm_rect] = intent::link_switch_button_rects(rect);
+                let cancel = modal_button(
+                    ui,
+                    cancel_rect,
+                    "yonder-deep-link-switch-cancel",
+                    strings.switch_cancel,
+                    ui::theme::SIDEBAR,
+                    ui::theme::TEXT,
+                );
+                let confirm = modal_button(
+                    ui,
+                    confirm_rect,
+                    "yonder-deep-link-switch-confirm",
+                    strings.switch_confirm,
+                    ui::theme::ACCENT,
+                    egui::Color32::WHITE,
+                );
+                (cancel.clicked(), confirm.clicked())
+            });
+
+        let (cancel_clicked, confirm_clicked) = modal_resp.inner;
+        if cancel_clicked || (!opened_this_frame && modal_resp.backdrop_response.clicked()) {
+            self.cancel_deep_link_switch(ctx);
+        } else if confirm_clicked {
+            self.confirm_deep_link_switch(ctx);
+        }
+    }
+
+    /// Pure decision result shared by host tests and edge-triggered JNI sync.
+    pub(crate) fn window_mode_for_app(&self) -> intent::WindowModePlan {
+        let has_video = self.video.is_some() && self.video_texture.is_some() && !self.connecting;
+        let overlay_blocked = self.leave_confirm.is_some() || self.pending_link_switch.is_some();
+        intent::window_mode_plan(
+            self.screen == Screen::Viewer,
+            has_video,
+            overlay_blocked,
+            true,
+        )
+    }
+
+    /// Applies `window_mode_plan` only on an `(immersive, keep_screen_on)` edge.
+    /// Returns the computed plan. The closure runs exactly on state edges.
+    pub(crate) fn sync_window_mode_with<F: FnMut(intent::WindowModePlan)>(
+        &mut self,
+        mut apply: F,
+    ) -> intent::WindowModePlan {
+        let plan = self.window_mode_for_app();
+        if self.last_window_mode != Some(plan) {
+            self.last_window_mode = Some(plan);
+            apply(plan);
+        }
+        plan
+    }
+
+    pub(crate) fn remote_input_modal_open(&self) -> bool {
+        intent::modal_blocks_remote_input(
+            self.leave_confirm.is_some(),
+            self.pending_link_switch.is_some(),
+            self.selectable_link_fallback.is_some(),
+        )
+    }
+
+    pub(crate) fn drain_deep_link_queue<I: IntoIterator<Item = String>>(&mut self, urls: I) {
+        for raw in urls {
+            if !raw.is_empty() {
+                self.route_deep_link(&raw, true);
+            }
+        }
+    }
+
+    pub(crate) fn mark_devices_loaded(&mut self) {
+        self.devices_loaded_once = true;
+        self.retry_pending_link();
+    }
+
+    fn retry_pending_link(&mut self) {
+        if let Some(raw) = self.pending_link.take() {
+            self.route_deep_link(&raw, true);
         }
     }
 
     /// Remember the launch link until the device list confirms the target.
     fn start_with_link(&mut self, link: Option<String>) {
-        self.pending_link = link;
+        match link {
+            Some(raw) => self.route_deep_link(&raw, true),
+            None => self.pending_link = None,
+        }
         self.start_restore();
     }
 
@@ -1666,19 +1995,112 @@ fn turned_over(was: (u32, u32), now: (u32, u32)) -> bool {
     known(was) && known(now) && (was.0 > was.1) != (now.0 > now.1)
 }
 
-/// The screen in physical pixels: the host scores its tiers against this, so
-/// a phone asks for the size it actually shows instead of a fixed 720p.
-fn display_pixels(ctx: &egui::Context) -> (u32, u32) {
-    // The viewport rect is in points; `pixels_per_point` carries the density,
-    // so the product is the panel's pixel grid.
-    let scale = ctx.pixels_per_point();
-    let rect = ctx.viewport_rect();
-    let width = (rect.width() * scale).round().max(1.0);
-    let height = (rect.height() * scale).round().max(1.0);
+/// Free helper for labels shown in the switch modal.
+fn device_label(devices: &[DeviceRow], id: &str) -> String {
+    devices
+        .iter()
+        .find(|d| d.device_id == id)
+        .map(|d| {
+            if d.alias.trim().is_empty() {
+                d.device_id.clone()
+            } else {
+                format!("{} ({})", d.alias, d.device_id)
+            }
+        })
+        .unwrap_or_else(|| id.to_owned())
+}
+
+/// Pure viewer input route plan returning `(active, input_blocked, control_attached)`.
+/// When a modal opens, `input_blocked` becomes true AND the channel itself is
+/// put in `set_input_blocked(true)` (which drops new input but lets releases
+/// `up`/`cancel` pierce); `control` stays attached so releases can still reach it.
+pub(crate) fn viewer_input_route_plan(
+    screen_is_viewer: bool,
+    window_focused: bool,
+    remote_bar_open: bool,
+    overlay_blocked: bool,
+    sheet_open: bool,
+    modal_open: bool,
+    has_video_texture: bool,
+    annotation_open: bool,
+) -> (bool, bool, bool) {
+    let (active, input_blocked) = crate::overlay_bridge::viewer_route_gate(
+        screen_is_viewer,
+        window_focused,
+        remote_bar_open,
+        overlay_blocked || modal_open,
+        sheet_open,
+    );
+    let control_attached = active && has_video_texture && !annotation_open;
+    (active, input_blocked, control_attached)
+}
+
+#[cfg(target_os = "android")]
+fn apply_window_mode_android(vm_ptr: *mut std::ffi::c_void, plan: intent::WindowModePlan) {
+    use jni::objects::{JClass, JValue};
+    let _ = intent::with_activity(vm_ptr, |env, activity| -> jni::errors::Result<()> {
+        // Call on `activity.getClass()` so a PathClassLoader/embedded dex split
+        // never invokes a stale copy of YonderActivity.
+        let cls_obj = env
+            .call_method(
+                activity,
+                jni::jni_str!("getClass"),
+                jni::jni_sig!("()Ljava/lang/Class;"),
+                &[] as &[JValue],
+            )?
+            .l()?;
+        let cls: JClass = env.cast_local::<JClass>(cls_obj)?;
+        env.call_static_method(
+            &cls,
+            jni::jni_str!("setWindowImmersive"),
+            jni::jni_sig!("(Landroid/app/Activity;Z)V"),
+            &[
+                JValue::Object(activity),
+                JValue::Bool(plan.immersive.into()),
+            ],
+        )?;
+        env.call_static_method(
+            &cls,
+            jni::jni_str!("setWindowKeepScreenOn"),
+            jni::jni_sig!("(Landroid/app/Activity;Z)V"),
+            &[
+                JValue::Object(activity),
+                JValue::Bool(plan.keep_screen_on.into()),
+            ],
+        )?;
+        Ok(())
+    });
+}
+
+/// Pure safe-area display size in physical pixels: subtracts `systemBars` and
+/// `displayCutout` via `content_safe_rect(..., avoid_ime=false)`, never `ime`.
+/// Insets passed in are already in points (`overlay_bridge.insets`).
+fn display_pixels_for_safe(
+    view_w_pt: f32,
+    view_h_pt: f32,
+    scale: f32,
+    insets_pt: &crate::insets::InsetsSnapshot,
+) -> (u32, u32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let safe = insets_pt.content_safe_rect(view_w_pt.max(0.0), view_h_pt.max(0.0), false);
+    let width = (safe.width() * scale).round().max(1.0);
+    let height = (safe.height() * scale).round().max(1.0);
     (
         width.clamp(320.0, 7680.0) as u32,
         height.clamp(240.0, 4320.0) as u32,
     )
+}
+
+/// The screen's safe content size in physical pixels: the host scores its tiers
+/// against this instead of the raw window that includes status/navigation bars.
+fn display_pixels(ctx: &egui::Context, insets_pt: &crate::insets::InsetsSnapshot) -> (u32, u32) {
+    let scale = ctx.pixels_per_point();
+    let rect = ctx.viewport_rect();
+    display_pixels_for_safe(rect.width(), rect.height(), scale, insets_pt)
 }
 
 /// NativeActivity can read the platform CJK collection. Load it instead of
@@ -1922,7 +2344,7 @@ impl ControllerApp {
     ) {
         let ctx = ui.ctx().clone();
         crate::native_fields::begin_frame(&ctx);
-        let display = display_pixels(&ctx);
+        let display = display_pixels(&ctx, &self.overlay_bridge.insets);
         self.display = display;
         let language_en = matches!(
             farwing_client_core::i18n::language(),
@@ -2025,14 +2447,26 @@ impl ControllerApp {
             self.audio.focus_audio();
         }
 
-        // HUD safe margins: bottom avoids IME/navigation (and viewer bar/strip
-        // refines it further before `picture`), sides avoid back-gesture bands.
-        let (gesture_l, gesture_r) = self.overlay_bridge.insets.back_gesture_margins();
-        let bottom_margin = self
-            .overlay_bridge
-            .insets
-            .bottom_chrome_margin(self.editor.is_some());
-        crate::native_fields::set_hud_margins(&ctx, bottom_margin, gesture_l, gesture_r);
+        // Unified HUD safe margins (already in points, never re-scaled):
+        // sides avoid gestures + system bars/cutout, bottom avoids IME/nav/home
+        // gestures + cutout (pages.rs refines bottom once for remote bar strip),
+        // top avoids status bar / cutout.
+        let insets_pt = &self.overlay_bridge.insets;
+        let (gesture_l, gesture_r) = insets_pt.back_gesture_margins();
+        let left_margin = gesture_l
+            .max(insets_pt.system_bars.left)
+            .max(insets_pt.cutout.left);
+        let right_margin = gesture_r
+            .max(insets_pt.system_bars.right)
+            .max(insets_pt.cutout.right);
+        let bottom_margin = insets_pt
+            .bottom_chrome_margin(self.editor.is_some())
+            .max(insets_pt.cutout.bottom);
+        crate::native_fields::set_hud_margins(&ctx, bottom_margin, left_margin, right_margin);
+        crate::ui::layout::set_safe_top_margin(
+            &ctx,
+            insets_pt.system_bars.top.max(insets_pt.cutout.top),
+        );
 
         self.draw_pages_with_preview(ui);
 
@@ -2105,6 +2539,9 @@ impl ControllerApp {
             let action = back::draw_leave_confirm_modal(&ctx, opened_this_frame);
             self.handle_leave_modal_action(action, &ctx);
         }
+        if self.pending_link_switch.is_some() {
+            self.draw_deep_link_switch_modal(&ctx);
+        }
         self.sync_back_bridge(&ctx);
         self.handle_auth_ui_tail(&ctx);
 
@@ -2113,6 +2550,7 @@ impl ControllerApp {
             || self.confirm_sign_out
             || !self.link_error.is_empty()
             || self.leave_confirm.is_some()
+            || self.pending_link_switch.is_some()
             || self.selectable_link_fallback.is_some()
             || self.back_preview.active;
         self.overlay_bridge.finish_frame(
@@ -2123,32 +2561,57 @@ impl ControllerApp {
             self.editor.is_some(),
         );
 
+        // Modal and overlay gates block new remote input consistently across
+        // `route.input_blocked`, channel `input_blocked` and local canvas drive,
+        // while `route.control` stays attached so releases (`up`/`cancel`) pierce.
+        let modal_block = self.remote_input_modal_open();
+        let hard_input_block = self.viewer_overlay_blocked || modal_block;
+        if let Some(control) = self.control.as_ref() {
+            control.set_input_blocked(hard_input_block);
+        }
+        let (route_active, route_input_blocked, route_control_attached) = viewer_input_route_plan(
+            self.screen == Screen::Viewer,
+            ui.input(|i| i.focused),
+            self.editor.is_some(),
+            self.viewer_overlay_blocked,
+            self.viewer.sheet_open(),
+            modal_block,
+            self.video_texture.is_some(),
+            self.annotation_open,
+        );
         #[cfg(target_os = "android")]
         {
             let mut route = self.viewer_input.borrow_mut();
-            // Remote keyboard open never blocks canvas input (`viewer_route_gate`).
-            let (active, input_blocked) = crate::overlay_bridge::viewer_route_gate(
-                self.screen == Screen::Viewer,
-                ui.input(|i| i.focused),
-                self.editor.is_some(),
-                self.viewer_overlay_blocked,
-                self.viewer.sheet_open(),
-            );
-            route.window = winit_window_id.filter(|_| active);
-            route.input_blocked = input_blocked;
+            route.window = winit_window_id.filter(|_| route_active);
+            route.input_blocked = route_input_blocked;
             route.pixels_per_point = ctx.pixels_per_point();
             route.control = self
                 .control
                 .as_ref()
-                .filter(|_| active && self.video_texture.is_some() && !self.annotation_open)
+                .filter(|_| route_control_attached)
                 .map(Arc::downgrade)
                 .unwrap_or_default();
-            if !active {
+            if !route_active {
                 route.raw_touch.clear();
             }
         }
         #[cfg(not(target_os = "android"))]
-        let _ = winit_window_id;
+        let _ = (
+            winit_window_id,
+            route_active,
+            route_input_blocked,
+            route_control_attached,
+        );
+
+        #[cfg(target_os = "android")]
+        {
+            let vm = self.native.vm;
+            self.sync_window_mode_with(|plan| apply_window_mode_android(vm, plan));
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.sync_window_mode_with(|_| {});
+        }
 
         // Repaint scheduling: NO fixed 25ms / 60ms polling. In local or remote
         // text-input states only exact queue/Coalesce deadlines or active IME
@@ -2215,8 +2678,6 @@ fn init_keyring() {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
-    use winit::platform::android::activity::WindowManagerFlags;
-
     let data_dir = app.internal_data_path();
     android_logger::init_once(
         android_logger::Config::default()
@@ -2230,13 +2691,8 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     // android-keyring only needs that Application context (Keystore + SharedPreferences).
     init_keyring();
 
-    // Watching a stream does not require periodic touches to stay awake.
-    app.set_window_flags(
-        WindowManagerFlags::KEEP_SCREEN_ON,
-        WindowManagerFlags::empty(),
-    );
-
-    // A launch link says which device and stream to use.
+    // A launch link says which device and stream to use (read once at cold start;
+    // warm-start links arrive via `onNewIntent` -> `poll_deep_links`).
     let native = intent::Native::new(app.vm_as_ptr(), app.activity_as_ptr());
     intent::install(native);
     let link = native.launch_link();
@@ -2295,6 +2751,8 @@ mod tests {
     }
     fn app_with_device(status: &str, online: bool) -> ControllerApp {
         let mut app = ControllerApp::load(None);
+        app.devices_loaded_once = true;
+        app.last_presence_online = online;
         let id = "a2b3c4d5e6f7g2h3";
         app.token = "test-token".into();
         app.screen = Screen::Device;
@@ -2334,10 +2792,8 @@ mod tests {
         let mut app = app_with_device("online", false);
         let link = "farwing://watch/a2b3c4d5e6f7g2h3?quality=custom&fps=75&bitrate=35";
         app.apply_link(link);
-        assert_eq!(
-            app.pending_link.as_deref(),
-            Some("yonder://watch/a2b3c4d5e6f7g2h3")
-        );
+        // Deferred link keeps its full raw URL (query params preserved).
+        assert_eq!(app.pending_link.as_deref(), Some(link));
         assert!(!app.connecting);
         app.devices[0].status = "offline".into();
         app.online.store(true, Ordering::Relaxed);
@@ -3542,5 +3998,740 @@ mod w09_integration_tests {
         assert_eq!(gate(true, true, true, false, true), (true, true));
         assert_eq!(gate(false, true, true, false, false), (false, false));
         assert_eq!(gate(true, false, true, false, false), (false, false));
+    }
+}
+
+#[cfg(test)]
+mod w10_integration_tests {
+    use super::*;
+    use crate::insets::InsetsSnapshot;
+    use farwing_protocol::session::{Quality, StreamSettings};
+
+    const DEV_A: &str = "a2b3c4d5e6f7g2h3";
+    const DEV_B: &str = "b2b3c4d5e6f7g2h3";
+    const DEV_UNKNOWN: &str = "c2b3c4d5e6f7g2h3";
+
+    fn row(id: &str, alias: &str) -> DeviceRow {
+        DeviceRow {
+            device_id: id.to_owned(),
+            alias: alias.to_owned(),
+            status: "online".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn two_device_app(online: bool, loaded: bool) -> ControllerApp {
+        let mut app = ControllerApp::load(None);
+        app.token = "test-token".into();
+        app.server = "https://127.0.0.1:1".into();
+        app.devices = vec![row(DEV_A, "Alpha"), row(DEV_B, "Beta")];
+        app.screen = Screen::Devices;
+        app.devices_loaded_once = loaded;
+        app.online.store(online, Ordering::Relaxed);
+        app.last_presence_online = online;
+        app
+    }
+
+    fn w10_frame(
+        app: &mut ControllerApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.set_pixels_per_point(1.0);
+        let mut out = ctx.run_ui(input, |ui| app.ui_body(ui, None));
+        out.textures_delta.clear();
+        out
+    }
+
+    fn w10_tap(app: &mut ControllerApp, ctx: &egui::Context, size: egui::Vec2, pos: egui::Pos2) {
+        let btn = |pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        w10_frame(
+            app,
+            ctx,
+            size,
+            vec![egui::Event::PointerMoved(pos), btn(true)],
+        );
+        w10_frame(app, ctx, size, vec![btn(false)]);
+    }
+
+    fn w10_text_center(out: &egui::FullOutput, labels: &[&str]) -> egui::Pos2 {
+        fn walk(sh: &egui::Shape, labels: &[&str], found: &mut Vec<egui::Pos2>) {
+            match sh {
+                egui::Shape::Text(t) => {
+                    if labels.iter().any(|l| t.galley.job.text.contains(l)) {
+                        found.push(t.visual_bounding_rect().center());
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for x in v {
+                        walk(x, labels, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, labels, &mut found);
+        }
+        if found.is_empty() {
+            fn dump(sh: &egui::Shape, out: &mut Vec<String>) {
+                match sh {
+                    egui::Shape::Text(t) => out.push(format!(
+                        "{:?}@{:?}",
+                        t.galley.job.text,
+                        t.visual_bounding_rect().center()
+                    )),
+                    egui::Shape::Vec(v) => {
+                        for x in v {
+                            dump(x, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut all = Vec::new();
+            for c in &out.shapes {
+                dump(&c.shape, &mut all);
+            }
+            panic!("labels {labels:?} not drawn in frame; all texts: {all:?}");
+        }
+        found[0]
+    }
+
+    fn w10_back(app: &mut ControllerApp, ctx: &egui::Context) {
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::BrowserBack,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            focused: true,
+            ..Default::default()
+        };
+        ctx.set_pixels_per_point(1.0);
+        let mut out = ctx.run_ui(input, |ui| app.handle_back(ui.ctx()));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn cold_start_link_routes_once_and_poll_never_repeats_it() {
+        let mut app = two_device_app(true, true);
+        app.route_deep_link(&format!("yonder://watch/{DEV_A}?fps=60"), true);
+        assert!(app.connecting, "first route starts session");
+        assert_eq!(app.session_device_id.as_deref(), Some(DEV_A));
+        let gen_after_first = app.session_generation;
+        for _ in 0..5 {
+            app.poll();
+            assert_eq!(
+                app.session_generation, gen_after_first,
+                "poll must not re-read cold link"
+            );
+            assert!(
+                app.pending_link_switch.is_none(),
+                "poll must not pop phantom switch modal"
+            );
+            assert!(app.pending_link.is_none());
+        }
+    }
+
+    #[test]
+    fn on_new_intent_queue_consumes_multiple_links_in_order() {
+        let mut app = two_device_app(true, true);
+        let u1 = format!("yonder://{DEV_A}");
+        let u2 = format!("yonder://{DEV_B}?quality=high");
+        app.drain_deep_link_queue([u1, u2]);
+        assert_eq!(
+            app.open.as_deref(),
+            Some(DEV_B),
+            "second queued link wins detail page"
+        );
+        assert_eq!(app.screen, Screen::Device);
+        assert!(!app.connecting && app.session_generation == 0);
+        assert_eq!(app.preferences.stream_for(DEV_B).quality, Quality::High);
+    }
+
+    #[test]
+    fn devices_loaded_once_true_for_empty_account_and_completes_defer() {
+        // Case A: empty account loads -> devices_loaded_once true -> DeviceNotFound (not endless Defer).
+        let mut app = two_device_app(true, false);
+        app.devices.clear();
+        let raw = format!("yonder://watch/{DEV_A}?fps=50");
+        app.route_deep_link(&raw, true);
+        assert_eq!(app.pending_link.as_deref(), Some(raw.as_str()));
+        assert!(app.link_error.is_empty());
+        app.enter_devices("https://127.0.0.1:1".into(), "tok".into(), vec![]);
+        assert!(app.devices_loaded_once, "empty list still counts as loaded");
+        assert!(app.pending_link.is_none());
+        assert!(
+            app.link_error.contains(DEV_A),
+            "not-found message names target id: {}",
+            app.link_error
+        );
+        assert!(app.login_error.is_empty());
+
+        // Case B: list loads with target -> deferred link completes to Connect.
+        let mut app2 = two_device_app(true, false);
+        app2.devices.clear();
+        app2.route_deep_link(&format!("yonder://watch/{DEV_A}"), true);
+        assert!(app2.pending_link.is_some());
+        app2.devices = vec![row(DEV_A, "Alpha")];
+        app2.mark_devices_loaded();
+        assert!(app2.devices_loaded_once);
+        assert!(app2.pending_link.is_none());
+        assert_eq!(app2.screen, Screen::Viewer);
+        assert_eq!(app2.session_device_id.as_deref(), Some(DEV_A));
+        assert_eq!(app2.session_mode, SessionMode::Watch);
+    }
+
+    #[test]
+    fn defer_retries_only_on_online_edge_not_every_frame() {
+        let mut app = two_device_app(false, true);
+        let raw = format!("yonder://watch/{DEV_A}?fps=60");
+        app.route_deep_link(&raw, true);
+        assert_eq!(app.pending_link.as_deref(), Some(raw.as_str()));
+        for _ in 0..4 {
+            app.poll();
+            assert_eq!(app.pending_link.as_deref(), Some(raw.as_str()));
+            assert!(!app.connecting);
+        }
+        app.online.store(true, Ordering::Relaxed);
+        app.poll();
+        assert!(app.pending_link.is_none());
+        assert_eq!(app.screen, Screen::Viewer);
+        assert_eq!(app.session_device_id.as_deref(), Some(DEV_A));
+        assert!(app.connecting);
+    }
+
+    #[test]
+    fn same_session_never_reconnects_or_upgrades_control_and_applies_stream() {
+        let mut app = two_device_app(true, true);
+        app.open = Some(DEV_A.to_owned());
+        app.start_connect(SessionMode::Watch);
+        assert_eq!(app.session_mode, SessionMode::Watch);
+        let gen0 = app.session_generation;
+        app.route_deep_link_with_control(
+            &format!("yonder://watch/{DEV_A}?quality=low&fps=30"),
+            false,
+            true,
+        );
+        assert_eq!(
+            app.session_generation, gen0,
+            "SameSession must not close/reopen session"
+        );
+        assert_eq!(
+            app.session_mode,
+            SessionMode::Watch,
+            "SameSession must not upgrade to Control"
+        );
+        assert_eq!(app.session_device_id.as_deref(), Some(DEV_A));
+        let prefs = app.preferences.stream_for(DEV_A);
+        assert_eq!(prefs.quality, Quality::Low);
+        assert_eq!(prefs.fps, 30);
+    }
+
+    #[test]
+    fn quality_none_keeps_saved_device_stream_preferences() {
+        let mut app = two_device_app(true, true);
+        let saved = StreamSettings {
+            quality: Quality::Custom,
+            bitrate_kbps: 28_000,
+            fps: 75,
+            ..prefs::default_stream()
+        };
+        app.preferences.set_stream_for(DEV_A, saved);
+        app.route_deep_link(&format!("yonder://watch/{DEV_A}"), true);
+        let after = app.preferences.stream_for(DEV_A);
+        assert_eq!(after.quality, Quality::Custom);
+        assert_eq!(after.fps, 75);
+        assert_eq!(after.bitrate_kbps, 28_000);
+    }
+
+    #[test]
+    fn invalid_not_found_and_empty_links_only_write_link_error_and_external_never_controls() {
+        let mut app = two_device_app(true, true);
+        app.login_error = "sentinel-login-error".to_owned();
+
+        // Unknown device id: explicit message with id, never login_error.
+        app.route_deep_link(&format!("yonder://watch/{DEV_UNKNOWN}"), true);
+        assert!(app.link_error.contains(DEV_UNKNOWN));
+        assert_eq!(app.login_error, "sentinel-login-error");
+
+        // Malformed URL.
+        app.link_error.clear();
+        app.route_deep_link("https://evil.example/phish", true);
+        assert!(!app.link_error.is_empty());
+        assert_eq!(app.login_error, "sentinel-login-error");
+
+        // Empty device id must NOT silently rewrite global default stream.
+        app.link_error.clear();
+        let default_before = app.preferences.stream;
+        app.route_deep_link("yonder://watch?quality=low", true);
+        assert!(!app.link_error.is_empty());
+        assert_eq!(
+            app.preferences.stream, default_before,
+            "empty id never rewrites global stream defaults"
+        );
+        assert_eq!(app.login_error, "sentinel-login-error");
+
+        // Sign-out clears link_error and resets devices_loaded_once.
+        app.sign_out_keeping_transport();
+        assert!(app.link_error.is_empty());
+        assert!(!app.devices_loaded_once);
+        assert!(app.login_error.is_empty() || app.login_error == "sentinel-login-error");
+
+        // External link requesting control via inner API still forced Watch.
+        let mut ext_app = two_device_app(true, true);
+        ext_app.route_deep_link_with_control(&format!("yonder://watch/{DEV_A}"), true, true);
+        assert_eq!(
+            ext_app.session_mode,
+            SessionMode::Watch,
+            "external link never silently takes control"
+        );
+        // Internal explicit control link (non-external) may request Control.
+        let mut in_app = two_device_app(true, true);
+        in_app.route_deep_link_with_control(&format!("yonder://watch/{DEV_A}"), false, true);
+        assert_eq!(in_app.session_mode, SessionMode::Control);
+    }
+
+    #[test]
+    fn confirm_switch_back_keeps_session_and_buttons_confirm_or_cancel() {
+        let mut app = two_device_app(true, true);
+        // Simulate an established Watch session without spawning a real network
+        // task, so background connect results never race modal frames.
+        app.open = Some(DEV_A.to_owned());
+        app.session_device_id = Some(DEV_A.to_owned());
+        app.session_mode = SessionMode::Watch;
+        app.screen = Screen::Viewer;
+        app.connecting = false;
+        app.show_chrome();
+        assert_eq!(app.session_device_id.as_deref(), Some(DEV_A));
+        let gen0 = app.session_generation;
+        let size = egui::vec2(640.0, 360.0);
+        let ctx = egui::Context::default();
+        ui::theme::configure(&ctx);
+
+        // External watch link to DEV_B while session to DEV_A is active -> ConfirmSwitch modal.
+        app.route_deep_link(&format!("yonder://watch/{DEV_B}?fps=30"), true);
+        assert!(app.pending_link_switch.is_some());
+        assert!(!app.pending_link_switch.as_ref().unwrap().request_control);
+        assert_eq!(
+            app.session_generation, gen0,
+            "modal alone never drops current session"
+        );
+
+        // Back closes ONLY the confirm modal, never touches session or generation.
+        w10_back(&mut app, &ctx);
+        assert_eq!(
+            app.last_back_action,
+            Some(back::BackAction::CloseDeepLinkConfirm)
+        );
+        assert!(app.pending_link_switch.is_none());
+        assert_eq!(app.session_generation, gen0);
+        assert_eq!(app.session_device_id.as_deref(), Some(DEV_A));
+        assert_eq!(app.screen, Screen::Viewer);
+
+        // Reopen and tap Cancel button through real egui hit testing -> session untouched.
+        app.route_deep_link(&format!("yonder://watch/{DEV_B}"), true);
+        // First frame is egui's invisible Area sizing pass; second draws widgets.
+        let _ = w10_frame(&mut app, &ctx, size, vec![]);
+        let out = w10_frame(&mut app, &ctx, size, vec![]);
+        let cancel_pos = w10_text_center(&out, &["取消", "Cancel"]);
+        w10_tap(&mut app, &ctx, size, cancel_pos);
+        assert!(
+            app.pending_link_switch.is_none(),
+            "Cancel button closes modal"
+        );
+        assert_eq!(app.session_generation, gen0);
+        assert_eq!(app.session_device_id.as_deref(), Some(DEV_A));
+
+        // Reopen and tap Switch confirm button -> switches session to DEV_B in Watch mode.
+        app.route_deep_link(&format!("yonder://watch/{DEV_B}"), true);
+        let _ = w10_frame(&mut app, &ctx, size, vec![]);
+        let out = w10_frame(&mut app, &ctx, size, vec![]);
+        let confirm_pos = w10_text_center(&out, &["切换连接", "Switch"]);
+        w10_tap(&mut app, &ctx, size, confirm_pos);
+        assert!(
+            app.pending_link_switch.is_none(),
+            "Switch button closes modal"
+        );
+        assert!(
+            app.session_generation > gen0,
+            "confirm actually switches session"
+        );
+        assert_eq!(app.session_device_id.as_deref(), Some(DEV_B));
+        assert_eq!(
+            app.session_mode,
+            SessionMode::Watch,
+            "external confirm stays Watch (no silent control)"
+        );
+        assert_eq!(app.screen, Screen::Viewer);
+    }
+
+    #[test]
+    fn modal_blocks_remote_input_and_releases_pierce_via_channel_until_closed() {
+        use crate::control::test_support::Session as ControlSession;
+        let mut app = two_device_app(true, true);
+        app.open = Some(DEV_A.to_owned());
+        app.screen = Screen::Viewer;
+        app.session_device_id = Some(DEV_A.to_owned());
+        let ctx = egui::Context::default();
+        ui::theme::configure(&ctx);
+        app.video_texture = Some(ctx.load_texture(
+            "w10-modal-frame",
+            egui::ColorImage::filled([16, 9], egui::Color32::GRAY),
+            Default::default(),
+        ));
+        let (tx, rx) = video_output::channel();
+        app.video = Some(rx);
+        app.connecting = false;
+
+        let s = ControlSession::new();
+        app.control = Some(s.channel.clone());
+        let size = egui::vec2(640.0, 360.0);
+
+        // Baseline: no modal -> channel not blocked and route unblocked.
+        w10_frame(&mut app, &ctx, size, vec![]);
+        assert!(!app.remote_input_modal_open());
+        assert!(
+            !s.channel.input_blocked(),
+            "channel unblocked without modal"
+        );
+
+        // Open deep-link switch modal -> remote_input_modal_open + route input_blocked + channel blocked.
+        app.pending_link_switch = Some(intent::PendingLinkSwitch {
+            device_id: DEV_B.into(),
+            current_label: "A".into(),
+            target_label: "B".into(),
+            request_control: false,
+            stream: None,
+            has_active_transfers: false,
+        });
+        app.pending_link_switch_fresh = true;
+        let (active, blocked, ctrl_attached) = viewer_input_route_plan(
+            app.screen == Screen::Viewer,
+            true,
+            false,
+            app.viewer_overlay_blocked,
+            app.viewer.sheet_open(),
+            app.remote_input_modal_open(),
+            app.video_texture.is_some(),
+            app.annotation_open,
+        );
+        assert!(active && blocked, "route input_blocked true with modal");
+        assert!(ctrl_attached, "control stays attached for releases");
+        w10_frame(&mut app, &ctx, size, vec![]);
+        assert!(
+            s.channel.input_blocked(),
+            "ControlChannel input_blocked true with modal"
+        );
+
+        // Leave confirm and fallback dialogs also block; closing all restores.
+        app.pending_link_switch = None;
+        assert!(
+            !app.remote_input_modal_open(),
+            "closing switch modal clears modal flag"
+        );
+        app.leave_confirm = Some(back::LeaveTarget::Device);
+        assert!(app.remote_input_modal_open());
+        app.leave_confirm = None;
+        app.selectable_link_fallback = Some("yonder://watch/...".into());
+        assert!(app.remote_input_modal_open());
+        w10_frame(&mut app, &ctx, size, vec![]);
+        // Fallback modal draws and stays open -> still blocked.
+        assert!(s.channel.input_blocked());
+        app.selectable_link_fallback = None;
+        w10_frame(&mut app, &ctx, size, vec![]);
+        assert!(
+            !s.channel.input_blocked(),
+            "closing modal restores input gate"
+        );
+        let (_, blocked_after, _) = viewer_input_route_plan(
+            true,
+            true,
+            false,
+            app.viewer_overlay_blocked,
+            false,
+            app.remote_input_modal_open(),
+            true,
+            false,
+        );
+        assert!(!blocked_after);
+        drop(tx);
+    }
+
+    #[test]
+    fn window_mode_edge_applies_only_on_change_and_hud_never_bounces_system_bars() {
+        let mut app = two_device_app(true, true);
+        let ctx = egui::Context::default();
+        app.video_texture = Some(ctx.load_texture(
+            "w10-winmode",
+            egui::ColorImage::filled([16, 9], egui::Color32::GRAY),
+            Default::default(),
+        ));
+        let (tx, rx) = video_output::channel();
+        app.video = Some(rx);
+        app.connecting = false;
+        let mut applied: Vec<intent::WindowModePlan> = Vec::new();
+        let sync = |app: &mut ControllerApp, applied: &mut Vec<intent::WindowModePlan>| {
+            app.sync_window_mode_with(|p| applied.push(p))
+        };
+
+        // Non-Viewer with video -> both false (first sync applies once).
+        app.screen = Screen::Devices;
+        let p = sync(&mut app, &mut applied);
+        assert_eq!(
+            p,
+            intent::WindowModePlan {
+                immersive: false,
+                keep_screen_on: false
+            }
+        );
+        assert_eq!(applied.len(), 1);
+        sync(&mut app, &mut applied);
+        assert_eq!(applied.len(), 1, "unchanged plan never re-applies JNI");
+
+        // Viewer with active video -> immersive + keep awake.
+        app.screen = Screen::Viewer;
+        let p = sync(&mut app, &mut applied);
+        assert_eq!(
+            p,
+            intent::WindowModePlan {
+                immersive: true,
+                keep_screen_on: true
+            }
+        );
+        assert_eq!(applied.len(), 2);
+
+        // HUD show/hide toggles never change window mode or trigger JNI.
+        app.chrome.hide();
+        assert!(!app.chrome.visible());
+        sync(&mut app, &mut applied);
+        app.chrome.show();
+        assert!(app.chrome.visible());
+        sync(&mut app, &mut applied);
+        assert_eq!(
+            applied.len(),
+            2,
+            "HUD visibility changes must not bounce system bars"
+        );
+
+        // Leave confirm modal -> only immersive flips; keep_screen_on stays true.
+        app.leave_confirm = Some(back::LeaveTarget::Device);
+        let p = sync(&mut app, &mut applied);
+        assert_eq!(
+            p,
+            intent::WindowModePlan {
+                immersive: false,
+                keep_screen_on: true
+            }
+        );
+        assert_eq!(applied.len(), 3);
+        app.leave_confirm = None;
+        let p = sync(&mut app, &mut applied);
+        assert_eq!(
+            p,
+            intent::WindowModePlan {
+                immersive: true,
+                keep_screen_on: true
+            }
+        );
+        assert_eq!(applied.len(), 4);
+
+        // Leave Viewer -> both false, applied once even across repeated syncs.
+        app.screen = Screen::Device;
+        sync(&mut app, &mut applied);
+        assert_eq!(applied.len(), 5);
+        assert_eq!(
+            applied.last().copied(),
+            Some(intent::WindowModePlan {
+                immersive: false,
+                keep_screen_on: false
+            })
+        );
+        sync(&mut app, &mut applied);
+        assert_eq!(
+            applied.len(),
+            5,
+            "leaving Viewer applies撤常亮/撤沉浸 exactly once"
+        );
+        drop(tx);
+    }
+
+    #[test]
+    fn display_pixels_subtracts_bars_and_cutout_but_never_ime() {
+        let mut v = vec![0.0f32; crate::insets::SNAPSHOT_LEN];
+        // Physical px at density ppp = 2.0.
+        v[3] = 900.0; // ime bottom
+        v[4] = 60.0; // bars left (30 pt)
+        v[5] = 80.0; // bars top (40 pt)
+        v[6] = 0.0;
+        v[7] = 64.0; // bars bottom (32 pt)
+        v[8] = 100.0; // cutout left (50 pt)
+        v[9] = 90.0; // cutout top (45 pt)
+        v[20] = 2.0;
+        v[22] = 1.0; // ime visible!
+        let raw = InsetsSnapshot::from_slice(&v).unwrap();
+        let insets_pt = raw.scaled_to_points(2.0);
+        // content_safe_rect(w,h,false) with avoid_ime=false: top max(40,45)=45, left max(30,50)=50, bottom 32.
+        let (w, h) = display_pixels_for_safe(400.0, 800.0, 2.0, &insets_pt);
+        assert_eq!(w, (350.0 * 2.0) as u32);
+        assert_eq!(h, ((800.0 - 45.0 - 32.0) * 2.0) as u32);
+
+        // IME hidden vs animating with different ime height never changes display_pixels.
+        v[22] = 0.0;
+        v[23] = 1.0;
+        v[3] = 600.0;
+        let insets_no_ime = InsetsSnapshot::from_slice(&v)
+            .unwrap()
+            .scaled_to_points(2.0);
+        assert_eq!(
+            display_pixels_for_safe(400.0, 800.0, 2.0, &insets_no_ime),
+            (w, h)
+        );
+
+        // Zero insets fallback keeps full pixel size.
+        let zv = vec![0.0f32; crate::insets::SNAPSHOT_LEN];
+        let zs = InsetsSnapshot::from_slice(&zv)
+            .unwrap()
+            .scaled_to_points(2.0);
+        assert_eq!(display_pixels_for_safe(411.0, 891.0, 2.0, &zs), (822, 1782));
+    }
+
+    #[test]
+    fn hud_and_controls_stay_in_safe_area_and_gesture_margins_across_sizes() {
+        let ctx = egui::Context::default();
+        ui::theme::configure(&ctx);
+        for (w, h) in [
+            (640.0f32, 360.0f32),
+            (800.0, 360.0),
+            (411.0, 891.0),
+            (360.0, 640.0),
+            (1280.0, 720.0),
+        ] {
+            // Build realistic insets in px at ppp=1.0 (already points).
+            let mut v = vec![0.0f32; crate::insets::SNAPSHOT_LEN];
+            v[4] = 4.0; // bars left
+            v[5] = 24.0; // bars top
+            v[6] = 4.0; // bars right
+            v[7] = 48.0; // nav bar bottom
+            v[8] = 28.0; // cutout left
+            v[12] = 22.0; // gesture left
+            v[14] = 24.0; // gesture right
+            v[19] = 24.0; // mandatory gesture bottom
+            v[20] = 1.0;
+            let ins = InsetsSnapshot::from_slice(&v)
+                .unwrap()
+                .scaled_to_points(1.0);
+            let (bm, lg, rg) = {
+                let (gl, gr) = ins.back_gesture_margins();
+                (
+                    ins.bottom_chrome_margin(false).max(ins.cutout.bottom),
+                    gl.max(ins.system_bars.left).max(ins.cutout.left),
+                    gr.max(ins.system_bars.right).max(ins.cutout.right),
+                )
+            };
+            let top_pt = ins.system_bars.top.max(ins.cutout.top);
+            let safe = ui::layout::viewer_hud_safe_rect(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h)),
+                top_pt,
+                bm,
+                lg,
+                rg,
+            );
+            let content_safe = ins.content_safe_rect(w, h, false);
+
+            for chrome in [true, false] {
+                for sheet in [None, Some(ui::layout::Sheet::Operations)] {
+                    if !chrome && sheet.is_some() {
+                        continue;
+                    }
+                    let layout = ui::layout::Layout::new_in_safe_area(
+                        ui::layout::Input {
+                            area: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h)),
+                            size: egui::vec2(1920.0, 1080.0),
+                            chrome,
+                            tools: if chrome { 4 } else { 0 },
+                            sheet,
+                            sheet_height: 200.0,
+                        },
+                        safe,
+                    );
+                    for r in layout.regions() {
+                        assert!(
+                            safe.contains_rect(r),
+                            "rect {r:?} outside safe {safe:?} at {w}x{h}"
+                        );
+                        assert!(
+                            content_safe.left - 0.01 <= r.left()
+                                && content_safe.top - 0.01 <= r.top()
+                                && r.right() <= content_safe.right + 0.01
+                                && r.bottom() <= content_safe.bottom + 0.01,
+                            "rect {r:?} outside content_safe_rect {content_safe:?} at {w}x{h}"
+                        );
+                    }
+                    // Touch targets >=48 dp and right rail avoids right back-gesture band.
+                    if let Some(rail) = layout.rail {
+                        assert!(rail.left() >= safe.left());
+                        assert!(
+                            rail.right() <= w - rg + 0.01,
+                            "rail must clear right gesture band"
+                        );
+                        assert!(rail.width() >= 48.0);
+                        let count = 4;
+                        for i in 0..count {
+                            let t = layout.tool(i, count);
+                            assert!(t.width() >= 48.0 - 0.01, "tool width {} < 48", t.width());
+                            assert!(t.height() >= 48.0 - 0.01, "tool height {} < 48", t.height());
+                        }
+                    }
+                    if let Some(b) = layout.back {
+                        assert!(
+                            b.width() >= 48.0 && b.height() >= 48.0,
+                            "back button >=48dp: {b:?}"
+                        );
+                    }
+                    if let Some(handle) = layout.handle {
+                        assert!(handle.width() >= 48.0 && handle.height() >= 48.0);
+                    }
+                    // Sheet and rail never overlap.
+                    if let (Some(s), Some(r)) = (layout.sheet, layout.rail) {
+                        assert_eq!(s.intersect(r).area(), 0.0);
+                    }
+                    // Zoom pill and mouse pad stay inside safe and avoid bottom gesture area.
+                    let pill = ui::viewer::zoom_pill_rect(safe);
+                    assert!(
+                        safe.contains_rect(pill),
+                        "zoom pill {pill:?} inside safe {safe:?}"
+                    );
+                    assert!(pill.height() >= 48.0);
+                    let pad_closed = ui::viewer::mouse_pad_bounds(safe, false);
+                    assert!(
+                        safe.contains_rect(pad_closed),
+                        "mouse pad {pad_closed:?} inside safe {safe:?}"
+                    );
+                    assert_eq!(
+                        pill.intersect(pad_closed).area(),
+                        0.0,
+                        "pill and mouse pad do not overlap at {w}x{h}"
+                    );
+                }
+            }
+        }
+        let _ = ctx;
     }
 }

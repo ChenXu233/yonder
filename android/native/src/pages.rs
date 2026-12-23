@@ -298,8 +298,9 @@ impl crate::ControllerApp {
                         drawing_overlay,
                         sheet_open: self.viewer.sheet_open(),
                     };
-                    let hard_overlay = gates.blocks_remote_input();
-                    self.viewer_overlay_blocked = hard_overlay;
+                    let modal_block = self.remote_input_modal_open();
+                    let hard_overlay = gates.blocks_remote_input() || modal_block;
+                    self.viewer_overlay_blocked = gates.blocks_remote_input();
                     if let Some(channel) = token.as_ref() {
                         channel.set_input_blocked(hard_overlay);
                     }
@@ -327,7 +328,7 @@ impl crate::ControllerApp {
                     if self
                         .remote_input_gate
                         .update(crate::control::InputGateState {
-                            overlay_blocked: gates.blocks_external_keyboard(),
+                            overlay_blocked: gates.blocks_external_keyboard() || modal_block,
                             control_holding,
                         })
                     {
@@ -1089,7 +1090,7 @@ impl crate::ControllerApp {
     }
 
     /// Send `stream` to the running session and remember it for this device.
-    fn apply_stream(
+    pub(crate) fn apply_stream(
         &mut self,
         transport: &std::sync::Arc<crate::net::TransportChannel>,
         stream: StreamSettings,
