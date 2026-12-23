@@ -558,3 +558,23 @@ include = "src/contrast.rs WCAG 纯函数与深/浅主题 19 色令牌（禁改�
 exclude = "ui/theme.rs 及面板/ Viewer 控件替换、退后台音频与 TransferService Java 集成（随 W-13 后续提交补充来源）。"
 reason = "WCAG 令牌、触控热区阈值、后台音频策略与 Android 前台服务/Haptics API 均绑定 Android 平台与 Yonder 移动端体验，上游 Farwing 不维护本仓库 Android 主控，按 ownership.md §1 第 2 类归 fork-core。"
 verify = "src/contrast.rs 独立 rustc 1.96 -D warnings --test 8 项全过（主按钮白字、禁用原因 MUTED 多底色、选中字/对勾/描边、6 画笔色对勾均达阈值）。"
+
+[[patch]]
+id = "YD-013"
+title = "Android 原生可见本地输入覆盖层、Insets 桥与远端键盘非模态收口"
+layer = "fork-core"
+status = "downstream-only"
+depends_on = ["YD-012"]
+source_commits = [
+  "0d3150b8775f76bd60b9fc9f765ebeb4a75a7849",
+]
+paths = [
+  "android/native/java/FieldOverlay.java",
+  "android/native/java/InsetsBridge.java",
+  "android/native/src/field_overlay.rs",
+  "android/native/src/insets.rs",
+]
+include = "FieldOverlay.java、InsetsBridge.java、纯 std field_overlay.rs 与 insets.rs 预构建核心。"
+exclude = "lib.rs/pages.rs/ui/login.rs/ui/controls.rs/field_ime.rs 接入、远端键盘非模态输入条与单 IMM 通道收口（随 W-09 后续提交补充来源）。"
+reason = "原生 EditText 覆盖层、IMM 通道、WindowInsets 动画监听与非模态远端输入条均绑定 Android 平台与 winit/egui 窗口行为，上游 Farwing 不维护本仓库 Android 主控，按 ownership.md §1 第 2 类归 fork-core。"
+verify = "field_overlay+insets 独立 rustc 1.96 -D warnings --test 49 项全过；javap 验证 InsetsBridge 外层无高 API 类引用；全量 java/*.java javac --release 8 与 D8 --min-api 28 退出码 0。"
