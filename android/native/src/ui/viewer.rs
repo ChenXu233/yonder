@@ -739,6 +739,22 @@ pub fn picture(
         sheet: state.sheet,
         sheet_height: height,
     });
+    // Safe area avoids IME / navigation bottom and gesture margins; HUD rects are
+    // translated (size preserved) and hit-testing reads the same fields.
+    let (bm, lg, rg) = crate::native_fields::hud_margins(ui.ctx());
+    let hud_safe = crate::native_fields::hud_safe_area(area, bm, lg, rg);
+    let back_w = hud.back.map(|b| b.width());
+    crate::native_fields::clamp_opt_rect(&mut hud.bar, hud_safe);
+    hud.back = match (hud.bar, back_w) {
+        (Some(bar), Some(w)) => Some(Rect::from_min_size(
+            bar.min,
+            vec2(w.min(bar.width()), bar.height()),
+        )),
+        _ => None,
+    };
+    crate::native_fields::clamp_opt_rect(&mut hud.rail, hud_safe);
+    crate::native_fields::clamp_opt_rect(&mut hud.handle, hud_safe);
+    crate::native_fields::clamp_opt_rect(&mut hud.sheet, hud_safe);
     let texture = view
         .texture
         .filter(|_| view.size.x > 0.0 && view.size.y > 0.0);
@@ -746,6 +762,7 @@ pub fn picture(
     let mut trackpad = trackpad;
     if view.chrome {
         hud.readout = readout(ui, &hud, &view, false);
+        crate::native_fields::clamp_opt_rect(&mut hud.readout, hud_safe);
     }
 
     if !is_trackpad {
@@ -763,19 +780,24 @@ pub fn picture(
     let focused = ui.input(|i| i.focused);
     let can_drive = texture.is_some() && focused && state.sheet.is_none();
     let pad_rect = if is_trackpad && texture.is_some() && state.sheet.is_none() {
-        Some(mouse_pad_bounds(area, state.mouse_pad_open))
+        Some(mouse_pad_bounds(hud_safe, state.mouse_pad_open))
     } else {
         None
     };
     let pad_slice: Vec<Rect> = pad_rect.into_iter().collect();
     let pill_rect = if state.viewport.is_zoomed() && texture.is_some() && gesture.is_some() {
-        Some(zoom_pill_rect(area))
+        Some(zoom_pill_rect(hud_safe))
     } else {
         None
     };
+    // Native bar bounds + egui status strip + native field rects: never reach remote.
+    let block_extra = crate::native_fields::all_touch_block_rects(ui.ctx());
+    let mut drive_extra: Vec<Rect> = pad_slice.clone();
+    drive_extra.extend(block_extra.iter().copied());
     let mut ui_rects: Vec<Rect> = hud.regions().collect();
     ui_rects.extend(pill_rect);
     ui_rects.extend(pad_rect);
+    ui_rects.extend(block_extra);
 
     let mut out = Vec::new();
     let mut touch_acted = false;
@@ -802,7 +824,7 @@ pub fn picture(
                     holding,
                     &hud,
                     pill_rect,
-                    &pad_slice,
+                    &drive_extra,
                     &mut state.touch_owners,
                     trackpad_busy,
                 )
@@ -963,6 +985,7 @@ pub fn picture(
     let opened = state.sheet;
     if view.chrome {
         hud.readout = readout(ui, &hud, &view, true);
+        crate::native_fields::clamp_opt_rect(&mut hud.readout, hud_safe);
         if let Some(bar) = hud.bar {
             bar_tools(ui, bar, hud.back, &view, action);
         }
@@ -1096,7 +1119,7 @@ pub fn picture(
     }
 
     if state.viewport.is_zoomed() && texture.is_some() && gesture.is_some() {
-        let pill = pill_rect.unwrap_or_else(|| zoom_pill_rect(area));
+        let pill = pill_rect.unwrap_or_else(|| zoom_pill_rect(hud_safe));
         let response = ui.interact(pill, ui.id().with("viewer-zoom-reset"), Sense::click());
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "还原缩放"));
@@ -3792,6 +3815,91 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn extra_ui_remote_bar_and_status_strip_rects_never_leak_to_remote() {
+        let screen = area(891.0, 411.0);
+        let hud = Layout::new(layout::Input {
+            area: screen,
+            size: vec2(1920.0, 1080.0),
+            chrome: false,
+            tools: 0,
+            sheet: None,
+            sheet_height: 0.0,
+        });
+        // Simulated bottom non-modal Java bar rect and egui status strip above it.
+        let bar_rect = Rect::from_min_max(pos2(0.0, 700.0), pos2(411.0, 830.0));
+        let strip_rect = Rect::from_min_max(pos2(8.0, 648.0), pos2(403.0, 696.0));
+        let extra = [bar_rect, strip_rect];
+
+        for start in [pos2(200.0, 760.0), pos2(200.0, 672.0)] {
+            let mut g = Gesture::default();
+            g.set_mode(gesture::Mode::Direct);
+            let mut mouse = Mouse::default();
+            let mut owners = BTreeMap::new();
+            let t = |id: u64, phase, pos: Pos2| Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: egui::TouchId(id),
+                phase,
+                pos,
+                force: None,
+            };
+            let out = drive(
+                &[
+                    t(1, TouchPhase::Start, start),
+                    t(1, TouchPhase::Move, pos2(start.x + 40.0, start.y - 20.0)),
+                    t(1, TouchPhase::End, pos2(start.x + 40.0, start.y - 20.0)),
+                ],
+                &mut g,
+                &mut mouse,
+                screen,
+                screen,
+                true,
+                &hud,
+                None,
+                &extra,
+                &mut owners,
+                false,
+            );
+            assert_eq!(owners.get(&1), None, "owner cleaned on End");
+            assert!(
+                out.is_empty(),
+                "touch starting inside bar/status strip produced remote actions: {out:?}"
+            );
+        }
+
+        // Touch starting on canvas outside bar/strip still reaches remote in Direct mode.
+        let mut g = Gesture::default();
+        g.set_mode(gesture::Mode::Direct);
+        let mut mouse = Mouse::default();
+        let mut owners = BTreeMap::new();
+        let canvas_pt = pos2(200.0, 300.0);
+        let t = |id: u64, phase, pos: Pos2| Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        let out = drive(
+            &[
+                t(2, TouchPhase::Start, canvas_pt),
+                t(2, TouchPhase::End, canvas_pt),
+            ],
+            &mut g,
+            &mut mouse,
+            screen,
+            screen,
+            true,
+            &hud,
+            None,
+            &extra,
+            &mut owners,
+            false,
+        );
+        assert!(!out.is_empty(), "canvas tap must still reach remote host");
+        assert_eq!(owners.get(&2), None);
     }
 
     #[test]

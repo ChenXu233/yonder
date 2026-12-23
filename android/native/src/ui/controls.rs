@@ -2,16 +2,58 @@
 //! The desktop's `src/ui/controls.rs` sets the appearance; this file is the
 //! Android counterpart with touch-sized metrics.
 
-use egui::{Align, Color32, FontId, Rect, RichText, Sense, Stroke, vec2};
+use egui::{Align, Color32, FontId, Rect, RichText, Sense, Stroke, Vec2, vec2};
 
 use super::icons::{Icon, paint_icon};
 use super::theme::{
     self, ACCENT, CONTROL_HEIGHT, CONTROL_RADIUS, DISABLED, GREEN, LINE, MUTED, PANEL_RADIUS,
     SIDEBAR, SMALL, SURFACE, TEXT, TINY,
 };
+use crate::native_fields::{self, NativeFieldKind, NativeFieldSpec};
 
-/// A single-line field with the shared colors and a fixed height. An empty
-/// field keeps its height, so a form does not jump while it is filled in.
+/// Pure `std + egui` slot for a native Android `FieldOverlay` EditText.
+/// Draws only the field frame (plus hint when native overlay is inactive) and
+/// registers the descriptor for `OverlayBridge`; text/caret belong to Java.
+#[allow(clippy::too_many_arguments)]
+pub fn native_field_slot(
+    ui: &mut egui::Ui,
+    key: &str,
+    egui_id: egui::Id,
+    size: Vec2,
+    kind: NativeFieldKind,
+    hint: &str,
+    content_desc: &str,
+    value: &mut String,
+    password_mode: bool,
+    show_password: bool,
+    enabled: bool,
+    is_last: bool,
+    secure_compat: bool,
+) -> egui::Response {
+    let mut spec = NativeFieldSpec::new(key, egui_id, kind, hint, content_desc);
+    spec.is_last = is_last;
+    spec.password_mode = password_mode || kind == NativeFieldKind::Password;
+    spec.show_password = show_password;
+    spec.enabled = enabled;
+    spec.secure_compat = secure_compat;
+    spec.focused = native_fields::is_native_focused(ui.ctx(), key);
+    let mut response = native_fields::register_field(ui, size, spec);
+    let mut changed = false;
+    if let Some(text) = native_fields::take_simulated_text(ui.ctx(), key) {
+        if *value != text {
+            *value = text;
+            changed = true;
+        }
+    }
+    if changed {
+        response.mark_changed();
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, enabled, hint));
+    response
+}
+
+/// Retained for non-Android / legacy call sites; local pages use `native_field_slot`.
+#[allow(dead_code)]
 pub fn field<'a>(value: &'a mut String, hint: &'a str) -> egui::TextEdit<'a> {
     egui::TextEdit::singleline(value)
         .font(FontId::proportional(theme::BODY))
@@ -22,6 +64,7 @@ pub fn field<'a>(value: &'a mut String, hint: &'a str) -> egui::TextEdit<'a> {
         .margin(theme::INPUT_MARGIN)
 }
 
+#[allow(dead_code)]
 pub fn password_field<'a>(
     value: &'a mut String,
     hint: &'a str,
@@ -37,9 +80,7 @@ pub struct PasswordRowOutput {
     pub changed: bool,
 }
 
-/// The field/eye pair of the password row: the eye is a real button that
-/// switches the field between masked and clear, drawn inside its own frame.
-/// Returns whether the row asked to sign in (Enter in the field).
+#[allow(dead_code)]
 pub fn password_row(
     ui: &mut egui::Ui,
     value: &mut String,
@@ -56,13 +97,15 @@ pub fn password_row(
         CONTROL_HEIGHT,
         egui::Id::NULL,
         false,
+        false,
     )
     .submitted
 }
 
-/// Password row with an explicit widget `Id` (stable across surrounding layout
-/// changes so `TextEditState` undoer cleanup and focus always find it), exact
-/// field/eye height and bilingual eye labels.
+/// Password row backed by a native `FieldOverlay` EditText slot plus the egui
+/// eye button in its own 48x48pt square to the right (never covered by the
+/// native rect). Local masking stays on even in secure-keyboard compat mode.
+#[allow(clippy::too_many_arguments)]
 pub fn password_row_sized(
     ui: &mut egui::Ui,
     value: &mut String,
@@ -72,18 +115,33 @@ pub fn password_row_sized(
     height: f32,
     id: egui::Id,
     lang_en: bool,
+    secure_compat: bool,
 ) -> PasswordRowOutput {
     let mut out = PasswordRowOutput::default();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        let field_width = width - height - ui.spacing().item_spacing.x;
-        let mut edit = password_field(value, hint, *reveal).char_limit(1024);
-        if id != egui::Id::NULL {
-            edit = edit.id(id);
-        }
-        let response = ui.add_sized([field_width, height], edit);
+        let field_width = (width - height - ui.spacing().item_spacing.x).max(48.0);
+        let egui_id = if id == egui::Id::NULL {
+            ui.make_persistent_id("controls-password-slot")
+        } else {
+            id
+        };
+        let response = native_field_slot(
+            ui,
+            native_fields::KEY_LOGIN_PASSWORD,
+            egui_id,
+            vec2(field_width, height),
+            NativeFieldKind::Password,
+            hint,
+            hint,
+            value,
+            true,
+            *reveal,
+            true,
+            true,
+            secure_compat,
+        );
         out.changed = response.changed();
-        crate::field_ime::note_response(ui.ctx(), &response);
         let (rect, toggle) = ui.allocate_exact_size(vec2(height, height), Sense::click());
         let eye_label = match (*reveal, lang_en) {
             (true, false) => "隐藏密码",
@@ -118,11 +176,7 @@ pub fn password_row_sized(
         }
         if toggle.clicked() {
             *reveal = !*reveal;
-            // Keep IME focus on the field so peeking the password does not dismiss it.
-            ui.memory_mut(|memory| memory.request_focus(response.id));
-        }
-        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            out.submitted = true;
+            native_fields::request_focus(ui.ctx(), native_fields::KEY_LOGIN_PASSWORD);
         }
     });
     out

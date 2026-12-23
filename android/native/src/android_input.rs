@@ -565,7 +565,9 @@ impl ApplicationHandler<UserEvent> for Events<'_> {
                             repeat,
                         } => {
                             if let Some(control) = driving {
-                                control.physical_key(usage, down, repeat);
+                                // Route through serial keyboard FIFO (UP pierces inside
+                                // enqueue_remote_key) and never deliver to Java a second time.
+                                let _ = control.enqueue_remote_key(usage, down, repeat);
                             }
                         }
                         crate::input_router::KeyDisposition::Swallow => {

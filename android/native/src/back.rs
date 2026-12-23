@@ -469,8 +469,14 @@ impl ControllerApp {
         });
         let clipboard_overlay = self.screen == Screen::Viewer && self.clipboard_overlay_active();
         BackState {
-            back_override: self.back_override,
-            ime_back_consumed: self.field_ime.consumed_back_this_frame(),
+            back_override: if self.selectable_link_fallback.is_some()
+                && self.back_override.is_none()
+            {
+                Some(BackAction::CloseLeaveConfirm)
+            } else {
+                self.back_override
+            },
+            ime_back_consumed: self.overlay_bridge.ime_back_consumed,
             leave_confirm_open: self.leave_confirm.is_some(),
             sign_out_confirm_open: self.confirm_sign_out,
             reset_identity_confirm_open: self.confirm_reset_identity,
@@ -479,7 +485,7 @@ impl ControllerApp {
             remote_editor_open: self.editor.is_some(),
             files_has_open_layer: self.screen == Screen::Files
                 && self.files_page_state.has_open_layer(),
-            ime_visible: self.field_ime.keyboard_visible(),
+            ime_visible: self.overlay_bridge.ime_visible_for_back(),
             clipboard_overlay,
             viewer_sheet_open: self.screen == Screen::Viewer && self.viewer.has_open_sheet(),
             annotation_open: self.annotation_open,
@@ -527,10 +533,10 @@ impl ControllerApp {
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let key_pressed = browser_back || escape;
 
-        if self.field_ime.consumed_back_this_frame() {
-            // poll_input already closed the local soft keyboard for this Back.
-            // Drain at most one matching trigger and swallow navigation so Back
-            // never pops a page or leaks into the next frame.
+        if self.overlay_bridge.ime_back_consumed {
+            // Local IME already consumed this Back; drain at most one matching
+            // trigger and swallow navigation so Back never pops a page or leaks.
+
             if self.pending_back_invokes > 0 {
                 self.pending_back_invokes -= 1;
             }
@@ -576,6 +582,7 @@ impl ControllerApp {
             BackAction::ConsumeBackOnly => ctx.request_repaint(),
             BackAction::CloseLeaveConfirm => {
                 self.leave_confirm = None;
+                self.selectable_link_fallback = None;
                 ctx.request_repaint();
             }
             BackAction::CloseSignOutConfirm => {
@@ -605,7 +612,7 @@ impl ControllerApp {
             }
             BackAction::FilesBack => self.handle_files_back(ctx),
             BackAction::DismissIme => {
-                self.field_ime.cancel(self.native, ctx);
+                self.overlay_bridge.hide_local_keyboard(ctx);
                 ctx.request_repaint();
             }
             BackAction::DismissClipboardOverlay => {
@@ -652,12 +659,22 @@ impl ControllerApp {
                 ctx.request_repaint();
             }
             BackAction::CommitSettingsDraft => {
+                self.overlay_bridge.pull_java_texts_now(
+                    ctx,
+                    &mut self.form,
+                    &mut self.files_page_state,
+                );
                 ctx.data_mut(|d| {
                     d.insert_temp(crate::ui::settings::force_commit_draft_id(), true);
                 });
                 ctx.request_repaint();
             }
             BackAction::CloseSettingsSubpage => {
+                self.overlay_bridge.pull_java_texts_now(
+                    ctx,
+                    &mut self.form,
+                    &mut self.files_page_state,
+                );
                 ctx.data_mut(|d| {
                     d.insert_temp(crate::ui::settings::force_commit_draft_id(), true);
                 });
@@ -765,6 +782,7 @@ impl ControllerApp {
     /// foreground/focus and modal/sheet overlay state. Idempotent via cache.
     pub(crate) fn sync_back_bridge(&mut self, ctx: &egui::Context) {
         let overlay = self.leave_confirm.is_some()
+            || self.selectable_link_fallback.is_some()
             || self.viewer.has_open_sheet()
             || (self.screen == Screen::Files && self.files_page_state.has_open_layer())
             || (self.screen == Screen::SignIn
@@ -1937,10 +1955,9 @@ mod app_back_tests_a {
             let screen_before = app.screen;
             let gen_before = app.session_generation;
 
-            // Frame A: poll_input reset + simulated back_closed + native BrowserBack same frame.
+            // Frame A: IME consumed this Back; native BrowserBack same frame.
             let _ = run_frame(&mut app, &ctx, 411.0, vec![back_key_event()], |app, ui| {
-                app.field_ime.poll_input(ui.ctx(), app.native, false);
-                app.field_ime.set_consumed_back_for_test(true);
+                app.overlay_bridge.ime_back_consumed = true;
                 app.handle_back(ui.ctx());
             });
             assert_eq!(
@@ -1965,11 +1982,11 @@ mod app_back_tests_a {
                 assert!(app.busy, "login busy not cancelled by IME-consumed Back");
             }
 
-            // Frame B: no new Back events, real poll_input clears flag -> nothing happens.
+            // Frame B: per-frame reset (`begin_frame_state`) clears flag -> nothing happens.
             app.last_back_action = None;
+            app.overlay_bridge.ime_back_consumed = false;
             let _ = run_frame(&mut app, &ctx, 411.0, vec![], |app, ui| {
-                app.field_ime.poll_input(ui.ctx(), app.native, false);
-                assert!(!app.field_ime.consumed_back_this_frame());
+                assert!(!app.overlay_bridge.ime_back_consumed);
                 app.handle_back(ui.ctx());
             });
             assert_eq!(app.last_back_action, None, "no leaked Back on {screen:?}");

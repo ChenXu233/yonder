@@ -44,6 +44,8 @@ public class FieldOverlay {
     private FrameLayout content;
     private final InputMethodManager imm;
     private final float density;
+    private float baseLeftPx;
+    private float baseTopPx;
     private final ConcurrentLinkedQueue<String> events = new ConcurrentLinkedQueue<>();
     /** Insertion order is preserved and drives IME_ACTION_NEXT traversal. */
     private final LinkedHashMap<String, Item> items = new LinkedHashMap<>();
@@ -69,6 +71,34 @@ public class FieldOverlay {
         final String fieldId;
         volatile boolean internalSet;
         volatile boolean passwordMode;
+        android.view.inputmethod.InputConnection activeBase;
+
+        @Override
+        public android.view.inputmethod.InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            final android.view.inputmethod.InputConnection base = super.onCreateInputConnection(outAttrs);
+            activeBase = base;
+            if (base == null) {
+                return null;
+            }
+            return new android.view.inputmethod.InputConnectionWrapper(base, true) {
+                @Override
+                public boolean performEditorAction(int action) {
+                    if (action == EditorInfo.IME_ACTION_NEXT || action == EditorInfo.IME_ACTION_DONE) {
+                        if (isComposingText(OverlayEditText.this)) {
+                            base.finishComposingText();
+                            return true;
+                        }
+                        if (action == EditorInfo.IME_ACTION_NEXT) {
+                            owner.postEvent("next	" + fieldId);
+                        } else {
+                            owner.postEvent("submit	" + fieldId);
+                        }
+                        return true;
+                    }
+                    return super.performEditorAction(action);
+                }
+            };
+        }
 
         OverlayEditText(FieldOverlay owner, String fieldId, Context context) {
             super(context);
@@ -97,7 +127,7 @@ public class FieldOverlay {
                         char c = source.charAt(i);
                         if (c == '\n' || c == '\r') {
                             // Reject the insertion (do not rewrite newline to space) and notify Rust.
-                            owner.events.add("newline_paste\t" + OverlayEditText.this.fieldId);
+                            owner.postEvent("newline_paste\t" + OverlayEditText.this.fieldId);
                             return "";
                         }
                     }
@@ -207,11 +237,34 @@ public class FieldOverlay {
         this.density = activity != null
                 ? activity.getResources().getDisplayMetrics().density
                 : 1f;
+        if (activity != null && activity.getWindow() != null) {
+            // Fixed early (never on first typing): ADJUST_NOTHING + STATE_UNCHANGED;
+            // local keyboard avoidance is driven manually from InsetsBridge.
+            activity.getWindow().setSoftInputMode(
+                    android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                            | android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED);
+        }
+    }
+
+    private native void nativeWake();
+
+    private void postEvent(String line) {
+        events.add(line);
+        try {
+            nativeWake();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
     }
 
     public void beginFrame() {
         if (activity == null) {
             return;
+        }
+        if (content != null) {
+            int[] cloc = new int[2];
+            content.getLocationInWindow(cloc);
+            baseLeftPx = cloc[0] + content.getPaddingLeft();
+            baseTopPx = cloc[1] + content.getPaddingTop();
         }
         frameIds.clear();
     }
@@ -236,14 +289,15 @@ public class FieldOverlay {
         final OverlayEditText view = item.view;
         view.passwordMode = passwordMode;
 
-        // 1. Position: only re-layout when rounded integer bounds actually change.
-        int left = Math.round(x);
-        int top = Math.round(y);
+        // 1. Position: x/y arrive in window px (egui viewport origin); convert to content child margins.
+        int left = Math.round(x - baseLeftPx);
+        int top = Math.round(y - baseTopPx);
         int width = Math.round(w);
         int height = Math.round(h);
         FrameLayout.LayoutParams lp = view.getLayoutParams() instanceof FrameLayout.LayoutParams
                 ? (FrameLayout.LayoutParams) view.getLayoutParams()
                 : new FrameLayout.LayoutParams(Math.max(0, width), Math.max(0, height));
+        lp.gravity = Gravity.TOP | Gravity.LEFT;
         if (created || view.getParent() != content) {
             lp.width = width;
             lp.height = height;
@@ -290,9 +344,9 @@ public class FieldOverlay {
         if (autofillHint != null && !autofillHint.isEmpty()) {
             String[] current = view.getAutofillHints();
             if (current == null || current.length != 1 || !autofillHint.equals(current[0])
-                    || view.getImportantForAutofill() != View.IMPORTANT_FOR_AUTOFILL_YES) {
+                    || view.getImportantForAutofill() != View.IMPORTANT_FOR_AUTOFILL_AUTO) {
                 view.setAutofillHints(new String[]{autofillHint});
-                view.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_YES);
+                view.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_AUTO);
             }
         } else if (view.getImportantForAutofill() != View.IMPORTANT_FOR_AUTOFILL_NO
                 || (view.getAutofillHints() != null && view.getAutofillHints().length > 0)) {
@@ -349,14 +403,14 @@ public class FieldOverlay {
             @Override
             public void afterTextChanged(Editable s) {
                 if (!view.internalSet) {
-                    events.add("change\t" + id);
+                    postEvent("change\t" + id);
                 }
             }
         });
         view.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             @Override
             public void onFocusChange(View v, boolean hasFocus) {
-                events.add((hasFocus ? "focus\t" : "blur\t") + id);
+                postEvent((hasFocus ? "focus\t" : "blur\t") + id);
             }
         });
         view.setOnTouchListener(new View.OnTouchListener() {
@@ -382,18 +436,26 @@ public class FieldOverlay {
                 if (event != null) {
                     return false;
                 }
-                if (actionId == EditorInfo.IME_ACTION_NEXT) {
-                    OverlayEditText next = findNextEnabled(id);
-                    if (next != null) {
-                        next.requestFocus();
-                        if (imm != null) {
-                            imm.showSoftInput(next, InputMethodManager.SHOW_IMPLICIT);
+                // Pure IME performEditorAction: never submit or advance while IME is composing
+                // pinyin; finish composition first and consume this action only.
+                if (isComposingText(v)) {
+                    if (v instanceof OverlayEditText) {
+                        android.view.inputmethod.InputConnection ic =
+                                ((OverlayEditText) v).activeBase;
+                        if (ic != null) {
+                            ic.finishComposingText();
                         }
                     }
                     return true;
                 }
+                if (actionId == EditorInfo.IME_ACTION_NEXT) {
+                    // Rust validates source field before focusing the next target via
+                    // requestFocusAndKeyboard (keeps keyboard alive, no clearFocus).
+                    postEvent("next\t" + id);
+                    return true;
+                }
                 if (actionId == EditorInfo.IME_ACTION_DONE) {
-                    events.add("submit\t" + id);
+                    postEvent("submit\t" + id);
                     return true;
                 }
                 return false;
@@ -401,21 +463,15 @@ public class FieldOverlay {
         });
     }
 
-    private OverlayEditText findNextEnabled(String currentId) {
-        boolean afterCurrent = false;
-        for (Map.Entry<String, Item> entry : items.entrySet()) {
-            if (!afterCurrent) {
-                if (entry.getKey().equals(currentId)) {
-                    afterCurrent = true;
-                }
-                continue;
-            }
-            OverlayEditText candidate = entry.getValue().view;
-            if (candidate.isEnabled()) {
-                return candidate;
-            }
+    private static boolean isComposingText(TextView view) {
+        CharSequence t = view != null ? view.getText() : null;
+        if (t instanceof android.text.Spannable) {
+            android.text.Spannable sp = (android.text.Spannable) t;
+            int cs = android.view.inputmethod.BaseInputConnection.getComposingSpanStart(sp);
+            int ce = android.view.inputmethod.BaseInputConnection.getComposingSpanEnd(sp);
+            return cs >= 0 && ce > cs;
         }
-        return null;
+        return false;
     }
 
     private void setInternalText(OverlayEditText view, String text) {
@@ -572,6 +628,7 @@ public class FieldOverlay {
         if (activity == null) {
             return;
         }
+        hideKeyboard();
         if (content != null) {
             for (Item item : items.values()) {
                 content.removeView(item.view);

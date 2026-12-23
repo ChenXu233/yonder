@@ -6,7 +6,7 @@
 use egui::{Align, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, vec2};
 
 use super::branding;
-use super::controls::{self, field};
+use super::controls;
 use super::icons::paint_icon;
 use super::theme::{
     self, LINE, LOGIN_CARD_MARGIN, LOGIN_CARD_WIDTH, LOGO_HEIGHT, MUTED, PANEL_RADIUS, RED, SMALL,
@@ -68,6 +68,9 @@ pub struct LoginForm {
     pub offline_restore: bool,
     /// Synced by `ControllerApp` from `i18n::language()`.
     pub language_en: bool,
+    /// Synced from `preferences.secure_keyboard_compat`: password `inputType`
+    /// uses plain text (no OEM secure keyboard hijack) while local mask stays on.
+    pub secure_keyboard_compat: bool,
     pub requests: LoginRequests,
     pub changed_mask: u8,
 }
@@ -273,13 +276,21 @@ pub fn form(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, error: &str) ->
 
     // Server field stays editable/viewable while busy (not `enabled=false`).
     field_label(ui, super::icons::Icon::Server, s.server_label);
-    let server_field = ui.add_sized(
-        [width, FIELD_HEIGHT],
-        field(&mut form.server, s.server_hint)
-            .id(server_field_id())
-            .char_limit(256),
+    let server_field = controls::native_field_slot(
+        ui,
+        crate::native_fields::KEY_LOGIN_SERVER,
+        server_field_id(),
+        vec2(width, FIELD_HEIGHT),
+        crate::native_fields::NativeFieldKind::ServerUrl,
+        s.server_hint,
+        s.server_label,
+        &mut form.server,
+        false,
+        false,
+        true,
+        false,
+        false,
     );
-    crate::field_ime::note_response(ui.ctx(), &server_field);
     if server_field.changed() {
         form.server_error.clear();
         form.changed_mask |= CHANGED_SERVER;
@@ -293,13 +304,21 @@ pub fn form(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, error: &str) ->
     }
 
     field_label(ui, super::icons::Icon::User, s.username_label);
-    let user_field = ui.add_sized(
-        [width, FIELD_HEIGHT],
-        field(&mut form.username, s.username_hint)
-            .id(username_field_id())
-            .char_limit(128),
+    let user_field = controls::native_field_slot(
+        ui,
+        crate::native_fields::KEY_LOGIN_USERNAME,
+        username_field_id(),
+        vec2(width, FIELD_HEIGHT),
+        crate::native_fields::NativeFieldKind::Username,
+        s.username_hint,
+        s.username_label,
+        &mut form.username,
+        false,
+        false,
+        true,
+        false,
+        false,
     );
-    crate::field_ime::note_response(ui.ctx(), &user_field);
     if user_field.changed() {
         form.username_error.clear();
         form.changed_mask |= CHANGED_USERNAME;
@@ -320,6 +339,7 @@ pub fn form(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, error: &str) ->
         FIELD_HEIGHT,
         password_field_id(),
         form.language_en,
+        form.secure_keyboard_compat,
     );
     if pw_out.changed {
         form.password_error.clear();
@@ -584,24 +604,22 @@ mod tests {
         theme::configure(&ctx);
         let s = crate::login_strings::text_for(UiLang::Zh);
 
-        // Busy: fields remain editable and cancel button queues cancel only.
+        // Busy: native slots stay editable (simulated Java `change` text) and
+        // cancel button queues cancel only.
         let mut busy = valid_model();
         busy.server_error = "old server error".into();
         busy.password_error = "old password error".into();
+        crate::native_fields::begin_frame(&ctx);
         draw_frame(&ctx, &mut busy, true, "", 1.0, vec![]);
-        ctx.memory_mut(|m| m.request_focus(server_field_id()));
-        draw_frame(&ctx, &mut busy, true, "", 1.2, vec![]);
-        draw_frame(
+        crate::native_fields::simulate_native_change(
             &ctx,
-            &mut busy,
-            true,
-            "",
-            1.4,
-            vec![Event::Text("x".into())],
+            crate::native_fields::KEY_LOGIN_SERVER,
+            "https://busy.example.com:9443",
         );
-        assert!(
-            busy.server.ends_with('x'),
-            "busy server field must stay editable"
+        draw_frame(&ctx, &mut busy, true, "", 1.2, vec![]);
+        assert_eq!(
+            busy.server, "https://busy.example.com:9443",
+            "busy native server slot must stay editable"
         );
         assert!(
             busy.server_error.is_empty(),
@@ -624,24 +642,20 @@ mod tests {
         assert!(busy.requests.cancel, "cancel tap must set requests.cancel");
         busy.requests.cancel = false;
 
-        // Idle: editing username and password clear their own field errors and
-        // set the corresponding changed_mask bits (which clear login_error in
-        // ControllerApp::handle_auth_ui_tail).
+        // Idle: native `change` updates username/password, clears their own
+        // field errors and sets exact changed_mask bits.
         let mut idle = valid_model();
         idle.username_error = "user err".into();
         idle.password_error = "pw err".into();
         idle.changed_mask = 0;
         draw_frame(&ctx, &mut idle, false, "", 3.0, vec![]);
-        ctx.memory_mut(|m| m.request_focus(username_field_id()));
-        draw_frame(&ctx, &mut idle, false, "", 3.1, vec![]);
-        draw_frame(
+        crate::native_fields::simulate_native_change(
             &ctx,
-            &mut idle,
-            false,
-            "",
-            3.2,
-            vec![Event::Text("2".into())],
+            crate::native_fields::KEY_LOGIN_USERNAME,
+            "alice2",
         );
+        draw_frame(&ctx, &mut idle, false, "", 3.1, vec![]);
+        assert_eq!(idle.username, "alice2");
         assert!(idle.username_error.is_empty());
         assert_ne!(idle.changed_mask & CHANGED_USERNAME, 0);
         assert_eq!(
@@ -651,16 +665,13 @@ mod tests {
         );
 
         idle.changed_mask = 0;
-        ctx.memory_mut(|m| m.request_focus(password_field_id()));
-        draw_frame(&ctx, &mut idle, false, "", 4.0, vec![]);
-        draw_frame(
+        crate::native_fields::simulate_native_change(
             &ctx,
-            &mut idle,
-            false,
-            "",
-            4.1,
-            vec![Event::Text("z".into())],
+            crate::native_fields::KEY_LOGIN_PASSWORD,
+            "pwz",
         );
+        draw_frame(&ctx, &mut idle, false, "", 4.0, vec![]);
+        assert_eq!(idle.password, "pwz");
         assert!(idle.password_error.is_empty());
         assert_eq!(idle.changed_mask, CHANGED_PASSWORD);
 

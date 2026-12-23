@@ -425,62 +425,114 @@ pub fn show_at(
                 state.reconcile_selection(now, can_use_remote);
 
                 if state.show_new_folder {
+                    use crate::native_fields as nf;
+                    let key = nf::KEY_FILES_NEW_FOLDER;
                     let row_width = ui.available_width();
                     ui.horizontal_wrapped(|ui| {
                         let field_w = (row_width - 200.0).max(120.0).min(row_width);
-                        let field_response = ui.add_sized(
-                            [field_w, theme::CONTROL_HEIGHT],
-                            controls::field(&mut state.new_folder_name, "新文件夹名称")
-                                .id(egui::Id::new("file-transfer-new-folder")),
+                        let field_response = controls::native_field_slot(
+                            ui,
+                            key,
+                            egui::Id::new("file-transfer-new-folder"),
+                            egui::vec2(field_w, theme::CONTROL_HEIGHT),
+                            crate::native_fields::NativeFieldKind::FileName,
+                            "新文件夹名称",
+                            "新文件夹名称",
+                            &mut state.new_folder_name,
+                            false,
+                            false,
+                            true,
+                            true,
+                            false,
                         );
-                        crate::field_ime::note_response(ui.ctx(), &field_response);
+                        if field_response.changed() {
+                            nf::clear_field_error(ui.ctx(), key);
+                        }
                         let draft = state.new_folder_name.trim().to_owned();
                         let ok = is_safe_name(&draft)
                             && !draft.chars().any(|c| (c as u32) < 32)
                             && !remote_is_roots
                             && can_use_remote;
-                        if ui.add_enabled(ok, egui::Button::new("确定")).clicked() {
+                        let confirm_ev = nf::take_files_confirm(ui.ctx(), key);
+                        let ok_btn = ui.add_enabled(ok, egui::Button::new("确定"));
+                        if (confirm_ev && ok) || ok_btn.clicked() {
                             manager.mkdir_remote(snapshot.remote_path.clone(), draft);
                             state.close_new_folder_form();
+                            nf::clear_field_error(ui.ctx(), key);
+                            nf::request_hide_ime(ui.ctx());
+                        } else if confirm_ev && !ok {
+                            nf::set_field_error(ui.ctx(), key, "名称无效或当前目录不可写入");
                         }
                         if ui
                             .button(i18n::messages(i18n::language()).common.cancel)
                             .clicked()
                         {
                             state.close_new_folder_form();
+                            nf::clear_field_error(ui.ctx(), key);
+                            nf::request_hide_ime(ui.ctx());
                         }
                     });
+                    let ferr = nf::field_error(ui.ctx(), key);
+                    if !ferr.is_empty() {
+                        small_note(ui, &ferr);
+                    }
                     if remote_is_roots {
                         small_note(ui, "请先进入远端具体目录再新建文件夹");
                     }
                 }
 
                 if state.show_rename {
+                    use crate::native_fields as nf;
+                    let key = nf::KEY_FILES_RENAME;
                     let row_width = ui.available_width();
                     ui.horizontal_wrapped(|ui| {
                         let field_w = (row_width - 220.0).max(120.0).min(row_width);
-                        let field_response = ui.add_sized(
-                            [field_w, theme::CONTROL_HEIGHT],
-                            controls::field(&mut state.rename_name, "新名称")
-                                .id(egui::Id::new("file-transfer-rename")),
+                        let field_response = controls::native_field_slot(
+                            ui,
+                            key,
+                            egui::Id::new("file-transfer-rename"),
+                            egui::vec2(field_w, theme::CONTROL_HEIGHT),
+                            crate::native_fields::NativeFieldKind::FileName,
+                            "新名称",
+                            "新名称",
+                            &mut state.rename_name,
+                            false,
+                            false,
+                            true,
+                            true,
+                            false,
                         );
-                        crate::field_ime::note_response(ui.ctx(), &field_response);
+                        if field_response.changed() {
+                            nf::clear_field_error(ui.ctx(), key);
+                        }
                         let draft = state.rename_name.trim().to_owned();
                         let ok = is_safe_name(&draft)
                             && !draft.chars().any(|c| (c as u32) < 32)
                             && can_use_remote;
-                        if ui.add_enabled(ok, egui::Button::new("确定")).clicked() {
+                        let confirm_ev = nf::take_files_confirm(ui.ctx(), key);
+                        let ok_btn = ui.add_enabled(ok, egui::Button::new("确定"));
+                        if (confirm_ev && ok) || ok_btn.clicked() {
                             manager.rename_remote(state.rename_target.clone(), draft);
                             state.close_rename_form();
                             state.selected_remote.clear();
+                            nf::clear_field_error(ui.ctx(), key);
+                            nf::request_hide_ime(ui.ctx());
+                        } else if confirm_ev && !ok {
+                            nf::set_field_error(ui.ctx(), key, "名称无效或当前目录不可写入");
                         }
                         if ui
                             .button(i18n::messages(i18n::language()).common.cancel)
                             .clicked()
                         {
                             state.close_rename_form();
+                            nf::clear_field_error(ui.ctx(), key);
+                            nf::request_hide_ime(ui.ctx());
                         }
                     });
+                    let ferr = nf::field_error(ui.ctx(), key);
+                    if !ferr.is_empty() {
+                        small_note(ui, &ferr);
+                    }
                 }
             });
 

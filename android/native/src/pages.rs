@@ -333,6 +333,51 @@ impl crate::ControllerApp {
                     {
                         self.release_remote_inputs();
                     }
+                    // Non-modal remote bar touch rects (Java bar + egui status strip):
+                    // recorded BEFORE `picture` so `drive` and trackpad mark touches
+                    // inside them as `UiHud` (never forwarded to the host).
+                    let mut remote_bar_and_strip: Option<(egui::Rect, egui::Rect)> = None;
+                    if let Some(editor) = self.editor.as_ref() {
+                        let ppp = ui.ctx().pixels_per_point().max(0.01);
+                        let insets_pt = &self.overlay_bridge.insets;
+                        let default_bottom =
+                            area.bottom() - insets_pt.bottom_chrome_margin(true).max(0.0);
+                        let bar_rect = editor
+                            .bar_bounds_px()
+                            .map(|b| {
+                                egui::Rect::from_min_max(
+                                    egui::pos2(
+                                        (b[0] as f32 / ppp).max(area.left()),
+                                        (b[1] as f32 / ppp).max(area.top()),
+                                    ),
+                                    egui::pos2(
+                                        (b[2] as f32 / ppp).min(area.right()),
+                                        (b[3] as f32 / ppp).min(area.bottom()),
+                                    ),
+                                )
+                            })
+                            .filter(|r| r.is_positive())
+                            .unwrap_or_else(|| {
+                                let top = (default_bottom - 150.0).max(area.top());
+                                egui::Rect::from_min_max(
+                                    egui::pos2(area.left(), top),
+                                    egui::pos2(area.right(), default_bottom.max(top + 1.0)),
+                                )
+                            });
+                        let strip_bottom = (bar_rect.top() - 4.0).max(area.top() + 48.0);
+                        let strip_rect = egui::Rect::from_min_max(
+                            egui::pos2(area.left() + 8.0, strip_bottom - 48.0),
+                            egui::pos2(area.right() - 8.0, strip_bottom),
+                        );
+                        crate::native_fields::set_extra_block_rects(
+                            ui.ctx(),
+                            vec![bar_rect, strip_rect],
+                        );
+                        let (bm, lg, rg) = crate::native_fields::hud_margins(ui.ctx());
+                        let hud_bottom = bm.max(area.bottom() - strip_rect.top() + 4.0);
+                        crate::native_fields::set_hud_margins(ui.ctx(), hud_bottom, lg, rg);
+                        remote_bar_and_strip = Some((bar_rect, strip_rect));
+                    }
                     let mut send = |actions: &[ui::gesture::Action]| {
                         if let Some(control) = token.as_ref() {
                             control.send_actions(actions);
@@ -379,6 +424,92 @@ impl crate::ControllerApp {
                         if tp_drive { &raw_batch.events } else { &[] },
                         &mut send,
                     );
+                    if let Some((_bar_rect, strip_rect)) = remote_bar_and_strip {
+                        let status_text = token
+                            .as_ref()
+                            .map(|c| self.remote_keyboard_status_text(c, false))
+                            .unwrap_or_else(|| self.input_error.clone());
+                        egui::Area::new(egui::Id::new("viewer-remote-status-strip"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(strip_rect.min)
+                            .constrain(false)
+                            .movable(false)
+                            .show(ui.ctx(), |ui| {
+                                ui.scope_builder(
+                                    egui::UiBuilder::new()
+                                        .max_rect(strip_rect)
+                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                    |ui| {
+                                        ui.painter().rect_filled(
+                                            strip_rect,
+                                            ui::theme::CONTROL_RADIUS,
+                                            ui::theme::SIDEBAR,
+                                        );
+                                        ui.painter().rect_stroke(
+                                            strip_rect,
+                                            ui::theme::CONTROL_RADIUS,
+                                            egui::Stroke::new(1.0, ui::theme::LINE),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let text_w = (strip_rect.width() - 48.0 - 32.0).max(40.0);
+                                        let text_rect = egui::Rect::from_min_size(
+                                            egui::pos2(strip_rect.left() + 10.0, strip_rect.top()),
+                                            egui::vec2(text_w, strip_rect.height()),
+                                        );
+                                        if !status_text.is_empty() && ui.is_rect_visible(text_rect)
+                                        {
+                                            let painter = ui.painter().with_clip_rect(text_rect);
+                                            let galley = painter.layout(
+                                                status_text,
+                                                egui::FontId::proportional(ui::theme::SMALL),
+                                                ui::theme::TEXT,
+                                                text_w,
+                                            );
+                                            let ty = (text_rect.center().y - galley.size().y * 0.5)
+                                                .max(text_rect.top() + 2.0);
+                                            painter.galley(
+                                                egui::pos2(text_rect.left(), ty),
+                                                galley,
+                                                ui::theme::TEXT,
+                                            );
+                                        }
+                                        let btn_rect = egui::Rect::from_min_size(
+                                            egui::pos2(
+                                                strip_rect.right() - 48.0 - 8.0,
+                                                strip_rect.top(),
+                                            ),
+                                            egui::vec2(48.0, 48.0),
+                                        );
+                                        let mut btn_ui =
+                                            ui.new_child(egui::UiBuilder::new().max_rect(btn_rect));
+                                        let clicked = btn_ui
+                                            .put(
+                                                btn_rect,
+                                                egui::Button::new(
+                                                    egui::RichText::new("重试")
+                                                        .size(ui::theme::SMALL)
+                                                        .color(ui::theme::TEXT),
+                                                ),
+                                            )
+                                            .clicked();
+                                        if clicked {
+                                            if let (Some(control), Some(text)) =
+                                                (token.as_ref(), self.last_retry_text.as_ref())
+                                            {
+                                                match control.enqueue_text(text) {
+                                                    Ok(()) => self.input_error.clear(),
+                                                    Err(e) => {
+                                                        self.input_error = e.text().to_owned();
+                                                    }
+                                                }
+                                            }
+                                            self.chrome.hold();
+                                            ui.ctx().request_repaint();
+                                        }
+                                    },
+                                );
+                            });
+                    }
                 }
 
                 for h in action.haptic_events.drain(..) {
@@ -648,6 +779,11 @@ impl crate::ControllerApp {
                             if let Some(control) = token.as_ref() {
                                 self.clipboard_dismissed = true;
                                 self.stop_input();
+                                // Mutual exclusion: local native EditText loses focus and
+                                // hides its IME before the remote bar opens its own IME.
+                                self.overlay_bridge.hide_local_keyboard(ui.ctx());
+                                self.remote_password_mode = false;
+                                self.last_retry_text = None;
                                 self.typing.clear();
                                 control.clear_keyboard_queue();
                                 let typing = ui::panels::Typing::of(self.preferences.direct_typing);
@@ -759,6 +895,10 @@ impl crate::ControllerApp {
 
         let mut closed = false;
         for message in queued {
+            if let Some(pm) = message.strip_prefix("pmode:") {
+                self.remote_password_mode = pm.trim() == "1";
+                continue;
+            }
             match crate::ime::chunk(&message) {
                 Chunk::Closed => {
                     closed = true;
@@ -793,14 +933,17 @@ impl crate::ControllerApp {
                         self.send_typing(control, &text);
                     }
                 }
-                Chunk::Segment { seq, text } => match control.enqueue_segment_text(seq, &text) {
-                    Ok(()) => {
-                        if let Some(notice) = control.keyboard_notice() {
-                            self.input_error = notice;
+                Chunk::Segment { seq, text } => {
+                    self.last_retry_text = Some(text.clone());
+                    match control.enqueue_segment_text(seq, &text) {
+                        Ok(()) => {
+                            if let Some(notice) = control.keyboard_notice() {
+                                self.input_error = notice;
+                            }
                         }
+                        Err(error) => self.input_error = error.text().to_owned(),
                     }
-                    Err(error) => self.input_error = error.text().to_owned(),
-                },
+                }
                 Chunk::Physical { code, down, repeat } => {
                     if let Some(usage) = crate::keyboard::physical(code) {
                         if let Err(error) = control.enqueue_remote_key(usage, down, repeat) {
@@ -836,24 +979,80 @@ impl crate::ControllerApp {
             self.input_error = notice;
         }
 
-        // Deadline-driven repaint: exact queue/paste deadlines or Coalesce
-        // remaining time, calmer idle polling when an editor is open (never a
-        // fixed 25ms repaint loop when nothing is pending).
+        // Event-driven repaint: only exact FIFO/paste deadlines or Coalesce
+        // remaining time (never a fixed 60ms/25ms idle loop). New Java messages
+        // wake Rust immediately through `nativeEditorWake`.
         let mut next = control.next_keyboard_delay(now);
         if let Some(remaining) = self.typing.remaining(now) {
             next = Some(next.map_or(remaining, |n| n.min(remaining)));
-        }
-        if self.editor.is_some() {
-            next = Some(next.map_or(std::time::Duration::from_millis(60), |n| {
-                n.min(std::time::Duration::from_millis(60))
-            }));
         }
         if let Some(delay) = next {
             ctx.request_repaint_after(delay);
         }
         if let Some(editor) = self.editor.as_ref() {
-            editor.update_status(&control.keyboard_status_text());
+            editor.update_status(&self.remote_keyboard_status_text(control, true));
         }
+    }
+
+    /// Full remote keyboard status string: mode (direct / segment / password),
+    /// clipboard permission, clipboard-overwrite warning, queue & failure text.
+    pub(crate) fn remote_keyboard_status_text(
+        &self,
+        control: &crate::control::ControlChannel,
+        compact_for_java: bool,
+    ) -> String {
+        let en = matches!(
+            farwing_client_core::i18n::language(),
+            farwing_client_core::i18n::Language::En
+        );
+        let direct =
+            ui::panels::Typing::of(self.preferences.direct_typing) == ui::panels::Typing::Direct;
+        let mut parts: Vec<String> = Vec::new();
+        if !compact_for_java {
+            if direct {
+                parts.push(if en { "Direct" } else { "直输模式" }.to_owned());
+            } else if self.remote_password_mode {
+                parts.push(
+                    if en {
+                        "Segment · Password"
+                    } else {
+                        "整段 · 密码模式"
+                    }
+                    .to_owned(),
+                );
+            } else {
+                parts.push(if en { "Segment" } else { "整段模式" }.to_owned());
+            }
+            parts.push(if control.can_paste() {
+                if en {
+                    "Clipboard sync on"
+                } else {
+                    "剪贴板权限可用"
+                }
+                .to_owned()
+            } else {
+                if en {
+                    "No clipboard perm: ASCII keys only".to_owned()
+                } else {
+                    "无剪贴板权限：ASCII 走按键".to_owned()
+                }
+            });
+        } else if !direct && self.remote_password_mode {
+            parts.push(if en { "Password mode" } else { "密码模式" }.to_owned());
+        }
+        parts.push(if en {
+            "Pasting overwrites remote clipboard".to_owned()
+        } else {
+            "粘贴将覆盖远端剪贴板".to_owned()
+        });
+        let ks = control.keyboard_status_text();
+        if !ks.is_empty() {
+            parts.push(ks);
+        }
+        if !self.input_error.is_empty() {
+            parts.push(self.input_error.clone());
+        }
+        parts.join(" · ")
     }
 
     /// Flush Coalesce into the FIFO *before* a key tap (never on dismissal).
@@ -866,11 +1065,17 @@ impl crate::ControllerApp {
     fn send_typing(&mut self, control: &crate::control::ControlChannel, text: &str) {
         match control.submit(text) {
             Ok(()) => {
+                if !text.is_empty() {
+                    self.last_retry_text = Some(text.to_owned());
+                }
                 if control.keyboard_notice().is_none() {
                     self.input_error.clear();
                 }
             }
-            Err(error) => self.input_error = error.to_owned(),
+            Err(error) => {
+                self.last_retry_text = Some(text.to_owned());
+                self.input_error = error.to_owned();
+            }
         }
     }
 
@@ -1121,6 +1326,37 @@ impl crate::ControllerApp {
                     extra.quality_lossless = false;
                 }
 
+                // Pre-commit valid open numeric drafts into `model` before `merged`
+                // (and before link generation below) so a link copy carries the
+                // user's latest typed rate, and Back force-commit flushes text.
+                let wants_draft_commit = copy_link
+                    || ui.ctx().data(|d| {
+                        d.get_temp::<bool>(crate::ui::settings::force_commit_draft_id())
+                            .unwrap_or(false)
+                    });
+                if wants_draft_commit {
+                    self.overlay_bridge.pull_drafts_only(ui.ctx());
+                    for spec in crate::native_fields::rate_draft_specs(ui.ctx()) {
+                        let draft = ui.ctx().data(|d| d.get_temp::<String>(spec.draft_id));
+                        if let Some(text) = draft
+                            && let Ok(n) = text.trim().parse::<u32>()
+                            && n >= spec.min
+                            && n <= spec.max
+                        {
+                            if spec.unit.contains("Mbps") {
+                                model.mbps = n;
+                            } else if spec.unit.contains("FPS") {
+                                model.fps = n;
+                            }
+                            ui.data_mut(|d| d.remove_temp::<String>(spec.draft_id));
+                            crate::native_fields::set_native_draft_open(ui.ctx(), &spec.key, false);
+                            crate::native_fields::set_rate_draft_spec(ui.ctx(), None, &spec.key);
+                            ui.ctx().memory_mut(|m| m.surrender_focus(spec.draft_id));
+                            crate::native_fields::request_hide_ime(ui.ctx());
+                        }
+                    }
+                }
+
                 // One value-diff merge for base model + extra draft: apply, save and
                 // push live in a single pass.
                 {
@@ -1172,7 +1408,9 @@ impl crate::ControllerApp {
                         || next_prefs.grid != self.preferences.grid
                         || next_prefs.trackpad_sensitivity != self.preferences.trackpad_sensitivity
                         || next_prefs.trackpad_accel != self.preferences.trackpad_accel
-                        || next_prefs.trackpad_natural_scroll != self.preferences.trackpad_natural_scroll;
+                        || next_prefs.trackpad_natural_scroll != self.preferences.trackpad_natural_scroll
+                        || next_prefs.secure_keyboard_compat
+                            != self.preferences.secure_keyboard_compat;
 
                     if audio_changed {
                         self.audio.set_volume(next_prefs.audio_volume);
@@ -1225,16 +1463,21 @@ impl crate::ControllerApp {
                         &device_id,
                         self.preferences.stream_for(&device_id),
                     );
-                    let copied = self.native.copy_text(&link);
-                    if !copied {
-                        ui.ctx().copy_text(link.clone());
+                    // System clipboard is the ONLY clipboard channel (never egui
+                    // `copy_text` / process-local fake clipboard). When system
+                    // write fails, show full selectable fallback text instead.
+                    match crate::intent::copy_link_feedback(&link) {
+                        crate::intent::CopyLinkFeedback::CopiedToSystem => {
+                            self.selectable_link_fallback = None;
+                            self.copy_note = "链接已复制。".to_owned();
+                        }
+                        crate::intent::CopyLinkFeedback::ShowSelectableFallback(full) => {
+                            self.selectable_link_fallback = Some(full);
+                            self.copy_note =
+                                "系统剪贴板暂不可写，已在弹窗中提供完整链接供选择复制。".to_owned();
+                        }
                     }
                     self.last_copied_link = link;
-                    self.copy_note = if copied {
-                        "链接已复制。".to_owned()
-                    } else {
-                        "无法写入系统剪贴板，请重试。".to_owned()
-                    };
                 }
                 if header_action.back {
                     self.perform_back(ui.ctx());
@@ -1471,7 +1714,7 @@ impl crate::ControllerApp {
 
     pub(crate) fn handle_files_back(&mut self, ctx: &egui::Context) {
         if self.files_page_state.back_step() {
-            self.field_ime.cancel(self.native, ctx);
+            self.overlay_bridge.hide_local_keyboard(ctx);
             ctx.request_repaint();
             return;
         }

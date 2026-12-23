@@ -228,9 +228,27 @@ pub enum KeyDisposition {
     Unhandled,
 }
 
+/// Android `KeyCharacterMap.VIRTUAL_KEYBOARD` device id (-1).
+#[allow(dead_code)]
+pub const VIRTUAL_KEYBOARD_DEVICE_ID: i32 = -1;
+
+/// Mirrors the Java guard in `RemoteEditor` `Wrapper.sendKeyEvent`: `pkey` may only
+/// be produced by an IME explicit `InputConnection.sendKeyEvent` delegate arriving
+/// from the virtual keyboard device (`-1`). Hardware physical keys (`device_id != -1`)
+/// are handled exclusively by `android_input` via [`key_disposition`] (which returns
+/// `Handled` to the native queue), so hardware keys never double-send through Java.
+#[allow(dead_code)]
+pub fn java_ime_delegate_key_allowed(device_id: i32) -> bool {
+    device_id == VIRTUAL_KEYBOARD_DEVICE_ID
+}
+
 /// Pure key routing for `android_input`: Back/Escape navigation, remote hardware
 /// keys and overlay gates. Key releases always pierce the block gate; non-release
 /// keys are swallowed while blocked so they never reach egui widgets either.
+/// Single physical route while remote keyboard is open (`driving == true`): every
+/// hardware key maps to `Forward`, `Swallow` or `Back` — all answered with
+/// `InputStatus::Handled` by `android_input` — except Escape while `blocked`, which
+/// intentionally goes `Unhandled` so egui closes the local overlay.
 pub fn key_disposition(
     is_back: bool,
     is_escape: bool,
@@ -1606,5 +1624,47 @@ mod w07_source_tests {
                 .all(|e| !matches!(e, WindowEvent::Touch(t) if t.phase == WPhase::Started))
         );
         assert!(raw.iter().any(|r| r.kind == RawKind::CancelAll));
+    }
+}
+
+#[cfg(test)]
+mod w09_physical_single_route_tests {
+    use super::*;
+
+    #[test]
+    fn hardware_keys_when_remote_bar_open_never_leak_unhandled() {
+        for code in [29u32, 30, 7, 55, 66, 67, 61, 112, 160, 111, 131] {
+            let usage = crate::keyboard::physical(code);
+            let d = key_disposition(
+                code == 4,
+                code == 111,
+                false,
+                true,
+                false,
+                0,
+                true,
+                false,
+                usage,
+            );
+            // Every outcome must be consumed by native android_input (InputStatus::Handled).
+            assert!(
+                matches!(
+                    d,
+                    KeyDisposition::Forward { .. } | KeyDisposition::Swallow | KeyDisposition::Back
+                ),
+                "code {code} leaked to Java: {d:?}"
+            );
+            if code != 111 {
+                assert_ne!(d, KeyDisposition::Back);
+            }
+        }
+    }
+
+    #[test]
+    fn java_ime_delegate_gate_is_disjoint_from_hardware_device_ids() {
+        for hardware_device in [0, 1, 2, 7, 19] {
+            assert!(!java_ime_delegate_key_allowed(hardware_device));
+        }
+        assert!(java_ime_delegate_key_allowed(VIRTUAL_KEYBOARD_DEVICE_ID));
     }
 }

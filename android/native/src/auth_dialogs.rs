@@ -489,6 +489,7 @@ impl ControllerApp {
             self.auth_auto_retry_at = None;
             let password_id = ui::login::password_field_id();
             ctx.memory_mut(|m| m.request_focus(password_id));
+            crate::native_fields::request_focus(ctx, crate::native_fields::KEY_LOGIN_PASSWORD);
         }
         if requests.open_cert {
             self.open_cert_dialog_for_form();
@@ -515,6 +516,7 @@ impl ControllerApp {
         if self.cert_dialog_open || self.confirm_reset_identity || self.confirm_sign_out {
             let password_id = ui::login::password_field_id();
             ctx.memory_mut(|m| m.surrender_focus(password_id));
+            self.overlay_bridge.hide_local_keyboard(ctx);
         }
     }
 

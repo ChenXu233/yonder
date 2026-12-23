@@ -1290,3 +1290,61 @@ mod tests {
         assert!(!set_clipboard_text("hello"));
     }
 }
+
+/// Result of copying a share/invite link through the real Android system clipboard.
+/// Never falls back to `egui::Context::copy_text` (process-local fake clipboard).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyLinkFeedback {
+    CopiedToSystem,
+    ShowSelectableFallback(String),
+}
+
+/// Pure closure-injected helper so host tests can simulate system clipboard refusal.
+pub fn copy_link_feedback_with<F>(mut write_system: F, text: &str) -> CopyLinkFeedback
+where
+    F: FnMut(&str) -> bool,
+{
+    if write_system(text) {
+        CopyLinkFeedback::CopiedToSystem
+    } else {
+        CopyLinkFeedback::ShowSelectableFallback(text.to_owned())
+    }
+}
+
+/// Writes via `set_clipboard_text` (Android `ClipboardManager` JNI).
+pub fn copy_link_feedback(text: &str) -> CopyLinkFeedback {
+    copy_link_feedback_with(set_clipboard_text, text)
+}
+
+#[cfg(test)]
+mod w09_copy_link_tests {
+    use super::*;
+
+    #[test]
+    fn system_clipboard_success_returns_copied_without_fallback() {
+        let mut calls = Vec::new();
+        let fb = copy_link_feedback_with(
+            |t| {
+                calls.push(t.to_owned());
+                true
+            },
+            "yonder://watch/dev?fps=30",
+        );
+        assert_eq!(fb, CopyLinkFeedback::CopiedToSystem);
+        assert_eq!(calls, vec!["yonder://watch/dev?fps=30".to_owned()]);
+    }
+
+    #[test]
+    fn refused_clipboard_returns_full_selectable_text_and_never_egui_copy() {
+        let fb = copy_link_feedback_with(|_| false, "yonder://watch/dev?fps=30");
+        assert_eq!(
+            fb,
+            CopyLinkFeedback::ShowSelectableFallback("yonder://watch/dev?fps=30".to_owned())
+        );
+        // Host environment (no Android Activity) also refuses via real channel only.
+        assert!(matches!(
+            copy_link_feedback("yonder://watch/x"),
+            CopyLinkFeedback::ShowSelectableFallback(_)
+        ));
+    }
+}

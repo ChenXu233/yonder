@@ -36,13 +36,16 @@ mod deeplink;
 mod display_tools;
 mod display_ui;
 mod editor;
+#[allow(dead_code)]
 mod field_ime;
+mod field_overlay;
 mod file_saf;
 mod file_transfer;
 mod files_page;
 mod haptics;
 mod ime;
 mod input_router;
+mod insets;
 mod intent;
 mod keyboard;
 mod latched;
@@ -51,7 +54,9 @@ mod login_strings;
 mod login_tls_tests;
 #[cfg(target_os = "android")]
 mod media_codec;
+mod native_fields;
 mod net;
+mod overlay_bridge;
 mod pages;
 mod picture_tools;
 mod prefs;
@@ -206,8 +211,16 @@ struct ControllerApp {
     /// Modifiers latched by the key bar: a chord is Alt, then Tab.
     latched: latched::Latched,
     editor: Option<editor::Editor>,
-    /// Local text fields talk to the system IME through field_ime (no dialog).
-    field_ime: field_ime::LocalIme,
+    /// Native Android `FieldOverlay` + `InsetsBridge` bridge for all local fields
+    /// (text sovereignty in Java EditText; pure state machines host-tested).
+    pub(crate) overlay_bridge: overlay_bridge::OverlayBridge,
+    /// Full link text shown in a selectable fallback dialog when the system
+    /// clipboard refuses a copy (never an in-process fake clipboard).
+    pub(crate) selectable_link_fallback: Option<String>,
+    /// Last submitted text for the remote bar's Retry button (re-enters same FIFO).
+    pub(crate) last_retry_text: Option<String>,
+    /// Remote bar Segment password-mode flag (reported via `pmode:` events).
+    pub(crate) remote_password_mode: bool,
     /// Text the direct style has taken from the keyboard and not sent yet: a
     /// word that needs a paste waits a moment so it leaves as one string.
     typing: ime::Coalesce,
@@ -363,7 +376,10 @@ impl ControllerApp {
             trackpad: ui::trackpad::Trackpad::default(),
             latched: latched::Latched::default(),
             editor: None,
-            field_ime: field_ime::LocalIme::default(),
+            overlay_bridge: overlay_bridge::OverlayBridge::new(),
+            selectable_link_fallback: None,
+            last_retry_text: None,
+            remote_password_mode: false,
             typing: ime::Coalesce::new(),
             #[cfg(target_os = "android")]
             viewer_input: Default::default(),
@@ -496,6 +512,9 @@ impl ControllerApp {
         self.session_result = None;
         self.restore_result = None;
         self.restoring = false;
+        self.overlay_bridge.autofill_reset();
+        self.overlay_bridge.queue_hide_keyboard();
+        self.overlay_bridge.clear_focus_state_only();
         self.close_session();
     }
 
@@ -642,6 +661,10 @@ impl ControllerApp {
         self.audio.release_audio();
         self.persist_draft();
         self.form.show_password = false;
+        self.pending_password_undoer_clear = true;
+        self.overlay_bridge.autofill_on_cancel_current();
+        self.overlay_bridge.queue_hide_keyboard();
+        self.overlay_bridge.clear_focus_state_only();
     }
 
     /// Persist non-sensitive server/username draft on backgrounding/exit so a
@@ -664,8 +687,12 @@ impl ControllerApp {
     }
 
     fn refresh_server_origin_hint(&mut self) {
-        self.form.server_origin_hint =
-            cert_pin::canonical_origin(&self.form.server).unwrap_or_default();
+        self.form.server_origin_hint = if self.form.server.trim().is_empty() {
+            String::new()
+        } else {
+            crate::overlay_bridge::precheck_server_url(&self.form.server)
+                .supporting_text(self.form.language_en, "")
+        };
     }
 
     pub(crate) fn take_raw_batch(&mut self) -> ui::trackpad::RawBatch {
@@ -899,6 +926,7 @@ impl ControllerApp {
     /// the editable form. Returns whether work was cancelled.
     pub(crate) fn cancel_auth(&mut self) -> bool {
         let active = self.busy || self.restoring;
+        self.overlay_bridge.autofill_on_cancel_current();
         self.auth_generation = self.auth_generation.wrapping_add(1);
         if let Some(cancel) = self.auth_cancel.take() {
             cancel.cancel();
@@ -1014,7 +1042,11 @@ impl ControllerApp {
         if self.busy || self.restoring {
             return;
         }
+        // Read current Java EditText contents before validating (typing events
+        // may still be in flight when the login button or IME Done fires).
+        self.overlay_bridge.pull_login_texts_java(&mut self.form);
         let lang = farwing_client_core::i18n::language();
+        let lang_en = matches!(lang, farwing_client_core::i18n::Language::En);
         self.login_error.clear();
         self.form.server_error.clear();
         self.form.username_error.clear();
@@ -1022,16 +1054,34 @@ impl ControllerApp {
 
         // Pure local validation before any network task or password use: field
         // errors go next to their field and never push the login button.
-        if cert_pin::canonical_origin(&self.form.server).is_err() {
+        let precheck = crate::overlay_bridge::precheck_server_url(&self.form.server);
+        if precheck.must_https {
+            self.form.server_error = crate::overlay_bridge::server_https_error_text(lang_en);
+            return;
+        }
+        if precheck.invalid {
             self.form.server_error = net::LoginError::InvalidAddress.text(lang);
             return;
         }
         let username = self.form.username.trim().to_owned();
-        if username.is_empty() || username.chars().any(char::is_control) || username.len() > 128 {
+        if !crate::overlay_bridge::valid_username_field(&self.form.username) {
             self.form.username_error = net::LoginError::InvalidUsername.text(lang);
             return;
         }
         if self.form.password.is_empty() || self.form.password.len() > 1024 {
+            self.form.password_error = net::LoginError::InvalidPassword.text(lang);
+            return;
+        }
+        if self.form.password.contains('\r') || self.form.password.contains('\n') {
+            self.form.password_error = crate::overlay_bridge::password_newline_error_text(lang_en);
+            return;
+        }
+        if farwing_client_core::account::login::Credentials::new(
+            &username,
+            self.form.password.clone(),
+        )
+        .is_err()
+        {
             self.form.password_error = net::LoginError::InvalidPassword.text(lang);
             return;
         }
@@ -1047,6 +1097,7 @@ impl ControllerApp {
         self.devices.clear();
         self.auth_generation = self.auth_generation.wrapping_add(1);
         let generation = self.auth_generation;
+        self.overlay_bridge.autofill_on_login_started(generation);
         let cancel = CancellationToken::new();
         self.auth_cancel = Some(cancel.clone());
         let (stage_tx, stage_rx) = watch::channel(AuthStage::Connecting);
@@ -1104,6 +1155,8 @@ impl ControllerApp {
     /// A session is up: cache the non-sensitive list, watch presence so the
     /// list stays current, and open the device list.
     fn enter_devices(&mut self, server: String, token: String, devices: Vec<DeviceRow>) {
+        self.overlay_bridge.queue_hide_keyboard();
+        self.overlay_bridge.clear_focus_state_only();
         self.devices = devices;
         self.token = token;
         self.server = server;
@@ -1319,6 +1372,7 @@ impl ControllerApp {
                             self.preferences.last_server = login.server.clone();
                             self.preferences.last_username = username;
                             self.save_preferences();
+                            self.overlay_bridge.autofill_on_login_succeeded(generation);
                             self.clear_password_privacy();
                             self.form.security_warning =
                                 if login.security_fallback || !session.keyring {
@@ -1328,7 +1382,10 @@ impl ControllerApp {
                                 };
                             self.enter_devices(login.server, login.access_token, login.devices);
                         }
-                        Err(error) => self.handle_login_error(error, lang),
+                        Err(error) => {
+                            self.overlay_bridge.autofill_on_login_failed(generation);
+                            self.handle_login_error(error, lang);
+                        }
                     }
                 }
                 Ok(_) => {} // stale generation: keep current receiver/state
@@ -1342,6 +1399,8 @@ impl ControllerApp {
                     self.stage_rx = None;
                     self.form.stage_text.clear();
                     if was_busy {
+                        self.overlay_bridge
+                            .autofill_on_login_failed(self.auth_generation);
                         self.login_error = strings_for(lang).task_interrupted.to_owned();
                     }
                 }
@@ -1613,7 +1672,7 @@ fn display_pixels(ctx: &egui::Context) -> (u32, u32) {
     // The viewport rect is in points; `pixels_per_point` carries the density,
     // so the product is the panel's pixel grid.
     let scale = ctx.pixels_per_point();
-    let rect = ctx.content_rect();
+    let rect = ctx.viewport_rect();
     let width = (rect.width() * scale).round().max(1.0);
     let height = (rect.height() * scale).round().max(1.0);
     (
@@ -1670,7 +1729,6 @@ impl ControllerApp {
 
     fn needs_display_update(&self) -> bool {
         self.screen == Screen::Viewer
-            && self.editor.is_none()
             && self.video.is_some()
             && !self.connecting
             && self.connection_notice.is_none()
@@ -1767,14 +1825,17 @@ impl ControllerApp {
 }
 
 impl ControllerApp {
-    /// Draw the active screen into the supplied UI area.
+    /// Draw the active screen into the safe content area (InsetsBridge safe rect
+    /// deducted exactly once; viewer uses the full surface with HUD safe margins).
     fn draw_active_screen(&mut self, ui: &mut egui::Ui) {
-        // When the soft keyboard overlays instead of resizing the window,
-        // keep the layout above it; field_ime reports 0 once window is resized.
-        let bottom_inset = self.field_ime.occlusion_points(ui.ctx());
-        let max_rect = field_ime::inset_bottom_rect(ui.max_rect(), bottom_inset);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(max_rect), |ui| {
-            self.draw_active_screen(ui);
+        let area = ui.max_rect();
+        let rect = if self.screen == Screen::Viewer {
+            area
+        } else {
+            crate::overlay_bridge::local_page_safe_rect(&self.overlay_bridge.insets, area, true)
+        };
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            self.draw_screen_pages(ui);
         });
     }
 
@@ -1783,13 +1844,18 @@ impl ControllerApp {
     fn draw_pages_with_preview(&mut self, ui: &mut egui::Ui) {
         if self.back_preview.active && self.back_preview.progress > 0.0 {
             let full = ui.max_rect();
+            let base = if self.screen == Screen::Viewer {
+                full
+            } else {
+                crate::overlay_bridge::local_page_safe_rect(&self.overlay_bridge.insets, full, true)
+            };
             let p = self.back_preview.progress.clamp(0.0, 1.0);
             let dir = if self.back_preview.edge == 1 {
                 -1.0
             } else {
                 1.0
             };
-            let rect = full.translate(egui::vec2(dir * p * full.width() * 0.15, 0.0));
+            let rect = base.translate(egui::vec2(dir * p * full.width() * 0.15, 0.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 self.draw_screen_pages(ui);
             });
@@ -1807,7 +1873,7 @@ impl ControllerApp {
                     );
                 });
         } else {
-            self.draw_screen_pages(ui);
+            self.draw_active_screen(ui);
         }
     }
 
@@ -1827,22 +1893,50 @@ impl ControllerApp {
     }
 }
 impl eframe::App for ControllerApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Never let egui-winit pop its own IME on decorView or feed IME events into
+        // legacy TextEdits: native Android EditTexts own local composition, and the
+        // RemoteEditor Java bar owns remote composition.
+        raw_input.safe_area_insets = None;
+        raw_input
+            .events
+            .retain(|e| !matches!(e, egui::Event::Ime(_)));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Before the first frame the context still reports a placeholder rect on
-        // Android, so the panel size is read here rather than at construction:
-        // the offer must state the screen the session will actually draw on.
-        let display = display_pixels(ui.ctx());
+        self.ui_body(ui, _frame.winit_window().map(|w| w.id()));
+        ui.ctx().output_mut(|o| o.ime = None);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist_draft();
+    }
+}
+
+impl ControllerApp {
+    /// Full per-frame body shared by `eframe::App::ui` and host tests (no `Frame`).
+    pub(crate) fn ui_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        winit_window_id: Option<winit::window::WindowId>,
+    ) {
+        let ctx = ui.ctx().clone();
+        crate::native_fields::begin_frame(&ctx);
+        let display = display_pixels(&ctx);
         self.display = display;
         let language_en = matches!(
             farwing_client_core::i18n::language(),
             farwing_client_core::i18n::Language::En
         );
         self.form.language_en = language_en;
+        self.form.secure_keyboard_compat = self.preferences.secure_keyboard_compat;
         ui::devices::set_ui_english(language_en);
+        crate::native_fields::set_lang_en(&ctx, language_en);
+        self.overlay_bridge.ensure_android(self.native, &ctx);
+
         // The offer states the size once, when the session starts, and the
-        // host keeps encoding for it: a phone turned mid-stream would go on
-        // receiving the shape it was held in. Turning it is the one moment
-        // worth starting over for.
+        // host keeps encoding for it. With ADJUST_NOTHING the keyboard never
+        // resizes the window, so rotation detection works even with IME open.
         if self.needs_display_update() {
             log::info!("the panel turned; asking the host for the new shape");
             let mode = self.session_mode;
@@ -1850,21 +1944,74 @@ impl eframe::App for ControllerApp {
         }
         self.poll();
         if self.pending_password_undoer_clear {
-            auth_dialogs::clear_password_undoer(ui.ctx());
+            auth_dialogs::clear_password_undoer(&ctx);
             self.pending_password_undoer_clear = false;
         }
         if self.pending_focus_password {
             let password_id = ui::login::password_field_id();
-            ui.ctx().memory_mut(|m| m.request_focus(password_id));
+            ctx.memory_mut(|m| m.request_focus(password_id));
+            crate::native_fields::request_focus(&ctx, crate::native_fields::KEY_LOGIN_PASSWORD);
             self.pending_focus_password = false;
         }
-        self.field_ime
-            .poll_input(ui.ctx(), self.native, self.editor.is_some());
+
+        self.overlay_bridge.poll_before_ui(
+            &ctx,
+            &mut self.form,
+            &mut self.files_page_state,
+            self.editor.is_some(),
+        );
+        // Local native focus closes remote bar (local -> remote direction of mutex).
+        if self.overlay_bridge.take_close_remote_editor() && self.editor.is_some() {
+            self.typing.clear();
+            self.stop_input();
+        }
+
+        // Bridge-level user actions from native IME Next/Done and field Done.
+        for action in self.overlay_bridge.take_actions() {
+            use crate::overlay_bridge::OverlayUserAction as A;
+            match action {
+                A::Next(key) if key == crate::native_fields::KEY_LOGIN_SERVER => {
+                    let pre = crate::overlay_bridge::precheck_server_url(&self.form.server);
+                    if pre.must_https || pre.invalid {
+                        self.form.server_error = if pre.must_https {
+                            crate::overlay_bridge::server_https_error_text(language_en)
+                        } else {
+                            net::LoginError::InvalidAddress
+                                .text(farwing_client_core::i18n::language())
+                        };
+                    } else {
+                        self.form.server_error.clear();
+                        self.form.server_origin_hint = pre.supporting_text(language_en, "");
+                        self.overlay_bridge
+                            .request_focus_and_keyboard(crate::native_fields::KEY_LOGIN_USERNAME);
+                    }
+                }
+                A::Next(key) if key == crate::native_fields::KEY_LOGIN_USERNAME => {
+                    if crate::overlay_bridge::valid_username_field(&self.form.username) {
+                        self.form.username_error.clear();
+                        self.overlay_bridge
+                            .request_focus_and_keyboard(crate::native_fields::KEY_LOGIN_PASSWORD);
+                    } else {
+                        self.form.username_error = net::LoginError::InvalidUsername
+                            .text(farwing_client_core::i18n::language());
+                    }
+                }
+                A::Next(_) => {}
+                A::SubmitLogin => self.start_login(),
+                A::CommitNumeric(key) => {
+                    crate::native_fields::request_commit(&ctx, &key);
+                }
+                A::ConfirmFile(key) => {
+                    crate::native_fields::request_files_confirm(&ctx, &key);
+                }
+            }
+        }
+
         // Upload the newest frame before the viewer draws it, so the picture
         // on screen is this frame rather than the previous one.
-        self.pump_video(ui.ctx());
-        self.pump_pip_video(ui.ctx());
-        self.handle_back(ui.ctx());
+        self.pump_video(&ctx);
+        self.pump_pip_video(&ctx);
+        self.handle_back(&ctx);
         if ui.input(|i| i.pointer.any_down()) {
             self.chrome.hold();
         }
@@ -1877,26 +2024,119 @@ impl eframe::App for ControllerApp {
             self.window_focused = true;
             self.audio.focus_audio();
         }
+
+        // HUD safe margins: bottom avoids IME/navigation (and viewer bar/strip
+        // refines it further before `picture`), sides avoid back-gesture bands.
+        let (gesture_l, gesture_r) = self.overlay_bridge.insets.back_gesture_margins();
+        let bottom_margin = self
+            .overlay_bridge
+            .insets
+            .bottom_chrome_margin(self.editor.is_some());
+        crate::native_fields::set_hud_margins(&ctx, bottom_margin, gesture_l, gesture_r);
+
         self.draw_pages_with_preview(ui);
-        if self.leave_confirm.is_some() {
-            let opened_this_frame =
-                self.leave_confirm_opened_at_frame == ui.ctx().cumulative_frame_nr();
-            let action = back::draw_leave_confirm_modal(ui.ctx(), opened_this_frame);
-            self.handle_leave_modal_action(action, ui.ctx());
+
+        // Selectable full-link fallback when system clipboard write failed.
+        if let Some(link_text) = self.selectable_link_fallback.clone() {
+            let mut close_clicked = false;
+            let mut recopy = false;
+            egui::Window::new(if language_en { "Copy link" } else { "复制链接" })
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    let w = (ctx.viewport_rect().width() - 48.0).clamp(260.0, 380.0);
+                    ui.set_width(w);
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(if language_en {
+                            "System clipboard is unavailable. Long-press the full link below to select and copy:"
+                        } else {
+                            "系统剪贴板暂不可写。请长按下方完整链接进行选择复制："
+                        })
+                        .size(ui::theme::SMALL)
+                        .color(ui::theme::TEXT),
+                    )
+                    .wrap());
+                    let mut display_link = link_text.clone();
+                    ui.add_sized(
+                        [w, 140.0],
+                        egui::TextEdit::multiline(&mut display_link)
+                            .font(egui::FontId::monospace(ui::theme::SMALL)),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        if ui
+                            .add_sized(
+                                [140.0, 48.0],
+                                egui::Button::new(if language_en { "Retry copy" } else { "重试复制" }),
+                            )
+                            .clicked()
+                        {
+                            recopy = true;
+                        }
+                        if ui
+                            .add_sized(
+                                [120.0, 48.0],
+                                egui::Button::new(if language_en { "Close" } else { "关闭" }),
+                            )
+                            .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            if recopy {
+                if let crate::intent::CopyLinkFeedback::CopiedToSystem =
+                    crate::intent::copy_link_feedback(&link_text)
+                {
+                    self.selectable_link_fallback = None;
+                    self.copy_note = "链接已复制。".to_owned();
+                }
+            }
+            if close_clicked {
+                self.selectable_link_fallback = None;
+            }
         }
-        self.sync_back_bridge(ui.ctx());
-        self.handle_auth_ui_tail(ui.ctx());
-        self.field_ime
-            .finish_frame(ui.ctx(), self.native, self.editor.is_some());
+
+        if self.leave_confirm.is_some() {
+            let opened_this_frame = self.leave_confirm_opened_at_frame == ctx.cumulative_frame_nr();
+            let action = back::draw_leave_confirm_modal(&ctx, opened_this_frame);
+            self.handle_leave_modal_action(action, &ctx);
+        }
+        self.sync_back_bridge(&ctx);
+        self.handle_auth_ui_tail(&ctx);
+
+        let suppressed = self.cert_dialog_open
+            || self.confirm_reset_identity
+            || self.confirm_sign_out
+            || !self.link_error.is_empty()
+            || self.leave_confirm.is_some()
+            || self.selectable_link_fallback.is_some()
+            || self.back_preview.active;
+        self.overlay_bridge.finish_frame(
+            &ctx,
+            &mut self.form,
+            &mut self.files_page_state,
+            suppressed,
+            self.editor.is_some(),
+        );
+
         #[cfg(target_os = "android")]
         {
             let mut route = self.viewer_input.borrow_mut();
-            let active =
-                self.screen == Screen::Viewer && self.editor.is_none() && ui.input(|i| i.focused);
-            route.window = _frame.winit_window().filter(|_| active).map(|w| w.id());
-            route.input_blocked =
-                active && (self.viewer_overlay_blocked || self.viewer.sheet_open());
-            route.pixels_per_point = ui.ctx().pixels_per_point();
+            // Remote keyboard open never blocks canvas input (`viewer_route_gate`).
+            let (active, input_blocked) = crate::overlay_bridge::viewer_route_gate(
+                self.screen == Screen::Viewer,
+                ui.input(|i| i.focused),
+                self.editor.is_some(),
+                self.viewer_overlay_blocked,
+                self.viewer.sheet_open(),
+            );
+            route.window = winit_window_id.filter(|_| active);
+            route.input_blocked = input_blocked;
+            route.pixels_per_point = ctx.pixels_per_point();
             route.control = self
                 .control
                 .as_ref()
@@ -1907,33 +2147,48 @@ impl eframe::App for ControllerApp {
                 route.raw_touch.clear();
             }
         }
-        // Presence connects on a background task; keep the status line fresh
-        // without waiting for the next pointer event. A viewer repaints on
-        // arrival instead, and its HUD asks for one frame at the moment it is
-        // due to hide rather than for sixty a second until then.
-        let typing_a_field = self.field_ime.is_active();
-        let interval = if typing_a_field {
-            std::time::Duration::from_millis(25)
+        #[cfg(not(target_os = "android"))]
+        let _ = winit_window_id;
+
+        // Repaint scheduling: NO fixed 25ms / 60ms polling. In local or remote
+        // text-input states only exact queue/Coalesce deadlines or active IME
+        // transition frames are scheduled; pure idle relies on Java nativeWake /
+        // nativeInsetsWake / nativeEditorWake events. Non-input screens keep
+        // their pre-existing presence/viewer cadences.
+        let local_input_active = self.overlay_bridge.is_local_ime_active();
+        if local_input_active || self.editor.is_some() {
+            let now = std::time::Instant::now();
+            let needs = crate::overlay_bridge::RepaintNeeds {
+                queue_delay: self
+                    .control
+                    .as_ref()
+                    .and_then(|c| c.next_keyboard_delay(now)),
+                coalesce_delay: self.typing.remaining(now),
+                transition_active: self.overlay_bridge.ime_transition_active()
+                    || self.back_preview.active,
+            };
+            if let Some(delay) = crate::overlay_bridge::input_repaint_delay(&needs) {
+                ctx.request_repaint_after(delay);
+            }
         } else if self.busy || self.restoring || self.cert_card_probing {
-            std::time::Duration::from_millis(80)
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if self.auth_auto_retry_at.is_some() {
-            std::time::Duration::from_millis(200)
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         } else if self.screen == Screen::Viewer {
             let idle = std::time::Duration::from_millis(if self.connecting { 50 } else { 250 });
-            self.chrome.hides_at().map_or(idle, |at| {
+            let interval = self.chrome.hides_at().map_or(idle, |at| {
                 at.saturating_duration_since(std::time::Instant::now())
                     .min(idle)
-            })
+            });
+            ctx.request_repaint_after(interval);
         } else if self.video.is_some() {
-            std::time::Duration::from_millis(16)
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         } else {
-            std::time::Duration::from_millis(500)
-        };
-        ui.ctx().request_repaint_after(interval);
-    }
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.persist_draft();
+        // Single-IME invariant: egui never drives winit's IME (`PlatformOutput::ime`).
+        ctx.output_mut(|o| o.ime = None);
     }
 }
 
@@ -2250,10 +2505,25 @@ mod tests {
             ..Default::default()
         };
         let mut frame = ctx.run_ui(input, |ui| {
+            crate::native_fields::begin_frame(ui.ctx());
+            app.overlay_bridge.poll_before_ui(
+                ui.ctx(),
+                &mut app.form,
+                &mut app.files_page_state,
+                app.editor.is_some(),
+            );
             app.handle_back(ui.ctx());
             if app.screen == Screen::ViewingSettings {
                 app.settings_screen(ui);
             }
+            let suppressed = app.selectable_link_fallback.is_some();
+            app.overlay_bridge.finish_frame(
+                ui.ctx(),
+                &mut app.form,
+                &mut app.files_page_state,
+                suppressed,
+                app.editor.is_some(),
+            );
         });
         frame.textures_delta.clear();
         frame
@@ -2305,10 +2575,20 @@ mod tests {
     fn back_commits_the_numeric_draft_before_leaving_settings() {
         let (mut app, ctx) = editable_settings();
         assert!(app.pending_link.is_none());
+        let fps_key = crate::native_fields::numeric_field_key(" FPS");
         let frame = settings_frame(&mut app, &ctx, vec![]);
         settings_tap(&mut app, &ctx, text_center(&frame, "75 FPS"));
-        settings_frame(&mut app, &ctx, vec![egui::Event::Text("30".into())]);
+        assert!(crate::native_fields::is_native_draft_open(&ctx, &fps_key));
+        assert_eq!(
+            app.overlay_bridge.focused_key.as_deref(),
+            Some(fps_key.as_str())
+        );
+
+        // Native input changes only the draft until explicit commit.
+        crate::native_fields::simulate_native_change(&ctx, &fps_key, "30");
+        settings_frame(&mut app, &ctx, vec![]);
         assert_eq!(app.stream_for_open_device().fps, 75);
+
         let back = egui::Event::Key {
             key: egui::Key::BrowserBack,
             physical_key: None,
@@ -2316,9 +2596,18 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
+        // 1st Back while IME/native focus active: dismiss keyboard only.
+        settings_frame(&mut app, &ctx, vec![back.clone()]);
+        assert_eq!(app.screen, Screen::ViewingSettings);
+        assert_eq!(app.stream_for_open_device().fps, 75);
+        assert!(!app.overlay_bridge.ime_visible_for_back());
+
+        // 2nd Back: commits the numeric draft before leaving the page.
         settings_frame(&mut app, &ctx, vec![back.clone()]);
         assert_eq!(app.screen, Screen::ViewingSettings);
         assert_eq!(app.stream_for_open_device().fps, 30);
+
+        // 3rd Back: leaves settings.
         settings_frame(&mut app, &ctx, vec![back]);
         assert_eq!(app.screen, Screen::Device);
     }
@@ -2326,29 +2615,44 @@ mod tests {
     #[test]
     fn copying_a_link_commits_the_current_draft_and_clears_stale_feedback() {
         let (mut app, ctx) = editable_settings();
+        let fps_key = crate::native_fields::numeric_field_key(" FPS");
         let frame = settings_frame(&mut app, &ctx, vec![]);
         settings_tap(&mut app, &ctx, text_center(&frame, "75 FPS"));
-        let frame = settings_frame(&mut app, &ctx, vec![egui::Event::Text("30".into())]);
+        crate::native_fields::simulate_native_change(&ctx, &fps_key, "30");
+        let frame = settings_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.stream_for_open_device().fps,
+            75,
+            "draft not committed yet"
+        );
+
         let frame = settings_tap(&mut app, &ctx, text_center(&frame, "复制链接"));
         assert_eq!(app.stream_for_open_device().fps, 30);
-        let copied = frame
-            .platform_output
-            .commands
-            .iter()
-            .find_map(|command| {
-                if let egui::OutputCommand::CopyText(text) = command {
-                    Some(text)
-                } else {
-                    None
-                }
-            })
-            .expect("queued link");
+        // System clipboard refused on host: never fall back to egui CopyText or
+        // a process-local fake clipboard; show full selectable text instead.
+        assert!(
+            !frame
+                .platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(_))),
+            "egui CopyText must never be used for link copy"
+        );
+        let copied = app
+            .selectable_link_fallback
+            .clone()
+            .expect("selectable fallback link when system clipboard unavailable");
         assert!(
             copied.starts_with("yonder://watch/a2b3c4d5e6f7g2h3?"),
             "{copied}"
         );
         assert!(copied.contains("fps=30"), "{copied}");
-        assert_eq!(&app.last_copied_link, copied);
+        assert_eq!(&app.last_copied_link, &copied);
+
+        // Back closes the selectable fallback modal cleanly.
+        press_back(&mut app, &ctx);
+        assert!(app.selectable_link_fallback.is_none());
+
         let mut stream = app.stream_for_open_device();
         stream.fps = 60;
         app.preferences.set_stream_for("a2b3c4d5e6f7g2h3", stream);
@@ -2480,12 +2784,25 @@ mod tests {
             ..Default::default()
         };
         let mut frame = ctx.run_ui(input, |ui| {
+            crate::native_fields::begin_frame(ui.ctx());
+            app.overlay_bridge.poll_before_ui(
+                ui.ctx(),
+                &mut app.form,
+                &mut app.files_page_state,
+                app.editor.is_some(),
+            );
             app.handle_back(ui.ctx());
             if app.screen == Screen::Files {
                 app.files_screen(ui);
             }
-            app.field_ime
-                .finish_frame(ui.ctx(), app.native, app.editor.is_some());
+            let suppressed = app.selectable_link_fallback.is_some();
+            app.overlay_bridge.finish_frame(
+                ui.ctx(),
+                &mut app.form,
+                &mut app.files_page_state,
+                suppressed,
+                app.editor.is_some(),
+            );
         });
         frame.textures_delta.clear();
         frame
@@ -2634,11 +2951,11 @@ mod tests {
         app.files_page_state.rename_target = p.clone();
         app.files_page_state.rename_name = "改名草稿".to_owned();
 
-        // Focus the real rename TextEdit and let finish_frame mark LocalIme active.
+        // Focus the rename native slot; finish_frame adopts egui focus into bridge.
         ctx.memory_mut(|m| m.request_focus(egui::Id::new("file-transfer-rename")));
         let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
         assert!(
-            app.field_ime.is_active(),
+            app.overlay_bridge.is_local_ime_active(),
             "IME active on focused rename field"
         );
         assert!(app.files_page_state.has_open_layer());
@@ -2652,9 +2969,15 @@ mod tests {
         assert!(app.files_page_state.rename_name.is_empty());
         assert!(app.files_page_state.rename_target.is_empty());
         assert!(app.files_page_state.selected_remote.contains(&p));
-        assert!(!app.field_ime.is_active(), "IME cancelled with form layer");
+        assert!(
+            !app.overlay_bridge.is_local_ime_active(),
+            "IME cancelled with form layer"
+        );
         let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
-        assert!(!app.field_ime.is_active(), "focus was surrendered too");
+        assert!(
+            !app.overlay_bridge.is_local_ime_active(),
+            "focus was surrendered too"
+        );
 
         // Direct handle_files_back behaves identically for new-folder draft.
         app.files_page_state.show_new_folder = true;
@@ -2688,12 +3011,12 @@ mod tests {
         let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
         ctx.memory_mut(|m| m.request_focus(egui::Id::new("file-transfer-new-folder")));
         let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
-        assert!(app.field_ime.is_active());
+        assert!(app.overlay_bridge.is_local_ime_active());
         app.files_page_state.show_new_folder = false;
         assert!(!app.files_page_state.has_open_layer());
         press_back(&mut app, &ctx);
         assert_eq!(app.screen, Screen::Files);
-        assert!(!app.field_ime.is_active());
+        assert!(!app.overlay_bridge.is_local_ime_active());
 
         // Delete confirm open: Back only disarms confirmation, never deletes or leaves.
         mgr.set_notice(String::new());
@@ -2841,5 +3164,383 @@ mod tests {
         mgr_a.shutdown();
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+}
+
+#[cfg(test)]
+mod w09_integration_tests {
+    use super::*;
+    use crate::field_overlay::OverlayEvent;
+    use crate::native_fields as nf;
+    use crate::overlay_bridge::{self, BridgeOp};
+
+    fn find_text<'a>(shape: &'a egui::Shape, label: &str) -> Option<&'a egui::epaint::TextShape> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t),
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find_text(s, label)),
+            _ => None,
+        }
+    }
+
+    fn smallest_rect_containing(
+        shape: &egui::Shape,
+        point: egui::Pos2,
+        best: &mut Option<egui::Rect>,
+    ) {
+        match shape {
+            egui::Shape::Rect(r) if r.rect.contains(point) => {
+                let replace = best.map_or(true, |cur| r.rect.area() < cur.area());
+                if replace {
+                    *best = Some(r.rect);
+                }
+            }
+            egui::Shape::Vec(v) => {
+                for child in v {
+                    smallest_rect_containing(child, point, best);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn button_rect(out: &egui::FullOutput, label: &str) -> egui::Rect {
+        let text = out
+            .shapes
+            .iter()
+            .find_map(|c| find_text(&c.shape, label))
+            .unwrap_or_else(|| panic!("missing text {label}"));
+        let r = egui::Rect::from_min_size(text.pos, text.galley.size());
+        let mut best = None;
+        for c in &out.shapes {
+            smallest_rect_containing(&c.shape, r.center(), &mut best);
+        }
+        best.unwrap_or(r)
+    }
+
+    fn run_body_frame(
+        app: &mut ControllerApp,
+        ctx: &egui::Context,
+        screen_w: f32,
+        screen_h: f32,
+        time_s: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(screen_w, screen_h),
+            )),
+            time: Some(time_s),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.set_pixels_per_point(1.0);
+        let mut out = ctx.run_ui(input, |ui| {
+            app.ui_body(ui, None);
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn login_prechecks_reject_newline_oversize_and_http_before_network() {
+        let lang_en = matches!(
+            farwing_client_core::i18n::language(),
+            farwing_client_core::i18n::Language::En
+        );
+
+        // 1) Password with newline rejected pre-network.
+        let mut app = ControllerApp::load(None);
+        app.form.server = "https://127.0.0.1:9".into();
+        app.form.username = "alice".into();
+        app.form.password = "line1\nline2".into();
+        app.start_login();
+        assert!(!app.busy && app.result.is_none() && app.login_task.is_none());
+        assert_eq!(
+            app.form.password_error,
+            overlay_bridge::password_newline_error_text(lang_en)
+        );
+
+        // 2) Username > 128 UTF-8 bytes rejected pre-network.
+        let mut app = ControllerApp::load(None);
+        app.form.server = "https://127.0.0.1:9".into();
+        app.form.username = "u".repeat(129);
+        app.form.password = "pw".into();
+        app.start_login();
+        assert!(!app.busy && app.result.is_none());
+        assert!(!app.form.username_error.is_empty());
+        assert!(app.form.password_error.is_empty());
+
+        // 3) http:// rejected pre-network with https-specific error.
+        let mut app = ControllerApp::load(None);
+        app.form.server = "http://127.0.0.1:9".into();
+        app.form.username = "alice".into();
+        app.form.password = "pw".into();
+        app.start_login();
+        assert!(!app.busy && app.result.is_none());
+        assert_eq!(
+            app.form.server_error,
+            overlay_bridge::server_https_error_text(lang_en)
+        );
+
+        // 4) Valid login starts generation-gated autofill; cancel cancels once.
+        let mut app = ControllerApp::load(None);
+        app.form.server = "https://127.0.0.1:9".into();
+        app.form.username = "alice".into();
+        app.form.password = "Secret123!".into();
+        app.start_login();
+        assert!(app.busy && app.result.is_some());
+        assert_eq!(
+            app.overlay_bridge.autofill.pending_login_gen,
+            Some(app.auth_generation)
+        );
+        assert!(app.cancel_auth());
+        assert!(!app.busy);
+        assert_eq!(app.overlay_bridge.autofill.pending_login_gen, None);
+        let ops = app.overlay_bridge.take_ops();
+        assert!(ops.iter().any(|(op, _)| *op == BridgeOp::CancelAutofill));
+        assert!(!app.cancel_auth(), "idle cancel is a no-op");
+        assert!(
+            !app.overlay_bridge
+                .take_ops()
+                .iter()
+                .any(|(op, _)| *op == BridgeOp::CancelAutofill),
+            "idle second cancel never duplicates CancelAutofill"
+        );
+
+        // 5) Sign-out resets autofill (late success never commits), hides IME,
+        //    clears password and restores masked state.
+        app.start_login();
+        assert!(app.busy);
+        let stale_gen = app.auth_generation;
+        app.form.show_password = true;
+        app.sign_out_keeping_transport();
+        assert!(app.form.password.is_empty() && !app.form.show_password);
+        assert_eq!(app.overlay_bridge.autofill.pending_login_gen, None);
+        let ops = app.overlay_bridge.take_ops();
+        assert!(ops.iter().any(|(op, _)| *op == BridgeOp::CancelAutofill));
+        assert!(ops.iter().any(|(op, _)| *op == BridgeOp::HideKeyboard));
+        app.overlay_bridge.autofill_on_login_succeeded(stale_gen);
+        assert!(
+            !app.overlay_bridge
+                .take_ops()
+                .iter()
+                .any(|(op, _)| *op == BridgeOp::CommitAutofill),
+            "late login success after sign-out must never commit autofill"
+        );
+    }
+
+    #[test]
+    fn single_ime_safe_area_scroll_and_fixed_login_button_slot() {
+        let ctx = egui::Context::default();
+        ui::theme::configure(&ctx);
+        let mut app = ControllerApp::load(None);
+        app.screen = Screen::SignIn;
+        app.form.server = "https://example.com:8443".into();
+        app.form.username = "alice".into();
+        app.form.password = "s3cr3t".into();
+        app.form.show_password = true;
+
+        // System bars top=40px, bottom=24px, IME hidden (density=1, font_scale=1).
+        let mut raw = [0f32; 24];
+        raw[5] = 40.0;
+        raw[7] = 24.0;
+        raw[20] = 1.0;
+        raw[21] = 1.0;
+        app.overlay_bridge.update_insets_px(raw, 1.0);
+
+        let full = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(411.0, 900.0));
+        let login_label = crate::login_strings::text_for(app.form.lang()).login_button;
+        let mut btn0 = egui::Rect::NOTHING;
+        let pw_bottom_before: f32;
+        for i in 0..3 {
+            let out = run_body_frame(&mut app, &ctx, 411.0, 900.0, 1.0 + i as f64 * 0.05, vec![]);
+            assert!(out.platform_output.ime.is_none(), "winit IME must be None");
+            assert!(ctx.output(|o| o.ime.is_none()), "egui IME must be None");
+            btn0 = button_rect(&out, login_label);
+        }
+        assert!((btn0.height() - 48.0).abs() < 0.5, "{btn0:?}");
+        let safe1 = overlay_bridge::local_page_safe_rect(&app.overlay_bridge.insets, full, true);
+        {
+            let specs = nf::frame_specs(&ctx);
+            let pw = specs
+                .iter()
+                .find(|s| s.key == nf::KEY_LOGIN_PASSWORD)
+                .expect("password spec");
+            assert!(pw.password_mode && pw.show_password);
+            assert_eq!(pw.autofill_hint_java(), "password");
+            assert_eq!(
+                pw.ime_options() & crate::field_overlay::IME_FLAG_NO_EXTRACT_UI,
+                0
+            );
+            assert!(
+                pw.rect_pt.bottom() <= safe1.bottom() + 1.5
+                    && pw.rect_pt.top() >= safe1.top() - 1.5,
+                "pw {:?} must be in safe1 {safe1:?}",
+                pw.rect_pt
+            );
+            pw_bottom_before = pw.rect_pt.bottom();
+        }
+
+        // Newline event -> error inside fixed 36pt supporting slot: nothing moves.
+        app.overlay_bridge.apply_event_pure(
+            &ctx,
+            &mut app.form,
+            &mut app.files_page_state,
+            OverlayEvent::NewlinePaste(nf::KEY_LOGIN_PASSWORD.to_owned()),
+            None,
+        );
+        assert!(!app.form.password_error.is_empty());
+        for i in 0..2 {
+            let out = run_body_frame(&mut app, &ctx, 411.0, 900.0, 1.2 + i as f64 * 0.05, vec![]);
+            let b = button_rect(&out, login_label);
+            assert!(
+                (b.top() - btn0.top()).abs() < 0.01 && (b.bottom() - btn0.bottom()).abs() < 0.01,
+                "login button moved {btn0:?} -> {b:?}"
+            );
+            assert!(out.platform_output.ime.is_none());
+        }
+        let pw_after_err = nf::frame_specs(&ctx)
+            .into_iter()
+            .find(|s| s.key == nf::KEY_LOGIN_PASSWORD)
+            .unwrap();
+        assert!(
+            (pw_after_err.rect_pt.bottom() - pw_bottom_before).abs() < 0.5,
+            "password field pushed by error text"
+        );
+
+        // IME visible bottom=600px: focused password field scrolls into safe rect.
+        raw[3] = 600.0;
+        raw[22] = 1.0;
+        app.overlay_bridge.update_insets_px(raw, 1.0);
+        app.overlay_bridge
+            .request_focus_and_keyboard(nf::KEY_LOGIN_PASSWORD);
+        for i in 0..12 {
+            let out = run_body_frame(&mut app, &ctx, 411.0, 900.0, 1.3 + i as f64 * 0.05, vec![]);
+            assert!(out.platform_output.ime.is_none());
+            assert!(ctx.output(|o| o.ime.is_none()));
+        }
+        let safe2 = overlay_bridge::local_page_safe_rect(&app.overlay_bridge.insets, full, true);
+        assert!(safe2.bottom() < 301.0, "safe bottom above IME: {safe2:?}");
+        let pw = nf::frame_specs(&ctx)
+            .into_iter()
+            .find(|s| s.key == nf::KEY_LOGIN_PASSWORD)
+            .unwrap();
+        assert!(
+            pw.rect_pt.bottom() <= safe2.bottom() + 1.5 && pw.rect_pt.top() >= safe2.top() - 1.5,
+            "password rect {:?} must be inside IME-safe {safe2:?}",
+            pw.rect_pt
+        );
+        assert!(app.overlay_bridge.ime_visible_for_back());
+
+        // Secure keyboard compat mode: plain text inputType (524289), local mask stays.
+        app.preferences.secure_keyboard_compat = true;
+        let _ = run_body_frame(&mut app, &ctx, 411.0, 900.0, 2.0, vec![]);
+        let pw_compat = nf::frame_specs(&ctx)
+            .into_iter()
+            .find(|s| s.key == nf::KEY_LOGIN_PASSWORD)
+            .unwrap();
+        assert_eq!(pw_compat.input_type(), 524289);
+        assert!(pw_compat.password_mode && pw_compat.show_password);
+        assert!(app.form.secure_keyboard_compat);
+
+        // Back with local IME active dismisses IME without leaving SignIn.
+        let back_ev = egui::Event::Key {
+            key: egui::Key::BrowserBack,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_body_frame(&mut app, &ctx, 411.0, 900.0, 2.1, vec![back_ev]);
+        assert_eq!(app.screen, Screen::SignIn);
+        assert!(
+            !app.overlay_bridge.ime_visible_for_back(),
+            "Back dismissed local IME/focus"
+        );
+    }
+
+    #[test]
+    fn password_privacy_clear_bumps_native_token_and_ignores_undo_keys() {
+        let ctx = egui::Context::default();
+        ui::theme::configure(&ctx);
+        let mut app = ControllerApp::load(None);
+        app.screen = Screen::SignIn;
+        app.form.server = "https://example.com".into();
+        app.form.username = "alice".into();
+
+        let _ = run_body_frame(&mut app, &ctx, 411.0, 900.0, 1.0, vec![]);
+        let t0 = app
+            .overlay_bridge
+            .mirror_text_and_token(nf::KEY_LOGIN_PASSWORD)
+            .expect("password mirror")
+            .1;
+
+        // Native Java `change` event path: updates form + mirror without token bump.
+        app.overlay_bridge.apply_event_pure(
+            &ctx,
+            &mut app.form,
+            &mut app.files_page_state,
+            OverlayEvent::Change(nf::KEY_LOGIN_PASSWORD.to_owned()),
+            Some("native-pw-123".to_owned()),
+        );
+        let _ = run_body_frame(&mut app, &ctx, 411.0, 900.0, 1.1, vec![]);
+        let (mtext, t1) = app
+            .overlay_bridge
+            .mirror_text_and_token(nf::KEY_LOGIN_PASSWORD)
+            .unwrap();
+        assert_eq!(mtext, "native-pw-123");
+        assert_eq!(app.form.password, "native-pw-123");
+        assert_eq!(t1, t0, "user native typing never bumps text token");
+
+        // Privacy clear: external change -> token bump so Java setText(\"\") runs.
+        app.clear_password_privacy();
+        app.form.show_password = false;
+        let _ = run_body_frame(&mut app, &ctx, 411.0, 900.0, 1.2, vec![]);
+        let (mtext_after, t2) = app
+            .overlay_bridge
+            .mirror_text_and_token(nf::KEY_LOGIN_PASSWORD)
+            .unwrap();
+        assert_eq!(mtext_after, "");
+        assert!(t2 > t1, "external clear must bump token for Java setText");
+        assert!(app.form.password.is_empty() && !app.form.show_password);
+
+        // Ctrl+Z / Ctrl+Y and stray egui Text events can never restore password.
+        let mods = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let evs = vec![
+            egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            },
+            egui::Event::Text("restore-attempt".to_owned()),
+        ];
+        let _ = run_body_frame(&mut app, &ctx, 411.0, 900.0, 1.3, evs);
+        assert!(app.form.password.is_empty());
+        assert_eq!(
+            app.overlay_bridge
+                .mirror_text_and_token(nf::KEY_LOGIN_PASSWORD)
+                .unwrap()
+                .0,
+            ""
+        );
+    }
+
+    #[test]
+    fn viewer_route_gate_remote_keyboard_never_blocks_canvas() {
+        use crate::overlay_bridge::viewer_route_gate as gate;
+        assert_eq!(gate(true, true, true, false, false), (true, false));
+        assert_eq!(gate(true, true, false, false, false), (true, false));
+        assert_eq!(gate(true, true, true, true, false), (true, true));
+        assert_eq!(gate(true, true, true, false, true), (true, true));
+        assert_eq!(gate(false, true, true, false, false), (false, false));
+        assert_eq!(gate(true, false, true, false, false), (false, false));
     }
 }

@@ -19,9 +19,11 @@ mod prefs {
     pub const FOLLOW_SCREEN_FPS: u32 = 240;
 }
 
-mod field_ime {
-    pub fn note_response(_ctx: &egui::Context, _response: &egui::Response) {}
-}
+#[path = "../../../src/field_overlay.rs"]
+mod field_overlay;
+
+#[path = "../../../src/native_fields.rs"]
+mod native_fields;
 
 mod input_router {
     pub fn cancel_release_pos(pos: egui::Pos2) -> egui::Pos2 {

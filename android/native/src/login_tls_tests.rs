@@ -1351,15 +1351,26 @@ fn type_password_into_real_textedit(
     password: &str,
     t0: f64,
 ) {
+    // Password field is now a native `FieldOverlay` EditText slot (its egui id
+    // is still `password_field_id()` for focus tracking); text arrives from the
+    // native `change` channel, never from egui `Event::Text` / `TextEdit` undoer.
+    crate::native_fields::begin_frame(ctx);
     ctx.memory_mut(|m| m.request_focus(ui::login::password_field_id()));
     let _ = run_password_edit_form(ctx, form, t0, vec![]);
     assert_eq!(
         ctx.memory(|m| m.focused()),
         Some(ui::login::password_field_id())
     );
-    let _ = run_password_edit_form(ctx, form, t0 + 1.0, vec![Event::Text(password.to_owned())]);
-    assert_eq!(form.password, password, "TextEdit received typed password");
-    // Advance time past egui's 1s stable_time so the undoer commits an undo point.
+    crate::native_fields::simulate_native_change(
+        ctx,
+        crate::native_fields::KEY_LOGIN_PASSWORD,
+        password,
+    );
+    let _ = run_password_edit_form(ctx, form, t0 + 1.0, vec![]);
+    assert_eq!(
+        form.password, password,
+        "native slot received typed password"
+    );
     let _ = run_password_edit_form(ctx, form, t0 + 3.0, vec![]);
 }
 
@@ -1367,8 +1378,9 @@ fn type_password_into_real_textedit(
 fn ctrl_z_cannot_restore_password_after_privacy_clear_unlike_plain_clear() {
     let password = "s3cret-undo-check-99";
 
-    // Control group: only `password.clear()` (without clearing undoer) -> Ctrl+Z
-    // restores the secret. Proves this harness genuinely triggers undo.
+    // Native-slot invariant: password text is owned by the native EditText (and
+    // on host by the mirror with no undo stack), NOT an egui TextEdit buffer.
+    // Therefore even a bare `password.clear()` cannot be undone by egui Ctrl+Z.
     {
         let ctx = egui::Context::default();
         ui::theme::configure(&ctx);
@@ -1376,12 +1388,13 @@ fn ctrl_z_cannot_restore_password_after_privacy_clear_unlike_plain_clear() {
         type_password_into_real_textedit(&ctx, &mut form, password, 1.0);
 
         form.password.clear();
+        crate::native_fields::begin_frame(&ctx);
         let _ = run_password_edit_form(&ctx, &mut form, 5.0, vec![]);
         assert!(form.password.is_empty());
         let _ = run_password_edit_form(&ctx, &mut form, 5.2, ctrl_z_events());
         assert_eq!(
-            form.password, password,
-            "control group: plain clear() leaves undo history that Ctrl+Z restores"
+            form.password, "",
+            "native password slot has no egui undoer: plain clear() also resists Ctrl+Z"
         );
     }
 

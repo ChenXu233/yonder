@@ -2335,6 +2335,27 @@ mod keyboard_fifo_tests {
     }
 
     #[test]
+    fn segment_64_ascii_password_hid_no_clipboard_and_dedup() {
+        let mut s = Session::new();
+        assert!(!s.channel.can_paste(), "no clipboard permission");
+        let t0 = Instant::now();
+        let password = "S3g!".repeat(16); // 64 printable ASCII
+        s.channel.enqueue_segment_text(7, &password).unwrap();
+        assert_eq!(s.clipboard.paste_offers_sent(), 0);
+        drive_until_idle(&mut s, t0);
+        assert_eq!(s.host.key_events, expected_ascii_events(&password));
+        assert_eq!(s.clipboard.paste_offers_sent(), 0, "zero clipboard offers");
+
+        // Duplicate seq 7 must never re-send; seq 8 sends its own HID events.
+        s.host.clear_edges();
+        s.channel.enqueue_segment_text(7, &password).unwrap();
+        s.channel.enqueue_segment_text(8, "Ab").unwrap();
+        drive_until_idle(&mut s, t0 + Duration::from_secs(2));
+        assert_eq!(s.host.key_events, expected_ascii_events("Ab"));
+        assert_eq!(s.clipboard.paste_offers_sent(), 0);
+    }
+
+    #[test]
     fn clear_and_release_leave_no_cross_session_residue_and_reset_seq_floor() {
         let mut s = Session::new();
         let t0 = Instant::now();

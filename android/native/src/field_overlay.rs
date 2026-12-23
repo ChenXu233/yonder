@@ -49,6 +49,16 @@ impl FieldSpec {
     /// Android `inputType`. Password stays `textPassword` regardless of reveal state so the
     /// IME connection is not torn down when toggling the eye (reveal goes to Java showPassword).
     pub const fn android_input_type(&self) -> i32 {
+        self.android_input_type_compat(false)
+    }
+
+    /// `secure_compat` is only meaningful for Password: OEM "secure password keyboards"
+    /// hijack `textPassword` and can break input or composition. Compat mode presents a
+    /// plain `TYPE_CLASS_TEXT | NO_SUGGESTIONS` field to the IME so ordinary keyboards work,
+    /// while Java still receives `passwordMode=true` (local `PasswordTransformationMethod`
+    /// masking, cut/copy blocked, and `imeOptions` still carries `NO_PERSONALIZED_LEARNING`).
+    /// It never uses `VISIBLE_PASSWORD` (`0x90`).
+    pub const fn android_input_type_compat(&self, secure_compat: bool) -> i32 {
         match self.kind {
             FieldKind::ServerUrl => {
                 TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_URI | TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -57,7 +67,11 @@ impl FieldSpec {
                 TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_NORMAL
             }
             FieldKind::Password => {
-                TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_PASSWORD | TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                if secure_compat {
+                    TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                } else {
+                    TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_PASSWORD | TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                }
             }
             FieldKind::Numeric => TYPE_CLASS_NUMBER | TYPE_NUMBER_FLAG_SIGNED,
         }
@@ -96,6 +110,7 @@ pub enum OverlayEvent {
     Change(String),
     Focus(String),
     Blur(String),
+    Next(String),
     Submit(String),
     NewlinePaste(String),
 }
@@ -110,6 +125,7 @@ pub fn parse_overlay_event(line: &str) -> Option<OverlayEvent> {
         "change" => Some(OverlayEvent::Change(id.to_owned())),
         "focus" => Some(OverlayEvent::Focus(id.to_owned())),
         "blur" => Some(OverlayEvent::Blur(id.to_owned())),
+        "next" => Some(OverlayEvent::Next(id.to_owned())),
         "submit" => Some(OverlayEvent::Submit(id.to_owned())),
         "newline_paste" => Some(OverlayEvent::NewlinePaste(id.to_owned())),
         _ => None,
@@ -391,6 +407,29 @@ mod tests {
     }
 
     #[test]
+    fn secure_compat_password_input_type_variants() {
+        let normal = FieldSpec::new(FieldKind::Password, true);
+        assert_eq!(
+            normal.android_input_type_compat(false),
+            normal.android_input_type()
+        );
+        assert_eq!(normal.android_input_type_compat(true), 1 | 524_288);
+        assert_eq!(normal.android_input_type_compat(true) & 0x0ff0, 0);
+        assert_eq!(normal.android_input_type_compat(true) & 0x90, 0);
+        for is_last in [false, true] {
+            let s = FieldSpec::new(FieldKind::Password, is_last);
+            let opt = s.android_ime_options();
+            assert_ne!(opt & IME_FLAG_NO_PERSONALIZED_LEARNING, 0);
+            assert_ne!(opt & IME_FLAG_NO_FULLSCREEN, 0);
+            assert_eq!(opt & IME_FLAG_NO_EXTRACT_UI, 0);
+        }
+        assert_eq!(
+            FieldSpec::new(FieldKind::ServerUrl, false).android_input_type_compat(true),
+            FieldSpec::new(FieldKind::ServerUrl, false).android_input_type()
+        );
+    }
+
+    #[test]
     fn contains_newline_cases() {
         assert!(contains_newline("a\nb"));
         assert!(contains_newline("a\rb"));
@@ -412,6 +451,10 @@ mod tests {
         assert_eq!(
             parse_overlay_event("blur\tf1"),
             Some(OverlayEvent::Blur("f1".into()))
+        );
+        assert_eq!(
+            parse_overlay_event("next\tf1"),
+            Some(OverlayEvent::Next("f1".into()))
         );
         assert_eq!(
             parse_overlay_event("submit\tf1"),

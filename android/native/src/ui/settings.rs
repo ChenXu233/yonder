@@ -433,69 +433,166 @@ pub(crate) fn force_commit_draft_id() -> egui::Id {
     egui::Id::new("settings-force-commit-draft")
 }
 
-/// A tap opens the editor, leaving swipes to the surrounding scroll area.
-/// Only committed changes are saved and sent to the host.
+/// A tap opens a native numeric field (`FieldOverlay`), leaving swipes to the
+/// surrounding scroll area. Only explicit Done / IME commit (or Back's forced
+/// commit) writes `*value`; out-of-range or non-integer input keeps the draft
+/// open with an error in the fixed supporting slot (never silent clamp).
 pub(crate) fn rate_editor(
     ui: &mut egui::Ui,
     value: &mut u32,
     range: std::ops::RangeInclusive<u32>,
     unit: &'static str,
 ) {
+    use crate::native_fields::{self, NativeFieldKind};
+
     let (min, max) = (*range.start(), *range.end());
+    let key = native_fields::numeric_field_key(unit);
+    let id = ui.make_persistent_id(("settings-rate", unit));
+    let lang_en = native_fields::lang_en(ui.ctx());
+
+    let Some(mut draft) = ui.data_mut(|data| data.get_temp::<String>(id)) else {
+        ui.horizontal(|ui| {
+            let side = theme::CONTROL_HEIGHT;
+            let width =
+                (ui.available_width() - 2.0 * (side + ui.spacing().item_spacing.x)).max(side);
+            ui.spacing_mut().button_padding.x = 8.0;
+            let step =
+                |label: &'static str| egui::Button::new(label).min_size(egui::Vec2::splat(side));
+            let less = ui.add_enabled(*value > min, step("−")).clicked();
+            let label = if min == 0 && *value == 0 {
+                "跟随屏幕".to_owned()
+            } else {
+                format!("{value}{unit}")
+            };
+            if ui
+                .add_sized([width, side], egui::Button::new(label))
+                .clicked()
+            {
+                ui.data_mut(|data| data.insert_temp(id, value.to_string()));
+                native_fields::clear_field_error(ui.ctx(), &key);
+                native_fields::set_native_draft_open(ui.ctx(), &key, true);
+                native_fields::request_focus(ui.ctx(), &key);
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(rate_draft_open_id(), true));
+            }
+            let more = ui.add_enabled(*value < max, step("+")).clicked();
+            if less || more {
+                *value = value
+                    .saturating_add_signed(if less { -1 } else { 1 })
+                    .clamp(min, max);
+            }
+        });
+        return;
+    };
+
     let force_commit = ui.ctx().data(|data| {
         data.get_temp::<bool>(force_commit_draft_id())
             .unwrap_or(false)
     });
-    ui.horizontal(|ui| {
-        let side = theme::CONTROL_HEIGHT;
-        let width = (ui.available_width() - 2.0 * (side + ui.spacing().item_spacing.x)).max(side);
-        ui.spacing_mut().button_padding.x = 8.0;
-        let step = |label: &'static str| egui::Button::new(label).min_size(egui::Vec2::splat(side));
-        let less = ui.add_enabled(*value > min, step("−")).clicked();
+    let mut draft_open = true;
+    let side = theme::CONTROL_HEIGHT;
+    let label = format!("{value}{unit}");
+    let hint_str = format!("{min}–{max}");
+    let desc_str = label.clone();
 
-        let id = ui.make_persistent_id(("settings-rate", unit));
-        let label = if min == 0 && *value == 0 {
-            "跟随屏幕".to_owned()
-        } else {
-            format!("{value}{unit}")
-        };
-        let mut draft_open = false;
-        if let Some(mut draft) = ui.data_mut(|data| data.remove_temp::<String>(id)) {
-            let field = controls::field(&mut draft, &label)
-                .id(id)
-                .horizontal_align(egui::Align::Center);
-            let response = ui.add_sized([width, side], field);
-            crate::field_ime::note_response(ui.ctx(), &response);
-            if force_commit {
-                if let Ok(number) = draft.trim().parse::<u32>() {
-                    *value = number.clamp(min, max);
-                }
-                response.surrender_focus();
-            } else if ui.memory(|memory| memory.has_focus(id)) || !response.lost_focus() {
-                draft_open = true;
-                ui.data_mut(|data| data.insert_temp(id, draft));
-            } else if let Ok(number) = draft.trim().parse::<u32>() {
-                *value = number.clamp(min, max);
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().button_padding.x = 6.0;
+            let unit_w = 34.0;
+            let field_w = (ui.available_width() - 2.0 * side - unit_w - 3.0 * 6.0).max(48.0);
+            let step = |l: &'static str| egui::Button::new(l).min_size(egui::Vec2::splat(side));
+            let less = ui.add_enabled(*value > min, step("−")).clicked();
+            let response = controls::native_field_slot(
+                ui,
+                &key,
+                id,
+                egui::vec2(field_w, side),
+                NativeFieldKind::Numeric,
+                &hint_str,
+                &desc_str,
+                &mut draft,
+                false,
+                false,
+                true,
+                true,
+                false,
+            );
+            if response.changed() {
+                native_fields::clear_field_error(ui.ctx(), &key);
             }
-        } else if ui
-            .add_sized([width, side], egui::Button::new(label))
-            .clicked()
-        {
-            ui.data_mut(|data| data.insert_temp(id, String::new()));
-            ui.memory_mut(|memory| memory.request_focus(id));
-            draft_open = true;
-        }
-        if draft_open {
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(rate_draft_open_id(), true));
-        }
-        let more = ui.add_enabled(*value < max, step("+")).clicked();
-        if less || more {
-            *value = value
-                .saturating_add_signed(if less { -1 } else { 1 })
+            ui.add_sized(
+                [unit_w, side],
+                egui::Label::new(
+                    RichText::new(unit.trim())
+                        .size(theme::SMALL)
+                        .color(theme::MUTED),
+                ),
+            );
+            let more = ui.add_enabled(*value < max, step("+")).clicked();
+            if less || more {
+                let base = draft.trim().parse::<u32>().unwrap_or(*value);
+                let next = if less {
+                    base.saturating_sub(1)
+                } else {
+                    base.saturating_add(1)
+                }
                 .clamp(min, max);
-        }
+                *value = next;
+                draft = next.to_string();
+                native_fields::clear_field_error(ui.ctx(), &key);
+            }
+            ui.data_mut(|data| data.insert_temp(id, draft.clone()));
+
+            let commit_requested = force_commit || native_fields::take_commit(ui.ctx(), &key);
+            if commit_requested {
+                if let Some(err) = native_fields::numeric_draft_error(&draft, min, max, lang_en) {
+                    native_fields::set_field_error(ui.ctx(), &key, &err);
+                } else if let Ok(n) = draft.trim().parse::<u32>() {
+                    *value = n;
+                    draft_open = false;
+                    ui.data_mut(|data| data.remove_temp::<String>(id));
+                    native_fields::clear_field_error(ui.ctx(), &key);
+                    native_fields::set_native_draft_open(ui.ctx(), &key, false);
+                    native_fields::set_rate_draft_spec(ui.ctx(), None, &key);
+                    native_fields::request_hide_ime(ui.ctx());
+                    ui.ctx().memory_mut(|m| m.surrender_focus(id));
+                }
+            }
+
+            let err = native_fields::field_error(ui.ctx(), &key);
+            let is_err = !err.is_empty();
+            let text = if is_err { err } else { hint_str.clone() };
+            let w = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 18.0), egui::Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let painter = ui.painter().with_clip_rect(rect);
+                painter.text(
+                    rect.left_center(),
+                    egui::Align2::LEFT_CENTER,
+                    text,
+                    egui::FontId::proportional(theme::TINY),
+                    if is_err { theme::RED } else { theme::MUTED },
+                );
+            }
+        });
     });
+
+    if draft_open {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(rate_draft_open_id(), true));
+        native_fields::set_rate_draft_spec(
+            ui.ctx(),
+            Some(native_fields::RateDraftSpec {
+                key: key.clone(),
+                draft_id: id,
+                min,
+                max,
+                unit: unit.to_owned(),
+            }),
+            &key,
+        );
+    }
 }
 
 fn rate_presets(ui: &mut egui::Ui, value: &mut u32, choices: &[u32], max: u32) {
@@ -1169,39 +1266,76 @@ mod page_tests {
             fps: 75,
             ..Model::default()
         };
-        let mut page = render(&ctx, &mut model, &view, vec![]);
-        for (label, typed, expected) in [
-            ("35 Mbps", "0", (1, 75)),
-            ("1 Mbps", "999", (42, 75)),
-            ("75 FPS", "999", (42, FOLLOW_SCREEN_FPS)),
-            ("240 FPS", "0", (42, 0)),
-            ("跟随屏幕", "75", (42, 75)),
-            ("42 Mbps", "35", (35, 75)),
-        ] {
-            let saved = model;
-            render(&ctx, &mut model, &view, tap(page.center(label)));
-            render(&ctx, &mut model, &view, vec![Event::Text(typed.to_owned())]);
-            assert_eq!(model, saved, "a draft was sent before confirmation");
-            let enter = |pressed| Event::Key {
-                key: egui::Key::Enter,
-                physical_key: None,
-                pressed,
-                repeat: false,
-                modifiers: Modifiers::NONE,
-            };
-            page = render(&ctx, &mut model, &view, vec![enter(true), enter(false)]);
-            assert_eq!(
-                (model.mbps, model.fps),
-                expected,
-                "entered {typed} over {label}"
-            );
-        }
+        use crate::native_fields as nf;
+        nf::set_lang_en(&ctx, false);
 
-        render(&ctx, &mut model, &view, tap(page.center("75 FPS")));
-        render(&ctx, &mut model, &view, vec![Event::Text("72".into())]);
-        assert_eq!(model.fps, 75);
-        ctx.memory_mut(|m| m.surrender_focus(m.focused().expect("focused rate")));
+        // Out-of-range inputs keep the draft and report range error; valid input
+        // commits once on Done (`request_commit`) and closes the draft.
+        let page = render(&ctx, &mut model, &view, vec![]);
+        render(&ctx, &mut model, &view, tap(page.center("35 Mbps")));
+
+        let mbps_key = nf::numeric_field_key(" Mbps");
+        let fps_key = nf::numeric_field_key(" FPS");
+
+        // Draft open with untouched initial value: model not changed.
+        assert_eq!((model.mbps, model.fps), (35, 75));
+        nf::simulate_native_change(&ctx, &mbps_key, "0");
         render(&ctx, &mut model, &view, vec![]);
+        assert_eq!(
+            (model.mbps, model.fps),
+            (35, 75),
+            "draft before confirmation"
+        );
+        nf::request_commit(&ctx, &mbps_key);
+        render(&ctx, &mut model, &view, vec![]);
+        assert_eq!(
+            model.mbps, 35,
+            "below-min draft is not clamped or committed"
+        );
+        assert!(
+            !nf::field_error(&ctx, &mbps_key).is_empty(),
+            "range error shown"
+        );
+        assert!(
+            nf::is_native_draft_open(&ctx, &mbps_key),
+            "invalid draft kept open"
+        );
+
+        nf::simulate_native_change(&ctx, &mbps_key, "30");
+        nf::request_commit(&ctx, &mbps_key);
+        let page = render(&ctx, &mut model, &view, vec![]);
+        assert_eq!(model.mbps, 30);
+        assert!(nf::field_error(&ctx, &mbps_key).is_empty());
+        assert!(!nf::is_native_draft_open(&ctx, &mbps_key));
+
+        // Above max (999 over 30..=42) also keeps draft; then valid 42 commits.
+        render(&ctx, &mut model, &view, tap(page.center("30 Mbps")));
+        nf::simulate_native_change(&ctx, &mbps_key, "999");
+        nf::request_commit(&ctx, &mbps_key);
+        render(&ctx, &mut model, &view, vec![]);
+        assert_eq!(model.mbps, 30);
+        assert!(nf::is_native_draft_open(&ctx, &mbps_key));
+        nf::simulate_native_change(&ctx, &mbps_key, "42");
+        nf::request_commit(&ctx, &mbps_key);
+        let page = render(&ctx, &mut model, &view, vec![]);
+        assert_eq!(model.mbps, 42);
+
+        // FPS: 999 rejected (max FOLLOW_SCREEN_FPS = 240), 0 valid -> 跟随屏幕.
+        render(&ctx, &mut model, &view, tap(page.center("75 FPS")));
+        nf::simulate_native_change(&ctx, &fps_key, "999");
+        nf::request_commit(&ctx, &fps_key);
+        render(&ctx, &mut model, &view, vec![]);
+        assert_eq!(model.fps, 75);
+        nf::simulate_native_change(&ctx, &fps_key, "0");
+        nf::request_commit(&ctx, &fps_key);
+        let page = render(&ctx, &mut model, &view, vec![]);
+        assert_eq!(model.fps, 0);
+
+        // "跟随屏幕" -> 72 commits 72 FPS.
+        render(&ctx, &mut model, &view, tap(page.center("跟随屏幕")));
+        nf::simulate_native_change(&ctx, &fps_key, "72");
+        nf::request_commit(&ctx, &fps_key);
+        let _ = render(&ctx, &mut model, &view, vec![]);
         assert_eq!(model.fps, 72);
     }
 
@@ -1287,14 +1421,25 @@ mod page_tests {
             fps: 75,
             ..Default::default()
         };
+        use crate::native_fields as nf;
         let page = render(&ctx, &mut model, &view, vec![]);
         render(&ctx, &mut model, &view, tap(page.center("75 FPS")));
-        render(&ctx, &mut model, &view, vec![Event::Text("72".into())]);
+        let fps_key = nf::numeric_field_key(" FPS");
+        nf::simulate_native_change(&ctx, &fps_key, "72");
+        render(&ctx, &mut model, &view, vec![]);
         render(&ctx, &mut model, &view, vec![Event::WindowFocused(false)]);
         render(&ctx, &mut model, &view, vec![Event::WindowFocused(true)]);
-        assert_eq!(model.fps, 75);
-        ctx.memory_mut(|memory| memory.surrender_focus(memory.focused().unwrap()));
+        assert_eq!(model.fps, 75, "window focus change must not commit draft");
+        assert!(nf::is_native_draft_open(&ctx, &fps_key));
+        ctx.memory_mut(|memory| {
+            if let Some(fid) = memory.focused() {
+                memory.surrender_focus(fid);
+            }
+        });
         render(&ctx, &mut model, &view, vec![]);
-        assert_eq!(model.fps, 72);
+        assert_eq!(model.fps, 75, "egui focus loss alone must not commit draft");
+        nf::request_commit(&ctx, &fps_key);
+        render(&ctx, &mut model, &view, vec![]);
+        assert_eq!(model.fps, 72, "explicit commit writes the preserved draft");
     }
 }

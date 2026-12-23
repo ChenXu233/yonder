@@ -110,10 +110,22 @@ Android 当前只提供主控。
   Android 返回、音量等系统键留在本地。剪贴板卡片、画笔标注、工具面板（操作/快捷键）打开期间外接物理键盘同样暂停发送（Esc 优先用于本地关闭浮层；按键释放始终穿透门禁送达远端防卡键）；快捷键面板里的屏幕按键芯片仍可点击。系统或模拟器拦截的按键不会到达应用。
 - **快捷键**：点亮 Ctrl、Alt、Shift 或 Win，再点普通键即可组合，例如 Alt → Tab；用后自动清除修饰键。
 
-### 输入法：两种上传方式
+### 本地原生输入覆盖层、键盘与 Insets 避让
 
-先点远端输入位置，再点工具列上的「键盘」调出系统键盘。「控制与输入」区的两颗按钮决定键盘上传文字的方式。
-选定的方式记在本地，下次沿用。
+所有本地文本/数值输入框（登录服务器/用户名/密码、设置数值草稿、文件新建/重命名）由挂在 Activity `android.R.id.content` 下的真实可见原生 `EditText`（`FieldOverlay.java`，每字段一个原生框，精确对齐 egui 卡片外框）承载，不再使用透明 2×2 隐藏输入框或自绘粘贴气泡。文本与选区编辑主权归原生 `EditText`（自带光标手柄、选择手柄、系统浮动剪切/复制/粘贴菜单和放大镜）；egui 只绘制字段背景/边框与**固定高度的 supporting 说明/错误槽**（有错误时替换普通说明，不额外插入横幅推挤「登录」等按钮位置），不重复绘制同位置文本造成重影。
+
+- **字段类型与动作**：服务器框 `textUri`（关自动纠错）+ `Next`，经 `ServerConfig::new` 预校验后跳用户名，`http://` 明确提示必须 `https://`、URL 子路径/查询参数被规范化源忽略时明确提示、supporting 槽显示目标 `origin`；用户名框普通文本（关自动纠错）+ `Next`，校验非空/无控制字符/≤128 字节后跳密码；密码框 `textPassword` + `IME_FLAG_NO_PERSONALIZED_LEARNING` + `Done`，`Done` 提交登录但**组字未结束时的 Enter 只结束组字绝不触发登录**；密码眼睛按钮只切换 `TransformationMethod` 不改 `inputType`（保持光标选区、不闪键盘）；密码粘贴含换行时在固定错误槽明确报错、不静默改空格；密码框禁剪切/复制但保留粘贴。数值框用 `number`（或小数）+ `Done` 与单位后缀，越界保留草稿并在固定槽提示范围不静默吞掉；文件表单文本用 `text` + `Done` 直接执行确定。提交登录/数值草稿或响应 `Next`/`Done`/`Tab` 前先从 Java `getText` 拉取最新文本（返回键提交数值草稿同样先 `pull_java_texts_now`），用户输入期间以原生 `textToken` 保护不被旧 Rust 字符串回写覆盖。
+- **单一 IMM 通道**：屏蔽 winit/egui `PlatformOutput.ime` 与 `decorView` 的自动键盘 show/hide（`o.ime=None` 并在 `raw_input_hook` 清理 IME/safe-area 抖动事件），IMM 焦点与 `showSoftInput`/`hide` 只由 `FieldOverlay` 负责；`softInputMode` 在桥挂载时尽早设定，`EditorInfo` 用 `NO_FULLSCREEN` 不用 `NO_EXTRACT_UI`。收起键盘后在原位置再点字段通过原生槽位点击重新请求 `requestFocusAndKeyboard` 立即弹出键盘。本地字段与远端输入条互斥（聚焦本地字段先收起远端输入条/键盘，聚焦远端输入条先 blur 本地字段）。
+- **密码隐私与兼容开关**：`show_password` 在登出、回到登录页、登录成功提交、退后台（`WindowFocused(false)`）一律强制复位为隐藏并清理密码撤销快照，登录成功同时清空原生密码框文本。「设置 → 扩展 → 本地键盘」提供「安全键盘兼容」开关（`prefs.secure_keyboard_compat` 默认 `false`），应对部分国产 ROM 密码安全键盘劫持时切换兼容 `inputType`，本地掩码与禁剪切/复制保持不变。
+- **Autofill 密码管理器**：服务器框不设凭据 hint，用户名/密码分别声明 `autofillHints`（`username`/`password`）且 `importantForAutofill=AUTO`。仅在服务端验证真实密码登录成功且代次匹配（`AutofillCoordinator` 按 `auth_generation` 单次门控）后调用 `AutofillManager.commit()`；密码错误、取消或重新发起登录先调 `cancelAutofill()`，登出/重置身份 `reset()`。本地字段原生 `EditText` 位于主窗口真实 bounds 下，可被密码管理器直接识别与自动填充。
+- **Insets 实时快照与避让**：`InsetsBridge` 在 decorView 上设置 `OnApplyWindowInsetsListener`（并在 API 30+ 经内部隔离类注册 `WindowInsetsAnimationCallback`），向 Rust 推送 24 槽物理像素边距快照（`ime`/`systemBars`/`displayCutout`/`systemGestures`、density、`fontScale` 与 `ime` 可见位）；Rust 经 `scaled_to_points` 一次换算后使用，不重复乘 density。本地表单页 `avoid_ime=true`：内容可用区取 `content_safe_rect`（`ime`/`systemBars`/`cutout` 各边取最大值不重复累加），聚焦字段被键盘遮挡时按 `scroll_delta_to_reveal` 自动滚动露出；Viewer 画布 `avoid_ime=false`（软键盘不挤压视频画面），HUD/底部控件/缩放还原胶囊/屏幕鼠标键避开 `bottom_chrome_margin` 与左右 `back_gesture_margins` 系统返回手势区。本地原生字段/输入法可见时按系统返回先执行 `DismissIme`（`FieldOverlay.hideKeyboard()`）收起键盘，再进入页面/弹层返回优先级。
+- **事件驱动刷新**：`FieldOverlay`、`InsetsBridge`、`RemoteEditor` 在 Java 事件投递后调用导出符号 `nativeWake`/`nativeInsetsWake`/`nativeEditorWake` 唤醒 Rust `request_repaint`；界面空闲时不保留 25 ms 固定重绘，仅按发送队列/合并窗口精确到期时间与过渡动画请求帧。复制分享/深链链接一律通过 `intent::set_clipboard_text`（Android `ClipboardManager`）写**系统剪贴板**，绝不回退到 egui 进程内假剪贴板；系统拒绝写入时弹出可选中全文浮层（返回键或按钮可关闭）。
+
+### 输入法：远端键盘（非模态底部输入条）
+
+先点远端输入位置，再点工具列上的「键盘」（或触控板三指轻点）调出系统键盘。「控制与输入」区的按钮决定键盘上传文字的方式，选定后记在本地。
+
+远端输入连接挂在主 Activity 窗口底部的**非模态输入条**（`RemoteEditor` 直接作为子 View 放进 `android.R.id.content`，不是模态 `Dialog`，无点外部关窗、无遮罩变暗），底部实时贴 `ime` inset 顶面、不被软键盘遮挡。输入条打开期间 Viewer 的输入路由窗口保持开启（画布输入门禁与 IME 可见性解耦）：用户可直接点击远端画面上的另一个输入框移动远端光标并继续打字，键盘保持打开不收起；输入条本身矩形（由 `barBounds()` 上报窗口物理像素）与上方状态行属于本地 UI 热区，落在其上的触摸不会穿透到远端画布。远端输入条打开时外接物理键盘字母/符号键由 native 层统一消费进键盘发送队列并返回 `Handled`（Java 侧不再二次消费 `onKeyDown` 防双发），软键盘 IME 的 `commitText`/组字/删除差量由 Java `InputConnection` 处理。
 
 - **直输**（默认）：普通文本 `inputType`（关闭自动建议，去掉 `VISIBLE_PASSWORD` 与全屏提取标志），维护文本镜像
   按组字边界差量上传：拼音组字过程不逐段发字，提交/上屏只发一次；退格与光标后删除（Forward Delete）按完整
@@ -132,7 +144,7 @@ Android 当前只提供主控。
 粘贴执行「提交 offer → 等约 150 ms 粘贴窗口 → 发一次 Ctrl+V → 80 ms 沉降 → 弹出队首」，后续退格/回车绝不插队
 先执行；粘贴等待期间持续读取输入法消息入队。无剪贴板权限或粘贴 3 秒未确认时不发后续按键并显示原因，不死锁。
 合并草稿在关闭键盘、取消、切换输入方式、失去控制权、失焦或阻断浮层打开时一律清空不发送；阻断浮层期间拒绝新
-文本/按键入队并清空待发队列，所有按键释放穿透门禁。键盘界面按队列截止时间与输入事件刷新，静止时不做空转重绘。
+文本/按键入队并清空待发队列，所有按键释放穿透门禁。输入条上方状态行实时显示当前模式（直输/整段/密码）、是否将走剪贴板（「覆盖远端剪贴板」警示独立成行不截断）、`can_paste` 剪贴板权限状态、发送队列状态（`keyboard_status_text()`「发送中 N 项」）以及发送失败原因与可重试入口（草稿保留不丢）。底部按钮热区均 ≥48×48dp 且间距 ≥8dp。输入条按 Java 事件唤醒与队列精确截止时间刷新，静止时不做空转重绘。
 
 仅观看时不发送键鼠输入。切换操作方式、打开或关闭操作/快捷键/剪贴板/画笔阻断浮层、点击缩放还原或选择缩放档位、进入子页面、切屏、失焦、失去或暂停控制权、返回、断开与重连时，统一释放本地与已交给发送层的鼠标按钮以及键盘按键。剪贴板卡片或画笔阻断浮层显示期间，画布触控、画布鼠标、外接物理键盘、软键盘文本与按键芯片统一由同一门禁暂停（操作/快捷键工具面板打开期间同样暂停画布与物理键盘输入），释放动作（`down:false`）全部穿透权限、控制权和浮层门禁；浮层关闭后无需重连即可正常轻点。系统 `ACTION_CANCEL` 与 API 33+ `FLAG_CANCELED`（掌触/误触拒绝）一律按取消处理不触发点击：整次取消释放所有触点，单指 `POINTER_UP` 取消只取消该指且不影响其余手指，主指取消同时补齐主指针抬起使本地工具栏计时正常恢复、不误放同时按住的外接鼠标按键；系统标记的掌心触点（`ToolType::Palm`）不进入触控手势。键盘按住期间由共享输入层维持心跳；鼠标按钮不靠心跳超时松开，上述路径均显式发送配对释放。日常释放只暂停本机输入归属，不交出控制令牌，也不改写持久化的「允许控制」偏好。
 
@@ -234,7 +246,7 @@ python scripts/ci/build_android_apks.py
 
 正式签名证书 SHA-256 指纹（公开校验信息，用于核对安装包确实由正式私钥签名）：`72:9E:63:97:4C:F1:A8:DD:C1:CD:C2:C4:37:C3:F5:C5:4C:91:C1:CF:A3:64:8A:32:6C:13:16:F2:92:FF:51:C9`（验证命令 `apksigner verify --print-certs <apk>`）。注意：早期开发测试包使用本机 debug keystore 签名，与本正式签名不同，首次换正式版需先卸载旧测试版；此后正式版之间可直接覆盖升级。keystore 本地备份与密码说明保存在构建机 `D:\Android\yonder-release-keys\`（仓库外，不入库）。
 应用名、包名和链接入口由 [cargo-apk 元数据](native/Cargo.toml) 定义。Rust crate 为 `farwing-android`，
-NativeActivity 加载 `libfarwing_android.so`。[构建脚本](native/build.rs) 将 `native/java/` 下全部 Java 源（`cool.cnb.yonder.RemoteEditor` 输入法编辑框与 `AudioBridge` 音频焦点辅助）编译并合并为 `classes.dex` 嵌入原生库，通过 DEX 加载器按需加载。启动图标沿用 [Yonder 矢量图形](../assets/brand/yonder-mark.svg)。
+原始 `cargo apk` 产物以 `NativeActivity` 加载 `libfarwing_android.so`；[构建脚本](native/build.rs) 将 `native/java/` 下全部 Java 源（`YonderActivity`、`BackBridge`、`FieldOverlay`、`InsetsBridge`、`BridgeActivity`、`TransferService`、`A11yOverlayView`/`A11ySnapshotCodec`、`RemoteEditor`、`UiStrings`、`AudioBridge` 等）经 `javac` 与 D8 编译合并为 `classes.dex` 嵌入原生库。打包后处理（开发包 `scripts/ci/android_manifest.py`，正式包 `scripts/ci/build_android_apks.py`）再把 `classes.dex` 注入 APK 根目录、把主 Activity 改写为 `cool.cnb.yonder.YonderActivity`（`YonderTheme`、`singleTask`、完整 `configChanges`）并断言 `classes.dex` 含全部声明组件后重签。安装包中 Android 框架用应用 `PathClassLoader` 从根 `classes.dex` 实例化 `YonderActivity`；Rust 侧桥接类通过以 `activity.getClassLoader()` 为 parent 的 `InMemoryDexClassLoader` 加载（ART 父优先委托在根 `classes.dex` 存在时直接复用同一 `Class` 对象，避免静态字段分裂），并缓存 `Global<JClass>` 复用。启动图标沿用 [Yonder 矢量图形](../assets/brand/yonder-mark.svg)。
 
 设备种子由 Android Keystore 加密保存；`identity.json` 只保留 `keyring: true` 和设备元数据。`SavedIdentity` 发现 `keyring: true` 对应的 `device-key` 缺失或读取/解密失败时，自动重新生成 `DeviceKey` 写入 Keystore、清除旧 `device_id` 与服务端绑定并重新 `DEVICE_INIT` 注册，旧 token 一并作废，不会永久卡在英文密钥报错；自动重建写入仍失败才回退应用私有文件，并在登录页显示「本机安全存储不可用，密钥或登录凭据已降级保存在应用私有文件中」告警。Keystore 读 token 失败或空 token 被视为无效会话：立即清掉整个 `session` 并同步落盘，不会带着坏 token 每启动必报错。清单后处理同时强制 `android:allowBackup=false` 并断言，换机备份不会把缺少 Keystore 私钥的 `identity.json` 恢复到新设备。
 

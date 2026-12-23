@@ -1,20 +1,23 @@
 package cool.cnb.yonder;
 
 import android.app.Activity;
-import android.app.Dialog;
+import android.annotation.TargetApi;
 import android.graphics.Color;
-import android.graphics.drawable.ColorDrawable;
+import android.graphics.Rect;
+import android.os.Build;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.text.Selection;
 import android.text.TextWatcher;
 import android.text.method.PasswordTransformationMethod;
+import android.text.method.SingleLineTransformationMethod;
 import android.view.Gravity;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager.LayoutParams;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
@@ -22,6 +25,7 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputConnectionWrapper;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.lang.ref.WeakReference;
@@ -32,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * The phone's keyboard, in one of the two styles the controller offers.
  *
+ * <p>Hosted as a non-modal bottom bar inside the main Activity window (no Dialog).
  * <p>Segment collects a draft in a local EditText; only the Send button or the
  * keyboard SEND action submits it (never local editing, never local Backspace).
  * Segment password mode masks locally with textPassword and sends the original
@@ -162,7 +167,12 @@ public final class RemoteEditor implements Runnable {
     private volatile boolean closingFromRust = false;
     private volatile String statusFromRust = "";
 
-    private Dialog dialog;
+    private View barRoot;
+    private boolean imeWasVisible;
+    private boolean imeSeenVisible;
+    private boolean explicitHide;
+    private long lastSentWallMs = -1L;
+    private String lastSentDraft = null;
     private EditText field;
     private Button sendButton;
     private Button passwordButton;
@@ -192,11 +202,153 @@ public final class RemoteEditor implements Runnable {
 
     public void close() {
         closingFromRust = true;
+        explicitHide = true;
         activity.runOnUiThread(() -> {
             saveDraftOnClose();
-            if (dialog != null && dialog.isShowing()) dialog.dismiss();
+            detachBar();
             clearOpenInstance();
         });
+    }
+
+    private void postEvent(String line) {
+        messages.add(line);
+        try {
+            nativeEditorWake();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private native void nativeEditorWake();
+
+    private android.view.inputmethod.InputMethodManager imm() {
+        return (android.view.inputmethod.InputMethodManager) activity.getSystemService(
+                android.content.Context.INPUT_METHOD_SERVICE);
+    }
+
+    private static String remoteKeyLabel(String base, String zh, String en) {
+        boolean isZh = UiStrings.languageTag() != null && UiStrings.languageTag().startsWith("zh");
+        return isZh ? (zh + base) : (en + " " + base);
+    }
+
+    private void detachBar() {
+        if (barRoot == null) return;
+        View tokenView = field != null ? field : barRoot;
+        android.view.inputmethod.InputMethodManager imm = imm();
+        if (imm != null && tokenView.getWindowToken() != null) {
+            imm.hideSoftInputFromWindow(tokenView.getWindowToken(), 0);
+        }
+        if (field != null) field.clearFocus();
+        if (barRoot.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) barRoot.getParent()).removeView(barRoot);
+        }
+        barRoot = null;
+    }
+
+    /** Window-px rectangle of the non-modal bar relative to android.R.id.content origin. */
+    public int[] barBounds() {
+        if (barRoot == null || barRoot.getParent() == null) return null;
+        FrameLayout content = (FrameLayout) activity.getWindow().getDecorView()
+                .findViewById(android.R.id.content);
+        if (content == null) return null;
+        int[] loc = new int[2];
+        barRoot.getLocationInWindow(loc);
+        int w = barRoot.getWidth();
+        int h = barRoot.getHeight();
+        if (w <= 0 || h <= 0) return null;
+        // Window-px coordinates (same origin as egui viewport and FieldOverlay x/y inputs).
+        return new int[]{loc[0], loc[1], loc[0] + w, loc[1] + h};
+    }
+
+    private void updateBarInsets(WindowInsets in) {
+        if (barRoot == null) return;
+        android.view.View decor = activity.getWindow().getDecorView();
+        FrameLayout content = (FrameLayout) decor.findViewById(android.R.id.content);
+        if (content == null) return;
+        int[] cloc = new int[2];
+        content.getLocationInWindow(cloc);
+        int[] dloc = new int[2];
+        decor.getLocationInWindow(dloc);
+        int decorBottomWin = dloc[1] + decor.getHeight();
+        int contentBottomWin = cloc[1] + content.getHeight();
+        int insetFromWindowBottom;
+        boolean imeVisible;
+        if (Build.VERSION.SDK_INT >= 30 && in != null) {
+            int[] vals = Api30.imeAndBarBottom(in);
+            insetFromWindowBottom = Math.max(0, vals[0]);
+            imeVisible = vals[1] == 1;
+        } else {
+            Rect r = new Rect();
+            decor.getWindowVisibleDisplayFrame(r);
+            int[] dlocScreen = new int[2];
+            decor.getLocationOnScreen(dlocScreen);
+            int visibleBottomWin = r.bottom - dlocScreen[1];
+            int occWin = Math.max(0, decorBottomWin - visibleBottomWin);
+            int sysBottom = in != null ? in.getSystemWindowInsetBottom() : 0;
+            imeVisible = occWin > dp(40);
+            insetFromWindowBottom = imeVisible ? occWin : sysBottom;
+        }
+        // Gravity.BOTTOM child bottom = contentBottomWin - paddingBottom - bottomMargin.
+        // Target bottom in window = decorBottomWin - insetFromWindowBottom.
+        int rawMargin = (contentBottomWin - decorBottomWin) + insetFromWindowBottom
+                - content.getPaddingBottom();
+        int bottomMargin = Math.max(0, rawMargin);
+        android.view.ViewGroup.LayoutParams rawLp = barRoot.getLayoutParams();
+        if (rawLp instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) rawLp;
+            if (flp.bottomMargin != bottomMargin) {
+                flp.bottomMargin = bottomMargin;
+                barRoot.setLayoutParams(flp);
+            }
+        }
+        if (imeVisible) imeSeenVisible = true;
+        if (imeWasVisible && !imeVisible && imeSeenVisible && !closingFromRust
+                && !explicitHide && barRoot != null) {
+            imeWasVisible = false;
+            // System Back / IME dismiss hid the keyboard directly: close bar and emit Closed
+            // so Direct Coalesce is dropped (never sent) and Segment draft rules apply.
+            barRoot.post(this::dismissFromUser);
+            return;
+        }
+        imeWasVisible = imeVisible;
+    }
+
+    @TargetApi(30)
+    private static final class Api30 {
+        static int[] imeAndBarBottom(WindowInsets in) {
+            boolean vis = in.isVisible(WindowInsets.Type.ime());
+            if (vis) {
+                android.graphics.Insets im = in.getInsets(WindowInsets.Type.ime());
+                return new int[]{im.bottom, 1};
+            }
+            android.graphics.Insets sb = in.getInsets(WindowInsets.Type.systemBars());
+            return new int[]{sb.bottom, 0};
+        }
+    }
+
+    private View.OnFocusChangeListener focusKeepListener() {
+        return (v, hasFocus) -> {
+            if (hasFocus || closingFromRust || explicitHide || barRoot == null) return;
+            v.post(() -> {
+                if (closingFromRust || explicitHide || field == null || barRoot == null) return;
+                if (activity.getWindow() == null || !activity.getWindow().getDecorView().hasWindowFocus()) {
+                    return;
+                }
+                android.view.View cur = activity.getCurrentFocus();
+                if (cur != field && cur instanceof android.widget.EditText) {
+                    // Another native EditText (local FieldOverlay field) took focus:
+                    // release remote bar instead of fighting local field focus.
+                    dismissFromUser();
+                    return;
+                }
+                if (cur == null) {
+                    field.requestFocus();
+                    android.view.inputmethod.InputMethodManager imm = imm();
+                    if (imm != null) {
+                        imm.showSoftInput(field, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+                    }
+                }
+            });
+        };
     }
 
     private void clearOpenInstance() {
@@ -210,6 +362,7 @@ public final class RemoteEditor implements Runnable {
             activity.runOnUiThread(this::refreshStrings);
             return;
         }
+        if (barRoot == null) return;
         if (sendButton != null) {
             sendButton.setText(UiStrings.send());
             sendButton.setContentDescription(UiStrings.sendDraftToRemote());
@@ -220,12 +373,12 @@ public final class RemoteEditor implements Runnable {
                     direct ? UiStrings.closeKeyboard() : UiStrings.closeKeyboardDraftDesc());
         }
         if (remoteBackspaceButton != null) {
-            remoteBackspaceButton.setText(UiStrings.backspace());
+            remoteBackspaceButton.setText(direct ? remoteKeyLabel(UiStrings.backspace(), "远端", "Remote") : UiStrings.backspace());
             remoteBackspaceButton.setContentDescription(
                     direct ? UiStrings.remoteBackspaceDesc() : UiStrings.remoteBackspaceNoDraftDesc());
         }
         if (remoteEnterButton != null) {
-            remoteEnterButton.setText(UiStrings.enter());
+            remoteEnterButton.setText(remoteKeyLabel(UiStrings.enter(), "远端", "Remote"));
             remoteEnterButton.setContentDescription(
                     direct ? UiStrings.remoteEnterDesc() : UiStrings.remoteEnterNoDraftDesc());
         }
@@ -279,12 +432,20 @@ public final class RemoteEditor implements Runnable {
     }
 
     private void notifyClosed() {
-        if (notifiedClosed.compareAndSet(false, true)) messages.add("");
+        if (notifiedClosed.compareAndSet(false, true)) postEvent("");
     }
 
     private void dismissFromUser() {
-        if (dialog != null) dialog.dismiss();
-        else notifyClosed();
+        if (android.os.Looper.myLooper() != activity.getMainLooper()) {
+            activity.runOnUiThread(this::dismissFromUser);
+            return;
+        }
+        if (closingFromRust || explicitHide) return;
+        explicitHide = true;
+        saveDraftOnClose();
+        detachBar();
+        clearOpenInstance();
+        notifyClosed();
     }
 
     private void saveDraftOnClose() {
@@ -331,7 +492,7 @@ public final class RemoteEditor implements Runnable {
         int se = Selection.getSelectionEnd(field.getText());
         boolean mask = passwordMode && !revealed;
         if (mask) field.setTransformationMethod(PasswordTransformationMethod.getInstance());
-        else field.setTransformationMethod(null);
+        else field.setTransformationMethod(SingleLineTransformationMethod.getInstance());
         int len = field.getText().length();
         int s1 = Math.max(0, Math.min(ss < 0 ? len : ss, len));
         int s2 = Math.max(0, Math.min(se < 0 ? len : se, len));
@@ -404,6 +565,7 @@ public final class RemoteEditor implements Runnable {
         applySegmentInputType();
         localErrorKind = 0;
         field.requestFocus();
+        postEvent("pmode:" + (passwordMode ? "1" : "0"));
         updateSegmentButtons();
         refreshNote();
     }
@@ -437,10 +599,16 @@ public final class RemoteEditor implements Runnable {
             showLocalError(3);
             return;
         }
+        long now = android.os.SystemClock.uptimeMillis();
+        if (text.equals(lastSentDraft) && lastSentWallMs >= 0L && now - lastSentWallMs < 400L) {
+            // Debounce identical double callback from IME within 400ms.
+            return;
+        }
         long seq = sendSeq++;
-        messages.add("send:" + seq + ":" + text);
-        field.setText("");
-        if (!passwordMode) savedSegmentDraft = "";
+        lastSentDraft = text;
+        lastSentWallMs = now;
+        postEvent("send:" + seq + ":" + text);
+        // Keep draft in local box: failed sends never lose retry content; explicit Clear empties.
         localErrorKind = 0;
         updateSegmentButtons();
         refreshNote();
@@ -462,6 +630,11 @@ public final class RemoteEditor implements Runnable {
         field = new EditText(activity);
         field.setTextSize(15);
         field.setSingleLine(true);
+        field.setHint(UiStrings.segmentModeLabel());
+        field.setHintTextColor(MUTED_TEXT);
+        field.setTextColor(0xffffffff);
+        field.setBackgroundColor(0xff1d2635);
+        field.setPadding(dp(10), 0, dp(10), 0);
         field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         field.setFilters(new InputFilter[]{UTF16_LIMIT});
         applySegmentInputType();
@@ -469,6 +642,15 @@ public final class RemoteEditor implements Runnable {
             field.setText(savedSegmentDraft);
             field.setSelection(field.getText().length());
         }
+        field.setOnTouchListener((v, ev) -> {
+            if (ev != null && ev.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+                android.view.inputmethod.InputMethodManager imm = imm();
+                if (imm != null) {
+                    imm.showSoftInput(v, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+                }
+            }
+            return false;
+        });
         field.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
@@ -481,7 +663,10 @@ public final class RemoteEditor implements Runnable {
         field.setOnEditorActionListener((v, action, event) -> {
             if (action != EditorInfo.IME_ACTION_SEND && action != EditorInfo.IME_ACTION_DONE
                     && action != EditorInfo.IME_ACTION_UNSPECIFIED) return false;
-            if (event == null || event.getAction() == KeyEvent.ACTION_DOWN) sendSegment();
+            // Physical hardware keys belong to native android_input, never local send here.
+            if (event != null && event.getDeviceId() != KeyCharacterMap.VIRTUAL_KEYBOARD) return true;
+            if (event != null && event.getAction() != KeyEvent.ACTION_DOWN) return true;
+            sendSegment();
             return true;
         });
         row1.addView(field, new LinearLayout.LayoutParams(0, dp(48), 1f));
@@ -491,40 +676,27 @@ public final class RemoteEditor implements Runnable {
         closeButton = button(row1, UiStrings.close(), UiStrings.closeKeyboardDraftDesc(),
                 MUTED_TEXT, v -> dismissFromUser());
 
-        // Remote keys live in their own labelled row and never edit the local draft.
+        // Compact action row: password mode + reveal eye + labelled remote Enter + explicit Clear.
+        // Local Backspace edits only the local draft via the system keyboard (no remote BS button).
         LinearLayout row2 = new LinearLayout(activity);
         row2.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(-1, -2);
         r2lp.setMargins(0, dp(4), 0, 0);
         root.addView(row2, r2lp);
-        remoteLabelView = new TextView(activity);
-        remoteLabelView.setText(UiStrings.remoteKeysLabel());
-        remoteLabelView.setTextSize(12);
-        remoteLabelView.setTextColor(WARN_TEXT);
-        remoteLabelView.setGravity(Gravity.CENTER_VERTICAL);
-        remoteLabelView.setPadding(dp(4), 0, dp(4), 0);
-        row2.addView(remoteLabelView, new LinearLayout.LayoutParams(-2, dp(48)));
-        remoteBackspaceButton = button(row2, UiStrings.backspace(), UiStrings.remoteBackspaceNoDraftDesc(),
-                WARN_TEXT, v -> messages.add("key:bs"));
-        remoteEnterButton = button(row2, UiStrings.enter(), UiStrings.remoteEnterNoDraftDesc(),
-                WARN_TEXT, v -> messages.add("key:enter"));
-        remoteEscButton = button(row2, UiStrings.esc(), UiStrings.remoteEscDesc(),
-                WARN_TEXT, v -> messages.add("key:esc"));
-
-        // Password mode, reveal eye and explicit Clear.
-        LinearLayout row3 = new LinearLayout(activity);
-        row3.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams r3lp = new LinearLayout.LayoutParams(-1, -2);
-        r3lp.setMargins(0, dp(4), 0, 0);
-        root.addView(row3, r3lp);
-        passwordButton = button(row3, "", UiStrings.togglePasswordModeDesc(),
+        remoteBackspaceButton = null;
+        remoteEscButton = null;
+        passwordButton = button(row2, "", UiStrings.togglePasswordModeDesc(),
                 ACCENT_TEXT, v -> togglePasswordMode());
-        eyeButton = button(row3, "", UiStrings.togglePasswordVisibilityDesc(),
+        eyeButton = button(row2, "", UiStrings.togglePasswordVisibilityDesc(),
                 ACCENT_TEXT, v -> toggleReveal());
-        clearButton = button(row3, UiStrings.clear(), UiStrings.clearDraftDesc(),
+        remoteEnterButton = button(row2, remoteKeyLabel(UiStrings.enter(), "远端", "Remote"),
+                UiStrings.remoteEnterNoDraftDesc(), WARN_TEXT, v -> postEvent("key:enter"));
+        clearButton = button(row2, UiStrings.clear(), UiStrings.clearDraftDesc(),
                 MUTED_TEXT, v -> {
                     if (field != null) field.setText("");
                     savedSegmentDraft = "";
+                    lastSentDraft = null;
+                    lastSentWallMs = -1L;
                     localErrorKind = 0;
                     updateSegmentButtons();
                     refreshNote();
@@ -634,12 +806,12 @@ public final class RemoteEditor implements Runnable {
             int oldCaret = Math.max(0, Math.min(lastCaretCp, a.length));
             int bsCount = Math.max(0, Math.min(oldCaret, oldEnd) - p);
             int fdelCount = Math.max(0, oldEnd - Math.max(oldCaret, p));
-            for (int i = 0; i < bsCount; i++) messages.add("key:bs");
-            for (int i = 0; i < fdelCount; i++) messages.add("key:fdel");
+            for (int i = 0; i < bsCount; i++) postEvent("key:bs");
+            for (int i = 0; i < fdelCount; i++) postEvent("key:fdel");
             int insCount = newEnd - p;
             if (insCount > 0) {
                 String ins = new String(b, p, insCount);
-                if (!hasControl(ins)) messages.add("text:" + ins);
+                if (!hasControl(ins)) postEvent("text:" + ins);
             }
             lastCps = now.cps;
             lastCaretCp = now.caretCp;
@@ -739,8 +911,8 @@ public final class RemoteEditor implements Runnable {
                 inBatch = false;
                 refreshSnapshot();
             }
-            for (int i = 0; i < bsCount; i++) messages.add("key:bs");
-            for (int i = 0; i < fdCount; i++) messages.add("key:fdel");
+            for (int i = 0; i < bsCount; i++) postEvent("key:bs");
+            for (int i = 0; i < fdCount; i++) postEvent("key:fdel");
             return true;
         }
 
@@ -748,7 +920,7 @@ public final class RemoteEditor implements Runnable {
             if (code == KeyEvent.KEYCODE_DEL) return deleteSurrounding(1, 0, true);
             if (code == KeyEvent.KEYCODE_FORWARD_DEL) return deleteSurrounding(0, 1, true);
             if (code == KeyEvent.KEYCODE_ESCAPE) {
-                messages.add("key:esc");
+                postEvent("key:esc");
                 return true;
             }
             // ENTER / NUMPAD_ENTER: Enter while composing finishes the composition
@@ -758,28 +930,30 @@ public final class RemoteEditor implements Runnable {
                 if (base != null) runEdit(() -> base.finishComposingText());
                 return true;
             }
-            messages.add(code == KeyEvent.KEYCODE_NUMPAD_ENTER ? "key:kpenter" : "key:enter");
+            postEvent(code == KeyEvent.KEYCODE_NUMPAD_ENTER ? "key:kpenter" : "key:enter");
             return true;
         }
 
         @Override public boolean onKeyDown(int code, KeyEvent event) {
+            // Single physical-key route: native android_input handles hardware keyboard keys
+            // (deviceId != VIRTUAL_KEYBOARD) through the serial FIFO and returns Handled.
+            // Returning false here (and NOT calling super) neither inserts into local mirror
+            // nor emits pkey, so hardware keys can never be double-sent.
+            if (event != null && event.getDeviceId() != KeyCharacterMap.VIRTUAL_KEYBOARD) {
+                return false;
+            }
             if (code == lastIcKey && event.getEventTime() == lastIcEventTime) {
                 return true; // Already consumed via InputConnection.sendKeyEvent.
             }
             if (isEditKey(code)) return handleEditKey(code);
-            if (event.getDeviceId() != KeyCharacterMap.VIRTUAL_KEYBOARD && !isSystemKey(code)) {
-                messages.add("pkey:" + code + ":1:" + (event.getRepeatCount() > 0 ? 1 : 0));
-                return true;
-            }
             return super.onKeyDown(code, event);
         }
 
         @Override public boolean onKeyUp(int code, KeyEvent event) {
-            if (isEditKey(code)) return true;
-            if (event.getDeviceId() != KeyCharacterMap.VIRTUAL_KEYBOARD && !isSystemKey(code)) {
-                messages.add("pkey:" + code + ":0:0");
-                return true;
+            if (event != null && event.getDeviceId() != KeyCharacterMap.VIRTUAL_KEYBOARD) {
+                return false;
             }
+            if (isEditKey(code)) return true;
             return super.onKeyUp(code, event);
         }
 
@@ -794,7 +968,7 @@ public final class RemoteEditor implements Runnable {
 
             @Override public boolean commitText(CharSequence text, int position) {
                 if (text != null && (text.toString().equals("\n") || text.toString().equals("\r"))) {
-                    messages.add("key:enter");
+                    postEvent("key:enter");
                     return true;
                 }
                 return DirectField.this.runEdit(() -> base.commitText(text, position));
@@ -823,16 +997,25 @@ public final class RemoteEditor implements Runnable {
                 if (isComposing()) {
                     DirectField.this.runEdit(() -> base.finishComposingText());
                 } else {
-                    messages.add("key:enter");
+                    postEvent("key:enter");
                 }
                 return true;
             }
 
             @Override public boolean sendKeyEvent(KeyEvent event) {
                 int code = event.getKeyCode();
+                boolean virtualIme = event.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD;
                 if (!isEditKey(code)) {
-                    // Unhandled keys (arrows, Tab, function keys, ...) stay standard.
-                    return super.sendKeyEvent(event);
+                    // pkey is strictly an IME explicit delegation fallback for virtual
+                    // keyboard device (-1). Physical hardware keys never take this path
+                    // (matches input_router::java_ime_delegate_key_allowed).
+                    if (virtualIme) {
+                        int down = event.getAction() == KeyEvent.ACTION_UP ? 0 : 1;
+                        int repeat = event.getRepeatCount() > 0 ? 1 : 0;
+                        postEvent("pkey:" + code + ":" + down + ":" + repeat);
+                        return true;
+                    }
+                    return false;
                 }
                 DirectField.this.lastIcEventTime = event.getEventTime();
                 DirectField.this.lastIcKey = code;
@@ -843,55 +1026,107 @@ public final class RemoteEditor implements Runnable {
     }
 
     private View directBar() {
-        LinearLayout bar = new LinearLayout(activity);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(0xff131923);
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xff131923);
+        root.setPadding(dp(8), dp(4), dp(8), dp(4));
+
+        LinearLayout row = new LinearLayout(activity);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(row, new LinearLayout.LayoutParams(-1, -2));
+
+        DirectField directField = new DirectField();
+        directField.setAlpha(1f);
+        directField.setSingleLine(true);
+        directField.setTextSize(14f);
+        directField.setHint(UiStrings.directToRemote());
+        directField.setHintTextColor(MUTED_TEXT);
+        directField.setTextColor(0xffffffff);
+        directField.setBackgroundColor(0xff1d2635);
+        directField.setPadding(dp(10), 0, dp(10), 0);
+        directField.setImeOptions(EditorInfo.IME_FLAG_NO_FULLSCREEN
+                | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING | EditorInfo.IME_ACTION_NONE);
+        directField.setOnTouchListener((v, ev) -> {
+            if (ev != null && ev.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+                android.view.inputmethod.InputMethodManager imm = imm();
+                if (imm != null) {
+                    imm.showSoftInput(v, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+                }
+            }
+            return false;
+        });
+        row.addView(directField, new LinearLayout.LayoutParams(0, dp(48), 1f));
+
+        sendButton = null;
+        passwordButton = null;
+        eyeButton = null;
+        clearButton = null;
+        remoteLabelView = null;
+        remoteEscButton = null;
+        remoteEnterButton = null;
+        remoteBackspaceButton = button(row,
+                remoteKeyLabel(UiStrings.backspace(), "远端", "Remote"),
+                UiStrings.remoteBackspaceDesc(), WARN_TEXT, v -> postEvent("key:bs"));
+        closeButton = button(row, UiStrings.done(), UiStrings.closeKeyboard(),
+                ACCENT_TEXT, v -> dismissFromUser());
+        field = directField;
+
         noteView = new TextView(activity);
         noteView.setTextSize(12);
-        noteView.setMaxLines(3);
+        noteView.setMaxLines(2);
         noteView.setTextColor(MUTED_TEXT);
-        noteView.setPadding(dp(12), dp(4), dp(4), dp(4));
-        bar.addView(noteView, new LinearLayout.LayoutParams(0, -2, 1f));
-        remoteBackspaceButton = button(bar, UiStrings.backspace(), UiStrings.remoteBackspaceDesc(),
-                ACCENT_TEXT, v -> messages.add("key:bs"));
-        remoteEnterButton = button(bar, UiStrings.enter(), UiStrings.remoteEnterDesc(),
-                ACCENT_TEXT, v -> messages.add("key:enter"));
-        closeButton = button(bar, UiStrings.done(), UiStrings.closeKeyboard(),
-                ACCENT_TEXT, v -> dismissFromUser());
-        DirectField directField = new DirectField();
-        directField.setAlpha(0f);
-        bar.addView(directField, new LinearLayout.LayoutParams(1, 1));
-        field = directField;
-        return bar;
+        noteView.setPadding(dp(4), dp(4), dp(4), 0);
+        root.addView(noteView, new LinearLayout.LayoutParams(-1, -2));
+        refreshNote();
+        return root;
     }
 
     @Override public void run() {
+        if (android.os.Looper.myLooper() != activity.getMainLooper()) {
+            activity.runOnUiThread(this);
+            return;
+        }
         if (activity.isFinishing() || activity.isDestroyed()) {
             notifyClosed();
             return;
         }
-        dialog = new Dialog(activity, android.R.style.Theme_Material_Dialog_NoActionBar);
-        dialog.setOnDismissListener(d -> {
-            saveDraftOnClose();
-            clearOpenInstance();
-            if (!closingFromRust) notifyClosed();
+        FrameLayout content = (FrameLayout) activity.getWindow().getDecorView()
+                .findViewById(android.R.id.content);
+        if (content == null) {
+            notifyClosed();
+            return;
+        }
+        WeakReference<RemoteEditor> oldRef = openInstance;
+        RemoteEditor old = oldRef == null ? null : oldRef.get();
+        if (old != null && old != this) old.close();
+
+        closingFromRust = false;
+        explicitHide = false;
+        notifiedClosed.set(false);
+        activity.getWindow().setSoftInputMode(LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                | LayoutParams.SOFT_INPUT_STATE_UNCHANGED);
+
+        View root = direct ? directBar() : segmentBar();
+        barRoot = root;
+        root.setClickable(true);
+        root.setFocusable(false);
+        root.setFocusableInTouchMode(false);
+        root.setElevation(dp(12));
+        root.setLayoutParams(new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+        root.setOnApplyWindowInsetsListener((v, in) -> {
+            updateBarInsets(in);
+            return in; // never consume insets
         });
-        dialog.setCanceledOnTouchOutside(direct);
-        Window window = dialog.getWindow();
-        window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        window.clearFlags(LayoutParams.FLAG_DIM_BEHIND);
-        window.setGravity(Gravity.BOTTOM);
-        window.setSoftInputMode(LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-                | LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-        dialog.setContentView(direct ? directBar() : segmentBar());
-        window.setLayout(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        field.requestFocus();
-        dialog.show();
+        content.addView(root);
         openInstance = new WeakReference<>(this);
-        field.post(() -> {
-            if (dialog != null && dialog.isShowing() && field != null) {
-                activity.getSystemService(android.view.inputmethod.InputMethodManager.class)
-                        .showSoftInput(field, 0);
+        field.setOnFocusChangeListener(focusKeepListener());
+        root.requestApplyInsets();
+        root.post(() -> {
+            if (closingFromRust || field == null || barRoot == null) return;
+            field.requestFocus();
+            android.view.inputmethod.InputMethodManager imm = imm();
+            if (imm != null) {
+                imm.showSoftInput(field, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
             }
         });
     }

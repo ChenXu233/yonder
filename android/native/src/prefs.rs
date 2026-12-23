@@ -134,6 +134,10 @@ pub struct Preferences {
     /// the remote caret, false collects a string in a field and sends it
     /// whole. Also a habit, so it is kept the same way.
     pub direct_typing: bool,
+    /// Secure-keyboard compatibility mode for the local sign-in password:
+    /// inputType stays plain text (no `0x90` visible-password variation) while
+    /// local masking and cut/copy restrictions stay enforced.
+    pub secure_keyboard_compat: bool,
     /// Playback volume in percent (0..=200, 100 = unity gain).
     pub audio_volume: u8,
     pub audio_muted: bool,
@@ -205,6 +209,7 @@ impl Default for Preferences {
             two_finger_right: true,
             gesture_haptics: true,
             direct_typing: true,
+            secure_keyboard_compat: false,
             audio_volume: 100,
             audio_muted: false,
             clipboard_sync: true,

@@ -29,6 +29,15 @@ public final class InsetsBridge {
     private InsetsBridge() {
     }
 
+    private static native void nativeInsetsWake();
+
+    private static void wakeNative() {
+        try {
+            nativeInsetsWake();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
     private interface Reader {
         float[] read(WindowInsets in, Context ctx);
     }
@@ -276,6 +285,7 @@ public final class InsetsBridge {
         float[] next = r.read(in, appContext);
         next[23] = animating ? 1f : 0f;
         snapshot = next;
+        wakeNative();
     }
 
     private static void fillScale(float[] out, Context ctx) {

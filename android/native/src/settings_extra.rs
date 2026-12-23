@@ -31,6 +31,7 @@ pub struct ExtraSettings {
     pub trackpad_sensitivity: f32,
     pub trackpad_accel: u8,
     pub trackpad_natural_scroll: bool,
+    pub secure_keyboard_compat: bool,
 }
 
 impl ExtraSettings {
@@ -56,6 +57,7 @@ impl ExtraSettings {
             ),
             trackpad_accel: prefs.trackpad_accel.min(2),
             trackpad_natural_scroll: prefs.trackpad_natural_scroll,
+            secure_keyboard_compat: prefs.secure_keyboard_compat,
         }
     }
 
@@ -76,6 +78,7 @@ impl ExtraSettings {
             crate::prefs::clean_trackpad_sensitivity(self.trackpad_sensitivity);
         prefs.trackpad_accel = self.trackpad_accel.min(2);
         prefs.trackpad_natural_scroll = self.trackpad_natural_scroll;
+        prefs.secure_keyboard_compat = self.secure_keyboard_compat;
 
         stream.codec = self.codec;
         stream.hdr = self.hdr;
@@ -363,6 +366,16 @@ pub fn show_extra_category(
             .on_hover_text("触控板提示");
         },
     );
+
+    crate::ui::settings::settings_group(ui, "本地键盘", "", |ui| {
+        ui::switch_row(
+            ui,
+            "安全键盘兼容模式",
+            "部分国产系统的密码安全键盘会劫持输入框：开启后改用普通文本类型接收密码（无 0x90 变体），本地掩码、禁联想与禁剪切复制保持不变",
+            &mut s.secure_keyboard_compat,
+            true,
+        );
+    });
 
     crate::ui::settings::settings_group(ui, "剪贴板", "", |ui| {
         ui::switch_row(
