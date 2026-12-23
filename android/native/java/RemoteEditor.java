@@ -24,8 +24,8 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.lang.ref.WeakReference;
 import java.util.Arrays;
-import java.util.Locale;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -55,6 +55,7 @@ public final class RemoteEditor implements Runnable {
 
     private static String savedSegmentDraft = "";
     private static boolean segmentPasswordMode = false;
+    private static volatile WeakReference<RemoteEditor> openInstance;
 
     /** Truncate to at most {@code maxUnits} UTF-16 code units on codepoint boundary. */
     private static int utf16PrefixEnd(CharSequence s, int start, int end, int maxUnits) {
@@ -132,10 +133,6 @@ public final class RemoteEditor implements Runnable {
                 || code == KeyEvent.KEYCODE_ESCAPE;
     }
 
-    private static String tr(String zh, String en) {
-        return "zh".equals(Locale.getDefault().getLanguage()) ? zh : en;
-    }
-
     /** Codepoint-safe UTF-16 limit filter: never splits a surrogate pair. */
     private static final InputFilter UTF16_LIMIT = new InputFilter() {
         @Override public CharSequence filter(CharSequence source, int start, int end,
@@ -170,12 +167,18 @@ public final class RemoteEditor implements Runnable {
     private Button sendButton;
     private Button passwordButton;
     private Button eyeButton;
+    private Button closeButton;
+    private Button remoteBackspaceButton;
+    private Button remoteEnterButton;
+    private Button remoteEscButton;
+    private Button clearButton;
+    private TextView remoteLabelView;
     private TextView noteView;
 
     private boolean passwordMode;
     private boolean revealed = false;
     private long sendSeq = 1;
-    private String localError = "";
+    private int localErrorKind = 0;
 
     public RemoteEditor(Activity activity, boolean clipboard, boolean direct) {
         this.activity = activity;
@@ -192,7 +195,60 @@ public final class RemoteEditor implements Runnable {
         activity.runOnUiThread(() -> {
             saveDraftOnClose();
             if (dialog != null && dialog.isShowing()) dialog.dismiss();
+            clearOpenInstance();
         });
+    }
+
+    private void clearOpenInstance() {
+        WeakReference<RemoteEditor> ref = openInstance;
+        if (ref != null && ref.get() == this) openInstance = null;
+    }
+
+    /** Re-apply UiStrings to visible labels/buttons/status without touching draft or selection. */
+    public void refreshStrings() {
+        if (android.os.Looper.myLooper() != activity.getMainLooper()) {
+            activity.runOnUiThread(this::refreshStrings);
+            return;
+        }
+        if (sendButton != null) {
+            sendButton.setText(UiStrings.send());
+            sendButton.setContentDescription(UiStrings.sendDraftToRemote());
+        }
+        if (closeButton != null) {
+            closeButton.setText(direct ? UiStrings.done() : UiStrings.close());
+            closeButton.setContentDescription(
+                    direct ? UiStrings.closeKeyboard() : UiStrings.closeKeyboardDraftDesc());
+        }
+        if (remoteBackspaceButton != null) {
+            remoteBackspaceButton.setText(UiStrings.backspace());
+            remoteBackspaceButton.setContentDescription(
+                    direct ? UiStrings.remoteBackspaceDesc() : UiStrings.remoteBackspaceNoDraftDesc());
+        }
+        if (remoteEnterButton != null) {
+            remoteEnterButton.setText(UiStrings.enter());
+            remoteEnterButton.setContentDescription(
+                    direct ? UiStrings.remoteEnterDesc() : UiStrings.remoteEnterNoDraftDesc());
+        }
+        if (remoteEscButton != null) {
+            remoteEscButton.setText(UiStrings.esc());
+            remoteEscButton.setContentDescription(UiStrings.remoteEscDesc());
+        }
+        if (clearButton != null) {
+            clearButton.setText(UiStrings.clear());
+            clearButton.setContentDescription(UiStrings.clearDraftDesc());
+        }
+        if (remoteLabelView != null) {
+            remoteLabelView.setText(UiStrings.remoteKeysLabel());
+        }
+        if (!direct) updateSegmentButtons();
+        refreshNote();
+    }
+
+    /** Called from Rust (via JNI) after language tag changes to refresh open keyboard UI. */
+    public static void refreshOpenDialogs() {
+        WeakReference<RemoteEditor> ref = openInstance;
+        RemoteEditor current = ref == null ? null : ref.get();
+        if (current != null) current.refreshStrings();
     }
 
     /** Called from Rust (via JNI) with queue count / failure notice. */
@@ -240,9 +296,18 @@ public final class RemoteEditor implements Runnable {
         revealed = false;
     }
 
-    private void showLocalError(String reason) {
-        localError = reason;
+    private void showLocalError(int kind) {
+        localErrorKind = kind;
         activity.runOnUiThread(this::refreshNote);
+    }
+
+    private String localErrorText() {
+        switch (localErrorKind) {
+            case 1: return UiStrings.composingWaitError();
+            case 2: return UiStrings.draftTooLongError();
+            case 3: return UiStrings.draftControlCharError();
+            default: return "";
+        }
     }
 
     // ------------------------------------------------------------------ Segment
@@ -280,45 +345,43 @@ public final class RemoteEditor implements Runnable {
             sendButton.setAlpha(hasDraft ? 1f : 0.45f);
         }
         if (passwordButton != null) {
-            passwordButton.setText(passwordMode ? tr("密码：开", "Pwd: ON") : tr("密码：关", "Pwd: OFF"));
+            passwordButton.setText(passwordMode ? UiStrings.passwordModeOn() : UiStrings.passwordModeOff());
             passwordButton.setContentDescription(
-                    passwordMode ? tr("关闭密码输入模式", "Disable password mode")
-                            : tr("开启密码输入模式", "Enable password mode"));
+                    passwordMode ? UiStrings.disablePasswordMode() : UiStrings.enablePasswordMode());
         }
         if (eyeButton != null) {
             eyeButton.setEnabled(passwordMode);
             eyeButton.setAlpha(passwordMode ? 1f : 0.45f);
-            String label = !passwordMode ? tr("显隐", "Eye")
-                    : (revealed ? tr("隐藏", "Hide") : tr("显示", "Show"));
+            String label = !passwordMode ? UiStrings.eyeIdle()
+                    : (revealed ? UiStrings.hide() : UiStrings.show());
             eyeButton.setText(label);
-            eyeButton.setContentDescription(!passwordMode ? tr("密码模式显隐（先开启密码模式）", "Password visibility")
-                    : (revealed ? tr("隐藏密码", "Hide password") : tr("显示密码", "Show password")));
+            eyeButton.setContentDescription(!passwordMode ? UiStrings.eyeDisabledDesc()
+                    : (revealed ? UiStrings.hidePasswordDesc() : UiStrings.showPasswordDesc()));
         }
     }
 
     private void refreshNote() {
         if (noteView == null) return;
+        String localError = localErrorText();
         StringBuilder sb = new StringBuilder();
-        String perm = clipboard
-                ? tr("远端剪贴板可用", "remote clipboard ready")
-                : tr("无远端剪贴板权限", "no remote clipboard permission");
+        String perm = clipboard ? UiStrings.clipboardReady() : UiStrings.noClipboardPermission();
         boolean error = false;
         if (direct) {
-            sb.append(tr("直输到远端", "Direct to remote")).append(" · ").append(perm);
+            sb.append(UiStrings.directToRemote()).append(" · ").append(perm);
             if (!localError.isEmpty()) {
                 sb.append('\n').append(localError);
                 error = true;
             } else if (!statusFromRust.isEmpty()) {
                 sb.append('\n').append(statusFromRust);
-                error = statusFromRust.contains(tr("失败", "fail")) || statusFromRust.contains(tr("超时", "timed"));
+                error = UiStrings.statusLooksLikeError(statusFromRust);
             } else {
-                sb.append('\n').append(tr("组字上屏后发送；关闭键盘不发送草稿", "Sent on commit; closing never sends drafts"));
+                sb.append('\n').append(UiStrings.directIdleHint());
             }
         } else {
             int len = field != null ? field.getText().length() : 0;
             String mode = passwordMode
-                    ? (revealed ? tr("密码模式(显示中)", "Password(visible)") : tr("密码模式(掩码)", "Password(masked)"))
-                    : tr("整段输入", "Segment");
+                    ? (revealed ? UiStrings.passwordModeVisibleNote() : UiStrings.passwordModeMaskedNote())
+                    : UiStrings.segmentModeLabel();
             sb.append(mode).append(" · ").append(perm).append(" · ").append(len).append("/").append(MAX_UTF16);
             if (!localError.isEmpty()) {
                 sb.append('\n').append(localError);
@@ -326,8 +389,7 @@ public final class RemoteEditor implements Runnable {
             } else if (!statusFromRust.isEmpty()) {
                 sb.append('\n').append(statusFromRust);
             } else {
-                sb.append('\n').append(tr("纯 ASCII 按键直发不占剪贴板；非 ASCII 走剪贴板将覆盖远端剪贴板",
-                        "ASCII uses HID keys; non-ASCII pastes over remote clipboard"));
+                sb.append('\n').append(UiStrings.segmentIdleHint());
             }
         }
         noteView.setText(sb.toString());
@@ -340,7 +402,7 @@ public final class RemoteEditor implements Runnable {
         segmentPasswordMode = passwordMode;
         revealed = false;
         applySegmentInputType();
-        localError = "";
+        localErrorKind = 0;
         field.requestFocus();
         updateSegmentButtons();
         refreshNote();
@@ -359,7 +421,7 @@ public final class RemoteEditor implements Runnable {
         if (field == null) return;
         Editable editable = field.getText();
         if (BaseInputConnection.getComposingSpanStart(editable) >= 0) {
-            showLocalError(tr("请先让输入法上屏候选文字，再整段发送", "Finish keyboard composing before sending"));
+            showLocalError(1);
             return;
         }
         String text = editable.toString();
@@ -368,19 +430,18 @@ public final class RemoteEditor implements Runnable {
             return; // Empty send is disabled at both UI and logic level (never LF).
         }
         if (text.length() > MAX_UTF16) {
-            showLocalError(tr("草稿超过 4096 个 UTF-16 码元上限", "Draft exceeds 4096 UTF-16 code units"));
+            showLocalError(2);
             return;
         }
         if (hasControl(text)) {
-            showLocalError(tr("草稿含换行或控制字符，未发送（换行请用“远端按键”里的回车）",
-                    "Draft has newline/control characters; use remote Enter for line breaks"));
+            showLocalError(3);
             return;
         }
         long seq = sendSeq++;
         messages.add("send:" + seq + ":" + text);
         field.setText("");
         if (!passwordMode) savedSegmentDraft = "";
-        localError = "";
+        localErrorKind = 0;
         updateSegmentButtons();
         refreshNote();
     }
@@ -412,7 +473,7 @@ public final class RemoteEditor implements Runnable {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override public void afterTextChanged(Editable s) {
-                if (!localError.isEmpty()) localError = "";
+                if (localErrorKind != 0) localErrorKind = 0;
                 updateSegmentButtons();
                 refreshNote();
             }
@@ -425,9 +486,9 @@ public final class RemoteEditor implements Runnable {
         });
         row1.addView(field, new LinearLayout.LayoutParams(0, dp(48), 1f));
 
-        sendButton = button(row1, tr("发送", "Send"), tr("发送草稿到远端", "Send draft to remote"),
+        sendButton = button(row1, UiStrings.send(), UiStrings.sendDraftToRemote(),
                 ACCENT_TEXT, v -> sendSegment());
-        button(row1, tr("关闭", "Close"), tr("关闭键盘（草稿按规则保留或清空）", "Close keyboard"),
+        closeButton = button(row1, UiStrings.close(), UiStrings.closeKeyboardDraftDesc(),
                 MUTED_TEXT, v -> dismissFromUser());
 
         // Remote keys live in their own labelled row and never edit the local draft.
@@ -436,18 +497,18 @@ public final class RemoteEditor implements Runnable {
         LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(-1, -2);
         r2lp.setMargins(0, dp(4), 0, 0);
         root.addView(row2, r2lp);
-        TextView remoteLabel = new TextView(activity);
-        remoteLabel.setText(tr("远端按键", "Remote keys"));
-        remoteLabel.setTextSize(12);
-        remoteLabel.setTextColor(WARN_TEXT);
-        remoteLabel.setGravity(Gravity.CENTER_VERTICAL);
-        remoteLabel.setPadding(dp(4), 0, dp(4), 0);
-        row2.addView(remoteLabel, new LinearLayout.LayoutParams(-2, dp(48)));
-        button(row2, tr("退格", "Bksp"), tr("远端退格（不改本地草稿）", "Remote backspace (not local draft)"),
+        remoteLabelView = new TextView(activity);
+        remoteLabelView.setText(UiStrings.remoteKeysLabel());
+        remoteLabelView.setTextSize(12);
+        remoteLabelView.setTextColor(WARN_TEXT);
+        remoteLabelView.setGravity(Gravity.CENTER_VERTICAL);
+        remoteLabelView.setPadding(dp(4), 0, dp(4), 0);
+        row2.addView(remoteLabelView, new LinearLayout.LayoutParams(-2, dp(48)));
+        remoteBackspaceButton = button(row2, UiStrings.backspace(), UiStrings.remoteBackspaceNoDraftDesc(),
                 WARN_TEXT, v -> messages.add("key:bs"));
-        button(row2, tr("回车", "Enter"), tr("远端回车（不改本地草稿）", "Remote Enter (not local draft)"),
+        remoteEnterButton = button(row2, UiStrings.enter(), UiStrings.remoteEnterNoDraftDesc(),
                 WARN_TEXT, v -> messages.add("key:enter"));
-        button(row2, tr("Esc", "Esc"), tr("远端 Esc", "Remote Esc"),
+        remoteEscButton = button(row2, UiStrings.esc(), UiStrings.remoteEscDesc(),
                 WARN_TEXT, v -> messages.add("key:esc"));
 
         // Password mode, reveal eye and explicit Clear.
@@ -456,15 +517,15 @@ public final class RemoteEditor implements Runnable {
         LinearLayout.LayoutParams r3lp = new LinearLayout.LayoutParams(-1, -2);
         r3lp.setMargins(0, dp(4), 0, 0);
         root.addView(row3, r3lp);
-        passwordButton = button(row3, "", tr("切换密码模式", "Toggle password mode"),
+        passwordButton = button(row3, "", UiStrings.togglePasswordModeDesc(),
                 ACCENT_TEXT, v -> togglePasswordMode());
-        eyeButton = button(row3, "", tr("显示或隐藏密码", "Toggle password visibility"),
+        eyeButton = button(row3, "", UiStrings.togglePasswordVisibilityDesc(),
                 ACCENT_TEXT, v -> toggleReveal());
-        button(row3, tr("清空", "Clear"), tr("清空本地草稿", "Clear local draft"),
+        clearButton = button(row3, UiStrings.clear(), UiStrings.clearDraftDesc(),
                 MUTED_TEXT, v -> {
                     if (field != null) field.setText("");
                     savedSegmentDraft = "";
-                    localError = "";
+                    localErrorKind = 0;
                     updateSegmentButtons();
                     refreshNote();
                 });
@@ -791,11 +852,11 @@ public final class RemoteEditor implements Runnable {
         noteView.setTextColor(MUTED_TEXT);
         noteView.setPadding(dp(12), dp(4), dp(4), dp(4));
         bar.addView(noteView, new LinearLayout.LayoutParams(0, -2, 1f));
-        button(bar, tr("退格", "Bksp"), tr("远端退格", "Remote backspace"),
+        remoteBackspaceButton = button(bar, UiStrings.backspace(), UiStrings.remoteBackspaceDesc(),
                 ACCENT_TEXT, v -> messages.add("key:bs"));
-        button(bar, tr("回车", "Enter"), tr("远端回车", "Remote enter"),
+        remoteEnterButton = button(bar, UiStrings.enter(), UiStrings.remoteEnterDesc(),
                 ACCENT_TEXT, v -> messages.add("key:enter"));
-        button(bar, tr("完成", "Done"), tr("完成并收起键盘", "Close keyboard"),
+        closeButton = button(bar, UiStrings.done(), UiStrings.closeKeyboard(),
                 ACCENT_TEXT, v -> dismissFromUser());
         DirectField directField = new DirectField();
         directField.setAlpha(0f);
@@ -812,6 +873,7 @@ public final class RemoteEditor implements Runnable {
         dialog = new Dialog(activity, android.R.style.Theme_Material_Dialog_NoActionBar);
         dialog.setOnDismissListener(d -> {
             saveDraftOnClose();
+            clearOpenInstance();
             if (!closingFromRust) notifyClosed();
         });
         dialog.setCanceledOnTouchOutside(direct);
@@ -825,6 +887,7 @@ public final class RemoteEditor implements Runnable {
         window.setLayout(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         field.requestFocus();
         dialog.show();
+        openInstance = new WeakReference<>(this);
         field.post(() -> {
             if (dialog != null && dialog.isShowing() && field != null) {
                 activity.getSystemService(android.view.inputmethod.InputMethodManager.class)
