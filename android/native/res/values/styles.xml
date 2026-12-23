@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Yonder launch window theme. Colors mirror ui/theme.rs so cold start never
+     flashes a white/black frame that differs from the egui canvas:
+     BG = Color32::from_rgb(22, 26, 33) (#161A21), ACCENT = rgb(0, 153, 147) (#009993). -->
+<resources>
+    <style name="YonderTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF161A21</item>
+        <item name="android:statusBarColor">#FF161A21</item>
+        <item name="android:navigationBarColor">#FF161A21</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:colorAccent">#FF009993</item>
+    </style>
+</resources>
