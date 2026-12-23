@@ -37,6 +37,7 @@ pub fn note_response(ctx: &egui::Context, response: &egui::Response) {
 #[derive(Clone, Debug, PartialEq)]
 enum FieldMsg {
     Closed,
+    BackClosed,
     Enter,
     Backspace,
     DeleteSurrounding {
@@ -66,6 +67,7 @@ fn parse_message(line: &str) -> Option<FieldMsg> {
     let line = line.trim_end_matches('\r');
     match line {
         "closed" => return Some(FieldMsg::Closed),
+        "back_closed" => return Some(FieldMsg::BackClosed),
         "enter" => return Some(FieldMsg::Enter),
         "pre_clear" => return Some(FieldMsg::PreeditClear),
         _ => {}
@@ -132,7 +134,7 @@ fn key_press(key: Key, modifiers: Modifiers) -> Event {
 
 fn msg_to_event(msg: &FieldMsg) -> Option<Event> {
     match msg {
-        FieldMsg::Closed => None,
+        FieldMsg::Closed | FieldMsg::BackClosed => None,
         FieldMsg::Enter => Some(key_press(Key::Enter, Modifiers::NONE)),
         FieldMsg::Backspace => Some(key_press(Key::Backspace, Modifiers::NONE)),
         FieldMsg::DeleteSurrounding { before, after } => {
@@ -168,31 +170,37 @@ fn msg_to_event(msg: &FieldMsg) -> Option<Event> {
     }
 }
 
+/// Why the local IME session closed during a polled batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseReason {
+    None,
+    Focus,
+    Back,
+}
+
 /// Batches a raw newline-joined poll string into egui events.
-/// Returns `(events, close_requested)` — events before "closed" are kept,
+/// Returns `(events, close_reason)` — events before "closed"/"back_closed" are kept,
 /// anything after a close notification belongs to an already dead session.
-fn events_from_batch(raw: &str) -> (Vec<Event>, bool) {
+fn events_from_batch(raw: &str) -> (Vec<Event>, CloseReason) {
     let mut events = Vec::new();
-    let mut close = false;
     for line in raw.lines() {
         if line.is_empty() {
             continue;
         }
-        if close {
-            break;
-        }
         let Some(msg) = parse_message(line) else {
             continue;
         };
-        if matches!(msg, FieldMsg::Closed) {
-            close = true;
-            break;
-        }
-        if let Some(ev) = msg_to_event(&msg) {
-            events.push(ev);
+        match msg {
+            FieldMsg::Closed => return (events, CloseReason::Focus),
+            FieldMsg::BackClosed => return (events, CloseReason::Back),
+            _ => {
+                if let Some(ev) = msg_to_event(&msg) {
+                    events.push(ev);
+                }
+            }
         }
     }
-    (events, close)
+    (events, CloseReason::None)
 }
 
 /// Shrink a rectangle's bottom edge by `inset_points`, keeping a minimum
@@ -212,6 +220,7 @@ pub struct LocalIme {
     paste_for: Option<egui::Id>,
     pending: Vec<Event>,
     last_cursor_px: (f32, f32),
+    consumed_back: bool,
 }
 
 impl Default for LocalIme {
@@ -223,6 +232,7 @@ impl Default for LocalIme {
             paste_for: None,
             pending: Vec::new(),
             last_cursor_px: (0.0, 0.0),
+            consumed_back: false,
         }
     }
 }
@@ -230,6 +240,29 @@ impl Default for LocalIme {
 impl LocalIme {
     pub fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Whether this frame's `poll_input` already handled a Back that closed the
+    /// soft keyboard, so page Back handling must not navigate a second time.
+    pub fn consumed_back_this_frame(&self) -> bool {
+        self.consumed_back
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_consumed_back_for_test(&mut self, value: bool) {
+        self.consumed_back = value;
+    }
+
+    /// Whether the soft keyboard is currently visible (not merely focused once).
+    pub fn keyboard_visible(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.bridge.as_ref().is_some_and(|b| b.ime_visible())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.is_active()
+        }
     }
 
     /// Pixels of keyboard occlusion at the bottom of the window (0 when the
@@ -251,6 +284,7 @@ impl LocalIme {
     /// Start-of-UI pass: deliver Java IME messages into egui's input events
     /// before TextEdit widgets run so they are consumed in this same pass.
     pub fn poll_input(&mut self, ctx: &egui::Context, native: Native, remote_editor_open: bool) {
+        self.consumed_back = false;
         if self.active.is_some() && !self.pending.is_empty() {
             let pending = std::mem::take(&mut self.pending);
             ctx.input_mut(|i| i.events.extend(pending));
@@ -268,13 +302,21 @@ impl LocalIme {
             if let Some(bridge) = &self.bridge {
                 let raw = bridge.poll();
                 if !raw.is_empty() {
-                    let (events, close) = events_from_batch(&raw);
+                    let (events, close_reason) = events_from_batch(&raw);
                     if !events.is_empty() {
                         ctx.input_mut(|i| i.events.extend(events));
                     }
-                    if close {
-                        self.stop(native, ctx, true);
-                        return;
+                    match close_reason {
+                        CloseReason::None => {}
+                        CloseReason::Focus => {
+                            self.stop(native, ctx, true);
+                            return;
+                        }
+                        CloseReason::Back => {
+                            self.consumed_back = true;
+                            self.stop(native, ctx, true);
+                            return;
+                        }
                     }
                 }
             }
@@ -662,6 +704,21 @@ mod android_bridge {
                 .unwrap_or(0)
         }
 
+        pub fn ime_visible(&self) -> bool {
+            self.vm
+                .attach_current_thread(|env| -> jni::errors::Result<bool> {
+                    Ok(env
+                        .call_method(
+                            self.object.as_obj(),
+                            jni_str!("imeVisible"),
+                            jni_sig!("()Z"),
+                            &[],
+                        )?
+                        .z()?)
+                })
+                .unwrap_or(false)
+        }
+
         pub fn clipboard_text(&self) -> String {
             self.vm
                 .attach_current_thread(|env| -> jni::errors::Result<String> {
@@ -695,7 +752,7 @@ mod tests {
     fn parses_chinese_and_emoji_preedit_and_commit() {
         let raw = format!("pre:{}:1:2\ntext:{}\n", b64("你好"), b64("世界🌏"));
         let (events, close) = events_from_batch(&raw);
-        assert!(!close);
+        assert_eq!(close, CloseReason::None);
         assert_eq!(events.len(), 2);
         assert!(
             matches!(&events[0], Event::Ime(ImeEvent::Preedit { text, active_range_chars: Some(r) }) if text == "你好" && *r == (1..2))
@@ -720,9 +777,23 @@ mod tests {
     fn close_keeps_prior_commits_and_drops_later_lines() {
         let raw = format!("text:{}\nclosed\ntext:{}\n", b64("a"), b64("b"));
         let (events, close) = events_from_batch(&raw);
-        assert!(close);
+        assert_eq!(close, CloseReason::Focus);
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0], Event::Ime(ImeEvent::Commit(t)) if t == "a"));
+
+        let raw = format!("text:{}\nback_closed\nenter\ntext:{}\n", b64("x"), b64("y"));
+        let (events, close) = events_from_batch(&raw);
+        assert_eq!(close, CloseReason::Back);
+        assert_eq!(events.len(), 1, "back_closed emits no key event of its own");
+        assert!(matches!(&events[0], Event::Ime(ImeEvent::Commit(t)) if t == "x"));
+    }
+
+    #[test]
+    fn default_local_ime_reports_no_consumed_back_or_keyboard() {
+        let ime = LocalIme::default();
+        assert!(!ime.consumed_back_this_frame());
+        assert!(!ime.keyboard_visible());
+        assert!(!ime.is_active());
     }
 
     #[test]
@@ -767,6 +838,6 @@ mod tests {
     fn malformed_lines_are_ignored() {
         let (events, close) = events_from_batch("pre:not-base64:0:1\ndel:abc\nkey:F99\nunknown\n");
         assert!(events.is_empty());
-        assert!(!close);
+        assert_eq!(close, CloseReason::None);
     }
 }

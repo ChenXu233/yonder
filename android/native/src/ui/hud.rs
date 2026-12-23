@@ -58,6 +58,11 @@ impl Hud {
         self.show_at(Instant::now());
     }
 
+    /// Hide the controls immediately, without toggling or running a timer.
+    pub fn hide(&mut self) {
+        self.visible = false;
+    }
+
     /// [`Self::show`] with the clock handed in.
     pub fn show_at(&mut self, now: Instant) {
         self.visible = true;

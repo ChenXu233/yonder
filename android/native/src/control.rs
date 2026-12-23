@@ -1715,7 +1715,8 @@ mod tests {
             assert!(app.latched.usages().is_empty());
         }
 
-        // 3) handle_back on viewer.back layer releases and keeps session; next back closes.
+        // 3) handle_back on viewer releases inputs and never disconnects; explicit
+        //    leave-session entry disconnects after releasing everything on the wire.
         {
             let mut s = Session::new();
             let mut app = crate::ControllerApp::load(None);
@@ -1750,19 +1751,23 @@ mod tests {
             assert_eq!(
                 app.screen,
                 crate::Screen::Viewer,
-                "first back dismisses chrome layer"
+                "Back in viewer never closes the session"
             );
-            assert!(!app.chrome.visible());
+            assert_eq!(
+                app.last_back_action,
+                Some(crate::back::BackAction::CancelUnconfirmedGesture),
+                "active finger/gesture is cancelled before HUD layers"
+            );
             assert!(app.control.is_some());
+            assert!(app.video_texture.is_some());
             assert!(app.gesture.local_contacts_empty());
             assert!(app.latched.usages().is_empty());
             s.flush();
-            assert_eq!(s.host.mask, 0, "viewer.back branch released remote buttons");
+            assert_eq!(s.host.mask, 0, "Back layer released remote buttons");
 
-            // Hold again, then back when no layer is left -> close_session.
+            // Hold again, then explicit request_leave_session -> disconnect.
             hold_mouse_and_touch(&mut app, &mut s, &ctx, &texture, screen);
-            let mut frame = ctx.run_ui(back_input(), |ui| app.handle_back(ui.ctx()));
-            frame.textures_delta.clear();
+            app.request_leave_session(crate::back::LeaveTarget::Device, &ctx);
             assert_eq!(app.screen, crate::Screen::Device);
             assert!(app.control.is_none(), "close_session took control");
             assert!(app.gesture.local_contacts_empty());

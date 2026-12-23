@@ -95,6 +95,66 @@ impl crate::ControllerApp {
                     .show(ui, |ui| {
                         action = ui::devices::detail_header(ui, self.refreshing);
                     });
+                if self.file_manager.is_some() {
+                    let language_en = matches!(
+                        farwing_client_core::i18n::language(),
+                        farwing_client_core::i18n::Language::En
+                    );
+                    let mut back_to_session = false;
+                    let mut disconnect = false;
+                    egui::Panel::bottom("device-background-session-bar")
+                        .frame(
+                            egui::Frame::new()
+                                .fill(ui::theme::SIDEBAR)
+                                .inner_margin(egui::Margin::symmetric(12, 10)),
+                        )
+                        .show(ui, |ui| {
+                            ui.label(if language_en {
+                                "Session kept for background transfers"
+                            } else {
+                                "后台传输/会话仍在继续"
+                            });
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(if language_en {
+                                            "Back to session"
+                                        } else {
+                                            "返回会话"
+                                        })
+                                        .min_size(egui::vec2(120.0, 48.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    back_to_session = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(if language_en {
+                                            "Disconnect session"
+                                        } else {
+                                            "断开会话"
+                                        })
+                                        .min_size(egui::vec2(120.0, 48.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    disconnect = true;
+                                }
+                            });
+                        });
+                    if back_to_session {
+                        self.stop_input();
+                        if self.video.is_some() {
+                            self.screen = crate::Screen::Viewer;
+                        }
+                        self.chrome.show();
+                    }
+                    if disconnect {
+                        let ctx = ui.ctx().clone();
+                        self.request_leave_session(crate::back::LeaveTarget::Device, &ctx);
+                    }
+                }
                 let mut page = ui::devices::DetailPage::default();
                 ui::controls::page_scroll("device-detail").show(ui, |ui| {
                     page = ui::devices::detail_body(
@@ -107,9 +167,9 @@ impl crate::ControllerApp {
                     );
                 });
                 if action.back {
-                    self.pending_link = None;
-                    self.open = None;
-                    self.screen = crate::Screen::Devices;
+                    let ctx = ui.ctx().clone();
+                    self.perform_back(&ctx);
+                    return;
                 }
                 if action.refresh {
                     self.start_refresh();
@@ -443,9 +503,14 @@ impl crate::ControllerApp {
                 if action.interacting || self.editor.is_some() {
                     self.chrome.hold();
                 }
-                if action.close {
-                    self.close_session();
-                    self.screen = crate::Screen::Device;
+                if action.back {
+                    let ctx = ui.ctx().clone();
+                    self.perform_back(&ctx);
+                    return;
+                }
+                if action.leave_session || action.close {
+                    let ctx = ui.ctx().clone();
+                    self.request_leave_session(crate::back::LeaveTarget::Device, &ctx);
                     return;
                 }
                 if action.reconnect {
@@ -773,6 +838,9 @@ impl crate::ControllerApp {
     }
 
     pub(crate) fn settings_screen(&mut self, ui: &mut egui::Ui) {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(crate::ui::settings::rate_draft_open_id(), false);
+        });
         self.pending_link = None;
         let device = self
             .open_device()
@@ -1075,6 +1143,9 @@ impl crate::ControllerApp {
                     }
                 }
 
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(crate::ui::settings::force_commit_draft_id(), false);
+                });
                 if ex_act.open_all_files_settings {
                     self.request_all_files_access();
                 }
@@ -1099,24 +1170,13 @@ impl crate::ControllerApp {
                     };
                 }
                 if header_action.back {
-                    self.settings_subpage = None;
-                    self.settings_notice.clear();
-                    self.screen = if self.video.is_some() || self.connecting {
-                        crate::Screen::Viewer
-                    } else {
-                        crate::Screen::Device
-                    };
+                    self.perform_back(ui.ctx());
                 }
             });
     }
 
-    fn sub_page_back(&mut self) {
-        self.stop_input();
-        self.screen = if self.video.is_some() || self.connecting {
-            crate::Screen::Viewer
-        } else {
-            crate::Screen::Device
-        };
+    fn sub_page_back(&mut self, ctx: &egui::Context) {
+        self.perform_back(ctx);
     }
 
     pub(crate) fn audio_screen(&mut self, ui: &mut egui::Ui) {
@@ -1131,7 +1191,7 @@ impl crate::ControllerApp {
                     });
                 });
                 if back {
-                    self.sub_page_back();
+                    self.sub_page_back(ui.ctx());
                 }
             });
     }
@@ -1144,7 +1204,7 @@ impl crate::ControllerApp {
                 let Some(handle) = self.stream_handle() else {
                     ui.label("当前未连接会话。");
                     if back {
-                        self.sub_page_back();
+                        self.sub_page_back(ui.ctx());
                     }
                     return;
                 };
@@ -1185,7 +1245,7 @@ impl crate::ControllerApp {
                     }
                 });
                 if back {
-                    self.sub_page_back();
+                    self.sub_page_back(ui.ctx());
                     return;
                 }
                 match picker_action {
@@ -1194,14 +1254,14 @@ impl crate::ControllerApp {
                         pip: false,
                     }) => {
                         self.switch_main_screen(screen_id);
-                        self.sub_page_back();
+                        self.sub_page_back(ui.ctx());
                     }
                     Some(crate::display_ui::ScreenPickerAction::WatchScreen {
                         screen_id,
                         pip: true,
                     }) => {
                         self.set_pip_screen(Some(screen_id));
-                        self.sub_page_back();
+                        self.sub_page_back(ui.ctx());
                     }
                     Some(crate::display_ui::ScreenPickerAction::TogglePipScreen(_)) => {
                         self.set_pip_screen(None);
@@ -1218,14 +1278,14 @@ impl crate::ControllerApp {
                     }
                     Some(crate::display_ui::ScreenPickerAction::OpenCamera { camera_id }) => {
                         self.open_camera_view(camera_id);
-                        self.sub_page_back();
+                        self.sub_page_back(ui.ctx());
                     }
                     None => {}
                 }
                 match camera_action {
                     Some(crate::display_ui::CameraAction::Open(id)) => {
                         self.open_camera_view(id);
-                        self.sub_page_back();
+                        self.sub_page_back(ui.ctx());
                     }
                     Some(crate::display_ui::CameraAction::SetParams { id, params }) => {
                         if let Err(e) = handle.set_camera_params(id, params) {
@@ -1255,7 +1315,7 @@ impl crate::ControllerApp {
                 let Some(handle) = self.stream_handle() else {
                     ui.label("当前未连接会话。");
                     if back {
-                        self.sub_page_back();
+                        self.sub_page_back(ui.ctx());
                     }
                     return;
                 };
@@ -1270,7 +1330,7 @@ impl crate::ControllerApp {
                     self.display_ui.notice = error;
                 }
                 if back {
-                    self.sub_page_back();
+                    self.sub_page_back(ui.ctx());
                 }
             });
     }
@@ -1350,9 +1410,9 @@ impl crate::ControllerApp {
         }
         if self.files_return == crate::Screen::Viewer && self.video.is_some() {
             self.screen = crate::Screen::Viewer;
+            ctx.request_repaint();
         } else {
-            self.close_session();
-            self.screen = crate::Screen::Device;
+            self.request_leave_session(crate::back::LeaveTarget::Device, ctx);
         }
     }
 }

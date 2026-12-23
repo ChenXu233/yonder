@@ -24,6 +24,10 @@ use super::viewport::{Viewport, ZoomPreset};
 #[derive(Default)]
 pub struct ViewerAction {
     pub close: bool,
+    /// Unified Back request from the bar/tool rail back button.
+    pub back: bool,
+    /// Explicit leave/disconnect request from the fixed sheet button.
+    pub leave_session: bool,
     pub settings: bool,
     pub reconnect: bool,
     /// A tier picked from the 显示 section.
@@ -358,22 +362,17 @@ impl ViewerState {
         }
     }
 
-    pub fn back(&mut self, chrome: &mut super::hud::Hud) -> bool {
-        // Caller owns unified input release; back never wipes button ledgers.
-        if self.sheet.take().is_some() {
-            chrome.show();
-            true
-        } else if self.viewport.is_zoomed() {
-            self.viewport.reset();
-            self.hint_until = None;
-            chrome.show();
-            true
-        } else if chrome.visible() {
-            chrome.toggle();
-            true
-        } else {
-            false
-        }
+    pub fn has_open_sheet(&self) -> bool {
+        self.sheet.is_some()
+    }
+
+    pub fn close_sheet(&mut self) {
+        self.sheet = None;
+    }
+
+    pub fn reset_zoom(&mut self) {
+        self.viewport.reset();
+        self.hint_until = None;
     }
 }
 
@@ -603,10 +602,6 @@ pub fn picture(
         hud.readout = readout(ui, &hud, &view, true);
         if let Some(bar) = hud.bar {
             bar_tools(ui, bar, hud.back, &view, action);
-            if action.close && opened.is_some() {
-                state.sheet = None;
-                action.close = false;
-            }
         }
         if let (Some(pane), Some(kind)) = (hud.sheet, opened) {
             match kind {
@@ -629,7 +624,7 @@ pub fn picture(
             if tool(ui, hud.tool(index, count), icon, label, selected, marked) {
                 state.sheet = if selected { None } else { kind };
                 match icon {
-                    Icon::ArrowLeft => action.close = true,
+                    Icon::ArrowLeft => action.back = true,
                     Icon::Refresh => action.reconnect = true,
                     Icon::Keyboard => action.keyboard = true,
                     Icon::Collapse => *tapped = true,
@@ -943,7 +938,7 @@ fn bar_tools(
             tint,
         );
         if response.clicked() {
-            action.close = true;
+            action.back = true;
         }
     }
     let left = back.map_or(bar.left() + 12.0, |rect| rect.right() + 4.0);
@@ -1145,11 +1140,49 @@ fn picked(slot: Slot, view: &Picture<'_>) -> bool {
 
 fn operations_sheet(ui: &mut egui::Ui, rect: Rect, view: &Picture<'_>, action: &mut ViewerAction) {
     let sections = panels::operations(view.control.holding());
-    sheet(ui, rect, "operations", |ui| {
+    let reserve = layout::ROW + layout::GAP;
+    let body_bottom = (rect.bottom() - reserve).max(rect.top());
+    let body_rect = Rect::from_min_max(rect.min, pos2(rect.max.x, body_bottom));
+    sheet(ui, body_rect, "operations", |ui| {
         for piece in sections {
             section(ui, piece, view, action);
         }
     });
+    // Fixed explicit leave-session button outside the scrolling rows. The
+    // sheet's outer pane and sheet_height stay unchanged, so rows never move
+    // under it and tapping it always means leaving the session (via request_leave_session).
+    let bottom = (body_bottom + layout::ROW).min(rect.bottom() - layout::GAP);
+    let button_rect = Rect::from_min_max(
+        pos2(rect.left() + layout::PAD, body_bottom),
+        pos2(rect.right() - layout::PAD, bottom),
+    );
+    if button_rect.is_positive() {
+        let response = ui.interact(
+            button_rect,
+            ui.id().with("viewer-leave-session"),
+            Sense::click(),
+        );
+        let label = "断开连接";
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+        });
+        let fill = if response.is_pointer_button_down_on() || response.hovered() {
+            Color32::from_rgb(84, 36, 44)
+        } else {
+            Color32::from_rgb(62, 28, 35)
+        };
+        ui.painter().rect_filled(button_rect, 10, fill);
+        ui.painter().text(
+            button_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(SMALL),
+            TEXT,
+        );
+        if response.clicked() {
+            action.leave_session = true;
+        }
+    }
 }
 
 /// The shortcut keys: the four modifiers that latch, and the keys a phone has
@@ -1815,9 +1848,11 @@ mod tests {
                 },
                 ..Default::default()
             };
-            assert!(state.back(&mut hud));
-            assert!(state.sheet.is_none() && hud.visible());
-            // back leaves button bookkeeping to the caller's unified release.
+            assert!(state.has_open_sheet());
+            state.close_sheet();
+            hud.show();
+            assert!(!state.has_open_sheet() && hud.visible());
+            // Closing a sheet itself leaves button bookkeeping to unified release.
             assert_eq!(state.mouse.held, gesture::LEFT);
             assert_eq!(state.mouse.local, gesture::RIGHT);
             let mut out = Vec::new();
@@ -1832,9 +1867,10 @@ mod tests {
             assert_eq!(state.mouse.held, 0);
             assert_eq!(state.mouse.local, 0);
             assert!(state.mouse.at.is_none());
-            assert!(state.back(&mut hud));
+            hud.hide();
             assert!(!hud.visible());
-            assert!(!state.back(&mut hud));
+            hud.show();
+            assert!(hud.visible());
         }
     }
 
@@ -2044,10 +2080,8 @@ mod tests {
                 ..
             }
         )));
-        let mut chrome = super::super::hud::Hud::showing();
-        assert!(h.state.back(&mut chrome));
+        h.state.reset_zoom();
         assert!(!h.state.viewport.is_zoomed());
-        assert!(chrome.visible());
     }
 
     #[test]
@@ -2257,13 +2291,13 @@ mod tests {
             assert_clean_tap(&mut h);
         }
 
-        // 2) Open sheet -> close via bar back swallowing action.close (portrait has a bar).
+        // 2) Open sheet -> bar back emits unified action.back (never action.close);
+        //    host's perform_back(CloseViewerSheet) then closes sheet + releases input.
         {
             let portrait = area(411.0, 891.0);
             let mut h = Harness::new(portrait, true);
             h.state.sheet = Some(Sheet::Operations);
             h.tick(vec![]);
-            // Held mouse while gesture is detached (overlay path) so release must come from sheet change.
             h.state.mouse.held = gesture::LEFT | 16;
             h.wire_held = gesture::LEFT | 16;
             h.pass_gesture = false;
@@ -2276,12 +2310,36 @@ mod tests {
                 sheet_height: sheet_height(Sheet::Operations, &viewer(h.control.clone())),
             });
             let back = hud.back.expect("bar back rect");
-            h.pointer_click(back.center());
-            assert_eq!(
-                h.state.sheet, None,
-                "bar back closed sheet and swallowed close"
+            h.tick(vec![
+                Event::PointerMoved(back.center()),
+                button(back.center(), PointerButton::Primary, true),
+            ]);
+            let action = h.tick(vec![button(back.center(), PointerButton::Primary, false)]);
+            assert!(action.back, "bar back must request unified Back");
+            assert!(
+                !action.close,
+                "bar back must never close the session directly"
             );
-            assert_h_clean(&h, "bar back close sheet");
+            assert_eq!(
+                h.state.sheet,
+                Some(Sheet::Operations),
+                "picture leaves sheet stacking decision to shared Back executor"
+            );
+            // Mirrors execute_back(CloseViewerSheet) + release_remote_inputs.
+            h.state.close_sheet();
+            let mut rel = h.gesture.release();
+            h.state.release_mouse(&mut rel);
+            for a in &rel {
+                if let Action::Button { button, down } = *a {
+                    if down {
+                        h.wire_held |= button;
+                    } else {
+                        h.wire_held &= !button;
+                    }
+                }
+            }
+            assert_eq!(h.state.sheet, None);
+            assert_h_clean(&h, "bar back close sheet via perform_back");
             assert_clean_tap(&mut h);
         }
 
@@ -2521,12 +2579,11 @@ mod tests {
         assert_eq!(host.mask, gesture::LEFT | 16);
         assert_eq!(ledger.load(Ordering::Relaxed), gesture::LEFT | 16);
 
-        let mut chrome = super::super::hud::Hud::showing();
-        assert!(h.state.back(&mut chrome));
+        h.state.close_sheet();
         assert_eq!(
             h.state.mouse.held,
             gesture::LEFT | 16,
-            "back itself did not wipe held buttons"
+            "sheet close itself did not wipe held buttons"
         );
         let mut local = h.gesture.release();
         h.state.release_mouse(&mut local);
@@ -3148,19 +3205,54 @@ mod tests {
                         keys_released = world.frame(vec![], action);
                         interrupt = true;
                     }
-                    // Simulated layered Back (handle_back semantics).
+                    // Simulated layered Back: drives the real pure compute_back matrix.
                     18 => {
-                        if world.overlay_blocked {
-                            world.overlay_blocked = false;
-                            world.full_release();
-                        } else {
-                            let handled = world.state.back(&mut world.chrome_hud);
-                            world.full_release();
-                            if !handled {
-                                world.chrome_hud.show();
+                        let bs = crate::back::BackState {
+                            screen: crate::Screen::Viewer,
+                            clipboard_overlay: world.overlay_blocked,
+                            viewer_sheet_open: world.state.has_open_sheet(),
+                            zoomed: world.state.viewport.is_zoomed(),
+                            hud_visible: world.chrome_hud.visible(),
+                            gesture_unconfirmed: world.gesture.active(),
+                            ..Default::default()
+                        };
+                        let decision = crate::back::compute_back(&bs);
+                        match decision {
+                            crate::back::BackAction::DismissClipboardOverlay => {
+                                world.overlay_blocked = false;
+                                world.full_release();
                             }
-                            world.chrome = world.chrome_hud.visible();
+                            crate::back::BackAction::CloseViewerSheet => {
+                                world.state.close_sheet();
+                                world.chrome_hud.show();
+                                world.chrome = true;
+                                world.full_release();
+                            }
+                            crate::back::BackAction::CancelUnconfirmedGesture => {
+                                world.full_release();
+                            }
+                            crate::back::BackAction::ResetZoom => {
+                                world.state.reset_zoom();
+                                world.chrome_hud.show();
+                                world.chrome = true;
+                                world.full_release();
+                            }
+                            crate::back::BackAction::ShowHud => {
+                                world.chrome_hud.show();
+                                world.chrome = true;
+                                world.full_release();
+                            }
+                            crate::back::BackAction::HideHud => {
+                                world.chrome_hud.hide();
+                                world.chrome = false;
+                                world.full_release();
+                            }
+                            _ => {
+                                world.state.close_sheet();
+                                world.full_release();
+                            }
                         }
+                        world.chrome = world.chrome_hud.visible();
                         interrupt = true;
                         keys_released = true;
                     }

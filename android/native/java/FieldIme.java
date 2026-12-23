@@ -59,6 +59,7 @@ public final class FieldIme {
     private final ConcurrentLinkedQueue<String> messages = new ConcurrentLinkedQueue<>();
     private final Object syncLock = new Object();
     private volatile int occlusionBottomPx;
+    private volatile boolean imeVisible;
     private volatile float lastX = Float.NaN;
     private volatile float lastY = Float.NaN;
     private boolean inSync;
@@ -101,6 +102,7 @@ public final class FieldIme {
             root.getLocationOnScreen(loc);
             int windowBottom = loc[1] + root.getHeight();
             int occ = Math.max(0, windowBottom - visible.bottom);
+            boolean visibleIme = occ > 0;
             if (Build.VERSION.SDK_INT >= 30) {
                 WindowInsets insets = root.getRootWindowInsets();
                 if (insets != null) {
@@ -108,9 +110,11 @@ public final class FieldIme {
                     // Use max (never sum) so a window already resized above the IME
                     // (where frame occlusion is 0 and ime inset is 0) never double counts.
                     occ = Math.max(occ, imeBottom);
+                    visibleIme = insets.isVisible(WindowInsets.Type.ime());
                 }
             }
             occlusionBottomPx = occ;
+            imeVisible = visibleIme;
         } catch (Throwable ignored) {
         }
     }
@@ -132,6 +136,11 @@ public final class FieldIme {
     /** Physical pixels of the window bottom covered by the soft keyboard (0 if none). */
     public int occlusionBottomPx() {
         return occlusionBottomPx;
+    }
+
+    /** Whether the soft keyboard is currently shown (WindowInsets.Type.ime on API 30+). */
+    public boolean imeVisible() {
+        return imeVisible;
     }
 
     /** Position the IME anchor at window-relative physical pixels (cx, cy) and show keyboard. */
@@ -174,6 +183,7 @@ public final class FieldIme {
 
     /** Dismiss the soft keyboard and detach focus from the bridge view. */
     public void blur() {
+        imeVisible = false;
         activity.runOnUiThread(() -> {
             if (imm != null) imm.hideSoftInputFromWindow(field.getWindowToken(), 0);
             field.clearFocus();
@@ -184,6 +194,7 @@ public final class FieldIme {
             }
             messages.clear();
             occlusionBottomPx = 0;
+            imeVisible = false;
         });
     }
 
@@ -412,7 +423,9 @@ public final class FieldIme {
 
         @Override public boolean onKeyPreIme(int keyCode, KeyEvent event) {
             if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
-                owner.messages.add("closed");
+                // Distinct from focus-loss "closed": Back that also reaches the
+                // native key queue must not pop a second navigation layer.
+                owner.messages.add("back_closed");
             }
             return false;
         }

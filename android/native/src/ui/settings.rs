@@ -423,6 +423,16 @@ pub fn form_row(ui: &mut egui::Ui, label: &str, hint: &str, content: impl FnOnce
     });
 }
 
+/// Fixed temp-data key: whether any numeric rate editor still has an open draft.
+pub(crate) fn rate_draft_open_id() -> egui::Id {
+    egui::Id::new("settings-rate-draft-open")
+}
+
+/// Fixed temp-data key: Back asked the open numeric draft to commit this frame.
+pub(crate) fn force_commit_draft_id() -> egui::Id {
+    egui::Id::new("settings-force-commit-draft")
+}
+
 /// A tap opens the editor, leaving swipes to the surrounding scroll area.
 /// Only committed changes are saved and sent to the host.
 pub(crate) fn rate_editor(
@@ -432,6 +442,10 @@ pub(crate) fn rate_editor(
     unit: &'static str,
 ) {
     let (min, max) = (*range.start(), *range.end());
+    let force_commit = ui.ctx().data(|data| {
+        data.get_temp::<bool>(force_commit_draft_id())
+            .unwrap_or(false)
+    });
     ui.horizontal(|ui| {
         let side = theme::CONTROL_HEIGHT;
         let width = (ui.available_width() - 2.0 * (side + ui.spacing().item_spacing.x)).max(side);
@@ -445,17 +459,22 @@ pub(crate) fn rate_editor(
         } else {
             format!("{value}{unit}")
         };
+        let mut draft_open = false;
         if let Some(mut draft) = ui.data_mut(|data| data.remove_temp::<String>(id)) {
             let field = controls::field(&mut draft, &label)
                 .id(id)
                 .horizontal_align(egui::Align::Center);
             let response = ui.add_sized([width, side], field);
             crate::field_ime::note_response(ui.ctx(), &response);
-            if ui.memory(|memory| memory.has_focus(id)) {
+            if force_commit {
+                if let Ok(number) = draft.trim().parse::<u32>() {
+                    *value = number.clamp(min, max);
+                }
+                response.surrender_focus();
+            } else if ui.memory(|memory| memory.has_focus(id)) || !response.lost_focus() {
+                draft_open = true;
                 ui.data_mut(|data| data.insert_temp(id, draft));
-            } else if response.lost_focus()
-                && let Ok(number) = draft.trim().parse::<u32>()
-            {
+            } else if let Ok(number) = draft.trim().parse::<u32>() {
                 *value = number.clamp(min, max);
             }
         } else if ui
@@ -464,6 +483,11 @@ pub(crate) fn rate_editor(
         {
             ui.data_mut(|data| data.insert_temp(id, String::new()));
             ui.memory_mut(|memory| memory.request_focus(id));
+            draft_open = true;
+        }
+        if draft_open {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(rate_draft_open_id(), true));
         }
         let more = ui.add_enabled(*value < max, step("+")).clicked();
         if less || more {

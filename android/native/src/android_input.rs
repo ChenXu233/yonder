@@ -31,7 +31,8 @@ pub struct Viewer {
     pub control: Weak<ControlChannel>,
     pub input_blocked: bool,
     pub pixels_per_point: f32,
-    pub back: bool,
+    /// Pending Back presses observed from the native input queue.
+    pub back: u32,
 }
 pub type Shared = Rc<RefCell<Viewer>>;
 
@@ -173,7 +174,7 @@ impl ApplicationHandler<UserEvent> for Events<'_> {
         let Ok(mut input) = el.android_app().input_events_iter() else {
             return;
         };
-        let mut back = false;
+        let mut back = 0u32;
         while input.next(|event| {
             match event {
                 InputEvent::MotionEvent(e) => {
@@ -199,7 +200,7 @@ impl ApplicationHandler<UserEvent> for Events<'_> {
                     );
                     match disposition {
                         crate::input_router::KeyDisposition::Back => {
-                            back = true;
+                            back = back.saturating_add(1);
                         }
                         crate::input_router::KeyDisposition::Forward {
                             usage,
@@ -222,8 +223,11 @@ impl ApplicationHandler<UserEvent> for Events<'_> {
             }
             InputStatus::Handled
         }) {}
-        if back {
-            self.viewer.borrow_mut().back = true;
+        if back > 0 {
+            {
+                let mut route = self.viewer.borrow_mut();
+                route.back = route.back.saturating_add(back);
+            }
             self.app
                 .window_event(el, window, WindowEvent::RedrawRequested);
         }

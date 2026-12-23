@@ -24,6 +24,7 @@ mod annotation_ui;
 mod audio;
 mod auth_dialogs;
 mod auth_flow;
+pub(crate) mod back;
 mod capabilities;
 mod cert_pin;
 mod clipboard;
@@ -266,6 +267,16 @@ struct ControllerApp {
     settings_category: crate::ui::settings::Category,
     settings_subpage: Option<crate::ui::settings::Subpage>,
     settings_notice: String,
+    pub(crate) back_override: Option<back::BackAction>,
+    #[allow(dead_code)]
+    pub(crate) last_back_action: Option<back::BackAction>,
+    leave_confirm: Option<back::LeaveTarget>,
+    leave_confirm_opened_at_frame: u64,
+    back_preview: back::BackPreview,
+    pending_back_invokes: usize,
+    window_focused: bool,
+    #[cfg(target_os = "android")]
+    back_bridge: Option<back::AndroidBackBridge>,
 }
 
 impl ControllerApp {
@@ -398,6 +409,15 @@ impl ControllerApp {
             settings_category: crate::ui::settings::Category::default(),
             settings_subpage: None,
             settings_notice: String::new(),
+            back_override: None,
+            last_back_action: None,
+            leave_confirm: None,
+            leave_confirm_opened_at_frame: 0,
+            back_preview: back::BackPreview::default(),
+            pending_back_invokes: 0,
+            window_focused: true,
+            #[cfg(target_os = "android")]
+            back_bridge: None,
         }
     }
 
@@ -1607,110 +1627,6 @@ fn install_cjk_font(ctx: &egui::Context) {
 fn install_cjk_font(_ctx: &egui::Context) {}
 
 impl ControllerApp {
-    /// The system back gesture, and Escape on a desktop host. winit maps
-    /// Android's KEYCODE_BACK to `Key::BrowserBack`. It closes the page that is
-    /// on top; with nothing open it does nothing, so the platform decides
-    /// whether the gesture leaves the app.
-    fn handle_back(&mut self, ctx: &egui::Context) {
-        #[cfg(target_os = "android")]
-        let back = std::mem::take(&mut self.viewer_input.borrow_mut().back);
-        #[cfg(not(target_os = "android"))]
-        let back = false;
-        let pressed = back
-            || ctx.input_mut(|input| {
-                input.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)
-                    || input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-            });
-        if !pressed || self.editor.is_some() {
-            return;
-        }
-        if self.field_ime.is_active()
-            && !(self.screen == Screen::Files && self.files_page_state.has_open_layer())
-        {
-            self.field_ime.cancel(self.native, ctx);
-            return;
-        }
-        match self.screen {
-            Screen::Viewer => {
-                if self.clipboard_overlay_active() {
-                    self.clipboard_dismissed = true;
-                    self.release_remote_inputs();
-                    ctx.request_repaint();
-                    return;
-                }
-                if self.annotation_open {
-                    self.exit_annotation();
-                    ctx.request_repaint();
-                    return;
-                }
-                if self.video_texture.is_some() && self.viewer.back(&mut self.chrome) {
-                    self.release_remote_inputs();
-                    ctx.request_repaint();
-                } else {
-                    self.close_session();
-                    self.screen = Screen::Device;
-                }
-            }
-            // Back to where the settings were opened from, as the page's own
-            // back button does.
-            Screen::ViewingSettings => {
-                if let Some(id) = ctx.memory(|memory| memory.focused()) {
-                    ctx.memory_mut(|memory| memory.surrender_focus(id));
-                    ctx.request_repaint();
-                    return;
-                }
-                if self.settings_subpage.take().is_some() {
-                    ctx.request_repaint();
-                    return;
-                }
-                self.screen = if self.video.is_some() || self.connecting {
-                    Screen::Viewer
-                } else {
-                    Screen::Device
-                };
-            }
-            Screen::Audio | Screen::Screens | Screen::DisplayTools => {
-                if let Some(id) = ctx.memory(|memory| memory.focused()) {
-                    ctx.memory_mut(|memory| memory.surrender_focus(id));
-                    ctx.request_repaint();
-                    return;
-                }
-                self.stop_input();
-                self.screen = if self.video.is_some() || self.connecting {
-                    Screen::Viewer
-                } else {
-                    Screen::Device
-                };
-            }
-            Screen::Files => {
-                self.handle_files_back(ctx);
-            }
-            Screen::Device => {
-                self.pending_link = None;
-                self.open = None;
-                self.screen = Screen::Devices;
-            }
-            Screen::SignIn => {
-                if self.confirm_reset_identity {
-                    self.confirm_reset_identity = false;
-                } else if self.cert_dialog_open {
-                    self.close_cert_dialog();
-                } else if self.busy || self.restoring {
-                    self.cancel_auth();
-                }
-            }
-            Screen::Devices => {
-                if self.confirm_sign_out {
-                    self.confirm_sign_out = false;
-                } else if self.cert_dialog_open {
-                    self.close_cert_dialog();
-                } else if self.confirm_reset_identity {
-                    self.confirm_reset_identity = false;
-                }
-            }
-        }
-    }
-
     /// Show the viewer's controls for a few seconds.
     fn show_chrome(&mut self) {
         self.chrome.show();
@@ -1834,6 +1750,54 @@ impl ControllerApp {
             self.draw_active_screen(ui);
         });
     }
+
+    /// Draw active pages with predictive Back preview translation and scrim
+    /// when a gesture is in progress; never mutates navigation/session state.
+    fn draw_pages_with_preview(&mut self, ui: &mut egui::Ui) {
+        if self.back_preview.active && self.back_preview.progress > 0.0 {
+            let full = ui.max_rect();
+            let p = self.back_preview.progress.clamp(0.0, 1.0);
+            let dir = if self.back_preview.edge == 1 {
+                -1.0
+            } else {
+                1.0
+            };
+            let rect = full.translate(egui::vec2(dir * p * full.width() * 0.15, 0.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                self.draw_screen_pages(ui);
+            });
+            let alpha = (p * 110.0).clamp(0.0, 110.0) as u8;
+            egui::Area::new(egui::Id::new("back-preview-overlay"))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .fixed_pos(full.min)
+                .show(ui.ctx(), |ui| {
+                    let (r, _) = ui.allocate_exact_size(full.size(), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        r,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
+                    );
+                });
+        } else {
+            self.draw_screen_pages(ui);
+        }
+    }
+
+    /// Draw the active screen's page branches (shared by normal and Back-preview frames).
+    fn draw_screen_pages(&mut self, ui: &mut egui::Ui) {
+        match self.screen {
+            Screen::SignIn => self.sign_in_screen(ui),
+            Screen::Devices => self.devices_screen(ui),
+            Screen::Device => self.device_screen(ui),
+            Screen::Viewer => self.viewer_screen(ui),
+            Screen::Audio => self.audio_screen(ui),
+            Screen::Screens => self.screens_screen(ui),
+            Screen::DisplayTools => self.display_tools_screen(ui),
+            Screen::Files => self.files_screen(ui),
+            Screen::ViewingSettings => self.settings_screen(ui),
+        }
+    }
 }
 impl eframe::App for ControllerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1879,22 +1843,21 @@ impl eframe::App for ControllerApp {
         }
         self.chrome.settle(std::time::Instant::now());
         if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(false))) {
+            self.window_focused = false;
             self.on_window_focus_lost();
         }
         if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            self.window_focused = true;
             self.audio.focus_audio();
         }
-        match self.screen {
-            Screen::SignIn => self.sign_in_screen(ui),
-            Screen::Devices => self.devices_screen(ui),
-            Screen::Device => self.device_screen(ui),
-            Screen::Viewer => self.viewer_screen(ui),
-            Screen::Audio => self.audio_screen(ui),
-            Screen::Screens => self.screens_screen(ui),
-            Screen::DisplayTools => self.display_tools_screen(ui),
-            Screen::Files => self.files_screen(ui),
-            Screen::ViewingSettings => self.settings_screen(ui),
+        self.draw_pages_with_preview(ui);
+        if self.leave_confirm.is_some() {
+            let opened_this_frame =
+                self.leave_confirm_opened_at_frame == ui.ctx().cumulative_frame_nr();
+            let action = back::draw_leave_confirm_modal(ui.ctx(), opened_this_frame);
+            self.handle_leave_modal_action(action, ui.ctx());
         }
+        self.sync_back_bridge(ui.ctx());
         self.handle_auth_ui_tail(ui.ctx());
         self.field_ime
             .finish_frame(ui.ctx(), self.native, self.editor.is_some());
@@ -2116,24 +2079,58 @@ mod tests {
     }
 
     #[test]
-    fn system_back_hides_tools_before_it_disconnects() {
+    fn system_back_hud_layers_never_disconnect() {
         let ctx = egui::Context::default();
         let mut app = app_with_device("online", true);
         app.screen = Screen::Viewer;
+        app.clipboard_dismissed = true;
         app.video_texture = Some(ctx.load_texture(
             "frame",
             egui::ColorImage::filled([16, 9], egui::Color32::GRAY),
             Default::default(),
         ));
+        let (video_tx, video_rx) = video_output::channel();
+        app.video = Some(video_rx);
+        let generation = app.session_generation;
+        app.chrome.show();
         app.latched.toggle(ui::keys::usage::ALT_LEFT);
+
+        // 1) latched modifiers clear first; HUD stays up and session survives.
         press_back(&mut app, &ctx);
+        assert_eq!(app.last_back_action, Some(back::BackAction::ClearLatched));
         assert_eq!(app.screen, Screen::Viewer);
-        assert!(app.video_texture.is_some());
-        assert!(!app.chrome.visible());
+        assert!(app.video_texture.is_some() && app.video.is_some());
+        assert!(app.chrome.visible());
         assert!(app.latched.usages().is_empty());
+
+        // 2) next Back hides HUD; next Back brings HUD back — never disconnects.
         press_back(&mut app, &ctx);
+        assert_eq!(app.last_back_action, Some(back::BackAction::HideHud));
+        assert!(!app.chrome.visible());
+        assert_eq!(app.screen, Screen::Viewer);
+        assert!(app.video_texture.is_some() && app.video.is_some());
+
+        press_back(&mut app, &ctx);
+        assert_eq!(app.last_back_action, Some(back::BackAction::ShowHud));
+        assert!(app.chrome.visible());
+        assert_eq!(app.screen, Screen::Viewer);
+
+        for _ in 0..5 {
+            press_back(&mut app, &ctx);
+            assert_eq!(app.screen, Screen::Viewer);
+            assert!(app.video_texture.is_some() && app.video.is_some());
+            press_back(&mut app, &ctx);
+            assert_eq!(app.screen, Screen::Viewer);
+            assert!(app.video_texture.is_some() && app.video.is_some());
+        }
+        assert_eq!(app.session_generation, generation);
+
+        // Only the explicit leave-session gate disconnects.
+        app.request_leave_session(back::LeaveTarget::Device, &ctx);
         assert_eq!(app.screen, Screen::Device);
-        assert!(app.video_texture.is_none());
+        assert!(app.video_texture.is_none() && app.video.is_none());
+        assert_eq!(app.session_generation, generation.wrapping_add(1));
+        drop(video_tx);
     }
 
     #[test]

@@ -2165,6 +2165,64 @@ impl FileManager {
         self.inner.queue_notify.notify_one();
     }
 
+    /// Whether any transfer task is still active (Queued, Running or Paused).
+    /// Cheap lock-only check: never deep-copies directory listings.
+    pub fn has_active_tasks(&self) -> bool {
+        lock(&self.inner.state)
+            .tasks
+            .iter()
+            .any(|s| !is_finished_state(s.record.state))
+    }
+
+    /// Cancel every task that is not in a finished state; finished tasks keep
+    /// their recorded outcome. State flips to `Cancelled` synchronously.
+    pub fn cancel_active_tasks(&self) {
+        let keys: Vec<String> = {
+            let guard = lock(&self.inner.state);
+            guard
+                .tasks
+                .iter()
+                .filter(|s| !is_finished_state(s.record.state))
+                .map(|s| s.record.key.clone())
+                .collect()
+        };
+        for key in keys {
+            self.cancel(&key);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_task_for_back(&self, state: TaskState) -> String {
+        let mut record = Record::new(
+            Direction::Upload,
+            "back-probe.txt".to_owned(),
+            "/remote".to_owned(),
+            conflict::RENAME,
+        );
+        record.state = state;
+        let key = record.key.clone();
+        lock(&self.inner.state).tasks.push(TaskSlot {
+            record,
+            display_name: "back-probe.txt".to_owned(),
+            progress_bytes: 0,
+            running: false,
+            resume_queued: false,
+            attempt: 1,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel: None,
+        });
+        key
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_task_state_for_back(&self, key: &str) -> Option<TaskState> {
+        lock(&self.inner.state)
+            .tasks
+            .iter()
+            .find(|s| s.record.key == key)
+            .map(|s| s.record.state)
+    }
+
     pub fn clear_finished(&self) {
         lock(&self.inner.state)
             .tasks
@@ -2599,6 +2657,72 @@ mod tests {
             assert!(!temp4.exists());
         });
 
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn has_active_tasks_and_cancel_active_tasks_classify_states() {
+        use TaskState::{Cancelled, Done, Failed, Paused, Queued, Running, Skipped};
+        let base = scratch("active-tasks");
+        let mgr = local_test_manager(&base);
+        assert!(!mgr.has_active_tasks());
+
+        let finished = [Done, Failed, Skipped, Cancelled];
+        let finished_keys: Vec<String> = finished
+            .iter()
+            .map(|s| mgr.insert_test_task_for_back(*s))
+            .collect();
+        assert!(
+            !mgr.has_active_tasks(),
+            "Done/Failed/Skipped/Cancelled are all finished"
+        );
+        mgr.cancel_active_tasks();
+        assert!(!mgr.has_active_tasks());
+        for (key, expected) in finished_keys.iter().zip(finished) {
+            assert!(
+                mgr.test_task_state_for_back(key) == Some(expected),
+                "task state assertion failed"
+            );
+        }
+
+        for active in [Queued, Running, Paused] {
+            let mgr2 = local_test_manager(&base);
+            let key = mgr2.insert_test_task_for_back(active);
+            assert!(mgr2.has_active_tasks(), "active state counts as active");
+            assert!(
+                mgr2.test_task_state_for_back(&key) == Some(active),
+                "task state assertion failed"
+            );
+            mgr2.cancel_active_tasks();
+            assert!(!mgr2.has_active_tasks());
+            assert!(
+                mgr2.test_task_state_for_back(&key) == Some(Cancelled),
+                "task state assertion failed"
+            );
+        }
+
+        // Mixed list: active tasks cancelled, finished ones preserved, all in one pass.
+        let mixed = local_test_manager(&base);
+        let q = mixed.insert_test_task_for_back(Queued);
+        let d = mixed.insert_test_task_for_back(Done);
+        let p = mixed.insert_test_task_for_back(Paused);
+        assert!(mixed.has_active_tasks());
+        mixed.cancel_active_tasks();
+        assert!(!mixed.has_active_tasks());
+        assert!(
+            mixed.test_task_state_for_back(&q) == Some(Cancelled),
+            "task state assertion failed"
+        );
+        assert!(
+            mixed.test_task_state_for_back(&p) == Some(Cancelled),
+            "task state assertion failed"
+        );
+        assert!(
+            mixed.test_task_state_for_back(&d) == Some(Done),
+            "task state assertion failed"
+        );
+
+        mgr.shutdown();
         std::fs::remove_dir_all(&base).unwrap();
     }
 
