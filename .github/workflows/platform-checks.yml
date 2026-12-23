@@ -98,3 +98,8 @@ jobs:
             --apk android/native/target/debug/apk/Yonder.apk \
             --manifest-xml android/native/target/debug/apk/AndroidManifest.xml \
             --profile dev
+      - name: Check bundled SC font subsets, license and glyph coverage
+        shell: bash
+        run: |
+          python3 -m pip install --disable-pip-version-check fonttools
+          python3 -B scripts/ci/test_subset_android_fonts.py
