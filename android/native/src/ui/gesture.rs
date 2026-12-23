@@ -14,8 +14,8 @@
 //! | 一指轻点 | 左键单击 | 左键单击 |
 //! | 一指直接滑（未放大 / 触控板） | 左键拖动 | 移动光标 |
 //! | 放大后一指直接滑（直接触控） | 平移本地画面 | 移动光标（视野跟随） |
-//! | 放大后一指短按停一下再滑 | 按住左键拖动 | 长按后按住左键拖动 |
-//! | 长按不动 | 右键单击 | 按住左键，可拖动 |
+//! | 放大后一指短按停一下再滑 | 按住左键拖动 | 移动光标 |
+//! | 长按不动 | 右键单击 | 不触发鼠标键（消费轻点资格） |
 //! | 双指捏合（智能识别） | 缩放本地画面（可顺带平移） | 以光标为锚缩放本地画面 |
 //! | 双指平行滑（智能识别） | 滚轮（落到双指所在窗口） | 滚轮（滚光标所在处） |
 //! | 双指双击 | 定点放大 2.5× / 还原全图 | 定点放大 2.5× / 还原全图 |
@@ -100,10 +100,19 @@ impl Mode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     /// Normalized to the watched screen.
-    Move { x: f64, y: f64 },
-    Button { button: u32, down: bool },
+    Move {
+        x: f64,
+        y: f64,
+    },
+    Button {
+        button: u32,
+        down: bool,
+    },
     /// Both axes in 1/120 of a notch.
-    Wheel { dx: i32, dy: i32 },
+    Wheel {
+        dx: i32,
+        dy: i32,
+    },
 }
 
 /// A local viewport change, in picture-local screen points
@@ -137,6 +146,7 @@ struct Press {
     dragging: bool,
     left_down: bool,
     spent: bool,
+    off_picture: bool,
     panning: bool,
     armed_haptic: bool,
 }
@@ -291,11 +301,15 @@ impl Gesture {
         self.local.push(ev);
     }
 
-    pub fn set_holding(&mut self, holding: bool) {
-        if self.holding && !holding {
-            let _ = self.release();
-        }
+    #[must_use]
+    pub fn set_holding(&mut self, holding: bool) -> Vec<Action> {
+        let out = if self.holding && !holding {
+            self.release()
+        } else {
+            Vec::new()
+        };
         self.holding = holding;
+        out
     }
 
     pub fn set_zoomed(&mut self, zoomed: bool) {
@@ -334,7 +348,12 @@ impl Gesture {
         }
         if self.two.is_none() && self.holding {
             if let Some(press) = &self.press {
-                if !press.spent && !press.dragging && !press.left_down && !press.panning {
+                if !press.spent
+                    && !press.dragging
+                    && !press.left_down
+                    && !press.panning
+                    && !press.off_picture
+                {
                     consider(press.at + LONG_PRESS);
                     if self.mode == Mode::Direct && self.zoomed && !press.armed_haptic {
                         consider(press.at + SHORT_PRESS);
@@ -361,6 +380,14 @@ impl Gesture {
             });
         }
         out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_contacts_empty(&self) -> bool {
+        self.fingers.is_empty()
+            && self.press.is_none()
+            && self.two.is_none()
+            && self.pending_tap.is_none()
     }
 
     fn current_pair_ids(&self) -> Option<(u64, u64)> {
@@ -407,7 +434,8 @@ impl Gesture {
                     at: now,
                     dragging: false,
                     left_down: false,
-                    spent: self.mode == Mode::Direct && !on_picture,
+                    spent: false,
+                    off_picture: !on_picture,
                     panning: false,
                     armed_haptic: false,
                 });
@@ -420,7 +448,12 @@ impl Gesture {
                     return Vec::new();
                 }
                 let press = self.press.take();
-                let can_tap = press.as_ref().is_none_or(|p| !p.spent && !p.panning);
+                let can_tap = press.as_ref().is_none_or(|p| {
+                    !p.spent
+                        && !p.panning
+                        && !p.off_picture
+                        && !self.fingers.get(&p.id).is_some_and(|f| f.moved)
+                });
                 if let Some(ids) = self.current_pair_ids()
                     && let Some((p1, p2)) = self.pair_points(ids)
                 {
@@ -520,7 +553,10 @@ impl Gesture {
                     if finger_moved || self.fingers.values().any(|f| f.moved) {
                         two.can_tap = false;
                     }
-                    if two.first_lift.is_some_and(|t| now.duration_since(t) > TWO_LIFT_WINDOW) {
+                    if two
+                        .first_lift
+                        .is_some_and(|t| now.duration_since(t) > TWO_LIFT_WINDOW)
+                    {
                         two.can_tap = false;
                     }
                     return out;
@@ -542,7 +578,11 @@ impl Gesture {
                     } else {
                         let c = pos2(self.cursor.x * size.x, self.cursor.y * size.y);
                         if (factor - 1.0).abs() > 0.0005 {
-                            self.push_local(LocalEvent::Pinch { from: c, to: c, factor });
+                            self.push_local(LocalEvent::Pinch {
+                                from: c,
+                                to: c,
+                                factor,
+                            });
                         }
                     }
                     return Vec::new();
@@ -623,6 +663,17 @@ impl Gesture {
             return Vec::new();
         }
 
+        if press.off_picture {
+            // A contact that started in the letterbox stays isolated from the
+            // host for its whole lifetime, even after sliding onto the picture.
+            let pan_local = !self.holding || (self.mode == Mode::Direct && self.zoomed);
+            if pan_local && (press.panning || finger_start.distance(at) > PAN_START_SLOP) {
+                press.panning = true;
+                self.push_local(LocalEvent::Pan { delta: at - before });
+            }
+            return Vec::new();
+        }
+
         if self.mode == Mode::Trackpad {
             if press.panning || !self.holding {
                 if press.panning || finger_start.distance(at) > PAN_START_SLOP {
@@ -678,12 +729,12 @@ impl Gesture {
             if finger_start.distance(at) > DRAG_ARMED_SLOP {
                 press.left_down = true;
                 press.dragging = true;
+                let (x, y) = unit(at, size);
+                out.push(Action::Move { x, y });
                 out.push(Action::Button {
                     button: LEFT,
                     down: true,
                 });
-                let (x, y) = unit(at, size);
-                out.push(Action::Move { x, y });
                 if self.haptics_enabled {
                     self.haptics.push(Haptic::Click);
                 }
@@ -694,12 +745,12 @@ impl Gesture {
         press.dragging = finger_moved;
         if finger_moved {
             press.left_down = true;
+            let (x, y) = unit(at, size);
+            out.push(Action::Move { x, y });
             out.push(Action::Button {
                 button: LEFT,
                 down: true,
             });
-            let (x, y) = unit(at, size);
-            out.push(Action::Move { x, y });
         }
         out
     }
@@ -764,42 +815,38 @@ impl Gesture {
         // be the second half of a two-finger double tap: drop any pending
         // two-finger right click instead of firing it right after this click.
         self.pending_tap = None;
-        if press.panning || !self.holding {
-            return Vec::new();
+        // A contact holding the left button owes its release whatever flags
+        // were set afterwards; never drop LEFT_UP on an early return.
+        let mut release = Vec::new();
+        if press.left_down {
+            release.push(Action::Button {
+                button: LEFT,
+                down: false,
+            });
+        }
+        if press.panning || press.off_picture || !self.holding {
+            return release;
         }
         let quick = !finger.moved && now.duration_since(press.at) < LONG_PRESS;
         match self.mode {
             Mode::Direct => {
                 if press.spent {
-                    return Vec::new();
+                    return release;
                 }
                 let (x, y) = unit(at, size);
                 let mut v = vec![Action::Move { x, y }];
                 if press.left_down {
-                    v.push(Action::Button {
-                        button: LEFT,
-                        down: false,
-                    });
+                    v.extend(release);
                 } else {
                     v.extend(click(if quick { LEFT } else { RIGHT }));
                 }
                 v
             }
             Mode::Trackpad => {
-                let mut v = Vec::new();
-                if press.left_down {
-                    v.push(Action::Button {
-                        button: LEFT,
-                        down: false,
-                    });
-                } else if quick && !press.spent {
-                    v.push(Action::Move {
-                        x: f64::from(self.cursor.x),
-                        y: f64::from(self.cursor.y),
-                    });
-                    v.extend(click(LEFT));
+                if !press.left_down && quick && !press.spent && !press.off_picture {
+                    release.extend(click(LEFT));
                 }
-                v
+                release
             }
         }
     }
@@ -816,8 +863,8 @@ impl Gesture {
             return Vec::new();
         }
         if let Some(p) = self.pending_tap {
-            let second_in_time = two.start_at <= p.deadline
-                && now.duration_since(two.start_at) < LONG_PRESS;
+            let second_in_time =
+                two.start_at <= p.deadline && now.duration_since(two.start_at) < LONG_PRESS;
             if second_in_time && p.mid_local.distance(two.start_mid) <= TWO_TAP_MAX_DIST {
                 self.pending_tap = None;
                 self.push_local(LocalEvent::SmartZoom {
@@ -866,7 +913,9 @@ impl Gesture {
                     down: false,
                 });
             }
-        } else if let Some(press) = self.press.as_mut() {
+        } else if let Some(press) = self.press.as_mut()
+            && !press.left_down
+        {
             press.spent = true;
         }
         if let Some(mut two) = self.two.take() {
@@ -908,6 +957,7 @@ impl Gesture {
                     || press.dragging
                     || press.left_down
                     || press.panning
+                    || press.off_picture
                     || !self.fingers.contains_key(&press.id)
                 {
                     return out;
@@ -916,15 +966,9 @@ impl Gesture {
                 match self.mode {
                     Mode::Trackpad => {
                         if elapsed >= LONG_PRESS {
+                            // A physical trackpad has no press-and-hold click:
+                            // reaching the long-press timeout only cancels tap.
                             press.spent = true;
-                            press.left_down = true;
-                            out.push(Action::Button {
-                                button: LEFT,
-                                down: true,
-                            });
-                            if self.haptics_enabled {
-                                self.haptics.push(Haptic::Click);
-                            }
                         }
                     }
                     Mode::Direct => {
@@ -958,10 +1002,7 @@ impl Gesture {
 
 fn click(button: u32) -> [Action; 2] {
     [
-        Action::Button {
-            button,
-            down: true,
-        },
+        Action::Button { button, down: true },
         Action::Button {
             button,
             down: false,
@@ -981,8 +1022,8 @@ fn unit(at: Pos2, size: Vec2) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests {
-    use egui::vec2;
     use super::*;
+    use egui::vec2;
 
     const SIZE: Vec2 = Vec2::new(400.0, 300.0);
 
@@ -1046,11 +1087,15 @@ mod tests {
             g.down(1, start, SIZE, at(0)).as_slice(),
             [Action::Move { .. }]
         ));
-        assert!(g.moved(1, start + Vec2::new(TAP_SLOP, 0.0), SIZE, at(10)).is_empty());
+        assert!(
+            g.moved(1, start + Vec2::new(TAP_SLOP, 0.0), SIZE, at(10))
+                .is_empty()
+        );
         let out = g.moved(1, point(200.0, 100.0), SIZE, at(30));
-        let [LEFT_DOWN, Action::Move { x, y }] = out.as_slice() else {
-            panic!("expected a single press before moving, got {out:?}");
+        let [Action::Move { x, y }, left_down] = out.as_slice() else {
+            panic!("expected target move before one press, got {out:?}");
         };
+        assert_eq!(*left_down, LEFT_DOWN);
         assert!((x - 0.5).abs() < 1e-6 && (y - 1.0 / 3.0).abs() < 1e-6);
         assert!(g.press.as_ref().is_some_and(|press| press.left_down));
         assert!(g.tick(at(500)).is_empty());
@@ -1066,7 +1111,10 @@ mod tests {
         let mut g = Gesture::default();
         let start = at(0);
         let pos = point(100.0, 150.0);
-        assert_eq!(g.down(1, pos, SIZE, start), [Action::Move { x: 0.25, y: 0.5 }]);
+        assert_eq!(
+            g.down(1, pos, SIZE, start),
+            [Action::Move { x: 0.25, y: 0.5 }]
+        );
         assert!(g.tick(start + LONG_PRESS / 2).is_empty());
         assert_eq!(g.tick(start + LONG_PRESS), RIGHT_CLICK);
         assert!(g.tick(at(500)).is_empty());
@@ -1080,7 +1128,10 @@ mod tests {
         g.down(1, point(100.0, 150.0), SIZE, at(0));
         assert_eq!(g.tick(at(500)), RIGHT_CLICK);
         let end = point(200.0, 150.0);
-        assert_eq!(g.moved(1, end, SIZE, at(550)), [Action::Move { x: 0.5, y: 0.5 }]);
+        assert_eq!(
+            g.moved(1, end, SIZE, at(550)),
+            [Action::Move { x: 0.5, y: 0.5 }]
+        );
         assert!(g.up(1, end, SIZE, at(600)).is_empty());
     }
 
@@ -1114,13 +1165,14 @@ mod tests {
         let mut tap = Gesture::default();
         tap.set_mode(Mode::Trackpad);
         tap.down(1, point(200.0, 150.0), SIZE, at(0));
-        tap.moved(1, point(206.0, 150.0), SIZE, at(10));
+        let small = tap.moved(1, point(206.0, 150.0), SIZE, at(10));
+        assert!(small.iter().all(|a| matches!(a, Action::Move { .. })));
         let out = tap.up(1, point(206.0, 150.0), SIZE, at(30));
-        let Action::Move { x, y } = out[0] else {
-            panic!("a move, got {:?}", out[0]);
-        };
-        assert_eq!((x, y), (f64::from(tap.cursor().x), 0.5));
-        assert_eq!(&out[1..], [LEFT_DOWN, LEFT_UP]);
+        assert_eq!(
+            out,
+            [LEFT_DOWN, LEFT_UP],
+            "tap adds no extra Move on release"
+        );
 
         let mut swipe = Gesture::default();
         swipe.set_mode(Mode::Trackpad);
@@ -1130,13 +1182,32 @@ mod tests {
     }
 
     #[test]
-    fn a_long_press_holds_the_button_on_the_trackpad() {
+    fn a_long_press_on_the_trackpad_never_presses_a_button() {
         let mut g = Gesture::default();
         g.set_mode(Mode::Trackpad);
-        g.down(1, point(100.0, 100.0), SIZE, at(0));
-        assert_eq!(g.tick(at(LONG_PRESS.as_millis() as u64)), vec![LEFT_DOWN]);
-        assert_eq!(g.moved(1, point(140.0, 100.0), SIZE, at(600)).len(), 1);
-        assert_eq!(g.up(1, point(140.0, 100.0), SIZE, at(700)), vec![LEFT_UP]);
+        assert!(g.down(1, point(100.0, 100.0), SIZE, at(0)).is_empty());
+        assert!(g.tick(at(449)).is_empty());
+        assert!(g.take_haptics().is_empty());
+        assert!(g.tick(at(LONG_PRESS.as_millis() as u64)).is_empty());
+        assert!(g.tick(at(900)).is_empty());
+        assert!(
+            g.take_haptics().is_empty(),
+            "no long-press haptic on trackpad"
+        );
+        let mv = g.moved(1, point(140.0, 100.0), SIZE, at(600));
+        assert_eq!(mv.len(), 1);
+        assert!(matches!(mv[0], Action::Move { .. }));
+        assert_eq!(g.moved(1, point(180.0, 120.0), SIZE, at(650)).len(), 1);
+        assert!(
+            g.up(1, point(180.0, 120.0), SIZE, at(700)).is_empty(),
+            "no click or release owed on lift"
+        );
+        assert!(g.local_contacts_empty());
+        g.down(1, point(180.0, 120.0), SIZE, at(800));
+        assert_eq!(
+            g.up(1, point(180.0, 120.0), SIZE, at(830)),
+            [LEFT_DOWN, LEFT_UP]
+        );
     }
 
     #[test]
@@ -1145,8 +1216,8 @@ mod tests {
         g.down(1, point(50.0, 150.0), SIZE, at(0));
         let d = g.moved(1, point(100.0, 150.0), SIZE, at(10));
         assert_eq!(d.len(), 2);
-        assert_eq!(d[0], LEFT_DOWN);
-        assert_move(&d[1], 0.25, 0.5);
+        assert_move(&d[0], 0.25, 0.5);
+        assert_eq!(d[1], LEFT_DOWN);
         assert!(g.down(2, point(200.0, 200.0), SIZE, at(20)).is_empty());
         assert!(g.moved(2, point(200.0, 140.0), SIZE, at(40)).is_empty());
         let mv = g.moved(1, point(120.0, 150.0), SIZE, at(45));
@@ -1171,13 +1242,19 @@ mod tests {
         assert!(g.up(2, second, SIZE, at(30)).is_empty());
         let end = g.up(1, first, SIZE, at(40));
         assert_eq!(end.last(), Some(&LEFT_UP));
-        assert!(!end.iter().any(|a| matches!(a, Action::Button { button: RIGHT, .. })));
+        assert!(
+            !end.iter()
+                .any(|a| matches!(a, Action::Button { button: RIGHT, .. }))
+        );
     }
 
     #[test]
     fn two_parallel_fingers_lock_scroll_and_emit_wheel_without_pressing_buttons() {
         let mut g = Gesture::default();
-        assert!(matches!(g.down(1, point(100.0, 150.0), SIZE, at(0)).as_slice(), [Action::Move { .. }]));
+        assert!(matches!(
+            g.down(1, point(100.0, 150.0), SIZE, at(0)).as_slice(),
+            [Action::Move { .. }]
+        ));
         assert!(g.down(2, point(200.0, 150.0), SIZE, at(20)).is_empty());
         assert!(g.moved(1, point(100.0, 140.0), SIZE, at(25)).is_empty());
         assert!(g.moved(2, point(200.0, 140.0), SIZE, at(26)).is_empty());
@@ -1187,9 +1264,15 @@ mod tests {
         assert_move(&out[0], 0.375, 0.4);
         assert_eq!(out[1], Action::Wheel { dx: 0, dy: -30 });
         g.moved(1, point(90.0, 110.0), SIZE, at(45));
-        assert!(g.take_local().is_empty(), "locked scroll never zooms locally");
+        assert!(
+            g.take_local().is_empty(),
+            "locked scroll never zooms locally"
+        );
         g.up(1, point(90.0, 110.0), SIZE, at(60));
-        assert!(g.moved(2, point(200.0, 130.0), SIZE, at(70)).is_empty(), "leftover finger cannot keep scrolling");
+        assert!(
+            g.moved(2, point(200.0, 130.0), SIZE, at(70)).is_empty(),
+            "leftover finger cannot keep scrolling"
+        );
         assert!(g.up(2, point(200.0, 130.0), SIZE, at(80)).is_empty());
         assert!(g.two.is_none());
         assert!(g.pending_tap.is_none());
@@ -1211,22 +1294,45 @@ mod tests {
         assert!(g.moved(2, point(280.0, 154.0), SIZE, at(60)).is_empty());
         let local = g.take_local();
         assert_eq!(local.len(), 2, "{local:?}");
-        let LocalEvent::Pinch { from: f1, to: t1, factor: k1 } = local[0] else {
+        let LocalEvent::Pinch {
+            from: f1,
+            to: t1,
+            factor: k1,
+        } = local[0]
+        else {
             panic!("pinch 1 expected: {:?}", local[0]);
         };
-        let LocalEvent::Pinch { from: f2, to: t2, factor: k2 } = local[1] else {
+        let LocalEvent::Pinch {
+            from: f2,
+            to: t2,
+            factor: k2,
+        } = local[1]
+        else {
             panic!("pinch 2 expected: {:?}", local[1]);
         };
-        assert!((f1.x - 203.5).abs() < 0.01 && (t1.x - 200.0).abs() < 0.01, "{f1:?} -> {t1:?}");
-        assert!((t2.x - 209.0).abs() < 0.01 && (t2.y - 153.0).abs() < 0.01, "to {t2:?}");
-        assert!((f2.x - t1.x).abs() < 1e-4 && (f2.y - t1.y).abs() < 1e-4, "chain");
+        assert!(
+            (f1.x - 203.5).abs() < 0.01 && (t1.x - 200.0).abs() < 0.01,
+            "{f1:?} -> {t1:?}"
+        );
+        assert!(
+            (t2.x - 209.0).abs() < 0.01 && (t2.y - 153.0).abs() < 0.01,
+            "to {t2:?}"
+        );
+        assert!(
+            (f2.x - t1.x).abs() < 1e-4 && (f2.y - t1.y).abs() < 1e-4,
+            "chain"
+        );
         let d1 = (124.0f32 * 124.0 + 4.0).sqrt();
         let d2 = (142.0f32 * 142.0 + 4.0).sqrt();
         assert!((k1 - d1 / 117.0).abs() < 1e-3, "k1 {k1}");
         assert!((k2 - d2 / d1).abs() < 1e-3, "k2 {k2}");
         g.moved(1, point(138.0, 112.0), SIZE, at(80));
         g.moved(2, point(280.0, 114.0), SIZE, at(85));
-        assert!(g.take_local().iter().all(|e| matches!(e, LocalEvent::Pinch { .. })));
+        assert!(
+            g.take_local()
+                .iter()
+                .all(|e| matches!(e, LocalEvent::Pinch { .. }))
+        );
         g.up(1, point(138.0, 112.0), SIZE, at(90));
         g.up(2, point(280.0, 114.0), SIZE, at(95));
         assert!(g.tick(at(2000)).is_empty());
@@ -1241,9 +1347,16 @@ mod tests {
         g.moved(2, point(302.0, 114.0), SIZE, at(25));
         g.moved(1, point(106.0, 102.0), SIZE, at(35));
         let out = g.moved(2, point(304.0, 86.0), SIZE, at(40));
-        assert!(out.iter().any(|a| matches!(a, Action::Wheel { .. })), "{out:?}");
+        assert!(
+            out.iter().any(|a| matches!(a, Action::Wheel { .. })),
+            "{out:?}"
+        );
         assert!(g.take_local().is_empty());
-        assert_eq!(g.take_haptics(), vec![], "scroll does not buzz on every lock");
+        assert_eq!(
+            g.take_haptics(),
+            vec![],
+            "scroll does not buzz on every lock"
+        );
     }
 
     #[test]
@@ -1253,8 +1366,13 @@ mod tests {
         assert!(g.tick(at(200)).is_empty());
         let deadline_ms = 60 + TWO_TAP_WINDOW.as_millis() as u64;
         let out = g.tick(at(deadline_ms));
-        let Action::Move { x, y } = out[0] else { panic!("aim first, got {out:?}"); };
-        assert!((x - 0.275).abs() < 1e-6 && (y - 1.0 / 3.0).abs() < 1e-6, "({x}, {y})");
+        let Action::Move { x, y } = out[0] else {
+            panic!("aim first, got {out:?}");
+        };
+        assert!(
+            (x - 0.275).abs() < 1e-6 && (y - 1.0 / 3.0).abs() < 1e-6,
+            "({x}, {y})"
+        );
         assert_eq!(&out[1..], RIGHT_CLICK);
         assert!(g.tick(at(deadline_ms + 100)).is_empty());
     }
@@ -1265,7 +1383,12 @@ mod tests {
         two_tap(&mut g, 0, point(150.0, 150.0));
         assert!(g.take_local().is_empty());
         two_tap(&mut g, 150, point(155.0, 152.0));
-        assert_eq!(g.take_local(), vec![LocalEvent::SmartZoom { pivot: point(155.0, 152.0) }]);
+        assert_eq!(
+            g.take_local(),
+            vec![LocalEvent::SmartZoom {
+                pivot: point(155.0, 152.0)
+            }]
+        );
         assert_eq!(g.take_haptics(), vec![Haptic::Click]);
         assert!(g.tick(at(2000)).is_empty());
     }
@@ -1276,14 +1399,20 @@ mod tests {
         two_tap(&mut g, 0, point(60.0, 60.0));
         two_tap(&mut g, 120, point(260.0, 220.0));
         assert!(g.take_local().is_empty());
-        assert!(!g.tick(at(120 + 60 + TWO_TAP_WINDOW.as_millis() as u64 + 1)).is_empty());
+        assert!(
+            !g.tick(at(120 + 60 + TWO_TAP_WINDOW.as_millis() as u64 + 1))
+                .is_empty()
+        );
 
         g.set_gesture_options(true, false, true);
         two_tap(&mut g, 1000, point(120.0, 120.0));
         assert!(g.tick(at(1400)).is_empty());
         two_tap(&mut g, 1500, point(120.0, 120.0));
         two_tap(&mut g, 1650, point(120.0, 120.0));
-        assert!(matches!(g.take_local().as_slice(), [LocalEvent::SmartZoom { .. }]));
+        assert!(matches!(
+            g.take_local().as_slice(),
+            [LocalEvent::SmartZoom { .. }]
+        ));
     }
 
     #[test]
@@ -1325,8 +1454,8 @@ mod tests {
         assert_eq!(g.take_haptics(), vec![Haptic::Tick]);
         let out = g.moved(1, point(120.0, 112.0), SIZE, at(1210));
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0], LEFT_DOWN);
-        assert_move(&out[1], 0.3, 112.0 / 300.0);
+        assert_move(&out[0], 0.3, 112.0 / 300.0);
+        assert_eq!(out[1], LEFT_DOWN);
         assert_eq!(g.take_haptics(), vec![Haptic::Click]);
         assert!(g.take_local().is_empty());
         assert!(g.tick(at(1400)).is_empty());
@@ -1364,7 +1493,7 @@ mod tests {
     #[test]
     fn viewing_only_mode_still_pans_and_zooms_locally_without_remote_actions() {
         let mut g = Gesture::default();
-        g.set_holding(false);
+        assert!(g.set_holding(false).is_empty());
         assert!(g.down(1, point(100.0, 100.0), SIZE, at(0)).is_empty());
         assert!(g.moved(1, point(150.0, 130.0), SIZE, at(40)).is_empty());
         assert!(!g.take_local().is_empty());
@@ -1373,7 +1502,11 @@ mod tests {
         g.down(2, point(220.0, 150.0), SIZE, at(110));
         g.moved(1, point(95.0, 150.0), SIZE, at(130));
         g.moved(2, point(245.0, 150.0), SIZE, at(135));
-        assert!(g.take_local().iter().any(|e| matches!(e, LocalEvent::Pinch { .. })));
+        assert!(
+            g.take_local()
+                .iter()
+                .any(|e| matches!(e, LocalEvent::Pinch { .. }))
+        );
         g.up(1, point(95.0, 150.0), SIZE, at(150));
         g.up(2, point(245.0, 150.0), SIZE, at(160));
         assert!(g.tick(at(2000)).is_empty());
@@ -1394,9 +1527,14 @@ mod tests {
         let local = g.take_local();
         assert!(!local.is_empty(), "pinch emitted zoom");
         for e in &local {
-            let LocalEvent::Pinch { from, to, .. } = e else { panic!("pinch only: {e:?}"); };
+            let LocalEvent::Pinch { from, to, .. } = e else {
+                panic!("pinch only: {e:?}");
+            };
             assert_eq!(from, to, "trackpad zoom anchors on cursor");
-            assert!((from.x - 160.0).abs() < 1e-3 && (from.y - 180.0).abs() < 1e-3, "{from:?}");
+            assert!(
+                (from.x - 160.0).abs() < 1e-3 && (from.y - 180.0).abs() < 1e-3,
+                "{from:?}"
+            );
         }
         assert_eq!(g.cursor(), point(0.4, 0.6));
     }
@@ -1407,13 +1545,19 @@ mod tests {
         g.set_zoomed(true);
         let t0 = at(0);
         g.down(1, point(100.0, 100.0), SIZE, t0);
-        let in_ms = g.next_repaint_in(t0 + Duration::from_millis(20)).unwrap().as_millis();
+        let in_ms = g
+            .next_repaint_in(t0 + Duration::from_millis(20))
+            .unwrap()
+            .as_millis();
         assert_eq!(in_ms, 160);
         g.release();
         let mut g2 = Gesture::default();
         two_tap(&mut g2, 0, point(120.0, 120.0));
         let now = at(100);
-        assert_eq!(g2.next_repaint_in(now).unwrap(), TWO_TAP_WINDOW - Duration::from_millis(40));
+        assert_eq!(
+            g2.next_repaint_in(now).unwrap(),
+            TWO_TAP_WINDOW - Duration::from_millis(40)
+        );
     }
 
     #[test]
@@ -1443,7 +1587,10 @@ mod tests {
         let mut g = Gesture::default();
         let pos = point(100.0, 150.0);
         for cancel in [true, false] {
-            assert_eq!(g.down(1, pos, SIZE, at(0)), [Action::Move { x: 0.25, y: 0.5 }]);
+            assert_eq!(
+                g.down(1, pos, SIZE, at(0)),
+                [Action::Move { x: 0.25, y: 0.5 }]
+            );
             let out = if cancel { g.cancel(1) } else { g.release() };
             assert!(out.is_empty());
             assert!(!g.active());
@@ -1459,8 +1606,8 @@ mod tests {
             g.down(1, point(100.0, 100.0), SIZE, at(0));
             let out = g.moved(1, point(100.0, 150.0), SIZE, at(10));
             assert_eq!(out.len(), 2);
-            assert_eq!(out[0], LEFT_DOWN);
-            assert_move(&out[1], 0.25, 0.5);
+            assert_move(&out[0], 0.25, 0.5);
+            assert_eq!(out[1], LEFT_DOWN);
             let out = if cancel { g.cancel(1) } else { g.release() };
             assert_eq!(out, [LEFT_UP]);
             assert!(!g.active());
@@ -1497,8 +1644,238 @@ mod tests {
         // Single-finger tap lands and lifts 60ms later, well before 280ms.
         g.down(7, point(250.0, 200.0), SIZE, at(110));
         let out = g.up(7, point(250.0, 200.0), SIZE, at(130));
-        assert!(out.iter().any(|a| matches!(a, Action::Button { button: LEFT, down: true })));
-        assert!(g.tick(at(1000)).is_empty(), "no late right click after interleaved single tap");
+        assert!(out.iter().any(|a| matches!(
+            a,
+            Action::Button {
+                button: LEFT,
+                down: true
+            }
+        )));
+        assert!(
+            g.tick(at(1000)).is_empty(),
+            "no late right click after interleaved single tap"
+        );
     }
 
+    #[test]
+    fn trackpad_first_tap_never_sends_a_move_to_center() {
+        let mut g = Gesture::default();
+        g.set_mode(Mode::Trackpad);
+        for cursor in [point(0.5, 0.5), point(0.2, 0.8)] {
+            g.set_cursor(cursor);
+            assert!(g.down(1, point(90.0, 70.0), SIZE, at(0)).is_empty());
+            assert_eq!(
+                g.up(1, point(90.0, 70.0), SIZE, at(40)),
+                [LEFT_DOWN, LEFT_UP],
+                "cursor {cursor:?} first tap is exactly a left click pair"
+            );
+            assert_eq!(g.cursor(), cursor);
+            assert!(g.local_contacts_empty());
+        }
+    }
+
+    #[test]
+    fn trackpad_long_press_boundaries_and_slide_hold_never_click() {
+        for (tick_first, up_ms) in [(true, 450_u64), (true, 500), (false, 450), (false, 500)] {
+            let mut g = Gesture::default();
+            g.set_mode(Mode::Trackpad);
+            assert!(g.down(1, point(100.0, 100.0), SIZE, at(0)).is_empty());
+            assert!(g.next_repaint_in(at(10)).is_some());
+            if tick_first {
+                assert!(g.tick(at(449)).is_empty());
+                assert!(g.take_haptics().is_empty());
+                assert!(g.tick(at(450)).is_empty());
+            }
+            let out = g.up(1, point(100.0, 100.0), SIZE, at(up_ms));
+            assert!(
+                out.is_empty(),
+                "tick_first={tick_first} up_ms={up_ms}: {out:?}"
+            );
+            assert!(g.take_haptics().is_empty());
+            assert!(g.tick(at(up_ms + 600)).is_empty());
+            assert!(g.local_contacts_empty());
+            assert!(
+                g.down(1, point(120.0, 110.0), SIZE, at(up_ms + 700))
+                    .is_empty()
+            );
+            assert_eq!(
+                g.up(1, point(120.0, 110.0), SIZE, at(up_ms + 730)),
+                [LEFT_DOWN, LEFT_UP]
+            );
+        }
+
+        // Slide away and rest 1-3s before lifting, with or without ticks.
+        for (rest_ms, ticks) in [(1000_u64, 0_u32), (2000, 1), (3000, 3)] {
+            let mut g = Gesture::default();
+            g.set_mode(Mode::Trackpad);
+            g.down(1, point(100.0, 100.0), SIZE, at(0));
+            let mv = g.moved(1, point(190.0, 140.0), SIZE, at(80));
+            assert!(!mv.is_empty() && mv.iter().all(|a| matches!(a, Action::Move { .. })));
+            for i in 1..=ticks {
+                assert!(g.tick(at(400 + u64::from(i) * 400)).is_empty());
+                assert!(g.take_haptics().is_empty());
+            }
+            assert!(g.up(1, point(190.0, 140.0), SIZE, at(rest_ms)).is_empty());
+            assert!(g.take_haptics().is_empty());
+            assert!(g.local_contacts_empty());
+            g.down(1, point(190.0, 140.0), SIZE, at(rest_ms + 100));
+            assert_eq!(
+                g.up(1, point(190.0, 140.0), SIZE, at(rest_ms + 130)),
+                [LEFT_DOWN, LEFT_UP]
+            );
+        }
+    }
+
+    #[test]
+    fn trackpad_moved_first_finger_cancels_two_finger_tap() {
+        for smart in [true, false] {
+            for second_lifts_first in [false, true] {
+                let mut g = Gesture::default();
+                g.set_mode(Mode::Trackpad);
+                g.set_gesture_options(smart, true, true);
+                g.down(1, point(150.0, 150.0), SIZE, at(0));
+                let mv = g.moved(1, point(220.0, 150.0), SIZE, at(30));
+                assert!(mv.iter().any(|a| matches!(a, Action::Move { .. })));
+                g.down(2, point(210.0, 180.0), SIZE, at(50));
+                let mut outs = Vec::new();
+                if second_lifts_first {
+                    outs.push(g.up(2, point(210.0, 180.0), SIZE, at(80)));
+                    outs.push(g.up(1, point(220.0, 150.0), SIZE, at(95)));
+                } else {
+                    outs.push(g.up(1, point(220.0, 150.0), SIZE, at(80)));
+                    outs.push(g.up(2, point(210.0, 180.0), SIZE, at(95)));
+                }
+                outs.push(g.tick(at(95 + TWO_TAP_WINDOW.as_millis() as u64 + 50)));
+                assert!(
+                    outs.iter()
+                        .flatten()
+                        .all(|a| !matches!(a, Action::Button { .. })),
+                    "smart={smart} second_lifts_first={second_lifts_first}: {outs:?}"
+                );
+                assert!(g.take_haptics().is_empty());
+                assert!(g.local_contacts_empty());
+            }
+        }
+
+        // Control: an unmoved first finger still allows a two-finger right click.
+        for second_lifts_first in [false, true] {
+            let mut g = Gesture::default();
+            g.set_mode(Mode::Trackpad);
+            g.down(1, point(150.0, 150.0), SIZE, at(0));
+            g.down(2, point(190.0, 150.0), SIZE, at(10));
+            if second_lifts_first {
+                assert!(g.up(2, point(190.0, 150.0), SIZE, at(50)).is_empty());
+                assert!(g.up(1, point(150.0, 150.0), SIZE, at(60)).is_empty());
+            } else {
+                assert!(g.up(1, point(150.0, 150.0), SIZE, at(50)).is_empty());
+                assert!(g.up(2, point(190.0, 150.0), SIZE, at(60)).is_empty());
+            }
+            let last_up = at(60);
+            assert!(
+                g.tick(last_up + TWO_TAP_WINDOW - Duration::from_millis(1))
+                    .is_empty()
+            );
+            let out = g.tick(last_up + TWO_TAP_WINDOW);
+            assert_eq!(&out[out.len() - 2..], RIGHT_CLICK, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn black_band_starts_never_move_remote_or_trackpad_cursor() {
+        let edges = [
+            point(200.0, -20.0),
+            point(200.0, SIZE.y + 20.0),
+            point(-20.0, 150.0),
+            point(SIZE.x + 20.0, 150.0),
+        ];
+        let inside = point(200.0, 150.0);
+        for mode in [Mode::Trackpad, Mode::Direct] {
+            for zoomed in [false, true] {
+                for edge in edges {
+                    let mut g = Gesture::default();
+                    g.set_mode(mode);
+                    g.set_zoomed(zoomed);
+                    g.set_cursor(point(0.3, 0.7));
+                    assert!(g.down(1, edge, SIZE, at(0)).is_empty());
+                    assert!(g.next_repaint_in(at(10)).is_none());
+                    for step in 1..=8u64 {
+                        let k = step as f32 / 8.0;
+                        let pos = point(
+                            edge.x + (inside.x - edge.x) * k,
+                            edge.y + (inside.y - edge.y) * k,
+                        );
+                        let out = g.moved(1, pos, SIZE, at(step * 20));
+                        assert!(
+                            out.is_empty(),
+                            "{mode:?} zoomed={zoomed} edge={edge:?}: {out:?}"
+                        );
+                    }
+                    g.take_local();
+                    assert!(g.tick(at(600)).is_empty());
+                    assert!(g.tick(at(900)).is_empty());
+                    assert!(g.take_haptics().is_empty());
+                    assert!(g.up(1, inside, SIZE, at(950)).is_empty());
+                    assert!(g.local_contacts_empty());
+                    if mode == Mode::Trackpad {
+                        assert_eq!(g.cursor(), point(0.3, 0.7), "trackpad cursor unchanged");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn secondary_cancel_does_not_poison_direct_left_drag() {
+        let mut g = Gesture::default();
+        assert_eq!(
+            g.down(1, point(50.0, 150.0), SIZE, at(0)),
+            [Action::Move { x: 0.125, y: 0.5 }]
+        );
+        let down = g.moved(1, point(100.0, 150.0), SIZE, at(10));
+        assert_move(&down[0], 0.25, 0.5);
+        assert_eq!(down[1], LEFT_DOWN);
+        assert!(g.down(2, point(200.0, 150.0), SIZE, at(20)).is_empty());
+        assert!(
+            g.cancel(2).is_empty(),
+            "secondary cancel emits nothing for the main drag"
+        );
+        let mv = g.moved(1, point(140.0, 150.0), SIZE, at(40));
+        assert_eq!(mv.len(), 1);
+        assert_move(&mv[0], 0.35, 0.5);
+        let up = g.up(1, point(140.0, 150.0), SIZE, at(60));
+        assert_eq!(up.len(), 2, "{up:?}");
+        assert_move(&up[0], 0.35, 0.5);
+        assert_eq!(up[1], LEFT_UP);
+        assert!(g.local_contacts_empty());
+        assert!(g.release().is_empty());
+    }
+
+    #[test]
+    fn release_clears_every_contact_buffer_and_is_idempotent() {
+        let mut g = Gesture::default();
+        two_tap(&mut g, 0, point(120.0, 120.0));
+        assert!(g.pending_tap.is_some());
+        assert!(g.release().is_empty());
+        assert!(g.local_contacts_empty());
+        assert!(g.tick(at(10_000)).is_empty());
+
+        let mut g = Gesture::default();
+        g.down(1, point(100.0, 100.0), SIZE, at(0));
+        g.down(2, point(200.0, 100.0), SIZE, at(10));
+        assert!(g.two.is_some());
+        assert!(g.release().is_empty());
+        assert!(g.local_contacts_empty());
+        assert!(g.up(1, point(100.0, 100.0), SIZE, at(50)).is_empty());
+        assert!(g.up(2, point(200.0, 100.0), SIZE, at(60)).is_empty());
+        assert!(g.release().is_empty());
+
+        let mut g = Gesture::default();
+        g.down(1, point(100.0, 100.0), SIZE, at(0));
+        g.moved(1, point(150.0, 120.0), SIZE, at(20));
+        assert_eq!(g.set_holding(false), [LEFT_UP]);
+        assert!(g.local_contacts_empty());
+        assert!(g.set_holding(false).is_empty());
+        assert!(g.set_holding(true).is_empty());
+        assert!(g.set_holding(false).is_empty());
+    }
 }

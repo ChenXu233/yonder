@@ -234,11 +234,19 @@ impl crate::ControllerApp {
                         .is_some_and(|s| s.enabled || (s.toggling && s.supported));
                 {
                     self.viewer.sync_screen(self.current_viewed_screen());
+                    let overlay_blocked = drawing_overlay || clipboard_card_open;
+                    let control_holding = control.holding();
+                    if self
+                        .remote_input_gate
+                        .update(crate::control::InputGateState {
+                            overlay_blocked,
+                            control_holding,
+                        })
+                    {
+                        self.release_remote_inputs();
+                    }
                     let mut send = |actions: &[ui::gesture::Action]| {
-                        if !drawing_overlay
-                            && !clipboard_card_open
-                            && let Some(control) = token.as_ref()
-                        {
+                        if let Some(control) = token.as_ref() {
                             control.send_actions(actions);
                         }
                     };
@@ -268,7 +276,7 @@ impl crate::ControllerApp {
                         },
                         &mut action,
                         &mut tapped,
-                        if drawing_overlay || clipboard_card_open {
+                        if overlay_blocked {
                             None
                         } else {
                             Some(&mut self.gesture)
@@ -525,7 +533,12 @@ impl crate::ControllerApp {
                 if action.toggle_mode {
                     self.stop_input();
                     let mode = self.gesture.mode().other();
-                    self.gesture.set_mode(mode);
+                    let released = self.gesture.set_mode(mode);
+                    if !released.is_empty()
+                        && let Some(control) = token.as_ref()
+                    {
+                        control.release_remote_inputs(&released);
+                    }
                     self.preferences.trackpad = mode.code();
                     self.save_preferences();
                     self.chrome.hold();
@@ -556,11 +569,7 @@ impl crate::ControllerApp {
     pub(crate) fn stop_input(&mut self) {
         self.editor = None;
         self.input_error.clear();
-        self.latched.clear();
-        self.gesture.release();
-        if let Some(control) = &self.control {
-            control.release_inputs();
-        }
+        self.release_remote_inputs();
     }
 
     /// The dialog has its own Android window, so IME events cannot click
@@ -1171,11 +1180,13 @@ impl crate::ControllerApp {
     pub(crate) fn files_screen(&mut self, ui: &mut egui::Ui) {
         if self.file_manager.is_none() {
             let Some(wire) = self.transport.as_ref().map(|t| t.file_transfer()) else {
+                self.files_page_state.sync_owner(None);
+                let ctx = ui.ctx().clone();
                 egui::CentralPanel::default()
                     .frame(ui::controls::page_frame(ui.available_width()))
                     .show(ui, |ui| {
                         if ui::settings::header(ui, "文件传输").back {
-                            self.handle_files_back();
+                            self.handle_files_back(&ctx);
                         }
                         ui.label("当前未连接会话，请先在设备页进入文件传输。");
                     });
@@ -1188,6 +1199,7 @@ impl crate::ControllerApp {
             let manager = crate::file_transfer::FileManager::new(wire, root, allow_all);
             manager.start();
             self.file_manager = Some(manager);
+            self.files_page_state.reset();
         }
         if self.last_all_files_check.elapsed() >= std::time::Duration::from_secs(1) {
             self.all_files_access = crate::file_saf::is_all_files_access();
@@ -1199,6 +1211,13 @@ impl crate::ControllerApp {
             .expect("file manager created above");
         let all_files_access = self.all_files_access || crate::file_saf::is_all_files_access();
         let storage_pref = self.preferences.storage_all;
+        let owner =
+            self.session_device_id
+                .clone()
+                .map(|device_id| crate::files_page::FilesPageOwner {
+                    device_id,
+                    generation: self.session_generation,
+                });
         let action = egui::CentralPanel::default()
             .frame(ui::controls::page_frame(ui.available_width()))
             .show(ui, |ui| {
@@ -1206,13 +1225,14 @@ impl crate::ControllerApp {
                     ui,
                     &manager,
                     &mut self.files_page_state,
+                    owner,
                     all_files_access,
                     storage_pref,
                 )
             })
             .inner;
         if action.back {
-            self.handle_files_back();
+            self.handle_files_back(ui.ctx());
         }
         if action.open_all_files_settings {
             self.request_all_files_access();
@@ -1224,7 +1244,12 @@ impl crate::ControllerApp {
         }
     }
 
-    pub(crate) fn handle_files_back(&mut self) {
+    pub(crate) fn handle_files_back(&mut self, ctx: &egui::Context) {
+        if self.files_page_state.back_step() {
+            self.field_ime.cancel(self.native, ctx);
+            ctx.request_repaint();
+            return;
+        }
         if self.files_return == crate::Screen::Viewer && self.video.is_some() {
             self.screen = crate::Screen::Viewer;
         } else {

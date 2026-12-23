@@ -166,6 +166,7 @@ struct ControllerApp {
     #[cfg(target_os = "android")]
     viewer_input: android_input::Shared,
     input_error: String,
+    remote_input_gate: control::InputGateState,
     /// The screen in physical pixels, as the offer reports it.
     display: (u32, u32),
     /// Size sent on the most recent offer; it may differ while editing settings.
@@ -204,6 +205,8 @@ struct ControllerApp {
     pip_screen: Option<i32>,
     file_manager: Option<crate::file_transfer::FileManager>,
     files_page_state: crate::files_page::FilesPageState,
+    session_device_id: Option<String>,
+    session_generation: u64,
     all_files_access: bool,
     last_all_files_check: std::time::Instant,
     videos: Option<crate::video_tracks::VideoTrackManager>,
@@ -268,6 +271,7 @@ impl ControllerApp {
             #[cfg(target_os = "android")]
             viewer_input: Default::default(),
             input_error: String::new(),
+            remote_input_gate: control::InputGateState::default(),
             // Filled in from the first frame: the context still reports a
             // placeholder rect here, before the window exists.
             display: (0, 0),
@@ -296,6 +300,8 @@ impl ControllerApp {
             pip_screen: None,
             file_manager: None,
             files_page_state: crate::files_page::FilesPageState::default(),
+            session_device_id: None,
+            session_generation: 0,
             all_files_access: crate::file_saf::is_all_files_access(),
             last_all_files_check: std::time::Instant::now(),
             videos: None,
@@ -362,8 +368,21 @@ impl ControllerApp {
         self.save_preferences();
     }
 
+    /// Unified local + remote input release; also runs when `self.control` is
+    /// already gone so local gesture/mouse/latch state never survives a session.
+    pub(crate) fn release_remote_inputs(&mut self) {
+        let mut local = self.gesture.release();
+        self.viewer.release_mouse(&mut local);
+        self.latched.clear();
+        if let Some(control) = self.control.as_ref() {
+            control.release_remote_inputs(&local);
+        }
+    }
+
     /// Abort the session and forget everything it owned.
     fn close_session(&mut self) {
+        self.release_remote_inputs();
+        self.remote_input_gate = control::InputGateState::default();
         self.editor = None;
         self.typing.take();
         self.input_error.clear();
@@ -379,6 +398,9 @@ impl ControllerApp {
         if let Some(manager) = self.file_manager.take() {
             manager.shutdown();
         }
+        self.files_page_state.reset();
+        self.session_device_id = None;
+        self.session_generation = self.session_generation.wrapping_add(1);
         if let Some(videos) = self.videos.take() {
             videos.shutdown();
         }
@@ -412,8 +434,6 @@ impl ControllerApp {
                 task.abort();
             }
         }
-        self.gesture.release();
-        self.latched.clear();
         self.viewer = ui::viewer::ViewerState::default();
         self.video = None;
         self.video_texture = None;
@@ -527,6 +547,7 @@ impl ControllerApp {
         }
         self.pending_link = None;
         self.close_session();
+        self.session_device_id = Some(device_id.clone());
         self.session_mode = mode;
         self.pending_control = mode == SessionMode::Control;
         self.connecting = true;
@@ -943,7 +964,9 @@ impl ControllerApp {
         if !pressed || self.editor.is_some() {
             return;
         }
-        if self.field_ime.is_active() {
+        if self.field_ime.is_active()
+            && !(self.screen == Screen::Files && self.files_page_state.has_open_layer())
+        {
             self.field_ime.cancel(self.native, ctx);
             return;
         }
@@ -951,6 +974,7 @@ impl ControllerApp {
             Screen::Viewer => {
                 if self.clipboard_overlay_active() {
                     self.clipboard_dismissed = true;
+                    self.release_remote_inputs();
                     ctx.request_repaint();
                     return;
                 }
@@ -960,11 +984,7 @@ impl ControllerApp {
                     return;
                 }
                 if self.video_texture.is_some() && self.viewer.back(&mut self.chrome) {
-                    self.latched.clear();
-                    self.gesture.release();
-                    if let Some(control) = &self.control {
-                        control.release_inputs();
-                    }
+                    self.release_remote_inputs();
                     ctx.request_repaint();
                 } else {
                     self.close_session();
@@ -1003,17 +1023,7 @@ impl ControllerApp {
                 };
             }
             Screen::Files => {
-                if let Some(id) = ctx.memory(|memory| memory.focused()) {
-                    ctx.memory_mut(|memory| memory.surrender_focus(id));
-                    ctx.request_repaint();
-                    return;
-                }
-                if self.files_return == Screen::Viewer && self.video.is_some() {
-                    self.screen = Screen::Viewer;
-                } else {
-                    self.close_session();
-                    self.screen = Screen::Device;
-                }
+                self.handle_files_back(ctx);
             }
             Screen::Device => {
                 self.pending_link = None;
@@ -1177,11 +1187,7 @@ impl eframe::App for ControllerApp {
         }
         self.chrome.settle(std::time::Instant::now());
         if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(false))) {
-            self.gesture.release();
-            self.latched.clear();
-            if let Some(control) = &self.control {
-                control.release_inputs();
-            }
+            self.release_remote_inputs();
             self.audio.release_audio();
         }
         if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
@@ -1666,5 +1672,428 @@ mod tests {
             app.stream_for_open_device().codec,
             Some(farwing_protocol::session::Codec::H264)
         );
+    }
+
+    fn files_w06_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        ui::theme::configure(&ctx);
+        ctx
+    }
+
+    fn files_w06_manager(name: &str) -> (std::path::PathBuf, crate::file_transfer::FileManager) {
+        let dir = std::env::temp_dir().join(format!("fw-lib-w06-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wire = std::sync::Arc::new(
+            farwing_client_core::features::file_transfer::controller::Transport::default(),
+        );
+        wire.capabilities(true);
+        wire.permit(true);
+        let mgr = crate::file_transfer::FileManager::new(wire, dir.clone(), false);
+        (dir, mgr)
+    }
+
+    fn files_w06_dirty(state: &mut crate::files_page::FilesPageState, tag: &str) {
+        let p = format!("/{tag}/secret_file.txt");
+        state.selected_remote.insert(p.clone());
+        state.selected_local.insert(format!("/local/{tag}.bin"));
+        state.new_folder_name = format!("{tag}_folder_draft");
+        state.show_new_folder = true;
+        state.rename_name = format!("{tag}_rename_draft");
+        state.show_rename = true;
+        state.rename_target = p;
+        state.arm_delete_confirm(std::time::Instant::now());
+        state.owner = Some(crate::files_page::FilesPageOwner {
+            device_id: tag.to_owned(),
+            generation: 99,
+        });
+    }
+
+    fn files_w06_bind_owner(app: &mut ControllerApp) {
+        let owner =
+            app.session_device_id
+                .clone()
+                .map(|device_id| crate::files_page::FilesPageOwner {
+                    device_id,
+                    generation: app.session_generation,
+                });
+        app.files_page_state.sync_owner(owner);
+    }
+
+    fn files_w06_app_frame(
+        app: &mut ControllerApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(411.0, 891.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut frame = ctx.run_ui(input, |ui| {
+            app.handle_back(ui.ctx());
+            if app.screen == Screen::Files {
+                app.files_screen(ui);
+            }
+            app.field_ime
+                .finish_frame(ui.ctx(), app.native, app.editor.is_some());
+        });
+        frame.textures_delta.clear();
+        frame
+    }
+
+    fn files_w06_shape_text(shape: &egui::Shape, needle: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.job.text.contains(needle),
+            egui::Shape::Vec(v) => v.iter().any(|s| files_w06_shape_text(s, needle)),
+            _ => false,
+        }
+    }
+
+    fn files_w06_frame_has(frame: &egui::FullOutput, needle: &str) -> bool {
+        frame
+            .shapes
+            .iter()
+            .any(|c| files_w06_shape_text(&c.shape, needle))
+    }
+
+    fn files_w06_tap(pos: egui::Pos2) -> Vec<egui::Event> {
+        let btn = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![
+            egui::Event::PointerMoved(pos),
+            btn(true),
+            btn(false),
+            egui::Event::PointerGone,
+        ]
+    }
+
+    #[test]
+    fn files_close_session_and_video_drop_reset_all_session_files_state() {
+        let ctx = files_w06_ctx();
+
+        // 1) close_session with file_manager == None still resets and bumps generation.
+        let mut app = app_with_device("online", true);
+        files_w06_dirty(&mut app.files_page_state, "A");
+        app.session_device_id = Some("A".to_owned());
+        app.session_generation = 41;
+        assert!(app.file_manager.is_none());
+        app.close_session();
+        assert_eq!(
+            app.files_page_state,
+            crate::files_page::FilesPageState::default()
+        );
+        assert!(app.session_device_id.is_none());
+        assert_eq!(app.session_generation, 42);
+        assert!(app.file_manager.is_none());
+
+        // 2) close_session with a real FileManager shuts it down and clears state.
+        let (dir1, mgr1) = files_w06_manager("close-real");
+        app.file_manager = Some(mgr1.clone());
+        files_w06_dirty(&mut app.files_page_state, "A");
+        app.session_device_id = Some("A".to_owned());
+        app.session_generation = 42;
+        app.close_session();
+        assert_eq!(
+            app.files_page_state,
+            crate::files_page::FilesPageState::default()
+        );
+        assert!(app.session_device_id.is_none());
+        assert_eq!(app.session_generation, 43);
+        assert!(app.file_manager.is_none());
+        mgr1.shutdown();
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 3) Video sender drop on the Files page goes through pump_video -> close_session.
+        let (dir2, mgr2) = files_w06_manager("pump-video");
+        app.file_manager = Some(mgr2.clone());
+        app.screen = Screen::Files;
+        app.session_mode = SessionMode::Control;
+        app.session_device_id = Some("A".to_owned());
+        app.session_generation = 50;
+        files_w06_dirty(&mut app.files_page_state, "A");
+        let (sender, receiver) = video_output::channel();
+        app.video = Some(receiver);
+        drop(sender);
+        app.pump_video(&ctx);
+        assert_eq!(
+            app.files_page_state,
+            crate::files_page::FilesPageState::default()
+        );
+        assert!(app.session_device_id.is_none());
+        assert_eq!(app.session_generation, 51);
+        assert!(app.file_manager.is_none());
+        assert!(app.video.is_none());
+        assert_eq!(app.session_mode, SessionMode::Control);
+        assert_eq!(app.session_status, "画面已结束");
+        mgr2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // 4) start_connect sets session_device_id right after close_session on a fresh generation.
+        let mut app2 = app_with_device("online", true);
+        files_w06_dirty(&mut app2.files_page_state, "old");
+        app2.session_device_id = Some("old-device".to_owned());
+        app2.session_generation = 100;
+        app2.start_connect(SessionMode::Watch);
+        assert_eq!(app2.session_device_id.as_deref(), Some("a2b3c4d5e6f7g2h3"));
+        assert_eq!(app2.session_generation, 101);
+        assert_eq!(
+            app2.files_page_state,
+            crate::files_page::FilesPageState::default()
+        );
+        app2.close_session();
+
+        // 5) Placeholder branch (no transport / no FileManager) clears detached state too.
+        app2.screen = Screen::Files;
+        app2.transport = None;
+        app2.file_manager = None;
+        app2.session_device_id = None;
+        app2.files_page_state.show_rename = true;
+        app2.files_page_state.rename_name = "detached".to_owned();
+        app2.files_page_state.owner = Some(crate::files_page::FilesPageOwner {
+            device_id: "detached".to_owned(),
+            generation: 1,
+        });
+        let _ = files_w06_app_frame(&mut app2, &ctx, vec![]);
+        assert_eq!(
+            app2.files_page_state,
+            crate::files_page::FilesPageState::default()
+        );
+    }
+
+    #[test]
+    fn files_back_press_and_executor_share_layer_then_navigation_order() {
+        let ctx = files_w06_ctx();
+        let (dir, mgr) = files_w06_manager("back-layers");
+        let mut app = app_with_device("online", true);
+        app.screen = Screen::Files;
+        app.files_return = Screen::Viewer;
+        app.session_device_id = Some("dev-A".to_owned());
+        app.session_generation = 3;
+        app.file_manager = Some(mgr.clone());
+        let (video_tx, video_rx) = video_output::channel();
+        app.video = Some(video_rx);
+        files_w06_bind_owner(&mut app);
+
+        let p = "/dev_A/doc.txt".to_owned();
+        app.files_page_state.selected_remote.insert(p.clone());
+        app.files_page_state.show_rename = true;
+        app.files_page_state.rename_target = p.clone();
+        app.files_page_state.rename_name = "改名草稿".to_owned();
+
+        // Focus the real rename TextEdit and let finish_frame mark LocalIme active.
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("file-transfer-rename")));
+        let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.field_ime.is_active(),
+            "IME active on focused rename field"
+        );
+        assert!(app.files_page_state.has_open_layer());
+
+        // First system Back: closes form + draft/target + cancels IME, stays on Files.
+        press_back(&mut app, &ctx);
+        assert_eq!(app.screen, Screen::Files);
+        assert!(app.video.is_some() && app.file_manager.is_some());
+        assert_eq!(app.session_device_id.as_deref(), Some("dev-A"));
+        assert!(!app.files_page_state.show_rename);
+        assert!(app.files_page_state.rename_name.is_empty());
+        assert!(app.files_page_state.rename_target.is_empty());
+        assert!(app.files_page_state.selected_remote.contains(&p));
+        assert!(!app.field_ime.is_active(), "IME cancelled with form layer");
+        let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
+        assert!(!app.field_ime.is_active(), "focus was surrendered too");
+
+        // Direct handle_files_back behaves identically for new-folder draft.
+        app.files_page_state.show_new_folder = true;
+        app.files_page_state.new_folder_name = "新建草稿".to_owned();
+        app.handle_files_back(&ctx);
+        assert_eq!(app.screen, Screen::Files);
+        assert!(!app.files_page_state.show_new_folder);
+        assert!(app.files_page_state.new_folder_name.is_empty());
+        assert!(app.video.is_some() && app.file_manager.is_some());
+
+        // Header back button uses the same executor exactly once (no double step).
+        app.files_page_state.show_rename = true;
+        app.files_page_state.rename_target = p.clone();
+        app.files_page_state.rename_name = "页头返回草稿".to_owned();
+        let frame = files_w06_app_frame(&mut app, &ctx, vec![]);
+        let back_pos = text_center(&frame, "返回");
+        let after_header = files_w06_app_frame(&mut app, &ctx, files_w06_tap(back_pos));
+        drop(after_header);
+        assert_eq!(
+            app.screen,
+            Screen::Files,
+            "header back closes only one layer"
+        );
+        assert!(app.video.is_some() && app.file_manager.is_some());
+        assert!(!app.files_page_state.show_rename);
+        assert!(app.files_page_state.rename_target.is_empty());
+        assert!(app.files_page_state.rename_name.is_empty());
+
+        // IME active with NO open layer: system Back only dismisses keyboard first.
+        app.files_page_state.show_new_folder = true;
+        let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("file-transfer-new-folder")));
+        let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
+        assert!(app.field_ime.is_active());
+        app.files_page_state.show_new_folder = false;
+        assert!(!app.files_page_state.has_open_layer());
+        press_back(&mut app, &ctx);
+        assert_eq!(app.screen, Screen::Files);
+        assert!(!app.field_ime.is_active());
+
+        // Delete confirm open: Back only disarms confirmation, never deletes or leaves.
+        mgr.set_notice(String::new());
+        app.files_page_state.selected_remote = [p.clone()].into_iter().collect();
+        app.files_page_state
+            .arm_delete_confirm(std::time::Instant::now());
+        let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
+        assert!(app.files_page_state.delete_confirm.is_some());
+        press_back(&mut app, &ctx);
+        assert!(app.files_page_state.delete_confirm.is_none());
+        assert_eq!(app.screen, Screen::Files);
+        assert!(app.files_page_state.selected_remote.contains(&p));
+        assert!(!mgr.snapshot().notice.contains("删除"));
+        assert!(app.video.is_some() && app.file_manager.is_some());
+
+        // No layer left: Back to Viewer keeps session, FileManager and selections.
+        app.files_page_state
+            .selected_local
+            .insert("local.bin".to_owned());
+        let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
+        let owner_before = app.files_page_state.owner.clone();
+        press_back(&mut app, &ctx);
+        assert_eq!(app.screen, Screen::Viewer);
+        assert!(app.video.is_some() && app.file_manager.is_some());
+        assert!(app.files_page_state.selected_remote.contains(&p));
+
+        // Files -> Viewer -> Files within the same owner keeps non-sensitive page state.
+        app.screen = Screen::Files;
+        let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.files_page_state.owner, owner_before);
+        assert!(app.files_page_state.selected_remote.contains(&p));
+        assert!(app.files_page_state.selected_local.contains("local.bin"));
+
+        // Second Back path: close_session -> Device clears everything and bumps generation.
+        app.files_return = Screen::Device;
+        app.files_page_state.show_new_folder = true;
+        app.files_page_state.new_folder_name = "离开前草稿".to_owned();
+        press_back(&mut app, &ctx);
+        assert_eq!(app.screen, Screen::Files, "first back closes form draft");
+        assert!(app.file_manager.is_some());
+        press_back(&mut app, &ctx);
+        assert_eq!(app.screen, Screen::Device);
+        assert_eq!(
+            app.files_page_state,
+            crate::files_page::FilesPageState::default()
+        );
+        assert!(app.session_device_id.is_none());
+        assert!(app.file_manager.is_none() && app.video.is_none());
+        assert_eq!(app.session_generation, 4);
+
+        mgr.shutdown();
+        drop(video_tx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_device_switch_after_close_session_leaves_no_a_residue() {
+        let ctx = files_w06_ctx();
+        let (dir_a, mgr_a) = files_w06_manager("device-a");
+        let mut app = app_with_device("online", true);
+        app.open = Some("device-A".to_owned());
+        app.screen = Screen::Files;
+        app.files_return = Screen::Device;
+        app.session_device_id = Some("device-A".to_owned());
+        app.session_generation = 7;
+        app.file_manager = Some(mgr_a.clone());
+        files_w06_bind_owner(&mut app);
+
+        let a_path = "/device_A_dir/unique_A_secret_123.txt".to_owned();
+        app.files_page_state.selected_remote.insert(a_path.clone());
+        app.files_page_state.show_rename = true;
+        app.files_page_state.rename_name = "unique_A_rename_456".to_owned();
+        app.files_page_state.rename_target = a_path.clone();
+        app.files_page_state
+            .arm_delete_confirm(std::time::Instant::now());
+
+        let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
+        let frame_a = files_w06_app_frame(&mut app, &ctx, vec![]);
+        assert!(files_w06_frame_has(&frame_a, "unique_A_secret_123.txt"));
+        drop(frame_a);
+        assert_eq!(
+            app.files_page_state.owner,
+            Some(crate::files_page::FilesPageOwner {
+                device_id: "device-A".to_owned(),
+                generation: 7,
+            })
+        );
+
+        // Leave A back to the device page (close_session resets and bumps generation to 8).
+        app.close_session();
+        app.screen = Screen::Device;
+        assert_eq!(app.session_generation, 8);
+        assert!(app.session_device_id.is_none());
+        assert_eq!(
+            app.files_page_state,
+            crate::files_page::FilesPageState::default()
+        );
+
+        // Enter device B's file page with a fresh FileManager and session owner B.
+        let (dir_b, mgr_b) = files_w06_manager("device-b");
+        app.open = Some("device-B".to_owned());
+        app.session_device_id = Some("device-B".to_owned());
+        app.file_manager = Some(mgr_b.clone());
+        app.files_page_state.reset();
+        app.screen = Screen::Files;
+
+        let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
+        let frame_b = files_w06_app_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.files_page_state.owner,
+            Some(crate::files_page::FilesPageOwner {
+                device_id: "device-B".to_owned(),
+                generation: 8,
+            })
+        );
+        assert!(app.files_page_state.selected_remote.is_empty());
+        assert!(app.files_page_state.rename_target.is_empty());
+        assert!(app.files_page_state.rename_name.is_empty());
+        assert!(app.files_page_state.new_folder_name.is_empty());
+        assert!(app.files_page_state.delete_confirm.is_none());
+        assert!(!app.files_page_state.show_rename && !app.files_page_state.show_new_folder);
+        for stale in ["unique_A_secret_123", "unique_A_rename_456", "device_A_dir"] {
+            assert!(
+                !files_w06_frame_has(&frame_b, stale),
+                "B's first frames must not contain A residue {stale}"
+            );
+        }
+        drop(frame_b);
+
+        // Same-owner Files -> Viewer -> Files roundtrip on B preserves selections.
+        let b_path = "/device_B_dir/b_file.txt".to_owned();
+        app.files_page_state.selected_remote.insert(b_path.clone());
+        app.files_page_state
+            .selected_local
+            .insert("b_local.txt".to_owned());
+        let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
+        app.screen = Screen::Viewer;
+        app.screen = Screen::Files;
+        let _ = files_w06_app_frame(&mut app, &ctx, vec![]);
+        assert!(app.files_page_state.selected_remote.contains(&b_path));
+        assert!(app.files_page_state.selected_local.contains("b_local.txt"));
+
+        app.close_session();
+        mgr_b.shutdown();
+        mgr_a.shutdown();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

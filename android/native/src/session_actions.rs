@@ -37,6 +37,7 @@ impl crate::ControllerApp {
     /// Switch the main view to a desktop/virtual screen id (capture + mouse
     /// mapping; the multi-track decoder binding also hooks in here).
     pub(crate) fn switch_main_screen(&mut self, screen_id: i32) {
+        self.release_remote_inputs();
         let old_screen = self.current_viewed_screen();
         self.current_screen_override = Some(screen_id);
         if let Some(control) = &self.control {

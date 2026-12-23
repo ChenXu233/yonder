@@ -196,9 +196,8 @@ fn drive(
     hud: &Layout,
     blocked: Option<Rect>,
 ) -> Vec<Action> {
-    let outside_hud = |pos: Pos2| {
-        !hud.contains(pos) && !blocked.is_some_and(|rect| rect.contains(pos))
-    };
+    let outside_hud =
+        |pos: Pos2| !hud.contains(pos) && !blocked.is_some_and(|rect| rect.contains(pos));
     let free_touch = |pos: Pos2| area.contains(pos) && outside_hud(pos);
     let free_mouse = |pos: Pos2| picture.contains(pos) && outside_hud(pos);
     let now = std::time::Instant::now();
@@ -273,7 +272,10 @@ fn drive(
             }
             Event::PointerGone => mouse.release(&mut out),
             Event::MouseWheel { unit, delta, .. }
-                if holding && mouse.at.is_some_and(free_mouse) && mouse.local == 0 && !gesture.active() =>
+                if holding
+                    && mouse.at.is_some_and(free_mouse)
+                    && mouse.local == 0
+                    && !gesture.active() =>
             {
                 let units = match unit {
                     egui::MouseWheelUnit::Point => gesture::WHEEL_UNITS_PER_POINT,
@@ -306,6 +308,10 @@ pub struct ViewerState {
 }
 
 impl ViewerState {
+    pub fn release_mouse(&mut self, out: &mut Vec<Action>) {
+        self.mouse.release(out);
+    }
+
     pub fn sync_screen(&mut self, screen_id: Option<i32>) {
         if self.screen_key != screen_id {
             self.screen_key = screen_id;
@@ -321,13 +327,12 @@ impl ViewerState {
     fn note_zoom_change(&mut self, was_zoomed: bool) {
         if self.viewport.is_zoomed() && !was_zoomed && !self.hint_shown {
             self.hint_shown = true;
-            self.hint_until =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+            self.hint_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
         }
     }
 
     pub fn back(&mut self, chrome: &mut super::hud::Hud) -> bool {
-        self.mouse = Mouse::default();
+        // Caller owns unified input release; back never wipes button ledgers.
         if self.sheet.take().is_some() {
             chrome.show();
             true
@@ -394,6 +399,7 @@ pub fn picture(
     gesture: Option<&mut Gesture>,
     send: &mut dyn FnMut(&[gesture::Action]),
 ) {
+    let sheet_at_entry = state.sheet;
     let area = ui.available_rect_before_wrap();
     ui.painter().rect_filled(area, 0.0, Color32::BLACK);
     if !area.is_positive() {
@@ -450,33 +456,41 @@ pub fn picture(
         hud.readout = readout(ui, &hud, &view, false);
     }
 
-    if !holding {
-        state.mouse = Mouse::default();
-    }
     let mut touch_acted = false;
     let mut pill_rect = None;
     if state.viewport.is_zoomed() && texture.is_some() && gesture.is_some() {
         pill_rect = Some(zoom_pill_rect(area));
     }
     if let Some(g) = gesture.as_deref_mut() {
-        g.set_holding(holding);
+        let mut out = g.set_holding(holding);
         g.set_zoomed(state.viewport.is_zoomed());
         g.set_gesture_options(view.smart_gestures, view.two_finger_right, view.haptics);
         let focused = ui.input(|i| i.focused);
         let opened_now = state.sheet;
-        let can_drive = texture.is_some()
-            && focused
-            && opened_now.is_none()
-            && state.sheet.is_none();
+        let can_drive =
+            texture.is_some() && focused && opened_now.is_none() && state.sheet.is_none();
         let pre_full = state.viewport.full_rect(area, view.size);
         let cursor_before = g.cursor();
-        let out = if can_drive {
-            ui.input(|i| drive(&i.events, g, &mut state.mouse, area, pre_full, holding, &hud, pill_rect))
+        if can_drive {
+            out.extend(ui.input(|i| {
+                drive(
+                    &i.events,
+                    g,
+                    &mut state.mouse,
+                    area,
+                    pre_full,
+                    holding,
+                    &hud,
+                    pill_rect,
+                )
+            }));
         } else {
-            let mut out = g.release();
+            out.extend(g.release());
             state.mouse.release(&mut out);
-            out
-        };
+        }
+        if !holding {
+            state.mouse.release(&mut out);
+        }
         let was_zoomed = state.viewport.is_zoomed();
         let ops = g.take_local();
         let had_local = !ops.is_empty();
@@ -490,11 +504,11 @@ pub fn picture(
                     view.size,
                 ),
                 gesture::LocalEvent::Pan { delta } => state.viewport.pan_by(delta, area, view.size),
-                gesture::LocalEvent::SmartZoom { pivot } => state.viewport.smart_zoom(
-                    pre_full.min + pivot.to_vec2(),
-                    area,
-                    view.size,
-                ),
+                gesture::LocalEvent::SmartZoom { pivot } => {
+                    state
+                        .viewport
+                        .smart_zoom(pre_full.min + pivot.to_vec2(), area, view.size)
+                }
             }
         }
         // Follow the trackpad cursor when the cursor itself moved (or while
@@ -519,7 +533,7 @@ pub fn picture(
             ui.ctx().request_repaint_after(delay);
         }
         touch_acted = g.acted() || g.multi_touched() || (holding && !out.is_empty());
-        if holding && !out.is_empty() {
+        if !out.is_empty() {
             send(&out);
         }
     }
@@ -529,10 +543,7 @@ pub fn picture(
         if let Some((vis, uv)) = state.viewport.draw_quad(area, view.size) {
             ui.painter().image(texture.id(), vis, uv, Color32::WHITE);
         }
-        let cursor_at = gesture
-            .as_deref()
-            .map(|g| g.cursor())
-            .or(view.cursor);
+        let cursor_at = gesture.as_deref().map(|g| g.cursor()).or(view.cursor);
         if view.cursor.is_some() {
             if let Some(at) = cursor_at {
                 draw_cursor(ui, full_rect, at);
@@ -611,12 +622,24 @@ pub fn picture(
     if let Some(preset) = action.zoom_preset.take() {
         let was_zoomed = state.viewport.is_zoomed();
         let anchor = match (&gesture, view.control.mode) {
-            (Some(g), gesture::Mode::Trackpad) => state.viewport.to_screen(g.cursor(), area, view.size),
+            (Some(g), gesture::Mode::Trackpad) => {
+                state.viewport.to_screen(g.cursor(), area, view.size)
+            }
             _ => area.center(),
         };
-        state.viewport.set_zoom(preset.factor(), anchor, area, view.size);
+        state
+            .viewport
+            .set_zoom(preset.factor(), anchor, area, view.size);
         state.note_zoom_change(was_zoomed);
         state.sheet = None;
+        let mut rel = Vec::new();
+        if let Some(g) = gesture.as_deref_mut() {
+            rel.extend(g.release());
+        }
+        state.mouse.release(&mut rel);
+        if !rel.is_empty() {
+            send(&rel);
+        }
         ui.ctx().request_repaint();
     }
 
@@ -634,16 +657,27 @@ pub fn picture(
     }
     let interrupt = action.close || action.reconnect || action.settings || action.keyboard;
     if interrupt {
+        let mut rel = Vec::new();
         if let Some(g) = gesture.as_deref_mut() {
-            let mut rel = g.release();
-            state.mouse.release(&mut rel);
-            if holding && !rel.is_empty() {
-                send(&rel);
-            }
+            rel.extend(g.release());
+        }
+        state.mouse.release(&mut rel);
+        if !rel.is_empty() {
+            send(&rel);
         }
     }
     if interrupt || *tapped {
         state.sheet = None;
+    }
+    if sheet_at_entry != state.sheet {
+        let mut rel = Vec::new();
+        if let Some(g) = gesture.as_deref_mut() {
+            rel.extend(g.release());
+        }
+        state.mouse.release(&mut rel);
+        if !rel.is_empty() {
+            send(&rel);
+        }
     }
     action.interacting = opened.is_some()
         || state.sheet.is_some()
@@ -660,9 +694,8 @@ pub fn picture(
     if state.viewport.is_zoomed() && texture.is_some() && gesture.is_some() {
         let pill = pill_rect.unwrap_or_else(|| zoom_pill_rect(area));
         let response = ui.interact(pill, ui.id().with("viewer-zoom-reset"), Sense::click());
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "还原缩放")
-        });
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "还原缩放"));
         ui.painter().rect(
             pill,
             18,
@@ -679,10 +712,14 @@ pub fn picture(
         );
         if response.clicked() {
             state.viewport.reset();
+            let mut rel = Vec::new();
             if let Some(g) = gesture.as_deref_mut() {
-                let _ = g.release();
+                rel.extend(g.release());
             }
-            state.mouse = Mouse::default();
+            state.mouse.release(&mut rel);
+            if !rel.is_empty() {
+                send(&rel);
+            }
             state.hint_until = None;
             action.interacting = true;
             ui.ctx().request_repaint();
@@ -700,7 +737,8 @@ pub fn picture(
                     FontId::proportional(TINY),
                     TEXT,
                 );
-                job.wrap = egui::text::TextWrapping::truncate_at_width((area.width() - 32.0).max(40.0));
+                job.wrap =
+                    egui::text::TextWrapping::truncate_at_width((area.width() - 32.0).max(40.0));
                 let galley = ui.painter().layout_job(job);
                 let gpos = pos2(
                     area.center().x - galley.size().x * 0.5,
@@ -712,7 +750,8 @@ pub fn picture(
                     Color32::from_black_alpha(195),
                 );
                 ui.painter().galley(gpos, galley, TEXT);
-                ui.ctx().request_repaint_after(until.saturating_duration_since(now));
+                ui.ctx()
+                    .request_repaint_after(until.saturating_duration_since(now));
             } else if now >= until {
                 state.hint_until = None;
             }
@@ -1460,6 +1499,56 @@ mod tests {
         }
     }
 
+    /// Faithful replica of egui-winit 0.36 `State::on_touch` with
+    /// `simulate_touch_screen = false`: only `pointer_touch_id` produces the
+    /// mirror pointer events, `Ended` emits `PointerButton(false)` then
+    /// `PointerGone`, and `Cancelled` emits only `PointerGone`.
+    #[derive(Default, Debug)]
+    struct TouchMirror {
+        pointer_touch_id: Option<u64>,
+        pointer_pos: Option<Pos2>,
+    }
+
+    impl TouchMirror {
+        fn touch(&mut self, id: u64, phase: TouchPhase, pos: Pos2) -> Vec<Event> {
+            let mut out = vec![Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: egui::TouchId(id),
+                phase,
+                pos,
+                force: None,
+            }];
+            if self.pointer_touch_id.is_none() || self.pointer_touch_id == Some(id) {
+                match phase {
+                    TouchPhase::Start => {
+                        self.pointer_touch_id = Some(id);
+                        self.pointer_pos = Some(pos);
+                        out.push(Event::PointerMoved(pos));
+                        out.push(button(pos, PointerButton::Primary, true));
+                    }
+                    TouchPhase::Move => {
+                        self.pointer_pos = Some(pos);
+                        out.push(Event::PointerMoved(pos));
+                    }
+                    TouchPhase::End => {
+                        self.pointer_touch_id = None;
+                        if let Some(at) = self.pointer_pos {
+                            out.push(button(at, PointerButton::Primary, false));
+                        }
+                        self.pointer_pos = None;
+                        out.push(Event::PointerGone);
+                    }
+                    TouchPhase::Cancel => {
+                        self.pointer_touch_id = None;
+                        self.pointer_pos = None;
+                        out.push(Event::PointerGone);
+                    }
+                }
+            }
+            out
+        }
+    }
+
     /// Draw the viewer the same way the app does. Keep state between frames so
     /// both the touch and its synthesized pointer events reach the real controls.
     struct Harness {
@@ -1471,6 +1560,11 @@ mod tests {
         control: Control,
         sent: Vec<Action>,
         toggles: usize,
+        focused: bool,
+        pass_gesture: bool,
+        chrome: bool,
+        mirror: TouchMirror,
+        wire_held: u32,
     }
 
     impl Harness {
@@ -1498,31 +1592,61 @@ mod tests {
                 },
                 sent: vec![],
                 toggles: 0,
+                focused: true,
+                pass_gesture: true,
+                chrome: true,
+                mirror: TouchMirror::default(),
+                wire_held: 0,
             };
             frame.tick(vec![]);
             frame
         }
 
         fn tick(&mut self, events: Vec<Event>) -> ViewerAction {
+            self.tick_action(events, ViewerAction::default())
+        }
+
+        fn tick_action(&mut self, events: Vec<Event>, mut action: ViewerAction) -> ViewerAction {
             let input = egui::RawInput {
                 screen_rect: Some(self.screen),
                 events,
-                focused: true,
+                focused: self.focused,
                 ..Default::default()
             };
-            let mut action = ViewerAction::default();
             let mut tapped = false;
+            let control = self.control.clone();
+            let mut gesture = if self.pass_gesture {
+                Some(&mut self.gesture)
+            } else {
+                None
+            };
+            let state = &mut self.state;
+            let sent = &mut self.sent;
+            let wire_held = &mut self.wire_held;
+            let chrome = self.chrome;
             let mut output = self.ctx.run_ui(input, |ui| {
-                let mut view = viewer(self.control.clone());
+                let mut view = viewer(control.clone());
                 view.texture = Some(&self.texture);
+                view.chrome = chrome;
                 picture(
                     ui,
-                    &mut self.state,
+                    state,
                     view,
                     &mut action,
                     &mut tapped,
-                    Some(&mut self.gesture),
-                    &mut |events| self.sent.extend_from_slice(events),
+                    gesture.as_deref_mut(),
+                    &mut |events: &[Action]| {
+                        for event in events {
+                            if let Action::Button { button, down } = *event {
+                                if down {
+                                    *wire_held |= button;
+                                } else {
+                                    *wire_held &= !button;
+                                }
+                            }
+                        }
+                        sent.extend_from_slice(events);
+                    },
                 );
             });
             output.textures_delta.clear();
@@ -1530,26 +1654,29 @@ mod tests {
             action
         }
 
+        fn touch(&mut self, id: u64, phase: TouchPhase, pos: Pos2) -> ViewerAction {
+            let events = self.mirror.touch(id, phase, pos);
+            self.tick(events)
+        }
+
         fn tap(&mut self, pos: Pos2) -> ViewerAction {
-            let touch = |phase| Event::Touch {
-                device_id: egui::TouchDeviceId(0),
-                id: egui::TouchId(1),
-                phase,
-                pos,
-                force: None,
-            };
+            self.tap_touch(1, pos)
+        }
+
+        fn tap_touch(&mut self, id: u64, pos: Pos2) -> ViewerAction {
+            self.touch(id, TouchPhase::Start, pos);
+            let action = self.touch(id, TouchPhase::End, pos);
+            self.tick(vec![]);
+            action
+        }
+
+        fn pointer_click(&mut self, pos: Pos2) {
             self.tick(vec![
-                touch(TouchPhase::Start),
                 Event::PointerMoved(pos),
                 button(pos, PointerButton::Primary, true),
             ]);
-            let action = self.tick(vec![
-                touch(TouchPhase::End),
-                button(pos, PointerButton::Primary, false),
-                Event::PointerGone,
-            ]);
+            self.tick(vec![button(pos, PointerButton::Primary, false)]);
             self.tick(vec![]);
-            action
         }
 
         fn tap_tool(&mut self, index: usize) {
@@ -1663,6 +1790,18 @@ mod tests {
             };
             assert!(state.back(&mut hud));
             assert!(state.sheet.is_none() && hud.visible());
+            // back leaves button bookkeeping to the caller's unified release.
+            assert_eq!(state.mouse.held, gesture::LEFT);
+            assert_eq!(state.mouse.local, gesture::RIGHT);
+            let mut out = Vec::new();
+            state.release_mouse(&mut out);
+            assert_eq!(
+                out,
+                [Action::Button {
+                    button: gesture::LEFT,
+                    down: false
+                }]
+            );
             assert_eq!(state.mouse.held, 0);
             assert_eq!(state.mouse.local, 0);
             assert!(state.mouse.at.is_none());
@@ -1776,8 +1915,14 @@ mod tests {
 
     impl Harness {
         fn tap_two(&mut self, a: Pos2, b: Pos2) {
-            self.tick(vec![touch_ev(11, TouchPhase::Start, a), touch_ev(22, TouchPhase::Start, b)]);
-            self.tick(vec![touch_ev(11, TouchPhase::End, a), touch_ev(22, TouchPhase::End, b)]);
+            self.tick(vec![
+                touch_ev(11, TouchPhase::Start, a),
+                touch_ev(22, TouchPhase::Start, b),
+            ]);
+            self.tick(vec![
+                touch_ev(11, TouchPhase::End, a),
+                touch_ev(22, TouchPhase::End, b),
+            ]);
         }
     }
 
@@ -1789,7 +1934,10 @@ mod tests {
         let p1 = pos2(120.0, fit.center().y);
         let p2 = pos2(210.0, fit.bottom() + 45.0);
         assert!(!hud_rail_blocks(&h, p2), "p2 clear of rail");
-        h.tick(vec![touch_ev(1, TouchPhase::Start, p1), touch_ev(2, TouchPhase::Start, p2)]);
+        h.tick(vec![
+            touch_ev(1, TouchPhase::Start, p1),
+            touch_ev(2, TouchPhase::Start, p2),
+        ]);
         // Finger 1's initial landing hover Move is normal in direct touch; the
         // pinch itself and its lift must emit zero remote traffic.
         h.sent.clear();
@@ -1800,8 +1948,15 @@ mod tests {
                 touch_ev(2, TouchPhase::Move, pos2(p2.x + k, p2.y + k * 0.3)),
             ]);
         }
-        h.tick(vec![touch_ev(1, TouchPhase::End, p1), touch_ev(2, TouchPhase::End, p2)]);
-        assert!(h.state.viewport.is_zoomed(), "pinch zoomed: {}", h.state.viewport.zoom);
+        h.tick(vec![
+            touch_ev(1, TouchPhase::End, p1),
+            touch_ev(2, TouchPhase::End, p2),
+        ]);
+        assert!(
+            h.state.viewport.is_zoomed(),
+            "pinch zoomed: {}",
+            h.state.viewport.zoom
+        );
         assert!(h.sent.is_empty(), "pinch zero remote traffic: {:?}", h.sent);
         assert_eq!(h.toggles, 0);
         h.tick(vec![]);
@@ -1819,7 +1974,10 @@ mod tests {
         let y0 = fit.center().y;
         let a0 = pos2(150.0, y0);
         let b0 = pos2(210.0, y0);
-        h.tick(vec![touch_ev(1, TouchPhase::Start, a0), touch_ev(2, TouchPhase::Start, b0)]);
+        h.tick(vec![
+            touch_ev(1, TouchPhase::Start, a0),
+            touch_ev(2, TouchPhase::Start, b0),
+        ]);
         for step in 1..=10 {
             let dy = step as f32 * -6.0;
             h.tick(vec![
@@ -1827,9 +1985,18 @@ mod tests {
                 touch_ev(2, TouchPhase::Move, pos2(b0.x, b0.y + dy)),
             ]);
         }
-        h.tick(vec![touch_ev(1, TouchPhase::End, pos2(a0.x, y0 - 60.0)), touch_ev(2, TouchPhase::End, pos2(b0.x, y0 - 60.0))]);
+        h.tick(vec![
+            touch_ev(1, TouchPhase::End, pos2(a0.x, y0 - 60.0)),
+            touch_ev(2, TouchPhase::End, pos2(b0.x, y0 - 60.0)),
+        ]);
         assert!(!h.state.viewport.is_zoomed());
-        assert!(h.sent.iter().any(|a| matches!(a, Action::Wheel { dy, .. } if *dy < 0)), "{}", h.sent.len());
+        assert!(
+            h.sent
+                .iter()
+                .any(|a| matches!(a, Action::Wheel { dy, .. } if *dy < 0)),
+            "{}",
+            h.sent.len()
+        );
         assert!(!h.sent.iter().any(|a| matches!(a, Action::Button { .. })));
         assert_eq!(h.toggles, 0);
     }
@@ -1843,7 +2010,13 @@ mod tests {
         h.tap_two(c - vec2(20.0, 0.0), c + vec2(20.0, 0.0));
         assert!(h.state.viewport.is_zoomed());
         assert!((h.state.viewport.zoom - 2.5).abs() < 1e-3);
-        assert!(h.sent.iter().all(|a| !matches!(a, Action::Button { button: gesture::RIGHT, .. })));
+        assert!(h.sent.iter().all(|a| !matches!(
+            a,
+            Action::Button {
+                button: gesture::RIGHT,
+                ..
+            }
+        )));
         let mut chrome = super::super::hud::Hud::showing();
         assert!(h.state.back(&mut chrome));
         assert!(!h.state.viewport.is_zoomed());
@@ -1857,7 +2030,10 @@ mod tests {
         let fit = layout::picture_rect(screen, vec2(1920.0, 1080.0));
         let a0 = pos2(160.0, fit.center().y);
         let b0 = pos2(220.0, fit.center().y);
-        w.tick(vec![touch_ev(1, TouchPhase::Start, a0), touch_ev(2, TouchPhase::Start, b0)]);
+        w.tick(vec![
+            touch_ev(1, TouchPhase::Start, a0),
+            touch_ev(2, TouchPhase::Start, b0),
+        ]);
         for step in 1..=8 {
             let k = step as f32 * 10.0;
             w.tick(vec![
@@ -1865,7 +2041,10 @@ mod tests {
                 touch_ev(2, TouchPhase::Move, pos2(b0.x + k, b0.y)),
             ]);
         }
-        w.tick(vec![touch_ev(1, TouchPhase::End, pos2(a0.x - 80.0, a0.y)), touch_ev(2, TouchPhase::End, pos2(b0.x + 80.0, b0.y))]);
+        w.tick(vec![
+            touch_ev(1, TouchPhase::End, pos2(a0.x - 80.0, a0.y)),
+            touch_ev(2, TouchPhase::End, pos2(b0.x + 80.0, b0.y)),
+        ]);
         assert!(w.state.viewport.is_zoomed());
         assert!(w.sent.is_empty());
         assert_eq!(w.toggles, 0);
@@ -1887,6 +2066,1115 @@ mod tests {
         let center_after_zoom = h.state.viewport.center;
         h.tick(vec![]);
         h.tick(vec![]);
-        assert_eq!(h.state.viewport.center, center_after_zoom, "idle frames do not yank viewport away from double-tap spot");
+        assert_eq!(
+            h.state.viewport.center, center_after_zoom,
+            "idle frames do not yank viewport away from double-tap spot"
+        );
+    }
+
+    const LEFT_DOWN: Action = Action::Button {
+        button: gesture::LEFT,
+        down: true,
+    };
+    const LEFT_UP: Action = Action::Button {
+        button: gesture::LEFT,
+        down: false,
+    };
+
+    fn clean_point(screen: Rect, state: &ViewerState, control: &Control) -> Pos2 {
+        let tools = if control.holding() { 4 } else { 2 };
+        let layout = Layout::new(layout::Input {
+            area: screen,
+            size: vec2(1920.0, 1080.0),
+            chrome: true,
+            tools,
+            sheet: None,
+            sheet_height: 0.0,
+        });
+        let full = state.viewport.full_rect(screen, vec2(1920.0, 1080.0));
+        for fx in [0.3_f32, 0.5, 0.7] {
+            for fy in [0.4_f32, 0.5, 0.6] {
+                let p = pos2(
+                    full.left() + full.width() * fx,
+                    full.top() + full.height() * fy,
+                );
+                if full.contains(p) && !layout.contains(p) && !zoom_pill_rect(screen).contains(p) {
+                    return p;
+                }
+            }
+        }
+        panic!("no clean tap point on {screen:?}");
+    }
+
+    fn assert_h_clean(h: &Harness, label: &str) {
+        assert_eq!(
+            h.wire_held, 0,
+            "{label}: simulated remote mask not zero: {:?}",
+            h.sent
+        );
+        assert!(
+            h.gesture.local_contacts_empty(),
+            "{label}: gesture contacts remain"
+        );
+        assert_eq!(h.state.mouse.held, 0, "{label}: mouse.held nonzero");
+        assert_eq!(h.state.mouse.local, 0, "{label}: mouse.local nonzero");
+    }
+
+    fn assert_clean_tap(h: &mut Harness) {
+        h.control.state = ControlState::Holding;
+        h.control.granted = true;
+        h.control.held_by = None;
+        h.focused = true;
+        h.pass_gesture = true;
+        h.state.sheet = None;
+        h.state.viewport.reset();
+        let _ = h.gesture.set_holding(true);
+        let pos = clean_point(h.screen, &h.state, &h.control);
+        h.sent.clear();
+        h.tap_touch(9001, pos);
+        let downs: Vec<_> = h
+            .sent
+            .iter()
+            .filter(|a| matches!(a, Action::Button { down: true, .. }))
+            .collect();
+        let ups: Vec<_> = h
+            .sent
+            .iter()
+            .filter(|a| matches!(a, Action::Button { down: false, .. }))
+            .collect();
+        assert_eq!(
+            downs.as_slice(),
+            [&LEFT_DOWN],
+            "clean tap down pair: {:?}",
+            h.sent
+        );
+        assert_eq!(
+            ups.as_slice(),
+            [&LEFT_UP],
+            "clean tap up pair: {:?}",
+            h.sent
+        );
+        assert_h_clean(h, "after clean tap");
+    }
+
+    #[test]
+    fn trackpad_first_tap_in_picture_sends_only_paired_click_end_to_end() {
+        for cursor in [pos2(0.5, 0.5), pos2(0.23, 0.61)] {
+            let mut h = Harness::new(area(800.0, 360.0), true);
+            h.gesture.set_mode(gesture::Mode::Trackpad);
+            h.control.mode = gesture::Mode::Trackpad;
+            h.gesture.set_cursor(cursor);
+            let pos = clean_point(h.screen, &h.state, &h.control);
+            h.sent.clear();
+            h.tap_touch(1, pos);
+            assert_eq!(
+                h.sent,
+                vec![LEFT_DOWN, LEFT_UP],
+                "first tap cursor {cursor:?} sends only one pair"
+            );
+            assert_eq!(h.gesture.cursor(), cursor, "tap did not move cursor");
+            assert_eq!(h.toggles, 0, "tap did not toggle HUD");
+            assert_h_clean(&h, "trackpad first tap");
+
+            // After a swipe moved the cursor, a subsequent tap still sends no extra Move.
+            h.touch(2, TouchPhase::Start, pos);
+            h.touch(2, TouchPhase::Move, pos + vec2(80.0, 30.0));
+            h.touch(2, TouchPhase::End, pos + vec2(80.0, 30.0));
+            h.sent.clear();
+            h.tap_touch(3, pos);
+            assert_eq!(
+                h.sent,
+                vec![LEFT_DOWN, LEFT_UP],
+                "tap after swipe sends only one pair"
+            );
+            assert_h_clean(&h, "trackpad tap after swipe");
+        }
+    }
+
+    #[test]
+    fn direct_drag_releases_on_sheet_open_close_and_interrupts() {
+        let screen = area(891.0, 411.0);
+        // 1) Real touch left drag -> real tool click opens Operations sheet.
+        {
+            let mut h = Harness::new(screen, true);
+            let p = clean_point(screen, &h.state, &h.control);
+            h.touch(50, TouchPhase::Start, p);
+            h.touch(50, TouchPhase::Move, p + vec2(60.0, 10.0));
+            assert_ne!(
+                h.wire_held & gesture::LEFT,
+                0,
+                "precondition: left drag down on wire"
+            );
+
+            let layout = Layout::new(layout::Input {
+                area: screen,
+                size: vec2(1920., 1080.),
+                chrome: true,
+                tools: 4,
+                sheet: None,
+                sheet_height: 0.0,
+            });
+            h.pointer_click(layout.tool(0, 4).center());
+            assert_eq!(h.state.sheet, Some(Sheet::Operations));
+            assert_h_clean(&h, "after opening Operations mid-drag");
+
+            // Lifting or moving the original finger afterwards emits no stuck button.
+            h.touch(50, TouchPhase::Move, p + vec2(120.0, 10.0));
+            h.touch(50, TouchPhase::End, p + vec2(120.0, 10.0));
+            assert_h_clean(&h, "after late finger lift");
+
+            // Tap outside the sheet dismisses it without clicking or toggling.
+            h.pointer_click(pos2(155.0, screen.center().y));
+            assert_eq!(h.state.sheet, None);
+            assert_h_clean(&h, "after outside close");
+            assert_clean_tap(&mut h);
+        }
+
+        // 2) Open sheet -> close via bar back swallowing action.close (portrait has a bar).
+        {
+            let portrait = area(411.0, 891.0);
+            let mut h = Harness::new(portrait, true);
+            h.state.sheet = Some(Sheet::Operations);
+            h.tick(vec![]);
+            // Held mouse while gesture is detached (overlay path) so release must come from sheet change.
+            h.state.mouse.held = gesture::LEFT | 16;
+            h.wire_held = gesture::LEFT | 16;
+            h.pass_gesture = false;
+            let hud = Layout::new(layout::Input {
+                area: portrait,
+                size: vec2(1920., 1080.),
+                chrome: true,
+                tools: 4,
+                sheet: Some(Sheet::Operations),
+                sheet_height: sheet_height(Sheet::Operations, &viewer(h.control.clone())),
+            });
+            let back = hud.back.expect("bar back rect");
+            h.pointer_click(back.center());
+            assert_eq!(
+                h.state.sheet, None,
+                "bar back closed sheet and swallowed close"
+            );
+            assert_h_clean(&h, "bar back close sheet");
+            assert_clean_tap(&mut h);
+        }
+
+        // 3) Shortcut sheet forced closed by chrome loss / non-holding while mouse held and gesture=None.
+        for force in [0_u8, 1, 2] {
+            let mut h = Harness::new(screen, true);
+            h.state.sheet = Some(Sheet::Shortcuts);
+            h.tick(vec![]);
+            h.state.mouse.held = gesture::LEFT | 32;
+            h.wire_held = gesture::LEFT | 32;
+            h.pass_gesture = false;
+            match force {
+                0 => {
+                    h.chrome = false; // !view.chrome forces sheet = None
+                    h.tick(vec![]);
+                }
+                1 => {
+                    h.control.state = ControlState::Viewing; // non-Holding forces Shortcuts closed
+                    h.tick(vec![]);
+                }
+                _ => {
+                    let mut action = ViewerAction::default();
+                    action.keyboard = true; // interrupt release with gesture=None
+                    h.tick_action(vec![], action);
+                }
+            }
+            assert_eq!(h.state.sheet, None, "force={force}");
+            assert_h_clean(&h, "forced close / interrupt with gesture=None");
+            assert_clean_tap(&mut h);
+        }
+    }
+
+    #[test]
+    fn zoom_preset_and_pill_release_held_buttons_and_clean_tap_follows() {
+        let screen = area(800.0, 360.0);
+        for preset in [ZoomPreset::Fit, ZoomPreset::Detail] {
+            let mut h = Harness::new(screen, true);
+            let p = clean_point(screen, &h.state, &h.control);
+            h.touch(70, TouchPhase::Start, p);
+            h.touch(70, TouchPhase::Move, p + vec2(70.0, 0.0));
+            assert_ne!(h.wire_held & gesture::LEFT, 0);
+            let mut action = ViewerAction::default();
+            action.zoom_preset = Some(preset);
+            h.tick_action(vec![], action);
+            assert_h_clean(&h, "zoom_preset mid left drag");
+            assert_clean_tap(&mut h);
+        }
+
+        // Physical Middle+Extra1 held (Primary left free for pill tap), tap reset pill.
+        {
+            let mut h = Harness::new(screen, true);
+            let mut action = ViewerAction::default();
+            action.zoom_preset = Some(ZoomPreset::Detail);
+            h.tick_action(vec![], action);
+            assert!(h.state.viewport.is_zoomed());
+            let p = clean_point(screen, &h.state, &h.control);
+            h.tick(vec![
+                Event::PointerMoved(p),
+                button(p, PointerButton::Middle, true),
+                button(p, PointerButton::Extra1, true),
+            ]);
+            assert_eq!(h.wire_held, 16 | 32, "physical Middle+Extra1 held");
+            // egui potential_click_id is shared across buttons: a Middle press on picture
+            // set it to background; release Primary once elsewhere (Middle stays held)
+            // so pill click's potential_click_id starts clean.
+            h.tap(p + vec2(12.0, 0.0));
+            assert!(
+                h.state.mouse.held & 16 != 0,
+                "Middle still held before pill tap"
+            );
+            h.sent.clear();
+            h.tap(zoom_pill_rect(screen).center());
+            assert!(!h.state.viewport.is_zoomed(), "pill restored fit");
+            assert!(
+                h.sent.contains(&Action::Button {
+                    button: 16,
+                    down: false
+                }),
+                "pill sent Middle UP: {:?}",
+                h.sent
+            );
+            assert!(
+                h.sent.contains(&Action::Button {
+                    button: 32,
+                    down: false
+                }),
+                "pill sent Extra1 UP: {:?}",
+                h.sent
+            );
+            assert_h_clean(&h, "after zoom pill click");
+            assert_clean_tap(&mut h);
+        }
+    }
+
+    #[test]
+    fn holding_granted_holder_focus_and_pointer_gone_all_release() {
+        let screen = area(800.0, 360.0);
+        for touch_source in [true, false] {
+            // Each closure builds a Harness already holding left drag (touch or physical Left+Middle).
+            let build = |touch_source: bool| {
+                let mut h = Harness::new(screen, true);
+                let p = clean_point(screen, &h.state, &h.control);
+                if touch_source {
+                    h.touch(60, TouchPhase::Start, p);
+                    h.touch(60, TouchPhase::Move, p + vec2(60.0, 8.0));
+                    assert_ne!(h.wire_held & gesture::LEFT, 0);
+                } else {
+                    h.tick(vec![
+                        Event::PointerMoved(p),
+                        button(p, PointerButton::Primary, true),
+                        button(p, PointerButton::Middle, true),
+                    ]);
+                    assert_eq!(h.wire_held, gesture::LEFT | 16);
+                }
+                h
+            };
+
+            for kind in 0..=8 {
+                let mut h = build(touch_source);
+                match kind {
+                    0 => {
+                        h.control.state = ControlState::Viewing;
+                        h.tick(vec![]);
+                    }
+                    1 => {
+                        h.control.granted = false;
+                        h.tick(vec![]);
+                    }
+                    2 => {
+                        h.control.held_by = Some("peer".to_owned());
+                        h.tick(vec![]);
+                    }
+                    3 => {
+                        h.focused = false;
+                        h.tick(vec![Event::WindowFocused(false)]);
+                    }
+                    4 => {
+                        // focused flag still true: exercises drive()'s WindowFocused(false) branch.
+                        h.tick(vec![Event::WindowFocused(false)]);
+                    }
+                    5 if touch_source => {
+                        // Cancel sequence (Touch Cancel + mirror PointerGone, no PointerButton UP).
+                        let evs = h.mirror.touch(
+                            60,
+                            TouchPhase::Cancel,
+                            clean_point(screen, &h.state, &h.control),
+                        );
+                        h.tick(evs);
+                    }
+                    5 => {
+                        h.tick(vec![Event::PointerGone]);
+                    }
+                    6 => {
+                        // holding ALREADY false when the release runs: UP must still be sent.
+                        h.control.state = ControlState::Viewing;
+                        h.pass_gesture = touch_source; // gesture=None for mouse-held case; keep touch gesture attached
+                        let mut action = ViewerAction::default();
+                        action.settings = true; // interrupt path with holding=false
+                        h.tick_action(vec![], action);
+                    }
+                    7 => {
+                        // App-level unified release equivalent after picture.
+                        let mut local = h.gesture.release();
+                        h.state.release_mouse(&mut local);
+                        for a in local {
+                            if let Action::Button {
+                                button,
+                                down: false,
+                            } = a
+                            {
+                                h.wire_held &= !button;
+                            }
+                        }
+                        h.tick(vec![]);
+                    }
+                    _ => {
+                        // Mode switch pattern: unified release then set_mode.
+                        let mut local = h.gesture.release();
+                        h.state.release_mouse(&mut local);
+                        let extra = h.gesture.set_mode(h.gesture.mode().other());
+                        local.extend(extra);
+                        for a in local {
+                            if let Action::Button {
+                                button,
+                                down: false,
+                            } = a
+                            {
+                                h.wire_held &= !button;
+                            }
+                        }
+                        h.tick(vec![]);
+                    }
+                }
+                assert_h_clean(&h, &format!("touch_source={touch_source} kind={kind}"));
+                assert_clean_tap(&mut h);
+            }
+        }
+
+        // Combined: touch drag + physical Left+Middle both held, Touch Cancel and PointerGone release all.
+        {
+            let mut h = Harness::new(screen, true);
+            let p = clean_point(screen, &h.state, &h.control);
+            h.tick(vec![
+                Event::PointerMoved(p + vec2(5.0, 0.0)),
+                button(p + vec2(5.0, 0.0), PointerButton::Primary, true),
+                button(p + vec2(5.0, 0.0), PointerButton::Middle, true),
+            ]);
+            // Physical mouse held prevents gesture.down on picture (mouse.held != 0),
+            // so use trackpad-independent gesture cancel via release() too:
+            h.touch(61, TouchPhase::Cancel, p);
+            h.tick(vec![Event::PointerGone]);
+            assert_h_clean(&h, "combined cancel + PointerGone");
+            assert_clean_tap(&mut h);
+        }
+    }
+
+    #[test]
+    fn viewer_back_does_not_wipe_mouse_and_caller_release_clears_real_remote_input() {
+        use crate::control::test_support::{active_mouse_input, drain};
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let mut h = Harness::new(area(800.0, 360.0), true);
+        let p = clean_point(h.screen, &h.state, &h.control);
+        h.tick(vec![
+            Event::PointerMoved(p),
+            button(p, PointerButton::Primary, true),
+            button(p, PointerButton::Middle, true),
+        ]);
+        assert_eq!(h.state.mouse.held, gesture::LEFT | 16);
+
+        // Feed the press into a real RemoteInput and put both buttons on simulated wire.
+        let mouse = active_mouse_input();
+        let ledger = AtomicU32::new(0);
+        let mut host = crate::control::test_support::WireHost::default();
+        crate::control::send_mouse_actions(&mouse, &ledger, true, 0, &h.sent);
+        drain(&mouse, &mut host);
+        assert_eq!(host.mask, gesture::LEFT | 16);
+        assert_eq!(ledger.load(Ordering::Relaxed), gesture::LEFT | 16);
+
+        let mut chrome = super::super::hud::Hud::showing();
+        assert!(h.state.back(&mut chrome));
+        assert_eq!(
+            h.state.mouse.held,
+            gesture::LEFT | 16,
+            "back itself did not wipe held buttons"
+        );
+        let mut local = h.gesture.release();
+        h.state.release_mouse(&mut local);
+        // Gate closed (allow_remote=false): caller release still pierces real RemoteInput.
+        crate::control::send_mouse_actions(&mouse, &ledger, false, 0, &local);
+        drain(&mouse, &mut host);
+        assert_eq!(
+            host.mask, 0,
+            "real RemoteInput wire mask cleared after back release"
+        );
+        assert_eq!(ledger.load(Ordering::Relaxed), 0);
+        assert!(!mouse.owner_holds_buttons(1));
+        assert_eq!(h.state.mouse.held, 0);
+        assert_eq!(h.state.mouse.local, 0);
+    }
+
+    #[test]
+    fn viewer_screen_input_gate_releases_when_grant_revoked_with_real_control_channel() {
+        use crate::control::test_support::Session;
+        use farwing_client_core::features::remote_input::MouseMode;
+
+        let mut s = Session::new();
+        let ctx = egui::Context::default();
+        crate::ui::theme::configure(&ctx);
+        let mut app = crate::ControllerApp::load(None);
+        app.control = Some(s.channel.clone());
+        app.screen = crate::Screen::Viewer;
+        app.video_size = egui::vec2(1920.0, 1080.0);
+        app.video_texture = Some(ctx.load_texture(
+            "frame",
+            egui::ColorImage::filled([16, 9], Color32::GRAY),
+            Default::default(),
+        ));
+        app.remote_input_gate = crate::control::InputGateState {
+            overlay_blocked: false,
+            control_holding: true,
+        };
+        // Hold left drag in local gesture and on the real sender.
+        let size = egui::vec2(640.0, 360.0);
+        let now = std::time::Instant::now();
+        app.gesture.down(5, pos2(200.0, 180.0), size, now);
+        let down = app.gesture.moved(5, pos2(280.0, 180.0), size, now);
+        s.channel.send_actions(&down);
+        s.flush();
+        assert_ne!(
+            s.host.mask & gesture::LEFT,
+            0,
+            "precondition: LEFT held on wire"
+        );
+
+        // Frame 1 in viewer_screen with Holding+granted keeps gate steady (no spurious clear).
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 360.0),
+                )),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| app.viewer_screen(ui),
+        );
+        frame.textures_delta.clear();
+
+        // Revoke grant: ui::viewer::Control::holding() flips -> remote_input_gate edge ->
+        // app.release_remote_inputs() pierces ControlChannel gate and releases everything.
+        s.grant_caps(&[]);
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 360.0),
+                )),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| app.viewer_screen(ui),
+        );
+        frame.textures_delta.clear();
+        assert_eq!(s.channel.held_mouse_buttons_mask(), 0);
+        assert!(!s.mouse.owner_holds_buttons(1));
+        assert!(app.gesture.local_contacts_empty());
+        assert_eq!(
+            s.mouse.mode(),
+            MouseMode::Local,
+            "gate release did not switch MouseMode to View"
+        );
+        s.flush();
+        assert_eq!(
+            s.host.mask, 0,
+            "viewer_screen gate edge released wire buttons"
+        );
+
+        // Restore grant -> clean single tap through ControlChannel is a full pair.
+        s.grant_caps(&[farwing_protocol::caps::CONTROL]);
+        s.flush();
+        s.host.clear_edges();
+        s.channel.send_actions(&[LEFT_DOWN, LEFT_UP]);
+        s.flush();
+        assert_eq!(
+            s.host.buttons,
+            [(gesture::LEFT, true), (gesture::LEFT, false)]
+        );
+        assert_eq!(s.host.mask, 0);
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn chance(&mut self, pct: u64) -> bool {
+            self.below(100) < pct
+        }
+        fn pos(&mut self, rect: Rect) -> Pos2 {
+            pos2(
+                rect.left() + self.below(10_001) as f32 / 10_000.0 * rect.width(),
+                rect.top() + self.below(10_001) as f32 / 10_000.0 * rect.height(),
+            )
+        }
+    }
+
+    struct FuzzWorld {
+        ctx: egui::Context,
+        texture: egui::TextureHandle,
+        screen: Rect,
+        state: ViewerState,
+        gesture: Gesture,
+        control: Control,
+        chrome: bool,
+        chrome_hud: super::super::hud::Hud,
+        focused: bool,
+        overlay_blocked: bool,
+        mirror: TouchMirror,
+        active: std::collections::BTreeMap<u64, Pos2>,
+        mouse: farwing_client_core::features::remote_input::RemoteInput,
+        ledger: std::sync::atomic::AtomicU32,
+        gate: crate::control::InputGateState,
+        host: crate::control::test_support::WireHost,
+    }
+
+    impl FuzzWorld {
+        fn new(screen: Rect) -> Self {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            let texture = ctx.load_texture(
+                "fuzz-desktop",
+                egui::ColorImage::filled([16, 9], Color32::GRAY),
+                Default::default(),
+            );
+            Self {
+                ctx,
+                texture,
+                screen,
+                state: ViewerState::default(),
+                gesture: Gesture::default(),
+                control: Control {
+                    state: ControlState::Holding,
+                    ..Default::default()
+                },
+                chrome: true,
+                chrome_hud: super::super::hud::Hud::showing(),
+                focused: true,
+                overlay_blocked: false,
+                mirror: TouchMirror::default(),
+                active: std::collections::BTreeMap::new(),
+                mouse: crate::control::test_support::active_mouse_input(),
+                ledger: std::sync::atomic::AtomicU32::new(0),
+                gate: crate::control::InputGateState {
+                    overlay_blocked: false,
+                    control_holding: true,
+                },
+                host: crate::control::test_support::WireHost::default(),
+            }
+        }
+
+        fn full_release(&mut self) {
+            // Identical composition to ControllerApp::release_remote_inputs +
+            // ControlChannel::release_remote_inputs (OWNER == 1).
+            let mut local = self.gesture.release();
+            self.state.release_mouse(&mut local);
+            crate::control::release_remote_inputs_to(&self.mouse, &self.ledger, &local);
+        }
+
+        fn drain(&mut self) {
+            crate::control::test_support::drain(&self.mouse, &mut self.host);
+        }
+
+        fn frame(&mut self, events: Vec<Event>, mut action: ViewerAction) -> bool {
+            // Mirrors pages.rs::viewer_screen gate and picture arguments.
+            // Returns whether the gate edge ran full_release (incl. pause_owner).
+            let control_holding = self.control.holding();
+            let gate_released = self.gate.update(crate::control::InputGateState {
+                overlay_blocked: self.overlay_blocked,
+                control_holding,
+            });
+            if gate_released {
+                self.full_release();
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(self.screen),
+                events,
+                focused: self.focused,
+                ..Default::default()
+            };
+            let mut tapped = false;
+            let mut view_control = self.control.clone();
+            view_control.mode = self.gesture.mode();
+            let view_chrome = self.chrome;
+            let allow_remote = control_holding && !self.overlay_blocked;
+            let pass_gesture = !self.overlay_blocked;
+            let state = &mut self.state;
+            let mut gesture = if pass_gesture {
+                Some(&mut self.gesture)
+            } else {
+                None
+            };
+            let mouse = &self.mouse;
+            let ledger = &self.ledger;
+            let texture = &self.texture;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                let mut view = viewer(view_control.clone());
+                view.texture = Some(texture);
+                view.chrome = view_chrome;
+                picture(
+                    ui,
+                    state,
+                    view,
+                    &mut action,
+                    &mut tapped,
+                    gesture.as_deref_mut(),
+                    &mut |actions: &[Action]| {
+                        crate::control::send_mouse_actions(mouse, ledger, allow_remote, 0, actions);
+                    },
+                );
+            });
+            output.textures_delta.clear();
+            gate_released
+        }
+
+        fn assert_clean(&self, seed: u64, step: usize, op: u64, keys_released: bool) {
+            let ctx = format!("seed={seed:#x} step={step} op={op}");
+            assert_eq!(
+                self.host.mask, 0,
+                "{ctx}: simulated remote remote_held mask != 0"
+            );
+            if keys_released {
+                assert!(
+                    self.host.keys.is_empty(),
+                    "{ctx}: wire keys held: {:?}",
+                    self.host.keys
+                );
+            }
+            assert_eq!(
+                self.ledger.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "{ctx}: held_mouse_buttons ledger != 0"
+            );
+            assert!(
+                self.gesture.local_contacts_empty(),
+                "{ctx}: local gesture contacts/press/two/pending remain"
+            );
+            assert_eq!(self.state.mouse.held, 0, "{ctx}: viewer mouse.held != 0");
+            assert_eq!(self.state.mouse.local, 0, "{ctx}: viewer mouse.local != 0");
+            assert!(
+                !self.mouse.owner_holds_buttons(1),
+                "{ctx}: sender owner still holds buttons"
+            );
+        }
+
+        fn recover_and_clean_tap(&mut self, seed: u64, step: usize) {
+            self.control = Control {
+                state: ControlState::Holding,
+                granted: true,
+                held_by: None,
+                mode: self.gesture.mode(),
+            };
+            self.overlay_blocked = false;
+            self.focused = true;
+            self.chrome = true;
+            self.chrome_hud.show();
+            self.state.sheet = None;
+            self.state.viewport.reset();
+            self.active.clear();
+            self.mirror = TouchMirror::default();
+            self.full_release();
+            self.gate = crate::control::InputGateState {
+                overlay_blocked: false,
+                control_holding: true,
+            };
+            self.drain();
+            assert_eq!(
+                self.mouse.mode(),
+                farwing_client_core::features::remote_input::MouseMode::Local
+            );
+            assert!(
+                !self.mouse.waiting_for_neutral(),
+                "seeds {seed} step {step}: pause_owner kept neutral/mode"
+            );
+
+            self.host.clear_edges();
+            assert_eq!(self.host.mask, 0);
+            let tap_id = u64::MAX - 1;
+            let p = clean_point(self.screen, &self.state, &self.control);
+            let evs1 = self.mirror.touch(tap_id, TouchPhase::Start, p);
+            self.frame(evs1, ViewerAction::default());
+            let evs2 = self.mirror.touch(tap_id, TouchPhase::End, p);
+            self.frame(evs2, ViewerAction::default());
+            self.frame(vec![], ViewerAction::default());
+            self.drain();
+            assert_eq!(
+                self.host.buttons,
+                [(gesture::LEFT, true), (gesture::LEFT, false)],
+                "seed={seed:#x} step={step}: clean single tap on wire is exactly one LEFT pair"
+            );
+            assert_eq!(
+                self.host.mask, 0,
+                "seed={seed:#x} step={step}: remote_held after clean tap"
+            );
+            assert!(
+                self.gesture.local_contacts_empty(),
+                "seed={seed:#x} step={step}: contacts after clean tap"
+            );
+        }
+
+        fn random_pos(&mut self, rng: &mut SplitMix64) -> Pos2 {
+            match rng.below(5) {
+                0 => {
+                    // HUD rail/tool area.
+                    let tools = if self.control.holding() { 4 } else { 2 };
+                    let layout = Layout::new(layout::Input {
+                        area: self.screen,
+                        size: vec2(1920.0, 1080.0),
+                        chrome: self.chrome,
+                        tools,
+                        sheet: self.state.sheet,
+                        sheet_height: 100.0,
+                    });
+                    if let Some(rail) = layout.rail {
+                        return self_random_point_in(rng, rail);
+                    }
+                    self_random_point_in(rng, layout.area)
+                }
+                1 => {
+                    // Letterbox black band edges (clamped into screen).
+                    let fit = layout::picture_rect(self.screen, vec2(1920.0, 1080.0));
+                    let edge = pos2(fit.center().x, fit.top() - 20.0);
+                    let inside = egui::Rect::from_min_max(
+                        self.screen.min + vec2(2.0, 2.0),
+                        self.screen.max - vec2(2.0, 2.0),
+                    );
+                    let p = pos2(
+                        edge.x.clamp(inside.left(), inside.right()),
+                        edge.y.clamp(inside.top(), inside.bottom()),
+                    );
+                    p
+                }
+                2 => zoom_pill_rect(self.screen).center(),
+                _ => rng.pos(self.screen.expand(20.0)),
+            }
+        }
+    }
+
+    fn self_random_point_in(rng: &mut SplitMix64, rect: Rect) -> Pos2 {
+        rng.pos(rect)
+    }
+
+    #[test]
+    fn random_interruption_fuzz_leaves_zero_remote_held_and_recovers_clean_tap() {
+        let seeds = [
+            1_u64,
+            42,
+            0xdead_beef,
+            0x1234_5678_9abc_def0,
+            0xfeed_face_cafe_babe,
+            7,
+            999_983,
+            0x5555_aaaa_3333_cccc,
+            0x0f1e_2d3c_4b5a_6978,
+            314_159_265,
+            0x9e37_79b9_7f4a_7c15,
+            271_828_182,
+        ];
+        let screens = [area(411.0, 891.0), area(891.0, 411.0), area(800.0, 360.0)];
+        const OWNER: u64 = 1;
+        let key_a = crate::ui::keys::key(0x04);
+        let key_ctrl = crate::ui::keys::usage::CTRL_LEFT;
+        let egui_buttons = [
+            PointerButton::Primary,
+            PointerButton::Secondary,
+            PointerButton::Middle,
+            PointerButton::Extra1,
+            PointerButton::Extra2,
+        ];
+
+        for (seed_index, &seed) in seeds.iter().enumerate() {
+            let mut rng = SplitMix64(seed ^ 0xA5A5_5A5A_1234_5678);
+            let mut world = FuzzWorld::new(screens[seed_index % screens.len()]);
+            for step in 0..50_usize {
+                let op = rng.below(22);
+                let mut interrupt = false;
+                let mut keys_released = false;
+                match op {
+                    // Random 1-5 finger touch batch with real egui-winit mirror sequence.
+                    0..=5 => {
+                        let mut events = Vec::new();
+                        for _ in 0..1 + rng.below(4) {
+                            let kind = rng.below(10);
+                            if kind < 3 && world.active.len() < 5 {
+                                let mut id = 1 + rng.below(8);
+                                while world.active.contains_key(&id) {
+                                    id = 1 + rng.below(8);
+                                }
+                                let p = world.random_pos(&mut rng);
+                                world.active.insert(id, p);
+                                events.extend(world.mirror.touch(id, TouchPhase::Start, p));
+                            } else if !world.active.is_empty() && kind < 6 {
+                                let ids: Vec<u64> = world.active.keys().copied().collect();
+                                let id = ids[rng.below(ids.len() as u64) as usize];
+                                let delta = vec2(
+                                    (rng.below(41) as f32 - 20.0) * 2.0,
+                                    (rng.below(41) as f32 - 20.0) * 2.0,
+                                );
+                                let base = world
+                                    .active
+                                    .get(&id)
+                                    .copied()
+                                    .unwrap_or_else(|| world.screen.center());
+                                let p = base + delta;
+                                world.active.insert(id, p);
+                                events.extend(world.mirror.touch(id, TouchPhase::Move, p));
+                            } else if !world.active.is_empty() && kind < 9 {
+                                let ids: Vec<u64> = world.active.keys().copied().collect();
+                                let id = ids[rng.below(ids.len() as u64) as usize];
+                                let p = world
+                                    .active
+                                    .get(&id)
+                                    .copied()
+                                    .unwrap_or_else(|| world.screen.center());
+                                world.active.remove(&id);
+                                events.extend(world.mirror.touch(id, TouchPhase::End, p));
+                            } else {
+                                let id = 1 + rng.below(8);
+                                let p = world
+                                    .active
+                                    .get(&id)
+                                    .copied()
+                                    .unwrap_or_else(|| world.random_pos(&mut rng));
+                                world.active.remove(&id);
+                                events.extend(world.mirror.touch(id, TouchPhase::Cancel, p));
+                            }
+                        }
+                        keys_released |= world.frame(events, ViewerAction::default());
+                    }
+                    // Physical mouse 5 buttons, move, wheel and keys.
+                    6..=9 => {
+                        let mut events = Vec::new();
+                        let p = world.random_pos(&mut rng);
+                        events.push(Event::PointerMoved(p));
+                        let mut released_mask = 0_u32;
+                        for _ in 0..1 + rng.below(3) {
+                            match rng.below(5) {
+                                0 => {
+                                    let idx = rng.below(5) as usize;
+                                    events.push(button(p, egui_buttons[idx], true));
+                                    released_mask &= ![1_u32, 2, 16, 32, 64][idx];
+                                }
+                                1 => {
+                                    let idx = rng.below(5) as usize;
+                                    events.push(button(p, egui_buttons[idx], false));
+                                    released_mask |= [1_u32, 2, 16, 32, 64][idx];
+                                }
+                                2 => events.push(Event::MouseWheel {
+                                    unit: egui::MouseWheelUnit::Line,
+                                    delta: vec2(0.0, rng.below(5) as f32 - 2.0),
+                                    phase: TouchPhase::Move,
+                                    modifiers: egui::Modifiers::NONE,
+                                }),
+                                _ => events.push(Event::PointerMoved(p + vec2(8.0, -5.0))),
+                            }
+                        }
+                        keys_released |= world.frame(events, ViewerAction::default());
+                        for mask in [1_u32, 2, 16, 32, 64] {
+                            if released_mask & mask != 0 {
+                                assert_eq!(
+                                    world.state.mouse.held & mask,
+                                    0,
+                                    "seed={seed:#x} step={step}: mouse.held bit {mask} cleared by last release"
+                                );
+                            }
+                        }
+                    }
+                    // Random keyboard down/up through RemoteInput (pause_owner must release keys).
+                    10 => {
+                        let usage = if rng.chance(50) { key_a } else { key_ctrl };
+                        if world.control.holding() && !world.overlay_blocked {
+                            world.mouse.key(OWNER, usage, true);
+                        }
+                        keys_released |= world.frame(vec![], ViewerAction::default());
+                    }
+                    // Overlay flip (clipboard / drawing overlay): InputGateState edge.
+                    11 => {
+                        world.overlay_blocked = !world.overlay_blocked;
+                        let gate_released = world.frame(vec![], ViewerAction::default());
+                        assert!(gate_released, "overlay flip is always a gate edge");
+                        interrupt = true;
+                        keys_released = true;
+                    }
+                    // holding / granted / held_by / state changes.
+                    12 => {
+                        match rng.below(4) {
+                            0 => world.control.state = ControlState::Viewing,
+                            1 => world.control.state = ControlState::Holding,
+                            2 => world.control.state = ControlState::Asking,
+                            _ => world.control.state = ControlState::Holding,
+                        }
+                        if rng.chance(40) {
+                            world.control.granted = !world.control.granted;
+                        }
+                        if rng.chance(35) {
+                            world.control.held_by = if world.control.held_by.is_some() {
+                                None
+                            } else {
+                                Some("peer".to_owned())
+                            };
+                        }
+                        let gate_released = world.frame(vec![], ViewerAction::default());
+                        interrupt = gate_released;
+                        keys_released = gate_released;
+                    }
+                    // Mode toggle like pages.rs toggle_mode.
+                    13 => {
+                        world.full_release();
+                        let next_mode = world.gesture.mode().other();
+                        let extra = world.gesture.set_mode(next_mode);
+                        if !extra.is_empty() {
+                            crate::control::release_remote_inputs_to(
+                                &world.mouse,
+                                &world.ledger,
+                                &extra,
+                            );
+                        }
+                        interrupt = true;
+                        keys_released = true;
+                    }
+                    // Zoom presets (Fit / Detail / Fine) through picture action.
+                    14 => {
+                        let mut action = ViewerAction::default();
+                        action.zoom_preset = Some(match rng.below(3) {
+                            0 => ZoomPreset::Fit,
+                            1 => ZoomPreset::Detail,
+                            _ => ZoomPreset::Fine,
+                        });
+                        keys_released = world.frame(vec![], action);
+                        interrupt = true;
+                    }
+                    // Zoom reset pill click (sometimes force zoomed first).
+                    15 => {
+                        if rng.chance(80) {
+                            world.state.viewport.set_zoom(
+                                2.5,
+                                world.screen.center(),
+                                world.screen,
+                                vec2(1920.0, 1080.0),
+                            );
+                        }
+                        let pill_drawn = world.state.viewport.is_zoomed() && !world.overlay_blocked;
+                        let pill = zoom_pill_rect(world.screen).center();
+                        world.frame(
+                            vec![
+                                Event::PointerMoved(pill),
+                                button(pill, PointerButton::Primary, true),
+                            ],
+                            ViewerAction::default(),
+                        );
+                        world.frame(
+                            vec![button(pill, PointerButton::Primary, false)],
+                            ViewerAction::default(),
+                        );
+                        world.frame(vec![], ViewerAction::default());
+                        // Pill branch ran (reset zoom) -> it released both g and state.mouse.
+                        interrupt = pill_drawn && !world.state.viewport.is_zoomed();
+                    }
+                    // WindowFocused(false): both picture-internal and app-level release.
+                    16 => {
+                        if rng.chance(50) {
+                            world.focused = false;
+                            world.frame(vec![Event::WindowFocused(false)], ViewerAction::default());
+                        } else {
+                            world.frame(vec![Event::WindowFocused(false)], ViewerAction::default());
+                        }
+                        world.full_release();
+                        keys_released = true;
+                        world.active.clear();
+                        world.mirror = TouchMirror::default();
+                        interrupt = true;
+                    }
+                    // interrupt flags (close/settings/reconnect/keyboard), sometimes gesture=None.
+                    17 => {
+                        if rng.chance(35) {
+                            // Production gesture=None only happens through overlay gate.
+                            world.overlay_blocked = true;
+                        }
+                        let mut action = ViewerAction::default();
+                        match rng.below(4) {
+                            0 => action.close = true,
+                            1 => action.settings = true,
+                            2 => action.reconnect = true,
+                            _ => action.keyboard = true,
+                        }
+                        keys_released = world.frame(vec![], action);
+                        interrupt = true;
+                    }
+                    // Simulated layered Back (handle_back semantics).
+                    18 => {
+                        if world.overlay_blocked {
+                            world.overlay_blocked = false;
+                            world.full_release();
+                        } else {
+                            let handled = world.state.back(&mut world.chrome_hud);
+                            world.full_release();
+                            if !handled {
+                                world.chrome_hud.show();
+                            }
+                            world.chrome = world.chrome_hud.visible();
+                        }
+                        interrupt = true;
+                        keys_released = true;
+                    }
+                    // Direct set_holding flip (returns actions, must not drop them).
+                    19 => {
+                        let to = rng.chance(50);
+                        let rel = world.gesture.set_holding(to);
+                        crate::control::release_remote_inputs_to(&world.mouse, &world.ledger, &rel);
+                        world.full_release();
+                        interrupt = true;
+                        keys_released = true;
+                    }
+                    // Pure local-only release path (still unions sender ledger + pause_owner).
+                    20 => {
+                        let mut local = world.gesture.release();
+                        world.state.release_mouse(&mut local);
+                        crate::control::release_remote_inputs_to(
+                            &world.mouse,
+                            &world.ledger,
+                            &local,
+                        );
+                        interrupt = true;
+                        keys_released = true;
+                    }
+                    // Chrome HUD visibility toggle (releases when it closes an open sheet).
+                    _ => {
+                        let sheet_before = world.state.sheet;
+                        world.chrome = !world.chrome;
+                        let gate_released = world.frame(vec![], ViewerAction::default());
+                        keys_released = gate_released;
+                        interrupt = gate_released
+                            || (sheet_before.is_some() && world.state.sheet.is_none());
+                    }
+                }
+
+                world.drain();
+                if interrupt {
+                    world.assert_clean(seed, step, op, keys_released);
+                    world.recover_and_clean_tap(seed, step);
+                }
+            }
+        }
     }
 }
