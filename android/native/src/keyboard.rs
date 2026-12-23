@@ -55,10 +55,19 @@ pub fn physical(code: u32) -> Option<u32> {
     }))
 }
 
-/// Resolve a whole submission before sending the first stroke. Never type
-/// a prefix of mixed-language text and then paste the entire string.
+/// Whether `text` is non-empty printable US-ASCII (`0x20..=0x7e`), which can
+/// always be typed as HID key strokes without clipboard permission regardless
+/// of length (up to the caller's 4096 UTF-16 cap).
+pub fn is_plain_ascii(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| (32..=126).contains(&b))
+}
+
+/// Resolve a whole printable-ASCII submission into US-layout `(usage, shift)`
+/// strokes. No 32-character cut-off: long ASCII passwords are typed as keys
+/// instead of forced through clipboard paste. Non-ASCII or control characters
+/// return `None` so the caller never types half and pastes half.
 pub fn strokes(text: &str) -> Option<Vec<(u32, bool)>> {
-    if text.len() > 32 {
+    if !is_plain_ascii(text) {
         return None;
     }
     text.bytes()
@@ -69,8 +78,6 @@ pub fn strokes(text: &str) -> Option<Vec<(u32, bool)>> {
                     c.is_ascii_uppercase(),
                 ),
                 b' ' => (usage::SPACE, false),
-                b'\n' => (usage::ENTER, false),
-                8 => (usage::BACKSPACE, false),
                 _ => {
                     let plain = b"1234567890-=[]\\;'`,./";
                     let shifted = b"!@#$%^&*()_+{}|:\"~<>?";
@@ -105,6 +112,7 @@ mod tests {
         assert_eq!(physical(111), Some(usage::ESCAPE));
         assert_eq!(physical(142), Some(key(0x45)));
         assert_eq!(physical(160), Some(key(0x58)));
+        assert_eq!(physical(112), Some(usage::DELETE));
     }
     #[test]
     fn ime_uses_us_layout_or_one_whole_paste() {
@@ -122,6 +130,22 @@ mod tests {
             ]
         );
         assert!(strokes("abc中文").is_none());
-        assert!(strokes(&"x".repeat(33)).is_none());
+        assert!(strokes("\n").is_none());
+        assert!(strokes("\u{8}").is_none());
+        assert!(strokes("").is_none());
+    }
+    #[test]
+    fn long_ascii_password_maps_to_hid_strokes_not_paste() {
+        let password = "A9x!".repeat(16); // 64 printable ASCII chars
+        assert_eq!(password.len(), 64);
+        let mapped = strokes(&password).expect("64 ASCII maps to HID");
+        assert_eq!(mapped.len(), 64);
+        assert_eq!(mapped[0], (key(4), true));
+        assert_eq!(mapped[1], (key(0x26), false)); // '9' is usage 0x26
+        assert!(is_plain_ascii(&password));
+        assert!(!is_plain_ascii("密码"));
+        assert!(is_plain_ascii("has space")); // space 0x20 is printable ASCII
+        assert!(!is_plain_ascii("a\u{7f}b")); // DEL is a control char
+        assert!(!is_plain_ascii("\t"));
     }
 }

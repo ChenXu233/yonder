@@ -25,8 +25,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// How often the phone's clipboard is read while a session runs.
 const POLL: Duration = Duration::from_millis(400);
 /// Grace between a submitted offer and the Ctrl+V that pastes it: the host
-/// installs the offer on a different channel from INPUT.
-const PASTE_DELAY: Duration = Duration::from_millis(150);
+/// installs the offer on a different channel from INPUT. Single source of
+/// truth shared with the keyboard send FIFO.
+pub(crate) const PASTE_DELAY: Duration = Duration::from_millis(150);
 /// Largest local image side offered from a gallery copy.
 const MAX_LOCAL_IMAGE_SIDE: u32 = 8_192;
 /// Largest compressed image read from a local content Uri.
@@ -98,6 +99,11 @@ fn clear_offered(slot: &Mutex<Option<Arc<Offered>>>) {
     }
 }
 
+struct PastePending {
+    offer: u32,
+    due: Instant,
+}
+
 /// One pending file offer from the peer, shown in the UI until downloaded.
 #[derive(Clone, Debug)]
 pub struct ClipboardFilesOffer {
@@ -129,8 +135,15 @@ struct Shared {
     last_self_uri: Mutex<Option<String>>,
     /// The local offer we announced, with the data a fetch gets.
     offered: Mutex<Option<Arc<Offered>>>,
-    /// A submitted text waiting for its Ctrl+V.
-    paste_at: Mutex<Option<Instant>>,
+    /// Keyboard FIFO paste offer, kept separate from `offered` so the 0.4s
+    /// local clipboard watcher cannot overwrite it before the host fetches.
+    paste_offered: Mutex<Option<Arc<Offered>>>,
+    /// A submitted keyboard paste waiting for its Ctrl+V window.
+    paste_at: Mutex<Option<PastePending>>,
+    /// When the host successfully fetched the current keyboard paste offer.
+    paste_fetched: Mutex<Option<(u32, Instant)>>,
+    /// Total keyboard paste offers submitted (diagnostics and tests).
+    paste_offers_sent: AtomicU64,
     sync_pref: AtomicBool,
     files_pref: AtomicBool,
     pending_files: Mutex<Option<ClipboardFilesOffer>>,
@@ -164,7 +177,10 @@ impl Clipboard {
             seen_local_sig: Mutex::new(None),
             last_self_uri: Mutex::new(None),
             offered: Mutex::new(None),
+            paste_offered: Mutex::new(None),
             paste_at: Mutex::new(None),
+            paste_fetched: Mutex::new(None),
+            paste_offers_sent: AtomicU64::new(0),
             sync_pref: AtomicBool::new(sync),
             files_pref: AtomicBool::new(files),
             pending_files: Mutex::new(None),
@@ -196,9 +212,17 @@ impl Clipboard {
         snapshot.active && snapshot.auto
     }
 
-    /// Offer `text` to the host (the keyboard's paste path). The host fetches
-    /// it like any other copy; `paste_due` sends the Ctrl+V once it had time.
+    /// Offer `text` to the host (legacy immediate path); keyboard send FIFO
+    /// uses [`Self::submit_paste_at`] with its own clock.
+    #[allow(dead_code)]
     pub fn submit(&self, text: &str) -> Result<(), &'static str> {
+        self.submit_paste_at(text, Instant::now()).map(|_| ())
+    }
+
+    /// Submit a keyboard paste offer at caller-supplied clock `now` and arm the
+    /// Ctrl+V window at `now + PASTE_DELAY`. Returns the offer id; stores the
+    /// bytes in a dedicated slot that local clipboard watching never replaces.
+    pub fn submit_paste_at(&self, text: &str, now: Instant) -> Result<u32, &'static str> {
         if text.is_empty() || text.contains('\0') {
             return Err("文本为空或包含无效字符");
         }
@@ -210,7 +234,7 @@ impl Clipboard {
             .offer(epoch, vec![clipboard_formats::text_format()])
             .map_err(|_| "会话已断开，文字没有发送")?;
         store_offered(
-            &self.shared.offered,
+            &self.shared.paste_offered,
             Offered {
                 offer,
                 text: Some(bytes),
@@ -220,22 +244,55 @@ impl Clipboard {
                 cache_dir: None,
             },
         );
-        if let Ok(mut due) = self.shared.paste_at.lock() {
-            *due = Some(Instant::now() + PASTE_DELAY);
+        if let Ok(mut fetched) = self.shared.paste_fetched.lock() {
+            *fetched = None;
         }
-        Ok(())
+        if let Ok(mut due) = self.shared.paste_at.lock() {
+            *due = Some(PastePending {
+                offer,
+                due: now + PASTE_DELAY,
+            });
+        }
+        self.shared
+            .paste_offers_sent
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(offer)
     }
 
-    /// The editor's frame: `None` while nothing is pending, `Some(false)`
-    /// while the host is taking the offer, `Some(true)` when Ctrl+V is due.
-    pub fn paste_due(&self) -> Option<bool> {
-        let mut due = self.shared.paste_at.lock().ok()?;
-        let at = (*due)?;
-        if Instant::now() < at {
-            return Some(false);
+    /// Whether Ctrl+V for `offer` is due at `now`. Read-only peek: the send
+    /// queue owns the once-only phase transition, so a failed key attempt can
+    /// retry instead of losing the paste.
+    pub fn paste_due_at(&self, offer: u32, now: Instant) -> bool {
+        self.shared
+            .paste_at
+            .lock()
+            .ok()
+            .and_then(|due| due.as_ref().map(|p| (p.offer, p.due)))
+            .is_some_and(|(o, at)| o == offer && now >= at)
+    }
+
+    /// Cancel any pending Ctrl+V window without touching `offered` data a
+    /// late host fetch might still read.
+    pub fn cancel_paste(&self) {
+        if let Ok(mut due) = self.shared.paste_at.lock() {
+            *due = None;
         }
-        *due = None;
-        Some(true)
+    }
+
+    /// Instant when the host's fetch of `offer` was successfully answered
+    /// (remote pull confirmation, observed at `respond_data`).
+    #[allow(dead_code)]
+    pub fn paste_fetched_at(&self, offer: u32) -> Option<Instant> {
+        self.shared.paste_fetched.lock().ok().and_then(|fetched| {
+            fetched
+                .as_ref()
+                .and_then(|(o, at)| (*o == offer).then_some(*at))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paste_offers_sent(&self) -> u64 {
+        self.shared.paste_offers_sent.load(Ordering::Relaxed)
     }
 
     pub fn set_sync_enabled(&self, enabled: bool) {
@@ -553,6 +610,29 @@ struct Android {
     shared: Arc<Shared>,
 }
 
+/// Bytes for a keyboard paste offer id, looked up in the dedicated paste slot
+/// (never the watcher-shared `offered` slot).
+fn paste_text_for_offer(shared: &Shared, offer: u32) -> Option<Vec<u8>> {
+    shared
+        .paste_offered
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .filter(|o| o.offer == offer)
+        .and_then(|o| o.text.clone())
+}
+
+impl Android {
+    fn cancel_shared_paste(&self) {
+        if let Ok(mut due) = self.shared.paste_at.lock() {
+            *due = None;
+        }
+        if let Ok(mut fetched) = self.shared.paste_fetched.lock() {
+            *fetched = None;
+        }
+    }
+}
+
 impl Backend for Android {
     fn activate(&self, session: &Arc<Session>) -> Result<()> {
         if let Ok(mut slot) = self.shared.session.lock() {
@@ -568,6 +648,8 @@ impl Backend for Android {
             *pending = None;
         }
         clear_offered(&self.shared.offered);
+        clear_offered(&self.shared.paste_offered);
+        self.cancel_shared_paste();
         Ok(())
     }
 
@@ -578,6 +660,7 @@ impl Backend for Android {
         if let Ok(mut pending) = self.shared.pending_files.lock() {
             *pending = None;
         }
+        self.cancel_shared_paste();
     }
 
     fn offer(
@@ -711,6 +794,20 @@ impl Backend for Android {
 
     fn request(&self, session: &Arc<Session>, epoch: u64, id: u32, body: Body) -> Result<()> {
         if let Body::Fetch(fetch) = body {
+            // Dedicated keyboard paste slot is checked first and never
+            // overwritten by local clipboard watch offers.
+            if fetch
+                .format
+                .as_ref()
+                .is_some_and(clipboard_formats::is_text_format)
+                && let Some(bytes) = paste_text_for_offer(&self.shared, fetch.offer)
+            {
+                session.respond_data(epoch, id, fetch.stream, bytes)?;
+                if let Ok(mut fetched) = self.shared.paste_fetched.lock() {
+                    *fetched = Some((fetch.offer, Instant::now()));
+                }
+                return Ok(());
+            }
             let offered = self
                 .shared
                 .offered
@@ -1297,6 +1394,69 @@ mod tests {
         cb.dismiss_files_offer(42);
         assert!(cb.can_paste() == false);
         assert!(cb.submit("").is_err());
+    }
+
+    /// Local clipboard watch overwriting `offered` must never clobber a
+    /// keyboard paste's text before the remote host fetches it.
+    #[test]
+    fn keyboard_paste_offer_survives_local_clipboard_watch_overwrite() {
+        use farwing_client_core::features::clipboard::wire::{self, Body, Fetch};
+        use farwing_client_core::features::stream_control::controller::handle::endpoints::Clipboard as ClipboardEndpoint;
+
+        let cb = Clipboard::with_options(true, false);
+        cb.set_sync_enabled(true);
+        let exchange = cb.exchange().expect("exchange endpoint");
+        let _sender_task = exchange.sender(|_epoch, _frame| async move { Ok(()) });
+        exchange.policy(true, true, false);
+        assert!(cb.can_paste());
+
+        let t0 = Instant::now();
+        let offer = cb
+            .submit_paste_at("你好密码", t0)
+            .expect("paste offer submitted");
+        assert_eq!(cb.paste_offers_sent(), 1);
+        assert!(!cb.paste_due_at(offer, t0 + PASTE_DELAY - Duration::from_millis(1)));
+        assert!(cb.paste_due_at(offer, t0 + PASTE_DELAY));
+        assert_eq!(cb.paste_fetched_at(offer), None);
+
+        // Watcher announces a different local system clipboard copy, even
+        // reusing the same numeric offer slot for hostile worst case.
+        store_offered(
+            &cb.shared.offered,
+            Offered {
+                offer: offer.wrapping_add(1),
+                text: Some(encode_text("local watch text")),
+                png: None,
+                dib: None,
+                files: None,
+                cache_dir: None,
+            },
+        );
+        assert_eq!(
+            paste_text_for_offer(&cb.shared, offer).as_deref(),
+            Some(encode_text("你好密码").as_slice())
+        );
+
+        // Real Fetch request through the exchange protocol -> respond_data OK
+        // and confirmation timestamp recorded.
+        let frames = wire::request(
+            77,
+            Body::Fetch(Fetch {
+                offer,
+                format: Some(clipboard_formats::text_format()),
+                stream: 0,
+            }),
+        );
+        for frame in frames {
+            cb.exchange
+                .receive(&frame)
+                .expect("exchange receives fetch request");
+        }
+        assert!(cb.paste_fetched_at(offer).is_some());
+
+        // Cancel clears the pending window so no later Ctrl+V can fire from it.
+        cb.cancel_paste();
+        assert!(!cb.paste_due_at(offer, t0 + Duration::from_secs(10)));
     }
 
     #[test]

@@ -3,8 +3,7 @@
 //!
 //! That window comes in the two styles the controller offers (see
 //! [`crate::ui::panels::Typing`]): a field that collects a whole string and
-//! sends it, and a connection with no field at all, where what the keyboard
-//! commits goes straight to the host.
+//! sends it, and a connection that commits straight to the host.
 use crate::intent::Native;
 
 #[cfg(target_os = "android")]
@@ -19,6 +18,8 @@ pub struct Editor {
     vm: JavaVM,
     #[cfg(target_os = "android")]
     object: Global<JObject<'static>>,
+    #[cfg(target_os = "android")]
+    status_cache: std::sync::Mutex<String>,
 }
 
 #[cfg(target_os = "android")]
@@ -82,7 +83,11 @@ impl Editor {
             })
             .map_err(|e| log::warn!("open Android editor: {e}"))
             .ok()?;
-        Some(Self { vm, object })
+        Some(Self {
+            vm,
+            object,
+            status_cache: std::sync::Mutex::new(String::new()),
+        })
     }
 
     /// The remote controller's direct or whole-string editor.
@@ -90,9 +95,9 @@ impl Editor {
         Self::start(native, clipboard, direct)
     }
 
-    /// None: idle, empty: dismissed, otherwise text for the host. A whole
-    /// submission in the segment style, one committed character at a time in
-    /// the direct style.
+    /// Next queued editor event line (`""` means dismissed, `None` means idle).
+    /// A JNI failure is transient and must NOT be fabricated into `Closed`
+    /// (`""`), which would cancel the keyboard and drop drafts.
     pub fn poll(&self) -> Option<String> {
         self.vm
             .attach_current_thread(|env| -> jni::errors::Result<_> {
@@ -109,7 +114,40 @@ impl Editor {
                 }
                 Ok(Some(env.cast_local::<JString>(text)?.try_to_string(env)?))
             })
-            .unwrap_or_else(|_| Some(String::new()))
+            .unwrap_or_else(|e| {
+                log::warn!("poll Android editor failed: {e}");
+                None
+            })
+    }
+
+    /// Push queue count / status notice to the Java bar's independent status
+    /// line. Only crosses JNI when the text actually changes.
+    pub fn update_status(&self, text: &str) {
+        #[cfg(target_os = "android")]
+        {
+            let mut cache = self.status_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.as_str() == text {
+                return;
+            }
+            let result = self
+                .vm
+                .attach_current_thread(|env| -> jni::errors::Result<()> {
+                    let value = env.new_string(text)?;
+                    env.call_method(
+                        self.object.as_obj(),
+                        jni_str!("updateStatus"),
+                        jni_sig!("(Ljava/lang/String;)V"),
+                        &[JValue::Object(&value)],
+                    )?;
+                    Ok(())
+                });
+            match result {
+                Ok(()) => *cache = text.to_owned(),
+                Err(e) => log::warn!("update editor status failed: {e}"),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = text;
     }
 }
 
@@ -138,4 +176,5 @@ impl Editor {
     pub fn poll(&self) -> Option<String> {
         None
     }
+    pub fn update_status(&self, _text: &str) {}
 }

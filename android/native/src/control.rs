@@ -9,7 +9,93 @@
 
 use farwing_client_core::features::remote_input::{BUTTONS, MouseMode, RemoteInput};
 use farwing_client_core::features::stream_control::controller::handle::StreamControlHandle;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+/// Queue bounds for pending keyboard commands (text backlog is bounded and
+/// surfaced, never silently dropped).
+const KEY_QUEUE_MAX_ITEMS: usize = 256;
+const KEY_QUEUE_MAX_BYTES: usize = 256 * 1024;
+/// Characters of `TextKeys` typed per queue tick so `RemoteInput` (512 slots)
+/// is never flooded by a 4096-code-unit string.
+const KEY_STROKES_PER_TICK: usize = 32;
+/// Time left after Ctrl+V is emitted before the host processes the next key:
+/// host-side paste completion must win over a following Backspace/Enter.
+pub(crate) const KEY_PASTE_SETTLE: Duration = Duration::from_millis(80);
+/// Max wait for a paste window before failing the paste and cancelling queued
+/// keys behind it (never deadlocks, never fires a stale Ctrl+V later).
+pub(crate) const KEY_PASTE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// One ordered unit of remote keyboard work in the unified serial FIFO.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SendCmd {
+    /// Printable ASCII US-layout strokes `(usage, shift)`, typed as HID keys.
+    TextKeys(VecDeque<(u32, bool)>),
+    /// Non-ASCII text sent via clipboard offer -> paste window -> Ctrl+V -> settle.
+    PasteText(String),
+    /// One key tap with `modifiers` held around it.
+    KeyTap { usage: u32, modifiers: Vec<u32> },
+    /// Physical-style key transition (`down:false` bypasses FIFO on enqueue).
+    RemoteKey {
+        usage: u32,
+        down: bool,
+        repeat: bool,
+    },
+}
+
+fn cmd_bytes(cmd: &SendCmd) -> usize {
+    match cmd {
+        SendCmd::TextKeys(s) => s.len().saturating_mul(4),
+        SendCmd::PasteText(t) => t.len(),
+        SendCmd::KeyTap { modifiers, .. } => 8 + modifiers.len() * 4,
+        SendCmd::RemoteKey { .. } => 12,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActivePaste {
+    offer: u32,
+    due: Instant,
+    settle_until: Option<Instant>,
+    abort_at: Instant,
+}
+
+#[derive(Default)]
+struct KeyboardQueue {
+    fifo: VecDeque<SendCmd>,
+    /// In-flight paste sitting at the head of `fifo` until settle completes.
+    paste: Option<ActivePaste>,
+    bytes: usize,
+    notice: Option<String>,
+    /// Highest Segment submission sequence already accepted (dedup).
+    last_segment_seq: u64,
+}
+
+impl KeyboardQueue {
+    fn is_busy(&self) -> bool {
+        !self.fifo.is_empty() || self.paste.is_some()
+    }
+
+    fn push(&mut self, cmd: SendCmd) -> Result<(), crate::ime::KeyInputError> {
+        let bytes = cmd_bytes(&cmd);
+        if self.fifo.len() >= KEY_QUEUE_MAX_ITEMS
+            || self.bytes.saturating_add(bytes) > KEY_QUEUE_MAX_BYTES
+        {
+            return Err(crate::ime::KeyInputError::QueueFull);
+        }
+        self.bytes += bytes;
+        self.fifo.push_back(cmd);
+        self.notice = None;
+        Ok(())
+    }
+
+    fn pop_front(&mut self) -> Option<SendCmd> {
+        let cmd = self.fifo.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(cmd_bytes(&cmd));
+        Some(cmd)
+    }
+}
 
 /// Edge tracker for the input-blocking overlays and effective control state:
 /// every transition of either flag owes a single unified release.
@@ -56,6 +142,8 @@ pub struct ControlChannel {
     held_mouse_buttons: AtomicU32,
     /// A blocking overlay pauses remote presses/moves/text while releases pass.
     input_blocked: AtomicBool,
+    /// Unified serial keyboard FIFO (text/keys/paste) owned by this channel.
+    keyboard_queue: std::sync::Mutex<KeyboardQueue>,
 }
 
 impl ControlChannel {
@@ -66,6 +154,7 @@ impl ControlChannel {
             viewed_screen: std::sync::atomic::AtomicI32::new(-1),
             held_mouse_buttons: AtomicU32::new(0),
             input_blocked: AtomicBool::new(false),
+            keyboard_queue: std::sync::Mutex::new(KeyboardQueue::default()),
         }
     }
 
@@ -185,6 +274,7 @@ impl ControlChannel {
     /// input (releasing keys, touches and anything already on the wire). Keeps
     /// `MouseMode` and the token; never writes persisted preferences.
     pub fn release_remote_inputs(&self, local_unsent: &[crate::ui::gesture::Action]) {
+        self.clear_keyboard_queue();
         release_remote_inputs_to(self.handle.mouse(), &self.held_mouse_buttons, local_unsent);
     }
 
@@ -202,44 +292,371 @@ impl ControlChannel {
             && self.clipboard.can_paste()
     }
 
-    /// The editor's frame: once a submitted text has been offered, wait until
-    /// the host had time to take the offer, then paste it with Ctrl+V.
+    /// Read-only status: a keyboard paste is currently in flight in the FIFO.
+    /// Never sends Ctrl+V itself — `advance_keyboard_queue_at` drives all sends
+    /// in strict serial order.
+    #[allow(dead_code)]
     pub fn pasting(&self) -> bool {
-        if !self.can_paste() {
-            return false;
+        self.can_paste()
+            && self
+                .keyboard_queue
+                .lock()
+                .map(|q| q.paste.is_some())
+                .unwrap_or(false)
+    }
+
+    /// Enqueue text into the serial keyboard FIFO. Pure printable ASCII (any
+    /// length up to 4096 UTF-16 units) becomes HID `TextKeys` and never needs
+    /// clipboard permission; non-ASCII becomes `PasteText` on the clipboard.
+    pub(crate) fn enqueue_text(&self, text: &str) -> Result<(), crate::ime::KeyInputError> {
+        self.check_key_enqueue_allowed()?;
+        if let Some(error) = crate::ime::text_error(text) {
+            return Err(error);
         }
-        match self.clipboard.paste_due() {
-            Some(true) => {
-                self.tap_key(
-                    crate::ui::keys::key(0x19),
-                    &[crate::ui::keys::usage::CTRL_LEFT],
-                );
-                true
+        let cmd = if crate::keyboard::is_plain_ascii(text) {
+            let strokes = crate::keyboard::strokes(text).unwrap_or_default();
+            SendCmd::TextKeys(strokes.into())
+        } else {
+            SendCmd::PasteText(text.to_owned())
+        };
+        self.lock_queue().push(cmd)
+    }
+
+    /// Explicit Segment submission deduplicated by monotonically increasing
+    /// per-editor sequence number; never touches Coalesce.
+    pub(crate) fn enqueue_segment_text(
+        &self,
+        seq: u64,
+        text: &str,
+    ) -> Result<(), crate::ime::KeyInputError> {
+        self.check_key_enqueue_allowed()?;
+        if let Some(error) = crate::ime::text_error(text) {
+            return Err(error);
+        }
+        let cmd = if crate::keyboard::is_plain_ascii(text) {
+            SendCmd::TextKeys(crate::keyboard::strokes(text).unwrap_or_default().into())
+        } else {
+            SendCmd::PasteText(text.to_owned())
+        };
+        let mut q = self.lock_queue();
+        if seq <= q.last_segment_seq {
+            return Ok(()); // Duplicate delivery of an already accepted submit.
+        }
+        q.push(cmd)?;
+        q.last_segment_seq = seq;
+        Ok(())
+    }
+
+    /// Enqueue a single key tap behind all previously queued keyboard items.
+    pub(crate) fn enqueue_tap(
+        &self,
+        usage: u32,
+        modifiers: &[u32],
+    ) -> Result<(), crate::ime::KeyInputError> {
+        self.check_key_enqueue_allowed()?;
+        self.lock_queue().push(SendCmd::KeyTap {
+            usage,
+            modifiers: modifiers.to_vec(),
+        })
+    }
+
+    /// Physical-style transition: `down:false` pierces FIFO and input gates
+    /// immediately; `down:true` joins the serial FIFO.
+    pub(crate) fn enqueue_remote_key(
+        &self,
+        usage: u32,
+        down: bool,
+        repeat: bool,
+    ) -> Result<(), crate::ime::KeyInputError> {
+        if !down {
+            self.physical_key(usage, false, false);
+            return Ok(());
+        }
+        self.check_key_enqueue_allowed()?;
+        self.lock_queue().push(SendCmd::RemoteKey {
+            usage,
+            down,
+            repeat,
+        })
+    }
+
+    fn check_key_enqueue_allowed(&self) -> Result<(), crate::ime::KeyInputError> {
+        if self.input_blocked() {
+            return Err(crate::ime::KeyInputError::Blocked);
+        }
+        if self.state() != State::Holding || !self.granted() {
+            return Err(crate::ime::KeyInputError::NotHolding);
+        }
+        Ok(())
+    }
+
+    fn lock_queue(&self) -> std::sync::MutexGuard<'_, KeyboardQueue> {
+        self.keyboard_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Drop all unsent keyboard items and cancel any pending paste window.
+    /// Called on every `release_remote_inputs` path (stop_input, overlay gate
+    /// edge, focus loss, session close) and on editor mode switches.
+    pub(crate) fn clear_keyboard_queue(&self) {
+        {
+            let mut q = self.lock_queue();
+            q.last_segment_seq = 0;
+            if !q.is_busy() {
+                return;
             }
-            Some(false) => true,
-            None => false,
+            q.fifo.clear();
+            q.paste = None;
+            q.bytes = 0;
+            q.notice = None;
+        }
+        self.clipboard.cancel_paste();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn keyboard_queue_busy(&self) -> bool {
+        self.lock_queue().is_busy()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn keyboard_queue_len(&self) -> usize {
+        self.lock_queue().fifo.len()
+    }
+
+    pub(crate) fn keyboard_notice(&self) -> Option<String> {
+        self.lock_queue().notice.clone()
+    }
+
+    pub(crate) fn keyboard_queue_full(&self) -> bool {
+        self.lock_queue().fifo.len() >= KEY_QUEUE_MAX_ITEMS
+    }
+
+    /// Localized status for the editor bar: queue backlog and/or failure reason.
+    pub(crate) fn keyboard_status_text(&self) -> String {
+        let q = self.lock_queue();
+        let count = q.fifo.len();
+        let zh = matches!(
+            farwing_client_core::i18n::language(),
+            farwing_client_core::i18n::Language::ZhCn
+        );
+        match (count, &q.notice) {
+            (0, None) => String::new(),
+            (0, Some(n)) => n.clone(),
+            (n, None) => {
+                if zh {
+                    format!("发送中 {n} 项")
+                } else {
+                    format!("Sending {n} item(s)")
+                }
+            }
+            (n, Some(notice)) => {
+                if zh {
+                    format!("发送中 {n} 项 · {notice}")
+                } else {
+                    format!("Sending {n} item(s) · {notice}")
+                }
+            }
         }
     }
 
-    /// Only explicit submissions from the native editor reach this point.
-    pub fn submit(&self, text: &str) -> Result<(), &'static str> {
-        use crate::ui::keys::usage;
-        if self.state() != State::Holding || !self.granted() {
-            return Err("没有键鼠控制权");
+    /// Delay until the FIFO next needs a tick (`None` when completely idle).
+    pub(crate) fn next_keyboard_delay(&self, now: Instant) -> Option<Duration> {
+        let q = self.lock_queue();
+        if let Some(p) = &q.paste {
+            let at = p.settle_until.unwrap_or(p.due);
+            return Some(
+                at.saturating_duration_since(now)
+                    .max(Duration::from_millis(1))
+                    .min(Duration::from_millis(20)),
+            );
         }
-        if self.input_blocked() {
-            return Err("输入面板已打开，远端输入已暂停");
+        if q.is_busy() {
+            return Some(Duration::from_millis(16));
         }
-        if let Some(strokes) = crate::keyboard::strokes(text) {
-            for (usage, shift) in strokes {
-                self.tap_key(usage, if shift { &[usage::SHIFT_LEFT] } else { &[] });
+        None
+    }
+
+    /// Advance the serial keyboard FIFO at caller-supplied clock `now`.
+    ///
+    /// Paste order is strict: `offer` -> wait until `paste_due_at` -> emit one
+    /// Ctrl+V -> wait `KEY_PASTE_SETTLE` -> pop the paste from `fifo` -> only
+    /// then process following items. On `input_blocked` or lost control/token,
+    /// pending keyboard work is discarded (never leaked); key releases were
+    /// already sent directly on `down:false`.
+    pub(crate) fn advance_keyboard_queue_at(&self, now: Instant) {
+        use crate::ime::KeyInputError as ErrKind;
+        let mut cancel_paste_slot = false;
+        {
+            let mut q = self.lock_queue();
+            if self.input_blocked() || self.state() != State::Holding || !self.granted() {
+                if q.is_busy() {
+                    q.fifo.clear();
+                    q.paste = None;
+                    q.bytes = 0;
+                    cancel_paste_slot = true;
+                }
+            } else {
+                loop {
+                    if self.input_blocked() || self.state() != State::Holding || !self.granted() {
+                        q.fifo.clear();
+                        q.paste = None;
+                        q.bytes = 0;
+                        cancel_paste_slot = true;
+                        break;
+                    }
+
+                    if q.paste.is_some() {
+                        let (offer, due, settle_until, abort_at) = {
+                            let p = q.paste.as_ref().expect("paste checked");
+                            (p.offer, p.due, p.settle_until, p.abort_at)
+                        };
+                        if let Some(until) = settle_until {
+                            if now < until {
+                                break;
+                            }
+                            // Paste completed: pop head only now, after Ctrl+V + settle.
+                            q.pop_front();
+                            q.paste = None;
+                            cancel_paste_slot = true;
+                            continue;
+                        }
+                        if now >= abort_at {
+                            q.fifo.clear();
+                            q.bytes = 0;
+                            q.paste = None;
+                            q.notice = Some(ErrKind::PasteTimeout.text().to_owned());
+                            cancel_paste_slot = true;
+                            break;
+                        }
+                        if !self.can_paste() {
+                            q.fifo.clear();
+                            q.bytes = 0;
+                            q.paste = None;
+                            q.notice = Some(ErrKind::PasteUnavailable.text().to_owned());
+                            cancel_paste_slot = true;
+                            break;
+                        }
+                        if now >= due && self.clipboard.paste_due_at(offer, now) {
+                            if self.try_tap_key(
+                                crate::ui::keys::key(0x19),
+                                &[crate::ui::keys::usage::CTRL_LEFT],
+                            ) {
+                                if let Some(p) = q.paste.as_mut() {
+                                    p.settle_until = Some(now + KEY_PASTE_SETTLE);
+                                }
+                            }
+                            // Never run following Backspace/Enter in the Ctrl+V call.
+                            break;
+                        }
+                        break;
+                    }
+
+                    let Some(front) = q.fifo.front() else {
+                        break;
+                    };
+                    match front {
+                        SendCmd::PasteText(text) => {
+                            if !self.can_paste() {
+                                // No clipboard permission/sync on this link:
+                                // cancel paste AND trailing keys (so a failed
+                                // paste never turns into a blind Backspace).
+                                q.fifo.clear();
+                                q.bytes = 0;
+                                q.paste = None;
+                                q.notice = Some(ErrKind::PasteUnavailable.text().to_owned());
+                                cancel_paste_slot = true;
+                                break;
+                            }
+                            match self.clipboard.submit_paste_at(text, now) {
+                                Ok(offer) => {
+                                    q.paste = Some(ActivePaste {
+                                        offer,
+                                        due: now + crate::clipboard::PASTE_DELAY,
+                                        settle_until: None,
+                                        abort_at: now + KEY_PASTE_TIMEOUT,
+                                    });
+                                    break;
+                                }
+                                Err(_) => {
+                                    q.fifo.clear();
+                                    q.bytes = 0;
+                                    q.paste = None;
+                                    q.notice = Some(ErrKind::PasteFailed.text().to_owned());
+                                    cancel_paste_slot = true;
+                                    break;
+                                }
+                            }
+                        }
+                        SendCmd::TextKeys(_) => {
+                            let mut batch = Vec::new();
+                            let mut drained_front = false;
+                            if let Some(SendCmd::TextKeys(s)) = q.fifo.front_mut() {
+                                for _ in 0..KEY_STROKES_PER_TICK {
+                                    match s.pop_front() {
+                                        Some(item) => batch.push(item),
+                                        None => break,
+                                    }
+                                }
+                                drained_front = s.is_empty();
+                            }
+                            if drained_front {
+                                q.pop_front();
+                            }
+                            for (usage, shift) in batch {
+                                self.tap_key(
+                                    usage,
+                                    if shift {
+                                        &[crate::ui::keys::usage::SHIFT_LEFT]
+                                    } else {
+                                        &[]
+                                    },
+                                );
+                            }
+                            // At most one batch per tick; next tick is scheduled by caller.
+                            break;
+                        }
+                        SendCmd::KeyTap { .. } => {
+                            let mut sent = false;
+                            if let Some(SendCmd::KeyTap { usage, modifiers }) = q.fifo.front() {
+                                sent = self.try_tap_key(*usage, modifiers);
+                            }
+                            if sent {
+                                q.pop_front();
+                                continue;
+                            }
+                            break;
+                        }
+                        SendCmd::RemoteKey { .. } => {
+                            let (usage, down, repeat) = match q.fifo.front() {
+                                Some(SendCmd::RemoteKey {
+                                    usage,
+                                    down,
+                                    repeat,
+                                }) => (*usage, *down, *repeat),
+                                _ => break,
+                            };
+                            self.physical_key(usage, down, repeat);
+                            q.pop_front();
+                            continue;
+                        }
+                    }
+                }
             }
-            return Ok(());
         }
-        if !self.can_paste() {
-            return Err("中文及长文本需要远端剪贴板权限");
+        if cancel_paste_slot {
+            self.clipboard.cancel_paste();
         }
-        self.clipboard.submit(text)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_paste_offer(&self) -> Option<u32> {
+        self.lock_queue().paste.as_ref().map(|p| p.offer)
+    }
+
+    /// Route text into the unified serial keyboard FIFO (single send path).
+    pub fn submit(&self, text: &str) -> Result<(), &'static str> {
+        self.enqueue_text(text).map_err(|e| e.text())
     }
 
     /// Android sends independent transitions for left/right modifiers and
@@ -290,26 +707,34 @@ impl ControlChannel {
 
     /// A key from the key bar, with `modifiers` held around it.
     pub fn tap_key(&self, usage: u32, modifiers: &[u32]) {
+        let _ = self.try_tap_key(usage, modifiers);
+    }
+
+    /// `tap_key` variant reporting whether every edge was accepted by the
+    /// sender, so the keyboard FIFO only pops an item it actually emitted.
+    pub(crate) fn try_tap_key(&self, usage: u32, modifiers: &[u32]) -> bool {
         if self.input_blocked() || self.state() != State::Holding || !self.granted() {
-            return;
+            return false;
         }
         let mouse = self.handle.mouse();
         if mouse.owner_holds_key(OWNER, usage) {
-            return;
+            return false;
         }
         let modifiers: Vec<u32> = modifiers
             .iter()
             .copied()
             .filter(|modifier| !mouse.owner_holds_key(OWNER, *modifier))
             .collect();
+        let mut ok = true;
         for modifier in &modifiers {
-            mouse.key(OWNER, *modifier, true);
+            ok &= mouse.key(OWNER, *modifier, true);
         }
-        mouse.key(OWNER, usage, true);
-        mouse.key(OWNER, usage, false);
+        ok &= mouse.key(OWNER, usage, true);
+        ok &= mouse.key(OWNER, usage, false);
         for modifier in modifiers.iter().rev() {
-            mouse.key(OWNER, *modifier, false);
+            ok &= mouse.key(OWNER, *modifier, false);
         }
+        ok
     }
 }
 
@@ -500,6 +925,7 @@ pub(crate) mod test_support {
         pub channel: Arc<ControlChannel>,
         pub mouse: RemoteInput,
         pub host: WireHost,
+        pub clipboard: crate::clipboard::Clipboard,
         pub outgoing: tokio::sync::mpsc::UnboundedReceiver<OutgoingControlMessage>,
         _replies: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     }
@@ -508,6 +934,12 @@ pub(crate) mod test_support {
         /// Real `StreamControlHandle` + `ControlChannel` holding `MouseMode::Local`,
         /// `control` grant and the control token (participant 11).
         pub fn new() -> Self {
+            Self::with_clipboard(crate::clipboard::Clipboard::default())
+        }
+
+        /// Same real session with a caller-supplied `Clipboard` (for paste FIFO
+        /// tests that drive a real clipboard exchange with an in-memory sender).
+        pub fn with_clipboard(clipboard: crate::clipboard::Clipboard) -> Self {
             let profile = ConnectionMediaOptions::default()
                 .resolve(LocalDisplayInfo::FALLBACK)
                 .unwrap();
@@ -546,15 +978,13 @@ pub(crate) mod test_support {
                 })))
                 .unwrap();
             mouse.set_keyboard_platform(farwing_protocol::Platform::Windows);
-            let channel = Arc::new(ControlChannel::new(
-                handle.clone(),
-                crate::clipboard::Clipboard::default(),
-            ));
+            let channel = Arc::new(ControlChannel::new(handle.clone(), clipboard.clone()));
             let mut session = Self {
                 handle,
                 channel,
                 mouse,
                 host: WireHost::default(),
+                clipboard,
                 outgoing,
                 _replies: replies,
             };
@@ -1487,5 +1917,463 @@ mod input_blocked_tests {
         s.flush();
         assert_eq!(s.host.buttons, [(LEFT, true), (LEFT, false)]);
         assert_eq!(s.host.mask, 0);
+    }
+}
+
+#[cfg(test)]
+mod keyboard_fifo_tests {
+    use super::test_support::Session;
+    use super::*;
+    use crate::ui::keys::{key, usage};
+    use farwing_client_core::features::clipboard::Clipboard as Exchange;
+    use farwing_client_core::features::clipboard::wire::{self, Body, Fetch};
+    use farwing_client_core::features::stream_control::controller::handle::endpoints::Clipboard as ClipboardEndpoint;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+
+    /// Real `Session` + `ControlChannel` whose `Clipboard` exchange is active
+    /// with an in-memory sender channel, so `offer`/`Fetch`/`respond_data` run
+    /// the real backend without any network or sleeping.
+    struct PasteRig {
+        s: Session,
+        exchange: Exchange,
+        _sender_task: Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+        req_seq: AtomicU32,
+    }
+
+    impl PasteRig {
+        fn new() -> Self {
+            let cb = crate::clipboard::Clipboard::with_options(true, false);
+            cb.set_sync_enabled(true);
+            let exchange = cb.exchange().expect("clipboard exchange endpoint");
+            let _sender_task: Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                Box::pin(exchange.sender(|_epoch, _frame| async move { Ok(()) }));
+            exchange.policy(true, true, false);
+            assert!(cb.can_paste(), "test clipboard exchange active and auto");
+            let s = Session::with_clipboard(cb);
+            assert_eq!(s.channel.state(), State::Holding);
+            assert!(
+                s.channel.can_paste(),
+                "ControlChannel can_paste with active exchange"
+            );
+            Self {
+                s,
+                exchange,
+                _sender_task,
+                req_seq: AtomicU32::new(100),
+            }
+        }
+
+        fn remote_fetch(&self, offer: u32) {
+            let id = self.req_seq.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            let body = Body::Fetch(Fetch {
+                offer,
+                format: Some(crate::clipboard_formats::text_format()),
+                stream: 0,
+            });
+            for frame in wire::request(id, body) {
+                self.exchange.receive(&frame).expect("receive fetch frame");
+            }
+        }
+    }
+
+    fn expected_tap_events(usage_to_send: u32) -> Vec<(u32, bool)> {
+        vec![(usage_to_send, true), (usage_to_send, false)]
+    }
+
+    fn expected_ascii_events(text: &str) -> Vec<(u32, bool)> {
+        let mut out = Vec::new();
+        for (usage_to_send, shift) in crate::keyboard::strokes(text).unwrap() {
+            if shift {
+                out.push((usage::SHIFT_LEFT, true));
+            }
+            out.push((usage_to_send, true));
+            out.push((usage_to_send, false));
+            if shift {
+                out.push((usage::SHIFT_LEFT, false));
+            }
+        }
+        out
+    }
+
+    fn drive_until_idle(s: &mut Session, start: Instant) {
+        let ch = s.channel.clone();
+        for step in 0..64 {
+            ch.advance_keyboard_queue_at(start + Duration::from_millis(step * 16));
+            s.flush();
+            if !ch.keyboard_queue_busy() {
+                return;
+            }
+        }
+        panic!("keyboard FIFO failed to drain within 64 ticks");
+    }
+
+    #[test]
+    fn chinese_then_backspace_then_enter_strict_order_with_real_session() {
+        let mut rig = PasteRig::new();
+        let t0 = Instant::now();
+        let ch = rig.s.channel.clone();
+        ch.enqueue_text("中文").unwrap();
+        ch.enqueue_tap(usage::BACKSPACE, &[]).unwrap();
+        ch.enqueue_tap(usage::ENTER, &[]).unwrap();
+        assert_eq!(ch.keyboard_queue_len(), 3);
+
+        // Offer goes out at t0; nothing may hit the wire before the paste window.
+        ch.advance_keyboard_queue_at(t0);
+        rig.s.flush();
+        assert!(rig.s.host.key_events.is_empty());
+        assert_eq!(rig.s.clipboard.paste_offers_sent(), 1);
+        assert!(ch.pasting());
+        let offer = ch.active_paste_offer().expect("paste active");
+
+        // Host fetches early at 20ms: confirmation observed, still no Ctrl+V yet.
+        rig.remote_fetch(offer);
+        assert!(rig.s.clipboard.paste_fetched_at(offer).is_some());
+        ch.advance_keyboard_queue_at(t0 + Duration::from_millis(20));
+        rig.s.flush();
+        assert!(rig.s.host.key_events.is_empty());
+
+        ch.advance_keyboard_queue_at(t0 + crate::clipboard::PASTE_DELAY - Duration::from_millis(1));
+        rig.s.flush();
+        assert!(rig.s.host.key_events.is_empty());
+
+        // Paste window due: exactly one Ctrl+V (Ctrl down/V down/V up/Ctrl up),
+        // and Backspace/Enter have NOT run; paste is not popped until settle ends.
+        let v = key(0x19);
+        let at_due = t0 + crate::clipboard::PASTE_DELAY;
+        ch.advance_keyboard_queue_at(at_due);
+        rig.s.flush();
+        assert_eq!(
+            rig.s.host.key_events,
+            vec![
+                (usage::CTRL_LEFT, true),
+                (v, true),
+                (v, false),
+                (usage::CTRL_LEFT, false),
+            ]
+        );
+        assert_eq!(ch.keyboard_queue_len(), 3);
+
+        // Re-advancing during settle never re-sends Ctrl+V or re-offers text.
+        ch.advance_keyboard_queue_at(at_due + Duration::from_millis(20));
+        rig.s.flush();
+        assert_eq!(rig.s.host.key_events.len(), 4);
+        assert_eq!(rig.s.clipboard.paste_offers_sent(), 1);
+
+        // After settle, paste pops and Backspace then Enter are emitted in order.
+        ch.advance_keyboard_queue_at(at_due + KEY_PASTE_SETTLE);
+        rig.s.flush();
+        let mut expected = vec![
+            (usage::CTRL_LEFT, true),
+            (v, true),
+            (v, false),
+            (usage::CTRL_LEFT, false),
+        ];
+        expected.extend(expected_tap_events(usage::BACKSPACE));
+        expected.extend(expected_tap_events(usage::ENTER));
+        assert_eq!(rig.s.host.key_events, expected);
+        assert!(!ch.keyboard_queue_busy());
+        assert!(rig.s.host.keys.is_empty(), "no remote key left held");
+        assert_eq!(
+            rig.s.clipboard.paste_offers_sent(),
+            1,
+            "中文 offered once only"
+        );
+
+        // Further ticks emit nothing extra.
+        ch.advance_keyboard_queue_at(at_due + Duration::from_secs(1));
+        rig.s.flush();
+        assert_eq!(rig.s.host.key_events.len(), expected.len());
+    }
+
+    #[test]
+    fn coalesce_flush_before_key_orders_paste_before_backspace() {
+        let mut rig = PasteRig::new();
+        let t0 = Instant::now();
+        let ch = rig.s.channel.clone();
+        let mut coalesce = crate::ime::Coalesce::new();
+
+        assert_eq!(coalesce.push("中", t0), None);
+        assert_eq!(coalesce.push("文", t0 + Duration::from_millis(5)), None);
+        if let Some(text) = coalesce.take() {
+            ch.enqueue_text(&text).unwrap();
+        }
+        ch.enqueue_tap(usage::BACKSPACE, &[]).unwrap();
+        assert_eq!(coalesce.pending(), "");
+
+        drive_until_idle(&mut rig.s, t0);
+        let v = key(0x19);
+        let downs: Vec<u32> = rig
+            .s
+            .host
+            .key_events
+            .iter()
+            .filter_map(|(u, d)| if *d { Some(*u) } else { None })
+            .collect();
+        assert_eq!(downs, vec![usage::CTRL_LEFT, v, usage::BACKSPACE]);
+        assert!(rig.s.host.keys.is_empty());
+    }
+
+    #[test]
+    fn no_clipboard_permission_paste_fails_cleanly_without_deadlock_or_leak() {
+        let mut s = Session::new();
+        assert!(!s.channel.can_paste());
+        let t0 = Instant::now();
+        s.channel.enqueue_text("中文").unwrap();
+        s.channel.enqueue_tap(usage::BACKSPACE, &[]).unwrap();
+        assert_eq!(s.channel.keyboard_queue_len(), 2);
+
+        s.channel.advance_keyboard_queue_at(t0);
+        s.flush();
+        assert!(
+            s.host.key_events.is_empty(),
+            "neither Ctrl+V nor trailing Backspace leaks when can_paste is false"
+        );
+        assert!(!s.channel.keyboard_queue_busy(), "queue never stalls");
+        assert_eq!(s.clipboard.paste_offers_sent(), 0);
+        assert_eq!(
+            s.channel.keyboard_notice(),
+            Some(
+                crate::ime::KeyInputError::PasteUnavailable
+                    .text()
+                    .to_owned()
+            )
+        );
+
+        s.channel.enqueue_text("ab").unwrap();
+        drive_until_idle(&mut s, t0 + Duration::from_secs(1));
+        assert_eq!(s.host.key_events, expected_ascii_events("ab"));
+    }
+
+    #[test]
+    fn paste_window_timeout_clears_queue_and_recovers() {
+        let mut rig = PasteRig::new();
+        let t0 = Instant::now();
+        let ch = rig.s.channel.clone();
+        ch.enqueue_text("中文").unwrap();
+        ch.enqueue_tap(usage::BACKSPACE, &[]).unwrap();
+        ch.advance_keyboard_queue_at(t0);
+        assert_eq!(rig.s.clipboard.paste_offers_sent(), 1);
+
+        rig.s.clipboard.cancel_paste();
+        ch.advance_keyboard_queue_at(t0 + crate::clipboard::PASTE_DELAY);
+        rig.s.flush();
+        assert!(rig.s.host.key_events.is_empty());
+        assert!(
+            ch.keyboard_queue_busy(),
+            "still waiting within timeout budget"
+        );
+
+        ch.advance_keyboard_queue_at(t0 + KEY_PASTE_TIMEOUT + Duration::from_millis(1));
+        rig.s.flush();
+        assert!(
+            rig.s.host.key_events.is_empty(),
+            "no late Ctrl+V/BS after timeout"
+        );
+        assert!(!ch.keyboard_queue_busy(), "timeout never deadlocks queue");
+        assert_eq!(
+            ch.keyboard_notice(),
+            Some(crate::ime::KeyInputError::PasteTimeout.text().to_owned())
+        );
+
+        ch.enqueue_text("x").unwrap();
+        drive_until_idle(
+            &mut rig.s,
+            t0 + KEY_PASTE_TIMEOUT + Duration::from_millis(2),
+        );
+        assert_eq!(
+            rig.s.host.key_events,
+            expected_ascii_events("x"),
+            "only post-timeout ASCII types after recovery"
+        );
+    }
+
+    #[test]
+    fn input_blocked_fifo_drops_and_down_false_pierces() {
+        let mut s = Session::new();
+        let t0 = Instant::now();
+        s.channel.enqueue_text("abc").unwrap();
+        s.channel.enqueue_tap(usage::BACKSPACE, &[]).unwrap();
+
+        s.channel.set_input_blocked(true);
+        assert_eq!(s.channel.keyboard_queue_len(), 0, "block edge clears FIFO");
+        s.channel
+            .advance_keyboard_queue_at(t0 + Duration::from_secs(5));
+        s.flush();
+        assert!(s.host.key_events.is_empty());
+
+        use crate::ime::KeyInputError as E;
+        assert_eq!(s.channel.enqueue_text("abc"), Err(E::Blocked));
+        assert_eq!(s.channel.enqueue_text("中文"), Err(E::Blocked));
+        assert_eq!(s.channel.enqueue_tap(usage::ENTER, &[]), Err(E::Blocked));
+        assert_eq!(s.channel.enqueue_segment_text(1, "abc"), Err(E::Blocked));
+        assert_eq!(s.channel.keyboard_queue_len(), 0);
+
+        let a = key(4);
+        s.mouse.key(OWNER, a, true);
+        s.flush();
+        assert!(s.host.keys.contains(&a));
+        s.channel.enqueue_remote_key(a, false, false).unwrap();
+        s.flush();
+        assert!(
+            !s.host.keys.contains(&a),
+            "down:false release pierces blocked FIFO"
+        );
+
+        s.channel.set_input_blocked(false);
+        s.host.clear_edges();
+        assert!(s.channel.enqueue_text("abc").is_ok());
+        drive_until_idle(&mut s, t0);
+        assert_eq!(s.host.key_events, expected_ascii_events("abc"));
+    }
+
+    #[test]
+    fn long_ascii_password_hid_no_clipboard_and_limits_and_dedup() {
+        let mut s = Session::new();
+        assert!(!s.channel.can_paste(), "no clipboard permission");
+        let t0 = Instant::now();
+        let password = "A9x!".repeat(16); // 64 printable ASCII
+        s.channel.enqueue_text(&password).unwrap();
+        assert_eq!(s.clipboard.paste_offers_sent(), 0);
+        drive_until_idle(&mut s, t0);
+        assert_eq!(s.host.key_events, expected_ascii_events(&password));
+        assert_eq!(s.clipboard.paste_offers_sent(), 0, "zero clipboard offers");
+
+        use crate::ime::KeyInputError as E;
+        assert_eq!(s.channel.enqueue_text(""), Err(E::Empty));
+        assert_eq!(s.channel.enqueue_text("a\nb"), Err(E::ControlChar));
+        assert_eq!(s.channel.enqueue_text(&"x".repeat(4097)), Err(E::TooLong));
+        assert_eq!(s.channel.enqueue_text(&"😀".repeat(2049)), Err(E::TooLong));
+
+        // Exactly 4096 UTF-16 code units of emoji is valid by limit; clear it
+        // before advancing so no clipboard paste is needed in this ASCII test.
+        assert_eq!(s.channel.enqueue_text(&"😀".repeat(2048)), Ok(()));
+        s.channel.clear_keyboard_queue();
+        assert!(!s.channel.keyboard_queue_busy());
+        s.host.clear_edges();
+
+        // Segment sequence dedup: duplicate seq never sends the same content twice.
+        s.channel.enqueue_segment_text(1, "Pass9").unwrap();
+        s.channel.enqueue_segment_text(1, "Pass9").unwrap();
+        s.channel.enqueue_segment_text(2, "Next").unwrap();
+        assert_eq!(s.channel.keyboard_queue_len(), 2);
+        drive_until_idle(&mut s, t0);
+        assert_eq!(s.host.key_events, expected_ascii_events("Pass9Next"));
+    }
+
+    #[test]
+    fn clear_and_release_leave_no_cross_session_residue_and_reset_seq_floor() {
+        let mut s = Session::new();
+        let t0 = Instant::now();
+        s.channel.enqueue_segment_text(1, "first").unwrap();
+        drive_until_idle(&mut s, t0);
+        s.host.clear_edges();
+
+        s.channel.enqueue_text("stale").unwrap();
+        s.channel.enqueue_tap(usage::ENTER, &[]).unwrap();
+        s.channel.release_remote_inputs(&[]);
+        assert!(!s.channel.keyboard_queue_busy());
+        s.channel
+            .advance_keyboard_queue_at(t0 + Duration::from_secs(60));
+        s.flush();
+        assert!(s.host.key_events.is_empty());
+
+        // New Segment editor restarts seq at 1: floor was reset by clear.
+        s.channel.enqueue_segment_text(1, "new").unwrap();
+        drive_until_idle(&mut s, t0 + Duration::from_secs(61));
+        assert_eq!(s.host.key_events, expected_ascii_events("new"));
+    }
+
+    #[test]
+    fn forward_delete_and_numpad_enter_run_in_fifo_order() {
+        let mut s = Session::new();
+        let t0 = Instant::now();
+        s.channel.enqueue_tap(usage::DELETE, &[]).unwrap(); // Forward Delete 0x07004c
+        s.channel.enqueue_tap(key(0x58), &[]).unwrap(); // NUMPAD_ENTER HID 0x58
+        drive_until_idle(&mut s, t0);
+        let mut expected = expected_tap_events(usage::DELETE);
+        expected.extend(expected_tap_events(key(0x58)));
+        assert_eq!(s.host.key_events, expected);
+        assert!(s.host.keys.is_empty());
+    }
+
+    #[test]
+    fn segment_paste_keeps_order_when_remote_fetches_and_settles() {
+        let mut rig = PasteRig::new();
+        let t0 = Instant::now();
+        let ch = rig.s.channel.clone();
+        ch.enqueue_segment_text(1, "密码A")
+            .unwrap_or_else(|e| panic!("enqueue: {e:?}"));
+        // Non-ASCII with ASCII mixed -> PasteText via FIFO; subsequent explicit key follows.
+        ch.enqueue_tap(usage::ESCAPE, &[]).unwrap();
+        ch.advance_keyboard_queue_at(t0);
+        let offer = ch.active_paste_offer().expect("paste offered");
+        rig.remote_fetch(offer);
+        assert!(rig.s.clipboard.paste_fetched_at(offer).is_some());
+
+        // Complete after window + settle and confirm Escape came last.
+        ch.advance_keyboard_queue_at(t0 + crate::clipboard::PASTE_DELAY);
+        ch.advance_keyboard_queue_at(t0 + crate::clipboard::PASTE_DELAY + KEY_PASTE_SETTLE);
+        rig.s.flush();
+        let downs: Vec<u32> = rig
+            .s
+            .host
+            .key_events
+            .iter()
+            .filter_map(|(u, d)| if *d { Some(*u) } else { None })
+            .collect();
+        assert_eq!(downs, vec![usage::CTRL_LEFT, key(0x19), usage::ESCAPE]);
+        assert_eq!(rig.s.clipboard.paste_offers_sent(), 1);
+        assert!(rig.s.host.keys.is_empty());
+    }
+
+    #[test]
+    fn next_keyboard_delay_tracks_paste_window_and_idle() {
+        let mut rig = PasteRig::new();
+        let t0 = Instant::now();
+        let ch = rig.s.channel.clone();
+        assert_eq!(ch.next_keyboard_delay(t0), None);
+        ch.enqueue_text("中文").unwrap();
+        assert_eq!(ch.next_keyboard_delay(t0), Some(Duration::from_millis(16)));
+
+        ch.advance_keyboard_queue_at(t0);
+        assert_eq!(ch.next_keyboard_delay(t0), Some(Duration::from_millis(20)));
+        ch.advance_keyboard_queue_at(t0 + crate::clipboard::PASTE_DELAY - Duration::from_millis(3));
+        assert_eq!(
+            ch.next_keyboard_delay(t0 + crate::clipboard::PASTE_DELAY - Duration::from_millis(3)),
+            Some(Duration::from_millis(3))
+        );
+
+        ch.advance_keyboard_queue_at(t0 + crate::clipboard::PASTE_DELAY);
+        let delay = ch
+            .next_keyboard_delay(t0 + crate::clipboard::PASTE_DELAY)
+            .unwrap();
+        assert!(delay > Duration::ZERO && delay <= Duration::from_millis(20));
+        ch.advance_keyboard_queue_at(t0 + crate::clipboard::PASTE_DELAY + KEY_PASTE_SETTLE);
+        assert!(!ch.keyboard_queue_busy());
+        assert_eq!(ch.next_keyboard_delay(t0 + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn bounded_queue_enforces_item_cap_and_reports_sending_count() {
+        let s = Session::new();
+        let ch = &s.channel;
+        for i in 0..KEY_QUEUE_MAX_ITEMS {
+            ch.enqueue_tap(usage::BACKSPACE, &[])
+                .unwrap_or_else(|e| panic!("item {i} fits: {e:?}"));
+        }
+        assert!(ch.keyboard_queue_full());
+        assert_eq!(
+            ch.enqueue_tap(usage::BACKSPACE, &[]),
+            Err(crate::ime::KeyInputError::QueueFull)
+        );
+        let status = ch.keyboard_status_text();
+        assert!(status.contains(&KEY_QUEUE_MAX_ITEMS.to_string()));
+        assert!(ch.keyboard_queue_busy());
+
+        ch.clear_keyboard_queue();
+        assert!(!ch.keyboard_queue_busy());
+        assert_eq!(ch.keyboard_status_text(), "");
+        assert!(ch.enqueue_tap(usage::BACKSPACE, &[]).is_ok());
     }
 }

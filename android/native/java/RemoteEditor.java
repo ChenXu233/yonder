@@ -4,13 +4,19 @@ import android.app.Activity;
 import android.app.Dialog;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
+import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.Selection;
+import android.text.TextWatcher;
+import android.text.method.PasswordTransformationMethod;
 import android.view.Gravity;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager.LayoutParams;
+import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputConnectionWrapper;
@@ -18,32 +24,158 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.widget.Toast;
+import java.util.Arrays;
+import java.util.Locale;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * The phone's keyboard, in the one of the two styles the controller offers.
+ * The phone's keyboard, in one of the two styles the controller offers.
  *
- * <p>In the segment style the editor collects a string in a field of its own
- * and hands it over whole when the user presses send; that is the safe way to
- * type a password without seeing it appear on the remote screen one key at a
- * time.
+ * <p>Segment collects a draft in a local EditText; only the Send button or the
+ * keyboard SEND action submits it (never local editing, never local Backspace).
+ * Segment password mode masks locally with textPassword and sends the original
+ * text. Any pure printable ASCII draft is typed on the remote as HID keys by
+ * Rust, without a 32-character cut-off or clipboard permission.
  *
- * <p>In the direct style there is no field in the middle at all: a zero-size
- * EditText keeps an InputConnection open, and every composition the keyboard
- * commits is handed to the host as it is typed — the way a remote console does
- * it. Borrowed keys (backspace, enter) travel the same path.
- *
- * <p>The queue carries plain strings: "\b" is a backspace, "\n" an enter,
- * anything else is text, and an empty string means the editor was dismissed.
+ * <p>Direct keeps a real Editable mirror on its EditText and emits diffs of
+ * committed text (excluding composing spans) plus explicit codepoint-aligned
+ * deletes. Java -> Rust lines (one per poll() entry, "" means dismissed):
+ *   text:&lt;text&gt;            committed direct text
+ *   send:&lt;seq&gt;:&lt;text&gt;      explicit Segment submission
+ *   key:bs | key:fdel | key:enter | key:kpenter | key:esc
+ *   pkey:&lt;androidKeyCode&gt;:&lt;0|1&gt;:&lt;0|1&gt;  physical key down/up/repeat
  */
 public final class RemoteEditor implements Runnable {
+    private static final int MAX_UTF16 = 4096;
+    private static final int ACCENT_TEXT = 0xff82dcd5;
+    private static final int WARN_TEXT = 0xffffc857;
+    private static final int MUTED_TEXT = 0xffb9c4d4;
+    private static final int ERROR_TEXT = 0xffff8a80;
+
+    private static String savedSegmentDraft = "";
+    private static boolean segmentPasswordMode = false;
+
+    /** Truncate to at most {@code maxUnits} UTF-16 code units on codepoint boundary. */
+    private static int utf16PrefixEnd(CharSequence s, int start, int end, int maxUnits) {
+        int i = start;
+        int used = 0;
+        while (i < end) {
+            int cp = cpAt(s, i, end);
+            int cc = Character.charCount(cp);
+            if (used + cc > maxUnits) break;
+            used += cc;
+            i += cc;
+        }
+        return i;
+    }
+
+    /** Codepoint at i without reading past {@code limit}. */
+    private static int cpAt(CharSequence s, int i, int limit) {
+        char c = s.charAt(i);
+        if (Character.isHighSurrogate(c) && i + 1 < limit) {
+            char next = s.charAt(i + 1);
+            if (Character.isLowSurrogate(next)) return Character.toCodePoint(c, next);
+        }
+        return c;
+    }
+
+    /** Start index of the whole codepoint ending at UTF-16 index {@code i}. */
+    private static int prevCpStart(CharSequence s, int i) {
+        if (i >= 2) {
+            char low = s.charAt(i - 1);
+            char high = s.charAt(i - 2);
+            if (Character.isHighSurrogate(high) && Character.isLowSurrogate(low)) return i - 2;
+        }
+        return Math.max(0, i - 1);
+    }
+
+    private static int[] cpsOf(CharSequence s) {
+        int[] tmp = new int[s.length()];
+        int n = 0;
+        for (int i = 0; i < s.length();) {
+            int cp = cpAt(s, i, s.length());
+            tmp[n++] = cp;
+            i += Character.charCount(cp);
+        }
+        return Arrays.copyOf(tmp, n);
+    }
+
+    private static int cpCountBefore(CharSequence s, int utf16Index) {
+        int n = 0;
+        int i = 0;
+        int limit = Math.min(utf16Index, s.length());
+        while (i < limit) {
+            i += Character.charCount(cpAt(s, i, limit));
+            n++;
+        }
+        return n;
+    }
+
+    private static boolean hasControl(CharSequence s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (Character.isISOControl(s.charAt(i))) return true;
+        }
+        return false;
+    }
+
+    private static boolean isSystemKey(int code) {
+        return code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_HOME
+                || code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN
+                || code == KeyEvent.KEYCODE_VOLUME_MUTE || code == KeyEvent.KEYCODE_POWER
+                || code == KeyEvent.KEYCODE_APP_SWITCH;
+    }
+
+    private static boolean isEditKey(int code) {
+        return code == KeyEvent.KEYCODE_DEL || code == KeyEvent.KEYCODE_FORWARD_DEL
+                || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER
+                || code == KeyEvent.KEYCODE_ESCAPE;
+    }
+
+    private static String tr(String zh, String en) {
+        return "zh".equals(Locale.getDefault().getLanguage()) ? zh : en;
+    }
+
+    /** Codepoint-safe UTF-16 limit filter: never splits a surrogate pair. */
+    private static final InputFilter UTF16_LIMIT = new InputFilter() {
+        @Override public CharSequence filter(CharSequence source, int start, int end,
+                                             android.text.Spanned dest, int dstart, int dend) {
+            int existing = dest.length() - Math.max(0, dend - dstart);
+            int budget = MAX_UTF16 - Math.max(0, existing);
+            if (budget <= 0) return "";
+            int last = utf16PrefixEnd(source, start, end, budget);
+            return last == end ? null : source.subSequence(start, last);
+        }
+    };
+
+    private interface EditOp {
+        boolean run();
+    }
+
+    private static final class Committed {
+        int[] cps;
+        int caretCp;
+    }
+
     private final Activity activity;
     private final boolean clipboard;
     private final boolean direct;
     private final ConcurrentLinkedQueue<String> messages = new ConcurrentLinkedQueue<>();
+    private final AtomicBoolean notifiedClosed = new AtomicBoolean(false);
+    private volatile boolean closingFromRust = false;
+    private volatile String statusFromRust = "";
+
     private Dialog dialog;
     private EditText field;
+    private Button sendButton;
+    private Button passwordButton;
+    private Button eyeButton;
+    private TextView noteView;
+
+    private boolean passwordMode;
+    private boolean revealed = false;
+    private long sendSeq = 1;
+    private String localError = "";
 
     public RemoteEditor(Activity activity, boolean clipboard, boolean direct) {
         this.activity = activity;
@@ -54,195 +186,647 @@ public final class RemoteEditor implements Runnable {
 
     // Called from the Rust event loop; an empty string closes this instance.
     public String poll() { return messages.poll(); }
-    public void close() { activity.runOnUiThread(() -> { if (dialog != null) dialog.dismiss(); }); }
 
-    private void button(LinearLayout bar, String title, View.OnClickListener listener) {
+    public void close() {
+        closingFromRust = true;
+        activity.runOnUiThread(() -> {
+            saveDraftOnClose();
+            if (dialog != null && dialog.isShowing()) dialog.dismiss();
+        });
+    }
+
+    /** Called from Rust (via JNI) with queue count / failure notice. */
+    public void updateStatus(String status) {
+        statusFromRust = status == null ? "" : status;
+        activity.runOnUiThread(this::refreshNote);
+    }
+
+    private int dp(int value) {
+        return Math.round(value * activity.getResources().getDisplayMetrics().density);
+    }
+
+    private Button button(LinearLayout bar, String title, String description, int color,
+                          View.OnClickListener listener) {
         Button b = new Button(activity, null, android.R.attr.borderlessButtonStyle);
         b.setText(title);
-        b.setTextSize(14);
-        b.setTextColor(0xff82dcd5);
-        b.setMinimumWidth(0);
-        b.setMinWidth(0);
-        b.setPadding(0, 0, 0, 0);
+        b.setTextSize(13);
+        b.setTextColor(color);
+        b.setMinWidth(dp(48));
+        b.setMinimumHeight(dp(48));
+        b.setPadding(dp(10), 0, dp(10), 0);
+        if (description != null) b.setContentDescription(description);
         b.setOnClickListener(listener);
-        bar.addView(b, Math.round(48 * activity.getResources().getDisplayMetrics().density), -2);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(48));
+        lp.setMargins(dp(8), 0, 0, 0);
+        bar.addView(b, lp);
+        return b;
     }
 
-    private void send() {
-        String text = field.getText().toString();
-        if (text.isEmpty()) {
-            messages.add("\n");
-            return;
-        }
-        if (text.indexOf(0) >= 0 || text.indexOf(8) >= 0) return;
-        boolean paste = text.length() > 32 || !text.matches("[ -~]+");
-        if (paste && !clipboard) {
-            Toast.makeText(activity, "中文或长文本需要远端剪贴板权限", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        messages.add(text);
-        field.setText("");
+    private void notifyClosed() {
+        if (notifiedClosed.compareAndSet(false, true)) messages.add("");
     }
+
+    private void dismissFromUser() {
+        if (dialog != null) dialog.dismiss();
+        else notifyClosed();
+    }
+
+    private void saveDraftOnClose() {
+        if (!direct && field != null) {
+            // Normal Segment drafts survive close/reopen for retry; password
+            // drafts and revealed state never linger across a closed keyboard.
+            savedSegmentDraft = passwordMode ? "" : field.getText().toString();
+        }
+        revealed = false;
+    }
+
+    private void showLocalError(String reason) {
+        localError = reason;
+        activity.runOnUiThread(this::refreshNote);
+    }
+
+    // ------------------------------------------------------------------ Segment
+
+    private void applySegmentInputType() {
+        int type = passwordMode
+                ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
+                : InputType.TYPE_CLASS_TEXT;
+        if (field.getInputType() != type) {
+            // TextView.setInputType restarts input once on a real type change.
+            field.setInputType(type);
+        }
+        field.setImeOptions(EditorInfo.IME_FLAG_NO_FULLSCREEN
+                | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING | EditorInfo.IME_ACTION_SEND);
+        applyTransformationOnly();
+    }
+
+    private void applyTransformationOnly() {
+        if (field == null) return;
+        int ss = Selection.getSelectionStart(field.getText());
+        int se = Selection.getSelectionEnd(field.getText());
+        boolean mask = passwordMode && !revealed;
+        if (mask) field.setTransformationMethod(PasswordTransformationMethod.getInstance());
+        else field.setTransformationMethod(null);
+        int len = field.getText().length();
+        int s1 = Math.max(0, Math.min(ss < 0 ? len : ss, len));
+        int s2 = Math.max(0, Math.min(se < 0 ? len : se, len));
+        Selection.setSelection(field.getText(), s1, s2);
+    }
+
+    private void updateSegmentButtons() {
+        boolean hasDraft = field != null && field.getText().length() > 0;
+        if (sendButton != null) {
+            sendButton.setEnabled(hasDraft);
+            sendButton.setAlpha(hasDraft ? 1f : 0.45f);
+        }
+        if (passwordButton != null) {
+            passwordButton.setText(passwordMode ? tr("密码：开", "Pwd: ON") : tr("密码：关", "Pwd: OFF"));
+            passwordButton.setContentDescription(
+                    passwordMode ? tr("关闭密码输入模式", "Disable password mode")
+                            : tr("开启密码输入模式", "Enable password mode"));
+        }
+        if (eyeButton != null) {
+            eyeButton.setEnabled(passwordMode);
+            eyeButton.setAlpha(passwordMode ? 1f : 0.45f);
+            String label = !passwordMode ? tr("显隐", "Eye")
+                    : (revealed ? tr("隐藏", "Hide") : tr("显示", "Show"));
+            eyeButton.setText(label);
+            eyeButton.setContentDescription(!passwordMode ? tr("密码模式显隐（先开启密码模式）", "Password visibility")
+                    : (revealed ? tr("隐藏密码", "Hide password") : tr("显示密码", "Show password")));
+        }
+    }
+
+    private void refreshNote() {
+        if (noteView == null) return;
+        StringBuilder sb = new StringBuilder();
+        String perm = clipboard
+                ? tr("远端剪贴板可用", "remote clipboard ready")
+                : tr("无远端剪贴板权限", "no remote clipboard permission");
+        boolean error = false;
+        if (direct) {
+            sb.append(tr("直输到远端", "Direct to remote")).append(" · ").append(perm);
+            if (!localError.isEmpty()) {
+                sb.append('\n').append(localError);
+                error = true;
+            } else if (!statusFromRust.isEmpty()) {
+                sb.append('\n').append(statusFromRust);
+                error = statusFromRust.contains(tr("失败", "fail")) || statusFromRust.contains(tr("超时", "timed"));
+            } else {
+                sb.append('\n').append(tr("组字上屏后发送；关闭键盘不发送草稿", "Sent on commit; closing never sends drafts"));
+            }
+        } else {
+            int len = field != null ? field.getText().length() : 0;
+            String mode = passwordMode
+                    ? (revealed ? tr("密码模式(显示中)", "Password(visible)") : tr("密码模式(掩码)", "Password(masked)"))
+                    : tr("整段输入", "Segment");
+            sb.append(mode).append(" · ").append(perm).append(" · ").append(len).append("/").append(MAX_UTF16);
+            if (!localError.isEmpty()) {
+                sb.append('\n').append(localError);
+                error = true;
+            } else if (!statusFromRust.isEmpty()) {
+                sb.append('\n').append(statusFromRust);
+            } else {
+                sb.append('\n').append(tr("纯 ASCII 按键直发不占剪贴板；非 ASCII 走剪贴板将覆盖远端剪贴板",
+                        "ASCII uses HID keys; non-ASCII pastes over remote clipboard"));
+            }
+        }
+        noteView.setText(sb.toString());
+        noteView.setTextColor(error ? ERROR_TEXT : MUTED_TEXT);
+    }
+
+    private void togglePasswordMode() {
+        if (field == null) return;
+        passwordMode = !passwordMode;
+        segmentPasswordMode = passwordMode;
+        revealed = false;
+        applySegmentInputType();
+        localError = "";
+        field.requestFocus();
+        updateSegmentButtons();
+        refreshNote();
+    }
+
+    private void toggleReveal() {
+        if (!passwordMode || field == null) return;
+        revealed = !revealed;
+        // Only transformation changes: inputType, focus and restart stay untouched.
+        applyTransformationOnly();
+        updateSegmentButtons();
+        refreshNote();
+    }
+
+    private void sendSegment() {
+        if (field == null) return;
+        Editable editable = field.getText();
+        if (BaseInputConnection.getComposingSpanStart(editable) >= 0) {
+            showLocalError(tr("请先让输入法上屏候选文字，再整段发送", "Finish keyboard composing before sending"));
+            return;
+        }
+        String text = editable.toString();
+        if (text.isEmpty()) {
+            updateSegmentButtons();
+            return; // Empty send is disabled at both UI and logic level (never LF).
+        }
+        if (text.length() > MAX_UTF16) {
+            showLocalError(tr("草稿超过 4096 个 UTF-16 码元上限", "Draft exceeds 4096 UTF-16 code units"));
+            return;
+        }
+        if (hasControl(text)) {
+            showLocalError(tr("草稿含换行或控制字符，未发送（换行请用“远端按键”里的回车）",
+                    "Draft has newline/control characters; use remote Enter for line breaks"));
+            return;
+        }
+        long seq = sendSeq++;
+        messages.add("send:" + seq + ":" + text);
+        field.setText("");
+        if (!passwordMode) savedSegmentDraft = "";
+        localError = "";
+        updateSegmentButtons();
+        refreshNote();
+    }
+
+    private View segmentBar() {
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xff131923);
+        root.setPadding(dp(8), dp(4), dp(8), dp(6));
+
+        passwordMode = segmentPasswordMode;
+        revealed = false;
+
+        LinearLayout row1 = new LinearLayout(activity);
+        row1.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(row1, new LinearLayout.LayoutParams(-1, -2));
+
+        field = new EditText(activity);
+        field.setTextSize(15);
+        field.setSingleLine(true);
+        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        field.setFilters(new InputFilter[]{UTF16_LIMIT});
+        applySegmentInputType();
+        if (!passwordMode && !savedSegmentDraft.isEmpty()) {
+            field.setText(savedSegmentDraft);
+            field.setSelection(field.getText().length());
+        }
+        field.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                if (!localError.isEmpty()) localError = "";
+                updateSegmentButtons();
+                refreshNote();
+            }
+        });
+        field.setOnEditorActionListener((v, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_SEND && action != EditorInfo.IME_ACTION_DONE
+                    && action != EditorInfo.IME_ACTION_UNSPECIFIED) return false;
+            if (event == null || event.getAction() == KeyEvent.ACTION_DOWN) sendSegment();
+            return true;
+        });
+        row1.addView(field, new LinearLayout.LayoutParams(0, dp(48), 1f));
+
+        sendButton = button(row1, tr("发送", "Send"), tr("发送草稿到远端", "Send draft to remote"),
+                ACCENT_TEXT, v -> sendSegment());
+        button(row1, tr("关闭", "Close"), tr("关闭键盘（草稿按规则保留或清空）", "Close keyboard"),
+                MUTED_TEXT, v -> dismissFromUser());
+
+        // Remote keys live in their own labelled row and never edit the local draft.
+        LinearLayout row2 = new LinearLayout(activity);
+        row2.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(-1, -2);
+        r2lp.setMargins(0, dp(4), 0, 0);
+        root.addView(row2, r2lp);
+        TextView remoteLabel = new TextView(activity);
+        remoteLabel.setText(tr("远端按键", "Remote keys"));
+        remoteLabel.setTextSize(12);
+        remoteLabel.setTextColor(WARN_TEXT);
+        remoteLabel.setGravity(Gravity.CENTER_VERTICAL);
+        remoteLabel.setPadding(dp(4), 0, dp(4), 0);
+        row2.addView(remoteLabel, new LinearLayout.LayoutParams(-2, dp(48)));
+        button(row2, tr("退格", "Bksp"), tr("远端退格（不改本地草稿）", "Remote backspace (not local draft)"),
+                WARN_TEXT, v -> messages.add("key:bs"));
+        button(row2, tr("回车", "Enter"), tr("远端回车（不改本地草稿）", "Remote Enter (not local draft)"),
+                WARN_TEXT, v -> messages.add("key:enter"));
+        button(row2, tr("Esc", "Esc"), tr("远端 Esc", "Remote Esc"),
+                WARN_TEXT, v -> messages.add("key:esc"));
+
+        // Password mode, reveal eye and explicit Clear.
+        LinearLayout row3 = new LinearLayout(activity);
+        row3.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams r3lp = new LinearLayout.LayoutParams(-1, -2);
+        r3lp.setMargins(0, dp(4), 0, 0);
+        root.addView(row3, r3lp);
+        passwordButton = button(row3, "", tr("切换密码模式", "Toggle password mode"),
+                ACCENT_TEXT, v -> togglePasswordMode());
+        eyeButton = button(row3, "", tr("显示或隐藏密码", "Toggle password visibility"),
+                ACCENT_TEXT, v -> toggleReveal());
+        button(row3, tr("清空", "Clear"), tr("清空本地草稿", "Clear local draft"),
+                MUTED_TEXT, v -> {
+                    if (field != null) field.setText("");
+                    savedSegmentDraft = "";
+                    localError = "";
+                    updateSegmentButtons();
+                    refreshNote();
+                });
+
+        noteView = new TextView(activity);
+        noteView.setTextSize(12);
+        noteView.setMaxLines(3);
+        noteView.setPadding(dp(4), dp(4), dp(4), 0);
+        root.addView(noteView, new LinearLayout.LayoutParams(-1, -2));
+
+        updateSegmentButtons();
+        refreshNote();
+        return root;
+    }
+
+    // -------------------------------------------------------------------- Direct
 
     /**
-     * Keeps the keyboard connected with no visible field: what the keyboard
-     * commits leaves for the host rather than filling this text box.
+     * Direct keeps a real Editable mirror so the InputConnection contract holds
+     * for getTextBeforeCursor/setSelection/composing, and forwards committed
+     * diffs (codepoint-based, excluding composing spans) to the remote.
      */
     private final class DirectField extends EditText {
+        private boolean inBatch = false;
+        private boolean suppressWatch = false;
+        private int[] lastCps = new int[0];
+        private int lastCaretCp = 0;
+        private long lastIcEventTime = -1;
+        private int lastIcKey = -1;
+        private InputConnection activeBase;
+
         DirectField() {
             super(activity);
+            setFilters(new InputFilter[]{UTF16_LIMIT});
+            setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+            addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override public void afterTextChanged(Editable s) {
+                    if (!inBatch && !suppressWatch) {
+                        reconcile();
+                        trimMirrorIfNeeded();
+                    }
+                }
+            });
         }
 
         @Override public InputConnection onCreateInputConnection(EditorInfo out) {
             InputConnection base = super.onCreateInputConnection(out);
             if (base == null) return null;
-            out.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
-            out.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN
-                    | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-                    | EditorInfo.IME_ACTION_NONE;
+            out.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            out.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN
+                    | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING | EditorInfo.IME_ACTION_NONE;
             return new Wrapper(base);
         }
 
-        /** Anything that reaches this field belongs to the host instead. */
-        @Override public boolean onKeyDown(int code, KeyEvent event) {
-            return forwardKey(code, event) || super.onKeyDown(code, event);
+        private Committed readCommitted() {
+            Editable e = getText();
+            int len = e.length();
+            int cs = BaseInputConnection.getComposingSpanStart(e);
+            int ce = BaseInputConnection.getComposingSpanEnd(e);
+            if (cs < 0 || ce < cs || ce > len) { cs = -1; ce = -1; }
+            int sel = Selection.getSelectionStart(e);
+            if (sel < 0 || sel > len) sel = len;
+            String text;
+            int caretUtf;
+            if (cs >= 0) {
+                StringBuilder sb = new StringBuilder(len - (ce - cs));
+                sb.append(e, 0, cs).append(e, ce, len);
+                text = sb.toString();
+                caretUtf = sel <= cs ? sel : (sel >= ce ? sel - (ce - cs) : cs);
+            } else {
+                text = e.toString();
+                caretUtf = sel;
+            }
+            if (caretUtf > 0 && caretUtf < text.length()
+                    && Character.isHighSurrogate(text.charAt(caretUtf - 1))
+                    && Character.isLowSurrogate(text.charAt(caretUtf))) {
+                caretUtf--;
+            }
+            Committed out = new Committed();
+            out.cps = cpsOf(text);
+            out.caretCp = cpCountBefore(text, caretUtf);
+            return out;
         }
 
-        private boolean forwardKey(int code, KeyEvent event) {
-            if (code == KeyEvent.KEYCODE_DEL) {
-                if (event.getAction() == KeyEvent.ACTION_DOWN) messages.add("\b");
+        private void refreshSnapshot() {
+            Committed now = readCommitted();
+            lastCps = now.cps;
+            lastCaretCp = now.caretCp;
+        }
+
+        /** Emit codepoint diff between last committed mirror and current committed text. */
+        private void reconcile() {
+            Committed now = readCommitted();
+            int[] a = lastCps;
+            int[] b = now.cps;
+            int p = 0;
+            while (p < a.length && p < b.length && a[p] == b[p]) p++;
+            int s = 0;
+            while (s < a.length - p && s < b.length - p
+                    && a[a.length - 1 - s] == b[b.length - 1 - s]) s++;
+            int oldEnd = a.length - s;
+            int newEnd = b.length - s;
+            int oldCaret = Math.max(0, Math.min(lastCaretCp, a.length));
+            int bsCount = Math.max(0, Math.min(oldCaret, oldEnd) - p);
+            int fdelCount = Math.max(0, oldEnd - Math.max(oldCaret, p));
+            for (int i = 0; i < bsCount; i++) messages.add("key:bs");
+            for (int i = 0; i < fdelCount; i++) messages.add("key:fdel");
+            int insCount = newEnd - p;
+            if (insCount > 0) {
+                String ins = new String(b, p, insCount);
+                if (!hasControl(ins)) messages.add("text:" + ins);
+            }
+            lastCps = now.cps;
+            lastCaretCp = now.caretCp;
+        }
+
+        /** Keep the mirror bounded without emitting remote deletes. */
+        private void trimMirrorIfNeeded() {
+            Editable e = getText();
+            if (e.length() <= 2048 || BaseInputConnection.getComposingSpanStart(e) >= 0) return;
+            int sel = Selection.getSelectionStart(e);
+            if (sel < 0) return;
+            int cut = Math.min(e.length() - 1024, Math.max(0, sel - 256));
+            if (cut <= 0) return;
+            if (cut < e.length() && Character.isLowSurrogate(e.charAt(cut))
+                    && Character.isHighSurrogate(e.charAt(cut - 1))) cut++;
+            suppressWatch = true;
+            try {
+                e.delete(0, cut);
+                Selection.setSelection(e, Math.max(0, sel - cut));
+            } finally {
+                suppressWatch = false;
+            }
+            refreshSnapshot();
+        }
+
+        private boolean runEdit(EditOp op) {
+            inBatch = true;
+            try {
+                return op.run();
+            } finally {
+                inBatch = false;
+                reconcile();
+                trimMirrorIfNeeded();
+            }
+        }
+
+        private boolean isComposing() {
+            return BaseInputConnection.getComposingSpanStart(getText()) >= 0;
+        }
+
+        /**
+         * Codepoint-aligned surrounding deletion. `beforeParam`/`afterParam` are
+         * UTF-16 code units unless `codePointsMode`, and counts sent to the host
+         * are whole codepoints (never splits a surrogate pair, never loops on
+         * raw UTF-16 units for emoji).
+         */
+        private boolean deleteSurrounding(int beforeParam, int afterParam, boolean codePointsMode) {
+            int b = Math.max(0, Math.min(beforeParam, MAX_UTF16));
+            int a = Math.max(0, Math.min(afterParam, MAX_UTF16));
+            int bsCount = 0;
+            int fdCount = 0;
+            inBatch = true;
+            suppressWatch = true;
+            try {
+                Editable e = getText();
+                int sel = Selection.getSelectionStart(e);
+                if (sel < 0 || sel > e.length()) sel = e.length();
+                int start = sel;
+                int end = sel;
+                if (codePointsMode) {
+                    for (int k = 0; k < b && start > 0; k++) {
+                        start = prevCpStart(e, start);
+                        bsCount++;
+                    }
+                    for (int k = 0; k < a && end < e.length(); k++) {
+                        end += Character.charCount(cpAt(e, end, e.length()));
+                        fdCount++;
+                    }
+                } else {
+                    int usedB = 0;
+                    while (start > 0) {
+                        int p = prevCpStart(e, start);
+                        int cc = start - p;
+                        if (usedB + cc > b) break;
+                        usedB += cc;
+                        start = p;
+                        bsCount++;
+                    }
+                    int usedA = 0;
+                    while (end < e.length()) {
+                        int cc = Character.charCount(cpAt(e, end, e.length()));
+                        if (usedA + cc > a) break;
+                        usedA += cc;
+                        end += cc;
+                        fdCount++;
+                    }
+                }
+                // Mirror lacks local context (freshly opened remote field): fall
+                // back to the requested count so remote deletion still works.
+                if (start == sel) bsCount = b;
+                if (end == sel) fdCount = a;
+                if (end > sel) e.delete(sel, end);
+                if (start < sel) e.delete(start, sel);
+                Selection.setSelection(e, start);
+            } finally {
+                suppressWatch = false;
+                inBatch = false;
+                refreshSnapshot();
+            }
+            for (int i = 0; i < bsCount; i++) messages.add("key:bs");
+            for (int i = 0; i < fdCount; i++) messages.add("key:fdel");
+            return true;
+        }
+
+        private boolean handleEditKey(int code) {
+            if (code == KeyEvent.KEYCODE_DEL) return deleteSurrounding(1, 0, true);
+            if (code == KeyEvent.KEYCODE_FORWARD_DEL) return deleteSurrounding(0, 1, true);
+            if (code == KeyEvent.KEYCODE_ESCAPE) {
+                messages.add("key:esc");
                 return true;
             }
-            if (code == KeyEvent.KEYCODE_ENTER) {
-                if (event.getAction() == KeyEvent.ACTION_DOWN) messages.add("\n");
+            // ENTER / NUMPAD_ENTER: Enter while composing finishes the composition
+            // on the remote (text only, no remote Enter, no truncated pinyin).
+            if (isComposing()) {
+                InputConnection base = activeBase;
+                if (base != null) runEdit(() -> base.finishComposingText());
                 return true;
             }
-            return false;
+            messages.add(code == KeyEvent.KEYCODE_NUMPAD_ENTER ? "key:kpenter" : "key:enter");
+            return true;
+        }
+
+        @Override public boolean onKeyDown(int code, KeyEvent event) {
+            if (code == lastIcKey && event.getEventTime() == lastIcEventTime) {
+                return true; // Already consumed via InputConnection.sendKeyEvent.
+            }
+            if (isEditKey(code)) return handleEditKey(code);
+            if (event.getDeviceId() != KeyCharacterMap.VIRTUAL_KEYBOARD && !isSystemKey(code)) {
+                messages.add("pkey:" + code + ":1:" + (event.getRepeatCount() > 0 ? 1 : 0));
+                return true;
+            }
+            return super.onKeyDown(code, event);
+        }
+
+        @Override public boolean onKeyUp(int code, KeyEvent event) {
+            if (isEditKey(code)) return true;
+            if (event.getDeviceId() != KeyCharacterMap.VIRTUAL_KEYBOARD && !isSystemKey(code)) {
+                messages.add("pkey:" + code + ":0:0");
+                return true;
+            }
+            return super.onKeyUp(code, event);
         }
 
         private final class Wrapper extends InputConnectionWrapper {
-            Wrapper(InputConnection target) { super(target, true); }
+            private final InputConnection base;
+
+            Wrapper(InputConnection target) {
+                super(target, true);
+                base = target;
+                DirectField.this.activeBase = target;
+            }
 
             @Override public boolean commitText(CharSequence text, int position) {
-                if (text != null && text.length() > 0) messages.add(text.toString());
-                // Nothing is kept on this side: the host already has it.
-                return true;
+                if (text != null && (text.toString().equals("\n") || text.toString().equals("\r"))) {
+                    messages.add("key:enter");
+                    return true;
+                }
+                return DirectField.this.runEdit(() -> base.commitText(text, position));
             }
 
             @Override public boolean setComposingText(CharSequence text, int position) {
-                // Composing happens in the keyboard's own strip, not here: a
-                // draft must never be sent, only what the keyboard commits.
-                return true;
+                return DirectField.this.runEdit(() -> base.setComposingText(text, position));
             }
 
-            @Override public boolean finishComposingText() { return true; }
+            @Override public boolean finishComposingText() {
+                return DirectField.this.runEdit(() -> base.finishComposingText());
+            }
 
             @Override public boolean deleteSurroundingText(int before, int after) {
-                for (int i = 0; i < before; i++) messages.add("\b");
-                return true;
+                return deleteSurrounding(before, after, false);
             }
 
             @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
-                for (int i = 0; i < before; i++) messages.add("\b");
-                return true;
+                return deleteSurrounding(before, after, true);
             }
 
             @Override public boolean performEditorAction(int action) {
-                if (action != EditorInfo.IME_ACTION_NONE) {
-                    messages.add("\n");
-                    return true;
+                if (action == EditorInfo.IME_ACTION_NONE || action == EditorInfo.IME_ACTION_UNSPECIFIED) {
+                    return super.performEditorAction(action);
                 }
-                return false;
+                if (isComposing()) {
+                    DirectField.this.runEdit(() -> base.finishComposingText());
+                } else {
+                    messages.add("key:enter");
+                }
+                return true;
             }
 
             @Override public boolean sendKeyEvent(KeyEvent event) {
-                if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                    int code = event.getKeyCode();
-                    if (code == KeyEvent.KEYCODE_DEL) { messages.add("\b"); return true; }
-                    if (code == KeyEvent.KEYCODE_ENTER) { messages.add("\n"); return true; }
+                int code = event.getKeyCode();
+                if (!isEditKey(code)) {
+                    // Unhandled keys (arrows, Tab, function keys, ...) stay standard.
+                    return super.sendKeyEvent(event);
                 }
-                return true;
+                DirectField.this.lastIcEventTime = event.getEventTime();
+                DirectField.this.lastIcKey = code;
+                if (event.getAction() != KeyEvent.ACTION_DOWN) return true;
+                return handleEditKey(code);
             }
         }
     }
 
-    /** The bar shown in the direct style: what is happening, and the way out. */
     private View directBar() {
         LinearLayout bar = new LinearLayout(activity);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackgroundColor(0xff131923);
-        TextView note = new TextView(activity);
-        note.setText("直输中：按键直接送到远端");
-        note.setTextSize(14);
-        note.setTextColor(0xff9ca7b8);
-        note.setPadding(Math.round(14 * activity.getResources().getDisplayMetrics().density), 0, 0, 0);
-        bar.addView(note, new LinearLayout.LayoutParams(0, -2, 1));
-        button(bar, "退格", v -> messages.add("\b"));
-        button(bar, "回车", v -> messages.add("\n"));
-        button(bar, "完成", v -> dialog.dismiss());
-        DirectField field = new DirectField();
-        field.setAlpha(0f);
-        field.setWidth(1);
-        field.setHeight(1);
-        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        field.setSingleLine();
-        bar.addView(field, new LinearLayout.LayoutParams(1, 1));
-        bar.setTag(field);
+        noteView = new TextView(activity);
+        noteView.setTextSize(12);
+        noteView.setMaxLines(3);
+        noteView.setTextColor(MUTED_TEXT);
+        noteView.setPadding(dp(12), dp(4), dp(4), dp(4));
+        bar.addView(noteView, new LinearLayout.LayoutParams(0, -2, 1f));
+        button(bar, tr("退格", "Bksp"), tr("远端退格", "Remote backspace"),
+                ACCENT_TEXT, v -> messages.add("key:bs"));
+        button(bar, tr("回车", "Enter"), tr("远端回车", "Remote enter"),
+                ACCENT_TEXT, v -> messages.add("key:enter"));
+        button(bar, tr("完成", "Done"), tr("完成并收起键盘", "Close keyboard"),
+                ACCENT_TEXT, v -> dismissFromUser());
+        DirectField directField = new DirectField();
+        directField.setAlpha(0f);
+        bar.addView(directField, new LinearLayout.LayoutParams(1, 1));
+        field = directField;
         return bar;
     }
 
     @Override public void run() {
-        if (activity.isFinishing() || activity.isDestroyed()) { messages.add(""); return; }
+        if (activity.isFinishing() || activity.isDestroyed()) {
+            notifyClosed();
+            return;
+        }
         dialog = new Dialog(activity, android.R.style.Theme_Material_Dialog_NoActionBar);
-        dialog.setOnDismissListener(d -> messages.add(""));
+        dialog.setOnDismissListener(d -> {
+            saveDraftOnClose();
+            if (!closingFromRust) notifyClosed();
+        });
         dialog.setCanceledOnTouchOutside(direct);
         Window window = dialog.getWindow();
         window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         window.clearFlags(LayoutParams.FLAG_DIM_BEHIND);
         window.setGravity(Gravity.BOTTOM);
-        window.setSoftInputMode(LayoutParams.SOFT_INPUT_ADJUST_RESIZE | LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-        if (direct) {
-            View bar = directBar();
-            dialog.setContentView(bar);
-            window.setLayout(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-            field = (EditText) bar.getTag();
-            field.requestFocus();
-            dialog.show();
-            field.post(() -> {
-                if (dialog.isShowing()) {
-                    activity.getSystemService(android.view.inputmethod.InputMethodManager.class)
-                            .showSoftInput(field, 0);
-                }
-            });
-            return;
-        }
-        LinearLayout bar = new LinearLayout(activity);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(0xff131923);
-        field = new EditText(activity);
-        field.setSingleLine();
-        field.setHint(clipboard ? "中文及长文本将覆盖远端剪贴板" : "英文、数字或符号");
-        field.setTextSize(15);
-        field.setInputType(InputType.TYPE_CLASS_TEXT);
-        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        field.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN
-                | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING | EditorInfo.IME_ACTION_SEND);
-        field.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4096)});
-        field.setOnEditorActionListener((v, action, event) -> {
-            if (event == null || event.getAction() == KeyEvent.ACTION_DOWN) send();
-            return true;
-        });
-        bar.addView(field, new LinearLayout.LayoutParams(0, -2, 1));
-        button(bar, "退格", v -> messages.add("\b"));
-        button(bar, "回车", v -> messages.add("\n"));
-        button(bar, "发送", v -> send());
-        button(bar, "关闭", v -> dialog.dismiss());
-        dialog.setContentView(bar);
+        window.setSoftInputMode(LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        dialog.setContentView(direct ? directBar() : segmentBar());
         window.setLayout(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         field.requestFocus();
         dialog.show();
         field.post(() -> {
-            if (dialog.isShowing()) {
+            if (dialog != null && dialog.isShowing() && field != null) {
                 activity.getSystemService(android.view.inputmethod.InputMethodManager.class)
                         .showSoftInput(field, 0);
             }

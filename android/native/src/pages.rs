@@ -170,6 +170,8 @@ impl crate::ControllerApp {
                         self.poll_editor(ui.ctx(), control);
                     } else {
                         self.editor = None;
+                        self.typing.clear();
+                        control.clear_keyboard_queue();
                         self.latched.clear();
                     }
                 }
@@ -517,6 +519,10 @@ impl crate::ControllerApp {
                 }
                 if let Some(style) = action.typing {
                     self.stop_input();
+                    self.typing.clear();
+                    if let Some(control) = token.as_ref() {
+                        control.clear_keyboard_queue();
+                    }
                     self.preferences.direct_typing = style.code();
                     self.save_preferences();
                     self.chrome.hold();
@@ -527,6 +533,8 @@ impl crate::ControllerApp {
                 {
                     self.clipboard_dismissed = true;
                     self.stop_input();
+                    self.typing.clear();
+                    control.clear_keyboard_queue();
                     let typing = ui::panels::Typing::of(self.preferences.direct_typing);
                     self.editor = crate::editor::Editor::open(
                         self.native,
@@ -581,53 +589,74 @@ impl crate::ControllerApp {
         self.release_remote_inputs();
     }
 
-    /// The dialog has its own Android window, so IME events cannot click
-    /// the remote desktop. Never forward composition fragments or drafts: what
-    /// arrives here is what the keyboard committed, in whichever style the
-    /// viewer is set to.
+    /// Drive remote keyboard input through one serial FIFO.
+    ///
+    /// Java editor messages are always drained into the bounded FIFO first —
+    /// never paused for an in-flight paste — and then the queue is advanced at
+    /// the current clock. Coalesce drafts are flushed into the FIFO *before* a
+    /// following key so remote order stays text -> Backspace -> Enter; closing
+    /// or cancelling clears Coalesce without sending.
     fn poll_editor(&mut self, ctx: &egui::Context, control: &crate::control::ControlChannel) {
-        ctx.request_repaint_after(std::time::Duration::from_millis(25));
-        if control.pasting() {
+        use crate::ime::Chunk;
+        let now = std::time::Instant::now();
+
+        // Overlay input gate never leaks keys or drafts. Do not close the
+        // editor merely because egui `i.focused` is false: an Android Dialog
+        // window owns focus while the main Activity window may report unfocused.
+        if control.input_blocked() {
+            self.typing.clear();
+            control.clear_keyboard_queue();
+            self.editor = None;
             return;
         }
-        // Take what the keyboard committed before touching the app: the poll
-        // borrows the editor, and the work below moves the session's state.
-        let queued: Vec<String> = match &self.editor {
-            Some(editor) => {
-                let mut messages = Vec::new();
-                while let Some(message) = editor.poll() {
-                    messages.push(message);
-                }
-                messages
-            }
-            None => return,
-        };
+        // Real window focus loss also clears Coalesce (FIFO release already ran
+        // through `release_remote_inputs` on this same event).
+        if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(false))) {
+            self.typing.clear();
+            control.clear_keyboard_queue();
+        }
+
         let direct =
             ui::panels::Typing::of(self.preferences.direct_typing) == ui::panels::Typing::Direct;
-        let now = std::time::Instant::now();
+        let mut queued = Vec::new();
+        if let Some(editor) = self.editor.as_ref() {
+            while queued.len() < 256 && !control.keyboard_queue_full() {
+                match editor.poll() {
+                    Some(message) => queued.push(message),
+                    None => break,
+                }
+            }
+        }
+
+        let mut closed = false;
         for message in queued {
             match crate::ime::chunk(&message) {
-                crate::ime::Chunk::Closed => {
-                    // Whatever the keyboard left waiting leaves first: text a
-                    // user typed must not go with the keyboard that typed it.
-                    self.flush_typing(control);
-                    self.editor = None;
-                    self.chrome.show();
-                    return;
+                Chunk::Closed => {
+                    closed = true;
+                    break;
                 }
-                crate::ime::Chunk::Backspace => {
+                Chunk::Backspace => {
                     self.flush_typing(control);
                     self.type_editor_key(control, crate::ui::keys::usage::BACKSPACE);
                 }
-                crate::ime::Chunk::Enter => {
+                Chunk::ForwardDelete => {
+                    self.flush_typing(control);
+                    self.type_editor_key(control, crate::ui::keys::usage::DELETE);
+                }
+                Chunk::Enter => {
                     self.flush_typing(control);
                     self.type_editor_key(control, crate::ui::keys::usage::ENTER);
                 }
-                crate::ime::Chunk::Text(text) => {
+                Chunk::KpEnter => {
+                    self.flush_typing(control);
+                    self.type_editor_key(control, crate::ui::keys::key(0x58));
+                }
+                Chunk::Escape => {
+                    self.flush_typing(control);
+                    self.type_editor_key(control, crate::ui::keys::usage::ESCAPE);
+                }
+                Chunk::Text(text) => {
                     if direct {
-                        // Direct typing keeps a word that needs a paste for a
-                        // moment, so a Chinese sentence is one paste and not
-                        // one per character.
                         if let Some(ready) = self.typing.push(&text, now) {
                             self.send_typing(control, &ready);
                         }
@@ -635,15 +664,70 @@ impl crate::ControllerApp {
                         self.send_typing(control, &text);
                     }
                 }
+                Chunk::Segment { seq, text } => match control.enqueue_segment_text(seq, &text) {
+                    Ok(()) => {
+                        if let Some(notice) = control.keyboard_notice() {
+                            self.input_error = notice;
+                        }
+                    }
+                    Err(error) => self.input_error = error.text().to_owned(),
+                },
+                Chunk::Physical { code, down, repeat } => {
+                    if let Some(usage) = crate::keyboard::physical(code) {
+                        if let Err(error) = control.enqueue_remote_key(usage, down, repeat) {
+                            self.input_error = error.text().to_owned();
+                        }
+                    }
+                }
+                Chunk::Ignore => {}
             }
         }
-        if let Some(ready) = self.typing.due(now) {
-            self.send_typing(control, &ready);
+
+        if closed {
+            // Direct close/cancel drops Coalesce and queued Direct keys so old
+            // Chinese text never pastes after dismissing. Segment close keeps
+            // already-confirmed explicit `send` items in the FIFO to drain.
+            self.typing.clear();
+            self.editor = None;
+            self.chrome.show();
+            if direct {
+                control.clear_keyboard_queue();
+                return;
+            }
+        } else if self.editor.is_some() {
+            if let Some(ready) = self.typing.due(now) {
+                self.send_typing(control, &ready);
+            }
+        } else {
+            self.typing.clear();
+        }
+
+        control.advance_keyboard_queue_at(now);
+        if let Some(notice) = control.keyboard_notice() {
+            self.input_error = notice;
+        }
+
+        // Deadline-driven repaint: exact queue/paste deadlines or Coalesce
+        // remaining time, calmer idle polling when an editor is open (never a
+        // fixed 25ms repaint loop when nothing is pending).
+        let mut next = control.next_keyboard_delay(now);
+        if let Some(remaining) = self.typing.remaining(now) {
+            next = Some(next.map_or(remaining, |n| n.min(remaining)));
+        }
+        if self.editor.is_some() {
+            next = Some(next.map_or(std::time::Duration::from_millis(60), |n| {
+                n.min(std::time::Duration::from_millis(60))
+            }));
+        }
+        if let Some(delay) = next {
+            ctx.request_repaint_after(delay);
+        }
+        if let Some(editor) = self.editor.as_ref() {
+            editor.update_status(&control.keyboard_status_text());
         }
     }
 
-    /// Send whatever the direct style is still holding. Called before a key or
-    /// a dismissal, so the order the user typed in is the order the host sees.
+    /// Flush Coalesce into the FIFO *before* a key tap (never on dismissal).
     fn flush_typing(&mut self, control: &crate::control::ControlChannel) {
         if let Some(ready) = self.typing.take() {
             self.send_typing(control, &ready);
@@ -652,17 +736,22 @@ impl crate::ControllerApp {
 
     fn send_typing(&mut self, control: &crate::control::ControlChannel, text: &str) {
         match control.submit(text) {
-            Ok(()) => self.input_error.clear(),
+            Ok(()) => {
+                if control.keyboard_notice().is_none() {
+                    self.input_error.clear();
+                }
+            }
             Err(error) => self.input_error = error.to_owned(),
         }
     }
 
-    /// One key the keyboard's own delete or return asked for. The direct style
-    /// has no field to take it, so it goes to the host as a key the way a
-    /// physical one does.
+    /// One editor key (Backspace / Forward Delete / Enter / KP Enter / Esc),
+    /// serialized in the FIFO behind any text committed before it.
     fn type_editor_key(&mut self, control: &crate::control::ControlChannel, usage: u32) {
-        control.tap_key(usage, &[]);
-        self.input_error.clear();
+        match control.enqueue_tap(usage, &[]) {
+            Ok(()) => {}
+            Err(error) => self.input_error = error.text().to_owned(),
+        }
     }
 
     /// Send `stream` to the running session and remember it for this device.
