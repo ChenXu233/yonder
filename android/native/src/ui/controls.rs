@@ -30,6 +30,13 @@ pub fn password_field<'a>(
     field(value, hint).password(!reveal)
 }
 
+/// What the password field/eye row reported this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PasswordRowOutput {
+    pub submitted: bool,
+    pub changed: bool,
+}
+
 /// The field/eye pair of the password row: the eye is a real button that
 /// switches the field between masked and clear, drawn inside its own frame.
 /// Returns whether the row asked to sign in (Enter in the field).
@@ -40,26 +47,52 @@ pub fn password_row(
     reveal: &mut bool,
     width: f32,
 ) -> bool {
-    let mut submitted = false;
+    password_row_sized(
+        ui,
+        value,
+        hint,
+        reveal,
+        width,
+        CONTROL_HEIGHT,
+        egui::Id::NULL,
+        false,
+    )
+    .submitted
+}
+
+/// Password row with an explicit widget `Id` (stable across surrounding layout
+/// changes so `TextEditState` undoer cleanup and focus always find it), exact
+/// field/eye height and bilingual eye labels.
+pub fn password_row_sized(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    reveal: &mut bool,
+    width: f32,
+    height: f32,
+    id: egui::Id,
+    lang_en: bool,
+) -> PasswordRowOutput {
+    let mut out = PasswordRowOutput::default();
     ui.horizontal(|ui| {
-        let field_width = width - CONTROL_HEIGHT - ui.spacing().item_spacing.x;
-        let response = ui.add_sized(
-            [field_width, CONTROL_HEIGHT],
-            password_field(value, hint, *reveal),
-        );
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let field_width = width - height - ui.spacing().item_spacing.x;
+        let mut edit = password_field(value, hint, *reveal).char_limit(1024);
+        if id != egui::Id::NULL {
+            edit = edit.id(id);
+        }
+        let response = ui.add_sized([field_width, height], edit);
+        out.changed = response.changed();
         crate::field_ime::note_response(ui.ctx(), &response);
-        let (rect, toggle) =
-            ui.allocate_exact_size(vec2(CONTROL_HEIGHT, CONTROL_HEIGHT), Sense::click());
+        let (rect, toggle) = ui.allocate_exact_size(vec2(height, height), Sense::click());
+        let eye_label = match (*reveal, lang_en) {
+            (true, false) => "隐藏密码",
+            (false, false) => "显示密码",
+            (true, true) => "Hide password",
+            (false, true) => "Show password",
+        };
         toggle.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                ui.is_enabled(),
-                if *reveal {
-                    "隐藏密码"
-                } else {
-                    "显示密码"
-                },
-            )
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), eye_label)
         });
         if ui.is_rect_visible(rect) {
             let fill = if toggle.is_pointer_button_down_on() {
@@ -89,36 +122,51 @@ pub fn password_row(
             ui.memory_mut(|memory| memory.request_focus(response.id));
         }
         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            submitted = true;
+            out.submitted = true;
         }
     });
-    submitted
+    out
 }
 
 /// The primary action: the accent fill with white text, filling the row.
-/// While `busy` it shows a spinner and does not react; otherwise `enabled`
+/// While `busy` it shows a real time-animated `egui::Spinner` plus `label`
+/// (stage text) at fixed >=48dp height and does not react; otherwise `enabled`
 /// decides whether it can be pressed.
 pub fn submit_row(ui: &mut egui::Ui, label: &str, busy: bool, enabled: bool) -> egui::Response {
     let width = ui.available_width();
-    let height = CONTROL_HEIGHT;
+    let height = CONTROL_HEIGHT.max(48.0);
     if busy {
         let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         ui.painter()
             .rect_filled(rect, CONTROL_RADIUS, ACCENT.gamma_multiply(0.55));
-        ui.painter().circle_stroke(
-            rect.center(),
-            9.0,
-            Stroke::new(2.0, Color32::from_white_alpha(90)),
-        );
-        // A quarter arc: the spinner `egui::Spinner` draws, in white.
-        let points = (0..=12)
-            .map(|i| {
-                let angle = std::f32::consts::TAU * (i as f32 / 12.0) * 0.35;
-                rect.center() + vec2(angle.cos(), angle.sin()) * 9.0
-            })
-            .collect::<Vec<_>>();
-        ui.painter()
-            .add(egui::Shape::line(points, Stroke::new(2.0, Color32::WHITE)));
+        if ui.is_rect_visible(rect) {
+            let galley = ui.painter().layout(
+                label.to_owned(),
+                FontId::proportional(theme::BODY),
+                Color32::WHITE,
+                (width - 56.0).max(40.0),
+            );
+            let gap = 8.0;
+            let spinner_side = 20.0;
+            let content_w = (spinner_side + gap + galley.size().x).min(width - 8.0);
+            let left = rect.center().x - content_w / 2.0;
+            let spinner_rect = Rect::from_center_size(
+                egui::pos2(left + spinner_side / 2.0, rect.center().y),
+                vec2(spinner_side, spinner_side),
+            );
+            egui::Spinner::new()
+                .size(spinner_side)
+                .color(Color32::WHITE)
+                .paint_at(ui, spinner_rect);
+            ui.painter().galley(
+                egui::pos2(
+                    spinner_rect.right() + gap,
+                    rect.center().y - galley.size().y / 2.0,
+                ),
+                galley,
+                Color32::WHITE,
+            );
+        }
         return response;
     }
     ui.add_enabled_ui(enabled, |ui| {
@@ -541,6 +589,23 @@ pub fn secondary_row(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
+/// A secondary button with an exact allocated size (for fixed-height rows
+/// where >=48dp touch targets and stable positions are required).
+pub fn sized_button(ui: &mut egui::Ui, label: &str, size: egui::Vec2) -> egui::Response {
+    ui.add_sized(
+        size,
+        egui::Button::new((
+            egui::Atom::grow(),
+            RichText::new(label).size(theme::SMALL).color(TEXT),
+            egui::Atom::grow(),
+        ))
+        .gap(0.0)
+        .truncate()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, LINE)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,5 +623,62 @@ mod tests {
         assert!(side > theme::PAGE_MARGIN);
         let content = sideways - 2.0 * side;
         assert!((content - theme::COLUMN_WIDTH).abs() < 0.01);
+    }
+
+    #[test]
+    fn busy_submit_row_draws_animated_spinner_and_stage_label() {
+        fn draw_at(time: f64) -> egui::FullOutput {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(411.0, 200.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    submit_row(ui, "正在验证账号…", true, false);
+                });
+            });
+            out.textures_delta.clear();
+            out
+        }
+
+        fn has_label(shape: &egui::Shape, needle: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text() == needle,
+                egui::Shape::Vec(v) => v.iter().any(|s| has_label(s, needle)),
+                _ => false,
+            }
+        }
+        fn spinner_points(shape: &egui::Shape) -> Vec<egui::Pos2> {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().flat_map(spinner_points).collect(),
+                egui::Shape::Path(p) if p.points.len() >= 8 => p.points.clone(),
+                _ => Vec::new(),
+            }
+        }
+
+        let a = draw_at(0.2);
+        let b = draw_at(0.9);
+        assert!(
+            a.shapes
+                .iter()
+                .any(|c| has_label(&c.shape, "正在验证账号…")),
+            "busy button must keep its stage text"
+        );
+        let pa = a.shapes.iter().find_map(|c| {
+            let p = spinner_points(&c.shape);
+            (!p.is_empty()).then_some(p)
+        });
+        let pb = b.shapes.iter().find_map(|c| {
+            let p = spinner_points(&c.shape);
+            (!p.is_empty()).then_some(p)
+        });
+        assert!(
+            pa.is_some() && pb.is_some(),
+            "real spinner arc must be drawn"
+        );
+        assert_ne!(pa, pb, "spinner angle must follow time, not a static arc");
     }
 }

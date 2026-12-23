@@ -1418,17 +1418,21 @@ dependencies = [
  "log",
  "ndk",
  "prost",
+ "rcgen",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "toml_edit",
  "uuid",
  "webpki-root-certs",
  "webrtc",
  "winit",
+ "x509-parser",
 ]
 
 [[package]]

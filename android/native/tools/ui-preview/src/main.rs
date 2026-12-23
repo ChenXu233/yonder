@@ -19,6 +19,19 @@ mod prefs {
     pub const FOLLOW_SCREEN_FPS: u32 = 240;
 }
 
+mod field_ime {
+    pub fn note_response(_ctx: &egui::Context, _response: &egui::Response) {}
+}
+
+mod input_router {
+    pub fn cancel_release_pos(pos: egui::Pos2) -> egui::Pos2 {
+        pos
+    }
+}
+
+#[path = "../../../src/login_strings.rs"]
+mod login_strings;
+
 /// How many frames a shot is laid out over. More than the two a static page
 /// needs, so a state that animates in or out settles before it is saved.
 const PASSES: usize = 6;

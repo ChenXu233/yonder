@@ -22,7 +22,10 @@ mod android_input;
 mod annotation;
 mod annotation_ui;
 mod audio;
+mod auth_dialogs;
+mod auth_flow;
 mod capabilities;
+mod cert_pin;
 mod clipboard;
 mod clipboard_android;
 mod clipboard_formats;
@@ -42,12 +45,16 @@ mod input_router;
 mod intent;
 mod keyboard;
 mod latched;
+mod login_strings;
+#[cfg(test)]
+mod login_tls_tests;
 #[cfg(target_os = "android")]
 mod media_codec;
 mod net;
 mod pages;
 mod picture_tools;
 mod prefs;
+mod secret_store;
 mod session;
 mod session_actions;
 mod settings_extra;
@@ -58,6 +65,13 @@ mod video_receive;
 mod video_tracks;
 mod yuv;
 
+use crate::auth_flow::{AuthStage, FieldTarget, PresenceStatus, strings_for};
+use crate::cert_pin::ServerCertInfo;
+use crate::secret_store::{SecretStore, default_secret_store};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use ui::devices::DeviceRow;
 use ui::login::LoginForm;
 
@@ -102,14 +116,6 @@ enum SessionMode {
     Control,
 }
 
-/// The results of the background work the app started, and the state a
-/// `TryRecvError` fills in.
-enum Restored {
-    Ok(Vec<DeviceRow>),
-    Rejected(String),
-    Unreachable(String),
-}
-
 /// The controller: sign in once, then keep the device list up to date.
 struct ControllerApp {
     screen: Screen,
@@ -134,9 +140,48 @@ struct ControllerApp {
     presence_task: Option<tokio::task::JoinHandle<()>>,
     last_refresh: std::time::Instant,
     refreshing: bool,
-    refresh_result: Option<std::sync::mpsc::Receiver<Result<Vec<DeviceRow>, String>>>,
-    result: Option<std::sync::mpsc::Receiver<Result<net::LoginResult, String>>>,
-    restore_result: Option<std::sync::mpsc::Receiver<Restored>>,
+    refresh_result:
+        Option<mpsc::Receiver<(u64, std::result::Result<Vec<DeviceRow>, net::ListError>)>>,
+    result: Option<mpsc::Receiver<(u64, std::result::Result<net::LoginResult, net::LoginError>)>>,
+    restore_result:
+        Option<mpsc::Receiver<(u64, std::result::Result<Vec<DeviceRow>, net::RestoreError>)>>,
+    secrets: Arc<dyn SecretStore>,
+    auth_generation: u64,
+    refresh_generation: u64,
+    login_task: Option<tokio::task::JoinHandle<()>>,
+    restore_task: Option<tokio::task::JoinHandle<()>>,
+    refresh_task: Option<tokio::task::JoinHandle<()>>,
+    auth_cancel: Option<CancellationToken>,
+    refresh_cancel: Option<CancellationToken>,
+    stage_rx: Option<watch::Receiver<AuthStage>>,
+    auth_auto_retry_at: Option<Instant>,
+    auto_retry_used: bool,
+    offline_mode: bool,
+    confirm_sign_out: bool,
+    confirm_reset_identity: bool,
+    cert_dialog_open: bool,
+    cert_card_origin: String,
+    cert_card_info: Option<ServerCertInfo>,
+    cert_card_expected_pin: Option<String>,
+    cert_card_probing: bool,
+    cert_card_error: String,
+    cert_probe_gen: u64,
+    probe_rx: Option<
+        mpsc::Receiver<(
+            u64,
+            String,
+            std::result::Result<ServerCertInfo, cert_pin::CertProbeError>,
+        )>,
+    >,
+    probe_cancel: Option<CancellationToken>,
+    probe_task: Option<tokio::task::JoinHandle<()>>,
+    logout_rx: Option<mpsc::Receiver<(u64, bool)>>,
+    logout_gen: u64,
+    presence_rx: Option<watch::Receiver<PresenceStatus>>,
+    presence_cancel: Option<CancellationToken>,
+    link_error: String,
+    pending_password_undoer_clear: bool,
+    pending_focus_password: bool,
     connecting: bool,
     session_status: String,
     connection_notice: Option<&'static str>,
@@ -235,12 +280,17 @@ impl ControllerApp {
         let preferences = store.as_ref().map(prefs::Store::load).unwrap_or_default();
         let audio =
             crate::audio::AudioDevices::new(preferences.audio_volume, preferences.audio_muted);
+        let mut form = LoginForm::default();
+        form.language_en = matches!(
+            farwing_client_core::i18n::language(),
+            farwing_client_core::i18n::Language::En
+        );
         Self {
             screen: Screen::SignIn,
             data_dir,
             store,
             preferences,
-            form: LoginForm::default(),
+            form,
             login_error: String::new(),
             restoring: false,
             devices: Vec::new(),
@@ -257,6 +307,37 @@ impl ControllerApp {
             refresh_result: None,
             result: None,
             restore_result: None,
+            secrets: default_secret_store(),
+            auth_generation: 0,
+            refresh_generation: 0,
+            login_task: None,
+            restore_task: None,
+            refresh_task: None,
+            auth_cancel: None,
+            refresh_cancel: None,
+            stage_rx: None,
+            auth_auto_retry_at: None,
+            auto_retry_used: false,
+            offline_mode: false,
+            confirm_sign_out: false,
+            confirm_reset_identity: false,
+            cert_dialog_open: false,
+            cert_card_origin: String::new(),
+            cert_card_info: None,
+            cert_card_expected_pin: None,
+            cert_card_probing: false,
+            cert_card_error: String::new(),
+            cert_probe_gen: 0,
+            probe_rx: None,
+            probe_cancel: None,
+            probe_task: None,
+            logout_rx: None,
+            logout_gen: 0,
+            presence_rx: None,
+            presence_cancel: None,
+            link_error: String::new(),
+            pending_password_undoer_clear: false,
+            pending_focus_password: false,
             connecting: false,
             session_status: String::new(),
             connection_notice: None,
@@ -331,16 +412,39 @@ impl ControllerApp {
         }
     }
 
-    /// Put the app back at the sign-in card with a reason, after the saved
-    /// session turned out to be worth nothing.
-    fn back_to_sign_in(&mut self, message: impl Into<String>) {
-        self.sign_out_keeping_transport();
-        self.login_error = message.into();
-    }
-
-    /// Drop the session but keep the transport choices and the server
-    /// address, so signing in again is one tap and one password.
+    /// Drop the session and cancel every in-flight auth/refresh/presence task,
+    /// keeping transport choices and prefill fields (`server`/`username`).
     fn sign_out_keeping_transport(&mut self) {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        if let Some(cancel) = self.auth_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(task) = self.login_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.restore_task.take() {
+            task.abort();
+        }
+        if let Some(cancel) = self.refresh_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(task) = self.refresh_task.take() {
+            task.abort();
+        }
+        self.result = None;
+        self.busy = false;
+        self.stage_rx = None;
+        self.auth_auto_retry_at = None;
+        self.auto_retry_used = false;
+        self.offline_mode = false;
+        self.confirm_sign_out = false;
+        self.confirm_reset_identity = false;
+        self.close_cert_dialog();
+        if let Some(cancel) = self.presence_cancel.take() {
+            cancel.cancel();
+        }
+        self.presence_rx = None;
         if let Some(task) = self.presence_task.take() {
             task.abort();
         }
@@ -351,7 +455,20 @@ impl ControllerApp {
         self.open = None;
         self.status.clear();
         self.list_error.clear();
+        self.login_error.clear();
+        self.link_error.clear();
         self.form.password.clear();
+        self.form.show_password = false;
+        self.form.stage_text.clear();
+        self.form.offline_restore = false;
+        self.form.server_error.clear();
+        self.form.username_error.clear();
+        self.form.password_error.clear();
+        self.form.notice.clear();
+        self.form.requests = Default::default();
+        self.form.changed_mask = 0;
+        self.pending_password_undoer_clear = true;
+        self.pending_focus_password = false;
         self.refresh_result = None;
         self.refreshing = false;
         self.session_result = None;
@@ -360,16 +477,173 @@ impl ControllerApp {
         self.close_session();
     }
 
-    /// Sign out for real: the saved session goes too, the transport stays.
+    /// `pages.rs` header sign-out entry: opens the confirmation dialog instead
+    /// of dropping the session immediately. Actual logout runs in
+    /// `confirm_sign_out_now` after the user confirms (or via tests).
     fn sign_out(&mut self) {
+        self.confirm_reset_identity = false;
+        self.close_cert_dialog();
+        self.confirm_sign_out = true;
+    }
+
+    /// Confirmed sign-out: clears local session/token from Keystore and disk
+    /// immediately, resets password masking and undoer, keeps server/username
+    /// for prefill, and revokes the old bearer token on the server in the
+    /// background with a short budget.
+    pub(crate) fn confirm_sign_out_now(&mut self) {
+        let session = self.preferences.session.clone();
+        let api_server = if !self.server.is_empty() {
+            self.server.clone()
+        } else {
+            session
+                .as_ref()
+                .map(|s| s.server.clone())
+                .unwrap_or_else(|| self.preferences.last_server.clone())
+        };
+        let token = self.current_token().unwrap_or_default();
+        // Prefer the latest persisted `last_*` (also updated on focus loss);
+        // fall back to session server/username if `last_*` is still empty.
+        if self.preferences.last_server.trim().is_empty() {
+            if let Some(s) = &session {
+                self.preferences.last_server = s.server.clone();
+            }
+        }
+        if self.preferences.last_username.trim().is_empty() {
+            if let Some(s) = &session {
+                self.preferences.last_username = s.username.clone();
+            }
+        }
+        self.persist_draft();
+        let last_server = self.preferences.last_server.clone();
+        let last_username = self.preferences.last_username.clone();
         self.pending_link = None;
         self.sign_out_keeping_transport();
-        if let Some(session) = &self.preferences.session {
-            self.form.server = session.server.clone();
-            self.form.username = session.username.clone();
+        self.preferences.sign_out_with(self.secrets.as_ref());
+        if !last_server.is_empty() {
+            self.preferences.last_server = last_server;
         }
-        self.preferences.sign_out();
+        if !last_username.trim().is_empty() {
+            self.preferences.last_username = last_username.trim().to_owned();
+        }
         self.save_preferences();
+        self.form.server = self.preferences.last_server.clone();
+        self.form.username = self.preferences.last_username.clone();
+        self.login_error.clear();
+        self.form.notice.clear();
+
+        if api_server.trim().is_empty() || token.trim().is_empty() {
+            return;
+        }
+        self.logout_gen = self.logout_gen.wrapping_add(1);
+        let generation = self.logout_gen;
+        let (sender, receiver) = mpsc::channel();
+        self.logout_rx = Some(receiver);
+        let pins = self.preferences.certificate_pins.clone();
+        let secrets = Arc::clone(&self.secrets);
+        let data_dir = self.data_dir.clone();
+        runtime().spawn(async move {
+            let confirmed = net::logout_best_effort(
+                &api_server,
+                &token,
+                data_dir,
+                pins,
+                secrets,
+                Duration::from_secs(4),
+            )
+            .await;
+            let _ = sender.send((generation, confirmed));
+        });
+    }
+
+    /// Server rejected or retired the saved session (401/403, revoked,
+    /// bad/empty local token): clear local credentials consistently on disk
+    /// and in Keystore right now and return to the sign-in card with `message`.
+    pub(crate) fn expire_session_to_sign_in(&mut self, message: String) {
+        if self.screen == Screen::SignIn
+            && self.preferences.signed_in().is_none()
+            && !self.restoring
+            && !self.busy
+        {
+            return;
+        }
+        self.discard_saved_session(&message);
+    }
+
+    fn discard_saved_session(&mut self, message: &str) {
+        let server = self
+            .preferences
+            .signed_in()
+            .map(|s| s.server.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.server.clone());
+        let username = self
+            .preferences
+            .signed_in()
+            .map(|s| s.username.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.form.username.trim().to_owned());
+        self.sign_out_keeping_transport();
+        if !server.trim().is_empty() {
+            self.preferences.last_server = server;
+        }
+        if !username.trim().is_empty() {
+            self.preferences.last_username = username.trim().to_owned();
+        }
+        self.preferences.sign_out_with(self.secrets.as_ref());
+        self.save_preferences();
+        self.form.server = self.preferences.last_server.clone();
+        self.form.username = self.preferences.last_username.clone();
+        self.form.offline_restore = false;
+        self.login_error = message.to_owned();
+    }
+
+    /// Clear password text and reveal state, and schedule undoer cleanup in
+    /// `ui()` (or immediately via `clear_password_undoer_now`).
+    pub(crate) fn clear_password_privacy(&mut self) {
+        self.form.password.clear();
+        self.form.show_password = false;
+        self.pending_password_undoer_clear = true;
+    }
+
+    /// Clear the password field, its masked state and its egui undo history
+    /// immediately on `ctx` (also safe to call outside `ui()`).
+    pub(crate) fn clear_password_undoer_now(&mut self, ctx: &egui::Context) {
+        self.clear_password_privacy();
+        auth_dialogs::clear_password_undoer(ctx);
+        self.pending_password_undoer_clear = false;
+    }
+
+    /// Window lost focus / app backgrounded: release remote input and audio,
+    /// persist server/username draft (never password) and re-mask password.
+    pub(crate) fn on_window_focus_lost(&mut self) {
+        self.release_remote_inputs();
+        self.audio.release_audio();
+        self.persist_draft();
+        self.form.show_password = false;
+    }
+
+    /// Persist non-sensitive server/username draft on backgrounding/exit so a
+    /// restart prefills what the user typed, never the password.
+    pub(crate) fn persist_draft(&mut self) {
+        let server = self.form.server.trim().to_owned();
+        let username = self.form.username.trim().to_owned();
+        let mut changed = false;
+        if !server.is_empty() && self.preferences.last_server != server {
+            self.preferences.last_server = server;
+            changed = true;
+        }
+        if !username.is_empty() && self.preferences.last_username != username {
+            self.preferences.last_username = username;
+            changed = true;
+        }
+        if changed {
+            self.save_preferences();
+        }
+    }
+
+    fn refresh_server_origin_hint(&mut self) {
+        self.form.server_origin_hint =
+            cert_pin::canonical_origin(&self.form.server).unwrap_or_default();
     }
 
     /// Unified local + remote input release; also runs when `self.control` is
@@ -457,67 +731,152 @@ impl ControllerApp {
     }
 
     /// Check the saved session before showing the sign-in card: a phone that
-    /// was signed in yesterday opens on its device list.
+    /// was signed in yesterday opens on its device list. Never re-enters while
+    /// a login or another restore is in flight; bad local tokens are cleared
+    /// and persisted immediately instead of entering a network `Unreachable`.
     fn start_restore(&mut self) {
+        if self.busy || self.restoring {
+            return;
+        }
+        let lang = farwing_client_core::i18n::language();
         let Some(session) = self.preferences.signed_in().cloned() else {
             self.prefill_sign_in();
+            self.refresh_server_origin_hint();
             return;
         };
-        let token = match session.token() {
+        self.preferences.last_server = session.server.clone();
+        self.preferences.last_username = session.username.clone();
+        self.save_preferences();
+        let token = match session.token_with(self.secrets.as_ref()) {
             Ok(token) => token,
             Err(error) => {
                 log::warn!("saved session token is unreadable: {error:#}");
-                self.preferences.clear_token();
-                self.prefill_sign_in();
+                self.discard_saved_session(strings_for(lang).bad_saved_session);
                 return;
             }
         };
         self.restoring = true;
+        self.busy = false;
+        self.login_error.clear();
+        self.form.server_error.clear();
+        self.form.username_error.clear();
+        self.form.password_error.clear();
+        self.form.notice.clear();
+        self.form.offline_restore = false;
         self.form.server = session.server.clone();
         self.form.username = session.username.clone();
         self.server = session.server.clone();
-        let (sender, receiver) = std::sync::mpsc::channel();
+        self.refresh_server_origin_hint();
+        self.auth_auto_retry_at = None;
+
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        let generation = self.auth_generation;
+        let cancel = CancellationToken::new();
+        self.auth_cancel = Some(cancel.clone());
+        let (stage_tx, stage_rx) = watch::channel(AuthStage::Restoring);
+        self.stage_rx = Some(stage_rx);
+        self.form.stage_text = auth_flow::stage_text(AuthStage::Restoring, lang).to_owned();
+        let (sender, receiver) = mpsc::channel();
         self.restore_result = Some(receiver);
         let data_dir = self.data_dir.clone();
         let server = session.server.clone();
-        runtime().spawn(async move {
-            let result = match net::restore(&server, &token, data_dir).await {
-                Ok(devices) => Restored::Ok(devices),
-                Err(net::RestoreError::Rejected(text)) => Restored::Rejected(text),
-                Err(net::RestoreError::Unreachable(text)) => Restored::Unreachable(text),
-            };
-            let _ = sender.send(result);
-        });
+        let pins = self.preferences.certificate_pins.clone();
+        let secrets = Arc::clone(&self.secrets);
+        self.restore_task = Some(runtime().spawn(async move {
+            let result = net::restore(
+                &server,
+                &token,
+                data_dir,
+                pins,
+                secrets,
+                cancel,
+                Some(stage_tx),
+            )
+            .await;
+            let _ = sender.send((generation, result));
+        }));
     }
 
-    /// The sign-in form starts at the last server and account.
+    /// The sign-in form starts at the last server and account, never a password.
     fn prefill_sign_in(&mut self) {
-        if let Some(session) = &self.preferences.session {
-            if self.form.server.is_empty() {
+        let last_server = self.preferences.last_server.clone();
+        let last_username = self.preferences.last_username.clone();
+        if self.form.server.trim().is_empty() {
+            if !last_server.is_empty() {
+                self.form.server = last_server;
+            } else if let Some(session) = self.preferences.signed_in() {
                 self.form.server = session.server.clone();
             }
-            if self.form.username.is_empty() {
+        }
+        if self.form.username.trim().is_empty() {
+            if !last_username.is_empty() {
+                self.form.username = last_username;
+            } else if let Some(session) = self.preferences.signed_in() {
                 self.form.username = session.username.clone();
             }
         }
+        self.refresh_server_origin_hint();
     }
 
     fn start_refresh(&mut self) {
-        if self.refreshing || self.token.is_empty() {
+        if self.refreshing || self.token.trim().is_empty() {
             return;
         }
+        if let Some(cancel) = self.refresh_cancel.take() {
+            cancel.cancel();
+        }
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        let generation = self.refresh_generation;
+        let cancel = CancellationToken::new();
+        self.refresh_cancel = Some(cancel.clone());
         self.refreshing = true;
-        let (sender, receiver) = std::sync::mpsc::channel();
+        self.list_error.clear();
+        let (sender, receiver) = mpsc::channel();
         self.refresh_result = Some(receiver);
         let server = self.server.clone();
         let token = self.token.clone();
         let data_dir = self.data_dir.clone();
-        runtime().spawn(async move {
-            let result = net::list_devices(&server, &token, data_dir)
-                .await
-                .map_err(|error| format!("{error:#}"));
-            let _ = sender.send(result);
-        });
+        let pins = self.preferences.certificate_pins.clone();
+        let secrets = Arc::clone(&self.secrets);
+        self.refresh_task = Some(runtime().spawn(async move {
+            let result = net::list_devices(&server, &token, data_dir, pins, secrets, cancel).await;
+            let _ = sender.send((generation, result));
+        }));
+    }
+
+    /// W-03 interface: whether a sign-in or session restore is currently running.
+    pub(crate) fn auth_busy(&self) -> bool {
+        self.busy || self.restoring
+    }
+
+    /// W-03 interface: cancel an in-flight login or restore from a button or
+    /// Back. Invalidates the generation, cancels and aborts tasks and restores
+    /// the editable form. Returns whether work was cancelled.
+    pub(crate) fn cancel_auth(&mut self) -> bool {
+        let active = self.busy || self.restoring;
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        if let Some(cancel) = self.auth_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(task) = self.login_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.restore_task.take() {
+            task.abort();
+        }
+        self.result = None;
+        self.restore_result = None;
+        self.stage_rx = None;
+        self.busy = false;
+        self.restoring = false;
+        self.form.stage_text.clear();
+        self.auth_auto_retry_at = None;
+        if active {
+            self.form.notice = strings_for(farwing_client_core::i18n::language())
+                .cancelled_notice
+                .to_owned();
+        }
+        active
     }
 
     /// The stream this device starts at: its own override, or the shared one.
@@ -607,42 +966,118 @@ impl ControllerApp {
     }
 
     fn start_login(&mut self) {
-        if self.busy || !self.form.can_submit() {
+        if self.busy || self.restoring {
             return;
         }
-        self.busy = true;
+        let lang = farwing_client_core::i18n::language();
         self.login_error.clear();
+        self.form.server_error.clear();
+        self.form.username_error.clear();
+        self.form.password_error.clear();
+
+        // Pure local validation before any network task or password use: field
+        // errors go next to their field and never push the login button.
+        if cert_pin::canonical_origin(&self.form.server).is_err() {
+            self.form.server_error = net::LoginError::InvalidAddress.text(lang);
+            return;
+        }
+        let username = self.form.username.trim().to_owned();
+        if username.is_empty() || username.chars().any(char::is_control) || username.len() > 128 {
+            self.form.username_error = net::LoginError::InvalidUsername.text(lang);
+            return;
+        }
+        if self.form.password.is_empty() || self.form.password.len() > 1024 {
+            self.form.password_error = net::LoginError::InvalidPassword.text(lang);
+            return;
+        }
+        if !self.form.can_submit() {
+            return;
+        }
+
+        self.busy = true;
+        self.form.notice.clear();
+        self.form.offline_restore = false;
+        self.auth_auto_retry_at = None;
+        self.auto_retry_used = false;
         self.devices.clear();
-        let (sender, receiver) = std::sync::mpsc::channel();
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        let generation = self.auth_generation;
+        let cancel = CancellationToken::new();
+        self.auth_cancel = Some(cancel.clone());
+        let (stage_tx, stage_rx) = watch::channel(AuthStage::Connecting);
+        self.stage_rx = Some(stage_rx);
+        self.form.stage_text = auth_flow::stage_text(AuthStage::Connecting, lang).to_owned();
+        let (sender, receiver) = mpsc::channel();
         self.result = Some(receiver);
-        let server = self.form.server.clone();
-        let username = self.form.username.clone();
+        let server = self.form.server.trim().to_owned();
         let password = self.form.password.clone();
         let data_dir = self.data_dir.clone();
-        runtime().spawn(async move {
-            let result = net::login(&server, &username, &password, data_dir)
-                .await
-                .map_err(|error| format!("{error:#}"));
-            let _ = sender.send(result);
-        });
+        let pins = self.preferences.certificate_pins.clone();
+        let secrets = Arc::clone(&self.secrets);
+        self.login_task = Some(runtime().spawn(async move {
+            let result = net::login(
+                &server,
+                &username,
+                &password,
+                data_dir,
+                pins,
+                secrets,
+                cancel,
+                Some(stage_tx),
+            )
+            .await;
+            let _ = sender.send((generation, result));
+        }));
     }
 
-    /// A session is up: watch presence so the list stays current.
-    fn enter_devices(&mut self, server: String, token: String, devices: Vec<DeviceRow>) {
-        self.devices = devices;
-        self.token = token;
-        self.server = server;
-        self.last_refresh = std::time::Instant::now();
+    fn start_presence(&mut self) {
+        if let Some(cancel) = self.presence_cancel.take() {
+            cancel.cancel();
+        }
         if let Some(task) = self.presence_task.take() {
             task.abort();
         }
         let online = self.online.clone();
+        let (status_tx, status_rx) = watch::channel(PresenceStatus::Connecting);
+        self.presence_rx = Some(status_rx);
+        let cancel = CancellationToken::new();
+        self.presence_cancel = Some(cancel.clone());
+        let pins = self.preferences.certificate_pins.clone();
+        let secrets = Arc::clone(&self.secrets);
         self.presence_task = Some(runtime().spawn(net::presence_loop(
             self.server.clone(),
             self.token.clone(),
             self.data_dir.clone(),
             online,
+            pins,
+            secrets,
+            status_tx,
+            cancel,
         )));
+    }
+
+    /// A session is up: cache the non-sensitive list, watch presence so the
+    /// list stays current, and open the device list.
+    fn enter_devices(&mut self, server: String, token: String, devices: Vec<DeviceRow>) {
+        self.devices = devices;
+        self.token = token;
+        self.server = server;
+        self.last_refresh = std::time::Instant::now();
+        self.offline_mode = false;
+        self.auto_retry_used = false;
+        self.auth_auto_retry_at = None;
+        self.busy = false;
+        self.restoring = false;
+        self.login_error.clear();
+        self.list_error.clear();
+        self.form.stage_text.clear();
+        self.form.offline_restore = false;
+        self.form.notice.clear();
+        self.preferences
+            .cache_devices(&self.server, &self.devices, unix_now_ms());
+        self.preferences.last_server = self.server.clone();
+        self.save_preferences();
+        self.start_presence();
         self.status = format!("已同步 {} 台设备", self.devices.len());
         self.screen = Screen::Devices;
         // A link that started this launch is applied now, when the device it
@@ -652,61 +1087,281 @@ impl ControllerApp {
         }
     }
 
-    /// Collect the results of the background work started earlier.
-    fn poll(&mut self) {
-        if let Some(restored) = self
-            .restore_result
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-        {
-            self.restore_result = None;
-            self.restoring = false;
-            match restored {
-                Restored::Ok(devices) => {
-                    let (server, token) = (self.server.clone(), self.current_token());
-                    match token {
-                        Some(token) => self.enter_devices(server, token, devices),
-                        None => self.back_to_sign_in("保存的登录信息不可用，请重新登录。"),
+    fn handle_login_error(
+        &mut self,
+        error: net::LoginError,
+        lang: farwing_client_core::i18n::Language,
+    ) {
+        if matches!(error, net::LoginError::Cancelled) {
+            self.form.notice = strings_for(lang).cancelled_notice.to_owned();
+            return;
+        }
+        self.login_error.clear();
+        self.form.server_error.clear();
+        self.form.username_error.clear();
+        self.form.password_error.clear();
+        let text = error.text(lang);
+        match error.field_target() {
+            FieldTarget::Server => self.form.server_error = text,
+            FieldTarget::Username => self.form.username_error = text,
+            FieldTarget::Password => {
+                // Keep the typed password (never auto-retry, never clear it on a
+                // wrong-password error) and put focus back on the password field.
+                self.form.password_error = text;
+                self.pending_focus_password = true;
+            }
+            FieldTarget::CertCard => {
+                self.login_error = text;
+                let (expected, info) = match &error {
+                    net::LoginError::PinChanged { expected, info } => {
+                        (Some(expected.clone()), info.as_deref().cloned())
+                    }
+                    net::LoginError::TlsUntrusted { info } => (None, info.as_deref().cloned()),
+                    _ => (None, None),
+                };
+                self.open_cert_dialog_with(self.form.server.clone(), expected, info);
+            }
+            FieldTarget::Status => self.login_error = text,
+        }
+    }
+
+    fn handle_restore_result(
+        &mut self,
+        result: std::result::Result<Vec<DeviceRow>, net::RestoreError>,
+    ) {
+        let lang = farwing_client_core::i18n::language();
+        let s = strings_for(lang);
+        match result {
+            Ok(devices) => {
+                let server = self.server.clone();
+                match self.current_token() {
+                    Some(token) => self.enter_devices(server, token, devices),
+                    None => self.discard_saved_session(s.bad_saved_session),
+                }
+            }
+            Err(error) => {
+                if error.session_should_be_cleared() {
+                    self.discard_saved_session(&error.text(lang));
+                    return;
+                }
+                match &error {
+                    net::RestoreError::Rejected { .. } | net::RestoreError::InvalidSession => {
+                        self.discard_saved_session(&error.text(lang));
+                    }
+                    net::RestoreError::Cancelled => {
+                        self.form.notice = s.cancelled_notice.to_owned();
+                    }
+                    net::RestoreError::LocalConfig => {
+                        self.form.server_error = error.text(lang);
+                    }
+                    net::RestoreError::TlsUntrusted { info } => {
+                        self.login_error = error.text(lang);
+                        self.open_cert_dialog_with(
+                            self.server.clone(),
+                            None,
+                            info.as_deref().cloned(),
+                        );
+                    }
+                    net::RestoreError::PinChanged { expected, info } => {
+                        self.login_error = error.text(lang);
+                        self.open_cert_dialog_with(
+                            self.server.clone(),
+                            Some(expected.clone()),
+                            info.as_deref().cloned(),
+                        );
+                    }
+                    net::RestoreError::Unreachable | net::RestoreError::ServerError { .. } => {
+                        self.prefill_sign_in();
+                        self.login_error = error.text(lang);
+                        self.form.offline_restore = true;
+                        let origin = cert_pin::canonical_origin(&self.server)
+                            .unwrap_or_else(|_| self.server.clone());
+                        if self.preferences.has_cached_devices_for(&origin) {
+                            let cached = self.preferences.cached_rows_for(&origin);
+                            if let Some(token) = self.current_token() {
+                                self.offline_mode = true;
+                                self.online
+                                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                                self.devices = cached;
+                                self.token = token;
+                                self.server = origin;
+                                self.list_error = s.offline_cached_fallback.to_owned();
+                                self.status = (s.offline_cached_banner)(
+                                    &cert_pin::format_unix_minutes(self.preferences.last_synced_at),
+                                );
+                                self.screen = Screen::Devices;
+                                self.login_error.clear();
+                                self.form.offline_restore = false;
+                                self.start_presence();
+                            }
+                        } else {
+                            let (at, used) = auth_flow::schedule_auto_retry(
+                                Instant::now(),
+                                self.auto_retry_used,
+                                Duration::from_secs(4),
+                            );
+                            self.auth_auto_retry_at = at;
+                            self.auto_retry_used = used;
+                        }
                     }
                 }
-                Restored::Rejected(text) => {
-                    // The token is gone: forget it, keep everything else.
-                    self.preferences.sign_out();
-                    self.save_preferences();
-                    self.prefill_sign_in();
-                    self.login_error = text;
+            }
+        }
+    }
+
+    fn poll_login_results(&mut self) {
+        let lang = farwing_client_core::i18n::language();
+        if let Some(rx) = &mut self.stage_rx {
+            if rx.has_changed().unwrap_or(false) {
+                let stage = *rx.borrow_and_update();
+                self.form.stage_text = auth_flow::stage_text(stage, lang).to_owned();
+            }
+        }
+        let restore_polled = self.restore_result.as_ref().map(|rx| rx.try_recv());
+        if let Some(polled) = restore_polled {
+            match polled {
+                Ok((generation, result)) if generation == self.auth_generation => {
+                    self.restore_result = None;
+                    self.restore_task = None;
+                    self.restoring = false;
+                    self.auth_cancel = None;
+                    self.stage_rx = None;
+                    self.form.stage_text.clear();
+                    self.handle_restore_result(result);
                 }
-                Restored::Unreachable(text) => {
-                    // The session may be fine. Keep it, say why the list is
-                    // not here yet, and let the user retry.
-                    self.prefill_sign_in();
-                    self.login_error = format!("无法恢复登录：{text}");
+                Ok(_) => {} // stale generation: keep current receiver/state
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.restore_result = None;
+                    self.restore_task = None;
+                    self.auth_cancel = None;
+                    let was_active = self.restoring || self.busy;
+                    self.restoring = false;
+                    self.busy = false;
+                    self.stage_rx = None;
+                    self.form.stage_text.clear();
+                    if was_active {
+                        self.login_error = strings_for(lang).task_interrupted.to_owned();
+                    }
                 }
             }
         }
-        if let Some(result) = self.result.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.result = None;
-            self.busy = false;
-            match result {
-                Ok(login) => {
-                    let session = self.preferences.signed_in_with(
-                        &login.server,
-                        self.form.username.trim(),
-                        &login.access_token,
-                    );
-                    log::info!(
-                        "signed in as {} on {} (keystore: {})",
-                        session.username,
-                        session.server,
-                        session.keyring
-                    );
-                    self.save_preferences();
-                    self.form.password.clear();
-                    self.enter_devices(login.server, login.access_token, login.devices);
+        let login_polled = self.result.as_ref().map(|rx| rx.try_recv());
+        if let Some(polled) = login_polled {
+            match polled {
+                Ok((generation, result)) if generation == self.auth_generation => {
+                    self.result = None;
+                    self.login_task = None;
+                    self.busy = false;
+                    self.auth_cancel = None;
+                    self.stage_rx = None;
+                    self.form.stage_text.clear();
+                    match result {
+                        Ok(login) => {
+                            let username = self.form.username.trim().to_owned();
+                            let session = self.preferences.signed_in_with_store(
+                                &login.server,
+                                &username,
+                                &login.access_token,
+                                self.secrets.as_ref(),
+                            );
+                            log::info!(
+                                "signed in as {} on {} (keystore: {})",
+                                session.username,
+                                session.server,
+                                session.keyring
+                            );
+                            self.preferences.last_server = login.server.clone();
+                            self.preferences.last_username = username;
+                            self.save_preferences();
+                            self.clear_password_privacy();
+                            self.form.security_warning =
+                                if login.security_fallback || !session.keyring {
+                                    strings_for(lang).keystore_fallback_warning.to_owned()
+                                } else {
+                                    String::new()
+                                };
+                            self.enter_devices(login.server, login.access_token, login.devices);
+                        }
+                        Err(error) => self.handle_login_error(error, lang),
+                    }
                 }
-                Err(error) => self.login_error = format!("登录失败：{error}"),
+                Ok(_) => {} // stale generation: keep current receiver/state
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.result = None;
+                    self.login_task = None;
+                    self.auth_cancel = None;
+                    let was_busy = self.busy;
+                    self.busy = false;
+                    self.stage_rx = None;
+                    self.form.stage_text.clear();
+                    if was_busy {
+                        self.login_error = strings_for(lang).task_interrupted.to_owned();
+                    }
+                }
             }
         }
+        let refresh_polled = self.refresh_result.as_ref().map(|rx| rx.try_recv());
+        if let Some(polled) = refresh_polled {
+            match polled {
+                Ok((generation, result)) => {
+                    if generation == self.refresh_generation {
+                        self.refresh_result = None;
+                        self.refresh_task = None;
+                        self.refreshing = false;
+                        self.last_refresh = std::time::Instant::now();
+                        match result {
+                            Ok(devices) => {
+                                self.devices = devices;
+                                self.list_error.clear();
+                                self.offline_mode = false;
+                                self.preferences.cache_devices(
+                                    &self.server,
+                                    &self.devices,
+                                    unix_now_ms(),
+                                );
+                                self.save_preferences();
+                                self.status = format!("已同步 {} 台设备", self.devices.len());
+                            }
+                            Err(net::ListError::AuthExpired { status }) => {
+                                let s = strings_for(lang);
+                                let message = if status > 0 {
+                                    (s.session_expired_http)(status)
+                                } else {
+                                    s.session_expired.to_owned()
+                                };
+                                self.expire_session_to_sign_in(message);
+                            }
+                            Err(net::ListError::Failed) => {
+                                // Keep the last known (possibly cached) rows on screen.
+                                let s = strings_for(lang);
+                                self.list_error = if self.offline_mode {
+                                    s.offline_cached_fallback.to_owned()
+                                } else {
+                                    s.network_unreachable.to_owned()
+                                };
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.refresh_result = None;
+                    self.refresh_task = None;
+                    let was_refreshing = self.refreshing;
+                    self.refreshing = false;
+                    if was_refreshing {
+                        self.list_error = strings_for(lang).task_interrupted.to_owned();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collect the results of the background work started earlier.
+    fn poll(&mut self) {
+        self.poll_login_results();
         if let Some(result) = self
             .session_result
             .as_ref()
@@ -754,21 +1409,16 @@ impl ControllerApp {
                 }
             }
         }
-        if let Some(result) = self
-            .refresh_result
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
+        self.poll_auth_dialogs();
+        if let Some(at) = self.auth_auto_retry_at
+            && Instant::now() >= at
+            && self.screen == Screen::SignIn
+            && self.form.offline_restore
+            && !self.busy
+            && !self.restoring
         {
-            self.refresh_result = None;
-            self.refreshing = false;
-            self.last_refresh = std::time::Instant::now();
-            match result {
-                Ok(devices) => {
-                    self.devices = devices;
-                    self.list_error.clear();
-                }
-                Err(error) => self.list_error = format!("刷新设备列表失败：{error}"),
-            }
+            self.auth_auto_retry_at = None;
+            self.start_restore();
         }
         // A control connection takes the token once the host's capabilities
         // are known; a watch-only connection never asks.
@@ -822,10 +1472,9 @@ impl ControllerApp {
         let link = match deeplink::parse(text) {
             Ok(link) => link,
             Err(error) => {
-                // The link is read once the device list is up, so the reason has
-                // to appear there; the sign-in card is no longer on screen.
-                self.login_error = format!("链接无法使用：{error}");
-                self.list_error = format!("链接无法使用：{error}");
+                // Link failures go to their own overlay variable, never to
+                // `login_error` (which only holds sign-in/session errors).
+                self.link_error = format!("链接无法使用：{error}");
                 log::warn!("refused Yonder link: {error}");
                 return;
             }
@@ -888,7 +1537,10 @@ impl ControllerApp {
         if !self.token.is_empty() {
             return Some(self.token.clone());
         }
-        self.preferences.signed_in()?.token().ok()
+        self.preferences
+            .signed_in()?
+            .token_with(self.secrets.as_ref())
+            .ok()
     }
 
     fn open_device(&self) -> Option<DeviceRow> {
@@ -1038,7 +1690,24 @@ impl ControllerApp {
                 self.open = None;
                 self.screen = Screen::Devices;
             }
-            Screen::Devices | Screen::SignIn => {}
+            Screen::SignIn => {
+                if self.confirm_reset_identity {
+                    self.confirm_reset_identity = false;
+                } else if self.cert_dialog_open {
+                    self.close_cert_dialog();
+                } else if self.busy || self.restoring {
+                    self.cancel_auth();
+                }
+            }
+            Screen::Devices => {
+                if self.confirm_sign_out {
+                    self.confirm_sign_out = false;
+                } else if self.cert_dialog_open {
+                    self.close_cert_dialog();
+                } else if self.confirm_reset_identity {
+                    self.confirm_reset_identity = false;
+                }
+            }
         }
     }
 
@@ -1173,6 +1842,12 @@ impl eframe::App for ControllerApp {
         // the offer must state the screen the session will actually draw on.
         let display = display_pixels(ui.ctx());
         self.display = display;
+        let language_en = matches!(
+            farwing_client_core::i18n::language(),
+            farwing_client_core::i18n::Language::En
+        );
+        self.form.language_en = language_en;
+        ui::devices::set_ui_english(language_en);
         // The offer states the size once, when the session starts, and the
         // host keeps encoding for it: a phone turned mid-stream would go on
         // receiving the shape it was held in. Turning it is the one moment
@@ -1183,6 +1858,15 @@ impl eframe::App for ControllerApp {
             self.start_connect(mode);
         }
         self.poll();
+        if self.pending_password_undoer_clear {
+            auth_dialogs::clear_password_undoer(ui.ctx());
+            self.pending_password_undoer_clear = false;
+        }
+        if self.pending_focus_password {
+            let password_id = ui::login::password_field_id();
+            ui.ctx().memory_mut(|m| m.request_focus(password_id));
+            self.pending_focus_password = false;
+        }
         self.field_ime
             .poll_input(ui.ctx(), self.native, self.editor.is_some());
         // Upload the newest frame before the viewer draws it, so the picture
@@ -1195,8 +1879,7 @@ impl eframe::App for ControllerApp {
         }
         self.chrome.settle(std::time::Instant::now());
         if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(false))) {
-            self.release_remote_inputs();
-            self.audio.release_audio();
+            self.on_window_focus_lost();
         }
         if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
             self.audio.focus_audio();
@@ -1212,6 +1895,7 @@ impl eframe::App for ControllerApp {
             Screen::Files => self.files_screen(ui),
             Screen::ViewingSettings => self.settings_screen(ui),
         }
+        self.handle_auth_ui_tail(ui.ctx());
         self.field_ime
             .finish_frame(ui.ctx(), self.native, self.editor.is_some());
         #[cfg(target_os = "android")]
@@ -1237,6 +1921,10 @@ impl eframe::App for ControllerApp {
         let typing_a_field = self.field_ime.is_active();
         let interval = if typing_a_field {
             std::time::Duration::from_millis(25)
+        } else if self.busy || self.restoring || self.cert_card_probing {
+            std::time::Duration::from_millis(80)
+        } else if self.auth_auto_retry_at.is_some() {
+            std::time::Duration::from_millis(200)
         } else if self.screen == Screen::Viewer {
             let idle = std::time::Duration::from_millis(if self.connecting { 50 } else { 250 });
             self.chrome.hides_at().map_or(idle, |at| {
@@ -1250,12 +1938,29 @@ impl eframe::App for ControllerApp {
         };
         ui.ctx().request_repaint_after(interval);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist_draft();
+    }
+}
+
+fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(target_os = "android")]
 fn init_keyring() {
-    if let Err(error) = android_keyring::set_android_keyring_credential_builder() {
-        log::warn!("Android Keystore initialization failed: {error:?}");
+    match android_keyring::set_android_keyring_credential_builder() {
+        Ok(()) => {
+            secret_store::KEYRING_READY.store(true, Ordering::Relaxed);
+        }
+        Err(error) => {
+            secret_store::KEYRING_READY.store(false, Ordering::Relaxed);
+            log::warn!("Android Keystore initialization failed: {error:?}");
+        }
     }
 }
 

@@ -6,6 +6,7 @@
 //! desktop's action buttons arrive with the transport phase.
 
 use egui::{Align, Color32, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::controls::{self, card, chip, status_dot};
 use super::icons::{self, Icon};
@@ -13,6 +14,22 @@ use super::theme::{
     self, ACCENT_LIGHT, BG, CONTROL_HEIGHT, LINE, MUTED, ROW_HEIGHT, ROW_RADIUS, SECTION, SMALL,
     SURFACE, TILE_SIZE,
 };
+use crate::login_strings::text_for;
+
+/// Set once per frame by `ControllerApp::ui` from the app language so
+/// `header`/`list` (whose signatures `pages.rs` owns) can localize the new
+/// sign-out and offline-retry strings without changing call sites.
+static UI_EN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_ui_english(en: bool) {
+    UI_EN.store(en, Ordering::Relaxed);
+}
+
+fn ui_strings() -> &'static crate::login_strings::LoginStrings {
+    text_for(crate::login_strings::UiLang::from_en_flag(
+        UI_EN.load(Ordering::Relaxed),
+    ))
+}
 
 /// The length of a server-issued device id, as the protocol crate defines it.
 /// Restated here so the preview tool can build these rows without the
@@ -234,21 +251,42 @@ pub fn header(
     status: &str,
 ) -> ListAction {
     let mut action = ListAction::default();
+    let s = ui_strings();
 
     ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), CONTROL_HEIGHT + 8.0),
+        vec2(ui.available_width(), 48.0),
         egui::Layout::right_to_left(Align::Center),
         |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if refreshing {
-                ui.add_sized(
-                    [CONTROL_HEIGHT, CONTROL_HEIGHT],
-                    egui::Spinner::new().size(18.0).color(MUTED),
-                );
-            } else if controls::icon_button(ui, Icon::Refresh, "刷新设备列表").clicked() {
-                action.refresh = true;
-            }
-            if controls::icon_button(ui, Icon::Logout, "退出登录").clicked() {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            // Fixed 48x48 refresh slot: idle button and busy spinner occupy the
+            // exact same rectangle, so refreshing never shifts neighbours.
+            ui.allocate_ui_with_layout(
+                vec2(48.0, 48.0),
+                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| {
+                    if refreshing {
+                        let (rect, response) =
+                            ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Label,
+                                true,
+                                s.refresh_busy_tooltip,
+                            )
+                        });
+                        egui::Spinner::new()
+                            .size(20.0)
+                            .color(MUTED)
+                            .paint_at(ui, rect.shrink(13.0));
+                    } else if controls::icon_button(ui, Icon::Refresh, s.refresh_tooltip).clicked()
+                    {
+                        action.refresh = true;
+                    }
+                },
+            );
+            // Visible text sign-out button (opens a confirmation dialog via
+            // `ControllerApp::sign_out`), >=72x48dp, never an ambiguous icon.
+            if controls::sized_button(ui, s.logout_header_label, vec2(88.0, 48.0)).clicked() {
                 action.sign_out = true;
             }
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
@@ -285,19 +323,43 @@ pub fn header(
 /// device, or the empty state.
 pub fn list(ui: &mut egui::Ui, devices: &[DeviceRow], online: bool, error: &str) -> ListAction {
     let mut action = ListAction::default();
+    let s = ui_strings();
 
-    if !error.is_empty() {
+    if !online {
+        // Offline cached mode: say why rows are stale and give an explicit
+        // retry entry (>=48dp), instead of only a banner or a wrong empty hint.
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 10.0;
+            let reason = if error.is_empty() {
+                s.offline_cached_fallback
+            } else {
+                error
+            };
+            ui.add(egui::Label::new(RichText::new(reason).size(SMALL).color(theme::AMBER)).wrap());
+            if controls::sized_button(ui, s.offline_retry_button, vec2(ui.available_width(), 48.0))
+                .clicked()
+            {
+                action.refresh = true;
+            }
+        });
+        ui.add_space(10.0);
+    } else if !error.is_empty() {
         controls::banner(ui, Icon::Alert, error, theme::RED);
         ui.add_space(10.0);
     }
 
     if devices.is_empty() {
-        controls::empty_state(
-            ui,
-            Icon::Monitor,
-            "还没有设备",
-            "登录后，这台账号下的设备会出现在这里。",
-        );
+        if !online {
+            controls::empty_state(ui, Icon::Monitor, s.offline_empty_title, "");
+        } else {
+            controls::empty_state(
+                ui,
+                Icon::Monitor,
+                "还没有设备",
+                "登录后，这台账号下的设备会出现在这里。",
+            );
+        }
         return action;
     }
 
@@ -785,5 +847,185 @@ mod tests {
              that ends at {row_bottom}: a row keeps a margin under its last line",
             row_bottom - detail_bottom,
         );
+    }
+}
+
+#[cfg(test)]
+mod offline_header_tests {
+    use super::*;
+    use crate::login_strings::{UiLang, text_for};
+    use egui::epaint::Shape;
+    use egui::{Event, FullOutput, PointerButton};
+    use std::sync::Mutex;
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn draw(ctx: &egui::Context, mut f: impl FnMut(&mut egui::Ui)) -> FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(411.0, 891.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(controls::page_frame(ui.available_width()))
+                .show(ui, |ui| f(ui));
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    fn find_text<'a>(shape: &'a Shape, label: &str) -> Option<&'a egui::epaint::TextShape> {
+        match shape {
+            Shape::Text(t) if t.galley.text() == label => Some(t),
+            Shape::Vec(v) => v.iter().find_map(|s| find_text(s, label)),
+            _ => None,
+        }
+    }
+
+    fn text_rect(out: &FullOutput, label: &str) -> Option<Rect> {
+        let t = out.shapes.iter().find_map(|c| find_text(&c.shape, label))?;
+        Some(Rect::from_min_size(t.pos, t.galley.size()))
+    }
+
+    fn smallest_rect(shape: &Shape, point: egui::Pos2, best: &mut Option<Rect>) {
+        match shape {
+            Shape::Rect(r) if r.rect.contains(point) => {
+                if best.is_none_or(|b| r.rect.area() < b.area()) {
+                    *best = Some(r.rect);
+                }
+            }
+            Shape::Vec(v) => {
+                for s in v {
+                    smallest_rect(s, point, best);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn button_rect(out: &FullOutput, label: &str) -> Rect {
+        let center = text_rect(out, label).expect("label drawn").center();
+        let mut best = None;
+        for c in &out.shapes {
+            smallest_rect(&c.shape, center, &mut best);
+        }
+        best.expect("button background")
+    }
+
+    fn tap(
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        mut f: impl FnMut(&mut egui::Ui) -> ListAction,
+    ) -> ListAction {
+        // Layout passes without events so positions settle before tapping.
+        for _ in 0..2 {
+            draw(ctx, |ui| {
+                let _ = f(ui);
+            });
+        }
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = |events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(411.0, 891.0))),
+            events,
+            ..Default::default()
+        };
+        let mut last = ListAction::default();
+        let mut out = ctx.run_ui(input(vec![Event::PointerMoved(pos), button(true)]), |ui| {
+            egui::CentralPanel::default()
+                .frame(controls::page_frame(ui.available_width()))
+                .show(ui, |ui| last = f(ui));
+        });
+        out.textures_delta.clear();
+        out = ctx.run_ui(input(vec![button(false), Event::PointerGone]), |ui| {
+            egui::CentralPanel::default()
+                .frame(controls::page_frame(ui.available_width()))
+                .show(ui, |ui| last = f(ui));
+        });
+        out.textures_delta.clear();
+        last
+    }
+
+    #[test]
+    fn header_has_visible_sign_out_and_stable_refresh_slot() {
+        let _guard = SERIAL.lock().unwrap();
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let s = text_for(UiLang::Zh);
+        set_ui_english(false);
+
+        let mut h1 = ListAction::default();
+        draw(&ctx, |ui| {
+            h1 = header(ui, 3, true, false, "已同步 3 台设备")
+        });
+        let out_idle = draw(&ctx, |ui| {
+            let _ = header(ui, 3, true, false, "已同步 3 台设备");
+        });
+        let mut h2 = ListAction::default();
+        draw(&ctx, |ui| h2 = header(ui, 3, true, true, "已同步 3 台设备"));
+        let out_busy = draw(&ctx, |ui| {
+            let _ = header(ui, 3, true, true, "已同步 3 台设备");
+        });
+
+        let title_idle = text_rect(&out_idle, "设备").unwrap();
+        let title_busy = text_rect(&out_busy, "设备").unwrap();
+        assert!(
+            (title_idle.left() - title_busy.left()).abs() < 0.01,
+            "refresh slot must not shift title"
+        );
+
+        let logout_rect = button_rect(&out_idle, s.logout_header_label);
+        assert!(logout_rect.height() >= 48.0 - 0.01 && logout_rect.width() >= 72.0);
+        let action = tap(&ctx, logout_rect.center(), |ui| {
+            header(ui, 3, true, false, "")
+        });
+        assert!(action.sign_out, "visible sign-out button asks to sign out");
+        assert!(!action.refresh);
+
+        // English label also renders cleanly.
+        set_ui_english(true);
+        let out_en = draw(&ctx, |ui| {
+            let _ = header(ui, 1, true, false, "");
+        });
+        assert!(text_rect(&out_en, "Sign out").is_some());
+        set_ui_english(false);
+    }
+
+    #[test]
+    fn offline_list_shows_reason_retry_and_stale_rows() {
+        let _guard = SERIAL.lock().unwrap();
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let s = text_for(UiLang::Zh);
+        set_ui_english(false);
+        let rows = vec![DeviceRow {
+            alias: "Desk".into(),
+            platform: "Windows".into(),
+            status: "online".into(),
+            device_id: "lztcza37enak3u76".into(),
+            ..Default::default()
+        }];
+
+        let out = draw(&ctx, |ui| {
+            let _ = list(ui, &rows, false, "");
+        });
+        assert!(text_rect(&out, s.offline_cached_fallback).is_some());
+        assert!(text_rect(&out, "上次在线").is_some());
+        let retry = button_rect(&out, s.offline_retry_button);
+        assert!(retry.height() >= 48.0 - 0.01);
+        let action = tap(&ctx, retry.center(), |ui| list(ui, &rows, false, ""));
+        assert!(action.refresh, "offline retry button requests refresh");
+
+        // Offline without cached rows: offline-specific empty state, not "no devices yet".
+        let empty_out = draw(&ctx, |ui| {
+            let _ = list(ui, &[], false, "");
+        });
+        assert!(text_rect(&empty_out, s.offline_empty_title).is_some());
+        assert!(text_rect(&empty_out, "还没有设备").is_none());
+        assert!(text_rect(&empty_out, s.offline_retry_button).is_some());
     }
 }

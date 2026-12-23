@@ -1,17 +1,27 @@
 //! Android Keystore identity and UI projection of the shared account/session APIs.
-use crate::{control::ControlChannel, ui::devices::DeviceRow, video_output};
-use anyhow::{Context, Result, bail, ensure};
+use crate::auth_flow::{
+    AuthStage, api_is_bad_credentials, api_is_pin_changed, api_is_timeout, api_status_of,
+    retires_session,
+};
+pub(crate) use crate::auth_flow::{ListError, LoginError, PresenceStatus, RestoreError};
+use crate::cert_pin::{self, CertProbeError, ReqwestFailure, ServerCertInfo};
+use crate::secret_store::{
+    DEVICE_KEY_ENTRY, SESSION_TOKEN_ENTRY, SecretStore, default_secret_store,
+};
+use crate::{control::ControlChannel, prefs, ui::devices::DeviceRow, video_output};
+use anyhow::{Context, Result, ensure};
+use farwing_client_core::account::login::Credentials;
 use farwing_client_core::features::stream_control::controller::{
     StreamControlPreferences, StreamControlSettings, StreamQuality, handle::StreamControlHandle,
 };
 use farwing_client_core::{
     account::{
-        api::{ApiFailure, ClientIdentity, DeviceInfo, DeviceList, ServerApi},
+        api::{ApiFailure, ClientIdentity, DeviceInfo, DeviceList, ErrorCode, ServerApi},
         server::ServerConfig,
     },
     session::{
         presence,
-        signal::{SignalRole, SignalSession, SocketState},
+        signal::{SignalFailure, SignalRole, SignalSession, SocketState},
     },
 };
 use farwing_protocol::crypto::{self, DeviceKey};
@@ -21,6 +31,7 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -28,6 +39,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 mod rtc;
@@ -45,6 +57,9 @@ pub struct LoginResult {
     pub devices: Vec<DeviceRow>,
     pub server: String,
     pub access_token: String,
+    /// True when Keystore could not store the seed or token and private app
+    /// files hold them instead (surfaced to the user, never silent).
+    pub security_fallback: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,105 +77,181 @@ struct SavedIdentity {
     server: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IdentityFlags {
+    /// Seed had to be regenerated: old device_id/server were cleared and any
+    /// session token bound to the old device identity must be invalidated.
+    pub key_regenerated: bool,
+    /// Keystore write failed; the new seed stays in private files.
+    pub fallback_plaintext: bool,
+    pub migrated_to_keyring: bool,
+}
+
+fn decode_seed(text: &str) -> Option<[u8; 32]> {
+    crypto::unb64(text)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+}
+
 impl SavedIdentity {
-    fn load_or_create(data_dir: Option<&Path>) -> Result<Self> {
+    fn fresh(store: &dyn SecretStore, key_regenerated: bool) -> (Self, IdentityFlags) {
+        let mut flags = IdentityFlags {
+            key_regenerated,
+            ..Default::default()
+        };
+        let seed = DeviceKey::generate().seed();
+        let encoded = crypto::b64(&seed);
+        let stored = store.set(DEVICE_KEY_ENTRY, &encoded).is_ok();
+        if !stored {
+            flags.fallback_plaintext = true;
+            log::warn!("Android Keystore unavailable; keeping the seed in private app files");
+        }
+        (
+            Self {
+                client_id: uuid::Uuid::new_v4().to_string(),
+                key: if stored { String::new() } else { encoded },
+                keyring: stored,
+                device_id: String::new(),
+                server: String::new(),
+            },
+            flags,
+        )
+    }
+
+    fn load_or_create_with(
+        store: &dyn SecretStore,
+        data_dir: Option<&Path>,
+    ) -> Result<(Self, IdentityFlags)> {
         let path = data_dir.map(|dir| dir.join("identity.json"));
         if let Some(path) = &path
             && path.is_file()
         {
             let bytes = std::fs::read(path).context("read Android identity")?;
-            let mut identity: Self =
-                serde_json::from_slice(&bytes).context("parse Android identity")?;
-            identity.migrate_to_keyring(path)?;
-            return Ok(identity);
+            match serde_json::from_slice::<Self>(&bytes) {
+                Ok(mut identity) => {
+                    let mut flags = IdentityFlags::default();
+                    identity.ensure_usable_key(path, store, &mut flags)?;
+                    return Ok((identity, flags));
+                }
+                Err(error) => {
+                    log::warn!("unreadable Android identity; regenerating: {error}");
+                    let (fresh, mut flags) = Self::fresh(store, true);
+                    flags.key_regenerated = true;
+                    save_identity(path, &fresh)?;
+                    return Ok((fresh, flags));
+                }
+            }
         }
 
-        let key = DeviceKey::generate();
-        let seed = key.seed();
-        let stored = store_keyring(&seed).is_ok();
-        if !stored {
-            log::warn!("Android Keystore unavailable; keeping the seed in private app files");
-        }
-        let identity = Self {
-            client_id: uuid::Uuid::new_v4().to_string(),
-            key: if stored {
-                String::new()
-            } else {
-                crypto::b64(&seed)
-            },
-            keyring: stored,
-            device_id: String::new(),
-            server: String::new(),
-        };
+        let (identity, flags) = Self::fresh(store, false);
         if let Some(path) = &path {
             save_identity(path, &identity)?;
         }
-        Ok(identity)
+        Ok((identity, flags))
     }
 
-    fn key(&self) -> Result<DeviceKey> {
+    fn ensure_usable_key(
+        &mut self,
+        path: &Path,
+        store: &dyn SecretStore,
+        flags: &mut IdentityFlags,
+    ) -> Result<()> {
+        if self.keyring {
+            let stored_ok = store
+                .get(DEVICE_KEY_ENTRY)
+                .ok()
+                .flatten()
+                .and_then(|s| decode_seed(&s))
+                .is_some();
+            if stored_ok {
+                if !self.key.is_empty() {
+                    self.key.clear();
+                    save_identity(path, self)?;
+                }
+                return Ok(());
+            }
+            // Missing or undecryptable Keystore entry (e.g. backup restore or
+            // wiped Keystore alias): rebuild seed and forget old device binding.
+            self.regenerate_keyring(path, store, flags)
+        } else if !self.key.is_empty() {
+            if let Some(seed) = decode_seed(&self.key) {
+                if store.set(DEVICE_KEY_ENTRY, &crypto::b64(&seed)).is_ok() {
+                    self.key.clear();
+                    self.keyring = true;
+                    flags.migrated_to_keyring = true;
+                    save_identity(path, self)?;
+                    log::info!("Android device key migrated to Keystore");
+                } else {
+                    flags.fallback_plaintext = true;
+                }
+                return Ok(());
+            }
+            // Corrupt plaintext seed: never deadlock on it.
+            self.regenerate_keyring(path, store, flags)
+        } else {
+            self.regenerate_keyring(path, store, flags)
+        }
+    }
+
+    fn regenerate_keyring(
+        &mut self,
+        path: &Path,
+        store: &dyn SecretStore,
+        flags: &mut IdentityFlags,
+    ) -> Result<()> {
+        let seed = DeviceKey::generate().seed();
+        let encoded = crypto::b64(&seed);
+        if store.set(DEVICE_KEY_ENTRY, &encoded).is_ok() {
+            self.key.clear();
+            self.keyring = true;
+        } else {
+            self.key = encoded;
+            self.keyring = false;
+            flags.fallback_plaintext = true;
+        }
+        self.device_id.clear();
+        self.server.clear();
+        flags.key_regenerated = true;
+        save_identity(path, self)
+    }
+
+    fn key_with(&self, store: &dyn SecretStore) -> Result<DeviceKey> {
         let encoded = if self.keyring {
-            load_keyring()?.context("Android Keystore has no device key")?
+            store
+                .get(DEVICE_KEY_ENTRY)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .context("Android Keystore has no device key")?
         } else {
             self.key.clone()
         };
-        let seed: [u8; 32] = crypto::unb64(&encoded)
-            .ok()
-            .and_then(|bytes| bytes.try_into().ok())
-            .context("saved Android device key is invalid")?;
+        let seed = decode_seed(&encoded).context("saved Android device key is invalid")?;
         Ok(DeviceKey::from_seed(&seed))
     }
 
-    fn migrate_to_keyring(&mut self, path: &Path) -> Result<()> {
-        if self.keyring || self.key.is_empty() {
-            return Ok(());
-        }
-        let seed: [u8; 32] = crypto::unb64(&self.key)
-            .ok()
-            .and_then(|bytes| bytes.try_into().ok())
-            .context("legacy Android device key is invalid")?;
-        if let Err(error) = store_keyring(&seed) {
-            log::warn!("Android Keystore migration failed: {error:#}");
-            return Ok(());
-        }
-        self.key.clear();
-        self.keyring = true;
-        save_identity(path, self)?;
-        log::info!("Android device key migrated to Keystore");
-        Ok(())
+    fn client_with(&self, store: &dyn SecretStore) -> Result<ClientIdentity> {
+        ClientIdentity::new(
+            &self.client_id,
+            &self.device_id,
+            &self.key_with(store)?.seed(),
+        )
     }
 }
 
-#[cfg(target_os = "android")]
-fn keyring_entry() -> Result<keyring::Entry> {
-    keyring::Entry::new(env!("ANDROID_PACKAGE"), "device-key")
-        .context("open Android Keystore entry")
-}
-
-#[cfg(target_os = "android")]
-fn store_keyring(seed: &[u8; 32]) -> Result<()> {
-    keyring_entry()?
-        .set_password(&crypto::b64(seed))
-        .context("store Android Keystore secret")
-}
-
-#[cfg(target_os = "android")]
-fn load_keyring() -> Result<Option<String>> {
-    match keyring_entry()?.get_password() {
-        Ok(secret) => Ok(Some(secret)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(error).context("read Android Keystore secret"),
+/// Fallback recovery entry: wipe device key and session token entries and
+/// write a brand-new identity (`device_id`/`server` empty). With `None` data
+/// dir (no persistent profile) only the secure-store entries are cleared.
+pub(crate) fn reset_local_identity(data_dir: Option<&Path>, store: &dyn SecretStore) -> Result<()> {
+    if let Err(error) = store.delete(DEVICE_KEY_ENTRY) {
+        log::warn!("could not delete Keystore device key on reset: {error}");
     }
-}
-
-#[cfg(not(target_os = "android"))]
-fn store_keyring(_seed: &[u8; 32]) -> Result<()> {
-    bail!("Android Keystore unavailable")
-}
-
-#[cfg(not(target_os = "android"))]
-fn load_keyring() -> Result<Option<String>> {
-    Ok(None)
+    if let Err(error) = store.delete(SESSION_TOKEN_ENTRY) {
+        log::warn!("could not delete Keystore token on reset: {error}");
+    }
+    let (identity, _) = SavedIdentity::fresh(store, false);
+    if let Some(dir) = data_dir {
+        save_identity(&dir.join("identity.json"), &identity)?;
+    }
+    Ok(())
 }
 
 fn save_identity(path: &Path, identity: &SavedIdentity) -> Result<()> {
@@ -171,15 +262,9 @@ fn save_identity(path: &Path, identity: &SavedIdentity) -> Result<()> {
     std::fs::write(path, bytes).context("write Android identity")
 }
 
-impl SavedIdentity {
-    fn client(&self) -> Result<ClientIdentity> {
-        ClientIdentity::new(&self.client_id, &self.device_id, &self.key()?.seed())
-    }
-}
-
 // Android has no standard OpenSSL CA bundle. Supply the Mozilla roots as PEM
 // to the shared HTTPS/WSS verifier, including on devices without native roots.
-fn roots() -> String {
+pub(crate) fn roots() -> String {
     use base64::Engine as _;
     static PEM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PEM.get_or_init(|| {
@@ -194,32 +279,69 @@ fn roots() -> String {
     .clone()
 }
 
-async fn server_config(address: &str) -> Result<ServerConfig> {
-    #[cfg(feature = "local-test-tls")]
-    {
-        let server = ServerConfig::new(address, None, None)?;
-        if matches!(server.host(), "localhost" | "127.0.0.1" | "[::1]") {
-            let probe = farwing_client_core::account::server::probe_certificate(address).await?;
-            return ServerConfig::new(address, Some(&probe.sha256), None);
-        }
-    }
-    ServerConfig::new(address, None, Some(roots()))
+/// Non-dev `ServerConfig` resolution: explicit user pin for the canonical
+/// origin (if any) plus Mozilla roots. Never auto-pins without user consent.
+pub(crate) fn pinned_server_config(
+    address: &str,
+    pins: &BTreeMap<String, String>,
+) -> Result<ServerConfig> {
+    let base = ServerConfig::new(address, None, None)?;
+    let pin = pins.get(base.origin()).map(String::as_str);
+    ServerConfig::new(address, pin, Some(roots()))
 }
 
+pub(crate) async fn server_config(
+    address: &str,
+    pins: &BTreeMap<String, String>,
+) -> Result<ServerConfig> {
+    let resolved = pinned_server_config(address, pins)?;
+    #[cfg(feature = "local-test-tls")]
+    if matches!(resolved.host(), "localhost" | "127.0.0.1" | "[::1]") {
+        // Loopback emulator dev override only; never writes Preferences pins.
+        let probe = farwing_client_core::account::server::probe_certificate(address).await?;
+        return ServerConfig::new(address, Some(&probe.sha256), None);
+    }
+    Ok(resolved)
+}
+
+/// Kept with its original 3-argument signature for `net::rtc` session setup.
+/// Pins and identity come from disk (`preferences.json`) and the default store.
 async fn account(address: &str, token: &str, dir: Option<&Path>) -> Result<ServerApi> {
-    let server = server_config(address).await?;
-    let identity = SavedIdentity::load_or_create(dir)?;
-    ensure!(!identity.device_id.is_empty(), "设备尚未注册");
-    authenticated(&server, &identity, token)
+    let pins = dir
+        .map(|d| prefs::Store::new(d).load().certificate_pins)
+        .unwrap_or_default();
+    account_with(address, token, dir, &pins, default_secret_store().as_ref()).await
+}
+
+pub(crate) async fn account_with(
+    address: &str,
+    token: &str,
+    dir: Option<&Path>,
+    pins: &BTreeMap<String, String>,
+    store: &dyn SecretStore,
+) -> Result<ServerApi> {
+    let server = server_config(address, pins).await?;
+    let (identity, flags) = SavedIdentity::load_or_create_with(store, dir)?;
+    if flags.key_regenerated || identity.device_id.is_empty() {
+        let mut failure = ApiFailure::new(
+            ErrorCode::DeviceMismatch,
+            "device identity was rebuilt or is not registered",
+        );
+        failure.status = 401;
+        return Err(failure.into());
+    }
+    authenticated(&server, &identity, token, store)
 }
 
 fn authenticated(
     server: &ServerConfig,
     identity: &SavedIdentity,
     token: &str,
+    store: &dyn SecretStore,
 ) -> Result<ServerApi> {
-    let mut api = ServerApi::for_identity(server, identity.client()?)?;
-    api.set_access_token(Some(token))?;
+    ensure!(!token.trim().is_empty(), "bearer token must not be empty");
+    let mut api = ServerApi::for_identity(server, identity.client_with(store)?)?;
+    api.set_access_token(Some(token.trim()))?;
     Ok(api)
 }
 
@@ -299,151 +421,568 @@ fn device_rows(list: DeviceList) -> Vec<DeviceRow> {
     rows
 }
 
-/// Register this installation if needed, sign in, and fetch the device list.
-pub async fn login(
-    server: &str,
-    username: &str,
-    password: &str,
-    data_dir: Option<PathBuf>,
-) -> Result<LoginResult> {
-    let server = server_config(server).await?;
-    let base = server.origin().to_owned();
-    if username.trim().is_empty() {
-        bail!("用户名为空");
+fn report_stage(tx: &Option<watch::Sender<AuthStage>>, stage: AuthStage) {
+    if let Some(tx) = tx {
+        let _ = tx.send(stage);
     }
-    if password.is_empty() {
-        bail!("密码为空");
-    }
+}
 
-    let mut identity = SavedIdentity::load_or_create(data_dir.as_deref())?;
-    // Registration in client-core requires a NativeIdentity store, not an
-    // externally provided installation ID and Keystore seed. Keep the Android
-    // storage contract and only bootstrap this one unsigned endpoint here.
-    let registration_stale = identity.device_id.is_empty() || identity.server != base;
-    if registration_stale {
-        let key = identity.key()?;
-        let public_key = key.public_key();
-        let timestamp = now_ms();
-        let request = api::DeviceInitRequest {
-            installation_id: identity.client_id.clone(),
-            name: "Android controller".to_owned(),
-            platform: Platform::Android,
-            os: "Android".to_owned(),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            public_key: public_key.clone(),
-            timestamp,
-            proof: key.sign(&crypto::init_proof_message(&public_key, timestamp)),
-            capabilities: Vec::new(),
-            policy: api::DevicePolicy::default(),
-            hardware: None,
+/// Build an `ApiFailure` from a raw non-2xx HTTPS response using the shared
+/// `ErrorEnvelope`/`ErrorBody` schema and `ErrorCode` fallback mapping.
+fn api_failure_from_response(status: reqwest::StatusCode, body: &[u8]) -> ApiFailure {
+    if let Ok(envelope) = serde_json::from_slice::<farwing_protocol::ErrorEnvelope>(body) {
+        let body = envelope.error;
+        let reason = body.reason().map(str::to_owned);
+        let message: String = body
+            .message
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        return ApiFailure {
+            code: body.code,
+            message,
+            reason,
+            status: status.as_u16(),
+            details: body.details,
         };
-        let body = serde_json::to_vec(&request).context("encode device registration")?;
-        let client = farwing_net::tls::http_client()
-            .tls_backend_preconfigured((*server.tls(true)?).clone())
-            .user_agent(USER_AGENT)
-            .https_only(true)
-            .http1_only()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let response = farwing_net::http::send(
-            &client,
-            Method::POST,
-            server.url(api::path::DEVICE_INIT),
-            base_headers(),
-            Some((body.into(), "application/json")),
-            Duration::from_secs(30),
-        )
+    }
+    let code = match status.as_u16() {
+        400 => ErrorCode::BadRequest,
+        401 => ErrorCode::Unauthorized,
+        403 => ErrorCode::Forbidden,
+        404 => ErrorCode::NotFound,
+        408 => ErrorCode::Timeout,
+        409 => ErrorCode::Conflict,
+        413 => ErrorCode::PayloadTooLarge,
+        426 => ErrorCode::ProtocolUnsupported,
+        429 => ErrorCode::RateLimited,
+        502..=504 => ErrorCode::Unavailable,
+        _ => ErrorCode::Internal,
+    };
+    ApiFailure {
+        status: status.as_u16(),
+        ..ApiFailure::new(code, format!("HTTP {}", status.as_u16()))
+    }
+}
+
+enum TransportClass {
+    Timeout,
+    Unreachable,
+    TlsUntrusted(Option<Box<ServerCertInfo>>),
+    PinChanged {
+        expected: String,
+        info: Option<Box<ServerCertInfo>>,
+    },
+    Cancelled,
+}
+
+fn stored_pin_for(pins: &BTreeMap<String, String>, address: &str) -> Option<String> {
+    let origin = cert_pin::canonical_origin(address).ok()?;
+    pins.get(&origin)
+        .and_then(|p| cert_pin::normalize_sha256(p))
+}
+
+async fn probe_info_opt(address: &str, cancel: &CancellationToken) -> Option<Box<ServerCertInfo>> {
+    cert_pin::probe_server_cert(address, cancel)
         .await
-        .context("register Android device")?;
-        ensure!(
-            response.status.is_success(),
-            "注册设备失败：HTTP {}",
-            response.status
-        );
-        let response: api::DeviceInitResponse = serde_json::from_slice(&response.body)?;
-        farwing_client_core::session::signal::identity::check_key(
-            &response.device_id,
-            &key.public_key(),
-        )?;
-        identity.device_id = response.device_id;
-        identity.server = base.clone();
-        if let Some(dir) = &data_dir {
-            save_identity(&dir.join("identity.json"), &identity)?;
+        .ok()
+        .map(Box::new)
+}
+
+/// Pure type-based classification of transport errors. Never parses display
+/// strings: uses `ApiFailure` fields/codes/reasons, `reqwest` error flags and
+/// rustls `Error` types in the source chain, plus a TLS leaf probe only when
+/// `ApiFailure::network` collapsed the original error into `Network/None`.
+async fn classify_transport(
+    address: &str,
+    pins: &BTreeMap<String, String>,
+    error: &anyhow::Error,
+    cancel: &CancellationToken,
+) -> TransportClass {
+    if cancel.is_cancelled() {
+        return TransportClass::Cancelled;
+    }
+    let pin = stored_pin_for(pins, address);
+    let api_failure = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ApiFailure>());
+    if let Some(f) = api_failure {
+        if api_is_timeout(f) {
+            return TransportClass::Timeout;
+        }
+        if api_is_pin_changed(f) {
+            let expected = pin.unwrap_or_default();
+            return TransportClass::PinChanged {
+                expected,
+                info: probe_info_opt(address, cancel).await,
+            };
+        }
+        if f.code != ErrorCode::Network {
+            return TransportClass::Unreachable;
+        }
+    } else if let Some(req_kind) = cert_pin::classify_reqwest_failure(error) {
+        match req_kind {
+            ReqwestFailure::Timeout => return TransportClass::Timeout,
+            ReqwestFailure::Certificate => {
+                return match pin {
+                    Some(expected) => TransportClass::PinChanged {
+                        expected,
+                        info: probe_info_opt(address, cancel).await,
+                    },
+                    None => TransportClass::TlsUntrusted(probe_info_opt(address, cancel).await),
+                };
+            }
+            // `req.is_connect()` also covers TLS handshake failures on some
+            // clients: fall through to a direct TLS leaf probe to separate
+            // TlsUntrusted / PinChanged from genuine TCP failure.
+            ReqwestFailure::Connect(_) => {}
         }
     }
 
-    let mut api = ServerApi::for_identity(&server, identity.client()?)?;
-    let access_token = api.login(username.trim(), password).await?.access_token;
-    api.set_access_token(Some(&access_token))?;
-    let devices = device_rows(api.list_devices().await?);
-    Ok(LoginResult {
-        devices,
-        server: base,
-        access_token,
-    })
+    // Ambiguous `ApiFailure { code: Network, reason: None }` (or non-typed reqwest
+    // error): probe TLS once. A completed TLS handshake proves TCP/TLS is up.
+    match cert_pin::probe_server_cert(address, cancel).await {
+        Ok(info) => {
+            if let Some(expected) = pin {
+                if !info.matches_pin(&expected) {
+                    return TransportClass::PinChanged {
+                        expected,
+                        info: Some(Box::new(info)),
+                    };
+                }
+                return TransportClass::Unreachable;
+            }
+            if !info.trusted_by_system {
+                TransportClass::TlsUntrusted(Some(Box::new(info)))
+            } else {
+                TransportClass::Unreachable
+            }
+        }
+        Err(CertProbeError::Timeout) => TransportClass::Timeout,
+        Err(CertProbeError::Connect(_)) => TransportClass::Unreachable,
+        Err(CertProbeError::InvalidAddress) => TransportClass::Unreachable,
+        Err(CertProbeError::Cancelled) => TransportClass::Cancelled,
+        Err(CertProbeError::Handshake(_)) | Err(CertProbeError::CertificateParse) => {
+            TransportClass::Unreachable
+        }
+    }
 }
 
-pub async fn list_devices(
+fn login_from_transport(class: TransportClass) -> LoginError {
+    match class {
+        TransportClass::Timeout => LoginError::Timeout,
+        TransportClass::Unreachable => LoginError::Unreachable,
+        TransportClass::TlsUntrusted(info) => LoginError::TlsUntrusted { info },
+        TransportClass::PinChanged { expected, info } => LoginError::PinChanged { expected, info },
+        TransportClass::Cancelled => LoginError::Cancelled,
+    }
+}
+
+fn restore_from_transport(class: TransportClass) -> RestoreError {
+    match class {
+        TransportClass::Timeout | TransportClass::Unreachable => RestoreError::Unreachable,
+        TransportClass::TlsUntrusted(info) => RestoreError::TlsUntrusted { info },
+        TransportClass::PinChanged { expected, info } => {
+            RestoreError::PinChanged { expected, info }
+        }
+        TransportClass::Cancelled => RestoreError::Cancelled,
+    }
+}
+
+/// Non-network `ApiFailure` from `login()` -> immediate typed `LoginError`
+/// (wrong password to password field, other server failures to `Api`).
+fn non_network_login_error(error: &anyhow::Error) -> Option<LoginError> {
+    let f = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ApiFailure>())?;
+    if f.code == ErrorCode::Network {
+        return None;
+    }
+    if api_is_bad_credentials(f) {
+        return Some(LoginError::CredentialsRejected);
+    }
+    if api_is_timeout(f) {
+        return Some(LoginError::Timeout);
+    }
+    Some(LoginError::Api(f.clone()))
+}
+
+fn non_network_restore_error(error: &anyhow::Error) -> Option<RestoreError> {
+    let f = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ApiFailure>())?;
+    if f.code == ErrorCode::Network {
+        return None;
+    }
+    if retires_session(error) {
+        return Some(RestoreError::Rejected { status: f.status });
+    }
+    if f.code.retryable() || f.code == ErrorCode::Unavailable || f.status >= 500 {
+        return Some(RestoreError::Unreachable);
+    }
+    Some(RestoreError::ServerError { status: f.status })
+}
+
+/// Register this installation if needed, sign in, and fetch the device list.
+///
+/// Pre-checks any saved pin for the canonical origin before DEVICE_INIT or
+/// `/auth/login` so a changed certificate never receives credentials.
+pub async fn login(
+    address: &str,
+    username: &str,
+    password: &str,
+    data_dir: Option<PathBuf>,
+    pins: BTreeMap<String, String>,
+    secrets: Arc<dyn SecretStore>,
+    cancel: CancellationToken,
+    stage_tx: Option<watch::Sender<AuthStage>>,
+) -> std::result::Result<LoginResult, LoginError> {
+    if cancel.is_cancelled() {
+        return Err(LoginError::Cancelled);
+    }
+    // Pure parse validation first (https only, no userinfo, non-empty host).
+    ServerConfig::new(address, None, None).map_err(|_| LoginError::InvalidAddress)?;
+    let trimmed_user = username.trim();
+    if trimmed_user.is_empty()
+        || trimmed_user.chars().any(char::is_control)
+        || trimmed_user.len() > 128
+    {
+        return Err(LoginError::InvalidUsername);
+    }
+    if password.is_empty() || password.len() > 1024 {
+        return Err(LoginError::InvalidPassword);
+    }
+    let creds =
+        Credentials::new(username, password.to_owned()).map_err(|_| LoginError::InvalidUsername)?;
+    report_stage(&stage_tx, AuthStage::Connecting);
+    let server = server_config(address, &pins)
+        .await
+        .map_err(|_| LoginError::InvalidAddress)?;
+    let base = server.origin().to_owned();
+
+    // Pin pre-check: never send credentials when the certificate changed.
+    if let Some(expected_pin) = stored_pin_for(&pins, &base) {
+        match cert_pin::probe_server_cert(address, &cancel).await {
+            Ok(info) if info.matches_pin(&expected_pin) => {}
+            Ok(info) => {
+                return Err(LoginError::PinChanged {
+                    expected: expected_pin,
+                    info: Some(Box::new(info)),
+                });
+            }
+            Err(CertProbeError::Cancelled) => return Err(LoginError::Cancelled),
+            Err(CertProbeError::InvalidAddress) => return Err(LoginError::InvalidAddress),
+            Err(CertProbeError::Timeout) => return Err(LoginError::Timeout),
+            Err(CertProbeError::Connect(_)) => return Err(LoginError::Unreachable),
+            Err(CertProbeError::Handshake(_)) | Err(CertProbeError::CertificateParse) => {
+                return Err(LoginError::Unreachable);
+            }
+        }
+    }
+
+    let (mut identity, flags) =
+        SavedIdentity::load_or_create_with(secrets.as_ref(), data_dir.as_deref())
+            .map_err(|e| LoginError::Local(format!("{e:#}")))?;
+    if flags.key_regenerated {
+        // Old token is bound to the previous device_id and key: invalidate it.
+        let _ = secrets.delete(SESSION_TOKEN_ENTRY);
+    }
+    let security_fallback = flags.fallback_plaintext;
+    let work = async {
+        let registration_stale = identity.device_id.is_empty() || identity.server != base;
+        if registration_stale {
+            if cancel.is_cancelled() {
+                return Err(LoginError::Cancelled);
+            }
+            report_stage(&stage_tx, AuthStage::RegisteringDevice);
+            let key = identity
+                .key_with(secrets.as_ref())
+                .map_err(|e| LoginError::Local(format!("{e:#}")))?;
+            let public_key = key.public_key();
+            let timestamp = now_ms();
+            let request = api::DeviceInitRequest {
+                installation_id: identity.client_id.clone(),
+                name: "Android controller".to_owned(),
+                platform: Platform::Android,
+                os: "Android".to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                public_key: public_key.clone(),
+                timestamp,
+                proof: key.sign(&crypto::init_proof_message(&public_key, timestamp)),
+                capabilities: Vec::new(),
+                policy: api::DevicePolicy::default(),
+                hardware: None,
+            };
+            let body =
+                serde_json::to_vec(&request).map_err(|e| LoginError::Local(format!("{e:#}")))?;
+            let tls_config = server
+                .tls(true)
+                .map_err(|e| LoginError::Local(format!("{e:#}")))?;
+            let client = farwing_net::tls::http_client()
+                .tls_backend_preconfigured((*tls_config).clone())
+                .user_agent(USER_AGENT)
+                .https_only(true)
+                .http1_only()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| LoginError::Local(format!("{e:#}")))?;
+            let response = farwing_net::http::send(
+                &client,
+                Method::POST,
+                server.url(api::path::DEVICE_INIT),
+                base_headers(),
+                Some((body.into(), "application/json")),
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(anyhow::Error::from);
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    return Err(login_from_transport(
+                        classify_transport(&base, &pins, &error, &cancel).await,
+                    ));
+                }
+            };
+            if !response.status.is_success() {
+                return Err(LoginError::Api(api_failure_from_response(
+                    response.status,
+                    &response.body,
+                )));
+            }
+            let response: api::DeviceInitResponse = serde_json::from_slice(&response.body)
+                .map_err(|e| LoginError::Local(format!("{e:#}")))?;
+            farwing_client_core::session::signal::identity::check_key(
+                &response.device_id,
+                &key.public_key(),
+            )
+            .map_err(|e| LoginError::Local(format!("{e:#}")))?;
+            if cancel.is_cancelled() {
+                return Err(LoginError::Cancelled);
+            }
+            identity.device_id = response.device_id;
+            identity.server = base.clone();
+            if let Some(dir) = &data_dir {
+                save_identity(&dir.join("identity.json"), &identity)
+                    .map_err(|e| LoginError::Local(format!("{e:#}")))?;
+            }
+        }
+
+        report_stage(&stage_tx, AuthStage::VerifyingAccount);
+        let mut api = ServerApi::for_identity(
+            &server,
+            identity
+                .client_with(secrets.as_ref())
+                .map_err(|e| LoginError::Local(format!("{e:#}")))?,
+        )
+        .map_err(|e| LoginError::Local(format!("{e:#}")))?;
+        let access_token = match api.login(&creds.username, password).await {
+            Ok(resp) => resp.access_token,
+            Err(error) => {
+                if let Some(mapped) = non_network_login_error(&error) {
+                    return Err(mapped);
+                }
+                return Err(login_from_transport(
+                    classify_transport(&base, &pins, &error, &cancel).await,
+                ));
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(LoginError::Cancelled);
+        }
+        api.set_access_token(Some(&access_token))
+            .map_err(|e| LoginError::Local(format!("{e:#}")))?;
+        report_stage(&stage_tx, AuthStage::LoadingDevices);
+        let devices = match api.list_devices().await {
+            Ok(list) => device_rows(list),
+            Err(error) => {
+                if let Some(mapped) = non_network_login_error(&error) {
+                    return Err(mapped);
+                }
+                return Err(login_from_transport(
+                    classify_transport(&base, &pins, &error, &cancel).await,
+                ));
+            }
+        };
+        Ok(LoginResult {
+            devices,
+            server: base.clone(),
+            access_token,
+            security_fallback,
+        })
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => Err(LoginError::Cancelled),
+        result = work => result,
+    }
+}
+
+pub(crate) async fn list_devices(
     server: &str,
     token: &str,
     data_dir: Option<PathBuf>,
-) -> Result<Vec<DeviceRow>> {
-    let api = account(server, token, data_dir.as_deref()).await?;
-    Ok(device_rows(api.list_devices().await?))
+    pins: BTreeMap<String, String>,
+    secrets: Arc<dyn SecretStore>,
+    cancel: CancellationToken,
+) -> std::result::Result<Vec<DeviceRow>, ListError> {
+    if token.trim().is_empty() {
+        return Err(ListError::AuthExpired { status: 401 });
+    }
+    let api = match tokio::select! {
+        _ = cancel.cancelled() => return Err(ListError::Failed),
+        r = account_with(&server, token, data_dir.as_deref(), &pins, secrets.as_ref()) => r,
+    } {
+        Ok(api) => api,
+        Err(error) => {
+            if retires_session(&error) {
+                return Err(ListError::AuthExpired {
+                    status: api_status_of(&error),
+                });
+            }
+            return Err(ListError::Failed);
+        }
+    };
+    match tokio::select! {
+        _ = cancel.cancelled() => return Err(ListError::Failed),
+        r = api.list_devices() => r,
+    } {
+        Ok(list) => Ok(device_rows(list)),
+        Err(error) => {
+            if retires_session(&error) {
+                Err(ListError::AuthExpired {
+                    status: api_status_of(&error),
+                })
+            } else {
+                Err(ListError::Failed)
+            }
+        }
+    }
 }
 
-/// Why restoring a saved login failed.
-pub enum RestoreError {
-    /// The server refused the token: it was revoked, or the device was
-    /// removed. The saved session is worth nothing now.
-    Rejected(String),
-    /// The server could not be reached, or answered with something else. The
-    /// session may be fine; the app shows the sign-in card with the reason.
-    Unreachable(String),
+/// Best-effort server logout with an outer time budget (`ServerApi::logout`
+/// itself carries a fixed 30s request timeout). Returns `true` when the server
+/// confirmed logout (or reported the token already unauthorized).
+pub(crate) async fn logout_best_effort(
+    server: &str,
+    token: &str,
+    data_dir: Option<PathBuf>,
+    pins: BTreeMap<String, String>,
+    secrets: Arc<dyn SecretStore>,
+    budget: Duration,
+) -> bool {
+    if token.trim().is_empty() || server.trim().is_empty() {
+        return false;
+    }
+    let call = async {
+        let api = account_with(&server, token, data_dir.as_deref(), &pins, secrets.as_ref())
+            .await
+            .ok()?;
+        match api.logout().await {
+            Ok(()) => Some(true),
+            Err(error) => Some(retires_session(&error)),
+        }
+    };
+    matches!(tokio::time::timeout(budget, call).await, Ok(Some(true)))
 }
 
 /// Sign in again with a saved token: the server's `/me` proves the token
 /// still belongs to this device and account, then the device list follows.
+/// Local parameter/token errors are never misreported as `Unreachable`.
 pub async fn restore(
     server: &str,
     token: &str,
     data_dir: Option<PathBuf>,
+    pins: BTreeMap<String, String>,
+    secrets: Arc<dyn SecretStore>,
+    cancel: CancellationToken,
+    stage_tx: Option<watch::Sender<AuthStage>>,
 ) -> std::result::Result<Vec<DeviceRow>, RestoreError> {
-    let unavailable = |e: anyhow::Error| RestoreError::Unreachable(format!("{e:#}"));
-    let identity = SavedIdentity::load_or_create(data_dir.as_deref()).map_err(unavailable)?;
-    if identity.device_id.is_empty() {
-        return Err(RestoreError::Rejected("设备尚未注册".to_owned()));
+    if token.trim().is_empty() {
+        return Err(RestoreError::InvalidSession);
     }
-    let config = server_config(server).await.map_err(unavailable)?;
-    let api = authenticated(&config, &identity, token).map_err(unavailable)?;
-    if let Err(error) = api.me().await {
-        if let Some(failure) = error.downcast_ref::<ApiFailure>()
-            && matches!(failure.status, 401 | 403)
-        {
-            return Err(RestoreError::Rejected(format!(
-                "登录已失效（HTTP {}），请重新登录。",
-                failure.status
-            )));
-        }
-        return Err(unavailable(error));
+    if cancel.is_cancelled() {
+        return Err(RestoreError::Cancelled);
     }
-    api.list_devices()
+    ServerConfig::new(server, None, None).map_err(|_| RestoreError::LocalConfig)?;
+    report_stage(&stage_tx, AuthStage::Restoring);
+    let config = server_config(server, &pins)
         .await
-        .map(device_rows)
-        .map_err(unavailable)
+        .map_err(|_| RestoreError::LocalConfig)?;
+    let origin = config.origin().to_owned();
+
+    // Do not send the bearer token to an origin whose certificate changed.
+    if let Some(expected_pin) = stored_pin_for(&pins, &origin) {
+        match cert_pin::probe_server_cert(&origin, &cancel).await {
+            Ok(info) if info.matches_pin(&expected_pin) => {}
+            Ok(info) => {
+                return Err(RestoreError::PinChanged {
+                    expected: expected_pin,
+                    info: Some(Box::new(info)),
+                });
+            }
+            Err(CertProbeError::Cancelled) => return Err(RestoreError::Cancelled),
+            Err(CertProbeError::InvalidAddress) => return Err(RestoreError::LocalConfig),
+            Err(CertProbeError::Timeout) => return Err(RestoreError::Unreachable),
+            Err(CertProbeError::Connect(_)) => return Err(RestoreError::Unreachable),
+            Err(CertProbeError::Handshake(_)) | Err(CertProbeError::CertificateParse) => {
+                return Err(RestoreError::Unreachable);
+            }
+        }
+    }
+
+    let (identity, flags) =
+        SavedIdentity::load_or_create_with(secrets.as_ref(), data_dir.as_deref())
+            .map_err(|_| RestoreError::LocalConfig)?;
+    if flags.key_regenerated || identity.device_id.is_empty() {
+        return Err(RestoreError::InvalidSession);
+    }
+    let api = authenticated(&config, &identity, token, secrets.as_ref())
+        .map_err(|_| RestoreError::InvalidSession)?;
+
+    let work = async {
+        match api.me().await {
+            Ok(_) => {}
+            Err(error) => {
+                if let Some(mapped) = non_network_restore_error(&error) {
+                    return Err(mapped);
+                }
+                return Err(restore_from_transport(
+                    classify_transport(&origin, &pins, &error, &cancel).await,
+                ));
+            }
+        }
+        match api.list_devices().await {
+            Ok(list) => Ok(device_rows(list)),
+            Err(error) => {
+                if let Some(mapped) = non_network_restore_error(&error) {
+                    return Err(mapped);
+                }
+                Err(restore_from_transport(
+                    classify_transport(&origin, &pins, &error, &cancel).await,
+                ))
+            }
+        }
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => Err(RestoreError::Cancelled),
+        result = work => result,
+    }
 }
 
-async fn keep_online(api: &ServerApi, online: &AtomicBool, retry: &mut Duration) -> Result<()> {
+async fn keep_online(
+    api: &ServerApi,
+    online: &AtomicBool,
+    retry: &mut Duration,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let ticket = api.presence_ticket().await?;
     *retry = Duration::from_millis(u64::from(ticket.retry_delay_ms).max(1000));
-    let mut signal = SignalSession::connect(
-        ticket,
-        SignalRole::Presence,
-        &CancellationToken::new(),
-        None,
-        async |_| Ok(api.server().clone()),
-    )
-    .await?;
+    let mut signal =
+        SignalSession::connect(ticket, SignalRole::Presence, cancel, None, async |_| {
+            Ok(api.server().clone())
+        })
+        .await?;
     let mut state = signal.socket_state();
     let observe = async {
         loop {
@@ -456,30 +995,83 @@ async fn keep_online(api: &ServerApi, online: &AtomicBool, retry: &mut Duration)
             }
         }
     };
-    presence::run_account(&mut signal, observe).await
+    tokio::select! {
+        _ = cancel.cancelled() => Ok(()),
+        result = presence::run_account(&mut signal, observe) => result,
+    }
 }
 
-/// Keep the device's presence link alive. The UI reads `online` and the
-/// server marks the device online while this task is connected.
+/// Keep the device's presence link alive. Stops and reports `AuthExpired` on
+/// 401/403 or retired account/device errors instead of retrying them forever.
+/// Transient network failures keep a bounded exponential backoff and remain
+/// cancellable via `cancel`.
 pub async fn presence_loop(
     server: String,
     token: String,
     data_dir: Option<PathBuf>,
     online: Arc<AtomicBool>,
+    pins: BTreeMap<String, String>,
+    secrets: Arc<dyn SecretStore>,
+    status_tx: watch::Sender<PresenceStatus>,
+    cancel: CancellationToken,
 ) {
-    loop {
+    let mut retry = Duration::from_secs(5);
+    while !cancel.is_cancelled() {
         online.store(false, Ordering::Relaxed);
-        let mut retry = Duration::from_secs(5);
-        let result: Result<()> = async {
-            let api = account(&server, &token, data_dir.as_deref()).await?;
-            keep_online(&api, &online, &mut retry).await
-        }
-        .await;
+        let _ = status_tx.send(PresenceStatus::Connecting);
+        let attempt = async {
+            let api = account_with(
+                &server,
+                &token,
+                data_dir.as_deref(),
+                &pins,
+                secrets.as_ref(),
+            )
+            .await?;
+            match keep_online(&api, &online, &mut retry, &cancel).await {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    // A revoked presence socket may also mean a retired token;
+                    // check `/me` once to distinguish before retiring locally.
+                    let kicked_revoked = error
+                        .downcast_ref::<SignalFailure>()
+                        .is_some_and(|sf| matches!(sf, SignalFailure::Kicked(why) if why == farwing_protocol::realtime::reason::REVOKED));
+                    if kicked_revoked
+                        && let Err(me_err) = api.me().await
+                        && retires_session(&me_err)
+                    {
+                        return Err(me_err);
+                    }
+                    Err(error)
+                }
+            }
+        };
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => None,
+            result = attempt => Some(result),
+        };
         online.store(false, Ordering::Relaxed);
-        if let Err(error) = result {
-            log::warn!("presence failed: {error:#}");
+        let Some(result) = outcome else {
+            break;
+        };
+        match result {
+            Ok(()) => {
+                retry = Duration::from_secs(5);
+            }
+            Err(error) => {
+                if retires_session(&error) {
+                    let _ = status_tx.send(PresenceStatus::AuthExpired);
+                    return;
+                }
+                log::warn!("presence failed: {error:#}");
+                retry = (retry * 2).min(Duration::from_secs(30));
+            }
         }
-        tokio::time::sleep(retry).await;
+        let _ = status_tx.send(PresenceStatus::Offline);
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(retry) => {}
+        }
     }
 }
 
@@ -1039,5 +1631,184 @@ mod tests {
         }
         assert_eq!(decode_geometry((7680, 4320)), (3840, 2160));
         assert_eq!(decode_geometry((100, 100)), (320, 240));
+    }
+}
+
+#[cfg(test)]
+mod keystore_pin_tests {
+    use super::*;
+    use crate::secret_store::FakeSecretStore;
+
+    fn sample_saved(key: &str, keyring: bool) -> SavedIdentity {
+        SavedIdentity {
+            client_id: uuid::Uuid::new_v4().to_string(),
+            key: key.to_owned(),
+            keyring,
+            device_id: "a1b2c3d4e5f6g7h8".to_owned(),
+            server: "https://old.example:8443".to_owned(),
+        }
+    }
+
+    #[test]
+    fn missing_keystore_device_key_rebuilds_and_clears_device_id() {
+        let dir = prefs::tempdir::Dir::new();
+        let store = FakeSecretStore::new();
+        let (mut original, flags0) =
+            SavedIdentity::load_or_create_with(&store, Some(dir.path())).unwrap();
+        assert!(original.keyring && !flags0.key_regenerated);
+        let old_pub = original.key_with(&store).unwrap().public_key();
+        original.device_id = "a1b2c3d4e5f6g7h8".into();
+        original.server = "https://old.example:8443".into();
+        save_identity(&dir.path().join("identity.json"), &original).unwrap();
+
+        // Simulate backup restore: identity.json survives, Keystore key is gone.
+        store.remove(DEVICE_KEY_ENTRY);
+        let (healed, flags) = SavedIdentity::load_or_create_with(&store, Some(dir.path())).unwrap();
+        assert!(flags.key_regenerated, "must report key regeneration");
+        assert!(!flags.fallback_plaintext);
+        assert!(healed.keyring && healed.key.is_empty());
+        assert!(healed.device_id.is_empty() && healed.server.is_empty());
+        let new_pub = healed.key_with(&store).unwrap().public_key();
+        assert_ne!(new_pub, old_pub, "a new key pair must be generated");
+        // Persisted on disk, not only in memory.
+        let on_disk: SavedIdentity =
+            serde_json::from_slice(&std::fs::read(dir.path().join("identity.json")).unwrap())
+                .unwrap();
+        assert!(on_disk.device_id.is_empty() && on_disk.server.is_empty() && on_disk.keyring);
+
+        // Decryption failure (`get` Err) also self-heals instead of deadlocking.
+        store
+            .fail_get
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (healed2, flags2) =
+            SavedIdentity::load_or_create_with(&store, Some(dir.path())).unwrap();
+        assert!(flags2.key_regenerated);
+        store
+            .fail_get
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_ne!(healed2.key_with(&store).unwrap().public_key(), new_pub);
+    }
+
+    #[test]
+    fn keystore_write_failure_falls_back_to_plaintext_and_reports_flag() {
+        let dir = prefs::tempdir::Dir::new();
+        let store = FakeSecretStore::new();
+        store
+            .fail_set
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (identity, flags) =
+            SavedIdentity::load_or_create_with(&store, Some(dir.path())).unwrap();
+        assert!(!identity.keyring && !identity.key.is_empty());
+        assert!(flags.fallback_plaintext && !flags.key_regenerated);
+        let pk = identity.key_with(&store).unwrap().public_key();
+        assert!(!pk.is_empty());
+
+        // Existing keyring identity whose `set` fails on regeneration also falls back.
+        store
+            .fail_set
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let dir2 = prefs::tempdir::Dir::new();
+        let store2 = FakeSecretStore::new();
+        let (mut saved, _) =
+            SavedIdentity::load_or_create_with(&store2, Some(dir2.path())).unwrap();
+        saved.device_id = "a1b2c3d4e5f6g7h8".into();
+        saved.server = "https://s.example".into();
+        save_identity(&dir2.path().join("identity.json"), &saved).unwrap();
+        store2.remove(DEVICE_KEY_ENTRY);
+        store2
+            .fail_set
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (healed, flags2) =
+            SavedIdentity::load_or_create_with(&store2, Some(dir2.path())).unwrap();
+        assert!(!healed.keyring && healed.key.len() > 10);
+        assert!(flags2.key_regenerated && flags2.fallback_plaintext);
+        assert!(healed.device_id.is_empty());
+        assert_eq!(
+            healed.key_with(&store2).unwrap().seed(),
+            decode_seed(&healed.key).unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_plaintext_key_migration_keeps_device_identity_but_corrupt_key_resets() {
+        let dir = prefs::tempdir::Dir::new();
+        let store = FakeSecretStore::new();
+        let seed = DeviceKey::generate().seed();
+        let legacy = sample_saved(&crypto::b64(&seed), false);
+        save_identity(&dir.path().join("identity.json"), &legacy).unwrap();
+        let (migrated, flags) =
+            SavedIdentity::load_or_create_with(&store, Some(dir.path())).unwrap();
+        assert!(migrated.keyring && migrated.key.is_empty());
+        assert!(flags.migrated_to_keyring && !flags.key_regenerated);
+        assert_eq!(
+            migrated.device_id, legacy.device_id,
+            "same key keeps device_id"
+        );
+        assert_eq!(migrated.key_with(&store).unwrap().seed(), seed);
+
+        // Corrupt legacy key does not deadlock.
+        let corrupt = sample_saved("!!!not-base64", false);
+        save_identity(&dir.path().join("identity.json"), &corrupt).unwrap();
+        let (fixed, flags2) = SavedIdentity::load_or_create_with(&store, Some(dir.path())).unwrap();
+        assert!(flags2.key_regenerated && fixed.device_id.is_empty());
+        assert!(!fixed.keyring || decode_seed(&store.peek(DEVICE_KEY_ENTRY).unwrap()).is_some());
+        assert!(fixed.key_with(&store).is_ok());
+    }
+
+    #[test]
+    fn reset_local_identity_rotates_seed_and_deletes_token_entry() {
+        let dir = prefs::tempdir::Dir::new();
+        let store = FakeSecretStore::new();
+        let old_seed = DeviceKey::generate().seed();
+        store.insert(DEVICE_KEY_ENTRY, &crypto::b64(&old_seed));
+        store.insert(SESSION_TOKEN_ENTRY, "old-token");
+        let old_identity = sample_saved("", true);
+        save_identity(&dir.path().join("identity.json"), &old_identity).unwrap();
+        reset_local_identity(Some(dir.path()), &store).unwrap();
+        assert_eq!(store.peek(SESSION_TOKEN_ENTRY), None);
+        assert_ne!(
+            store.peek(DEVICE_KEY_ENTRY).unwrap(),
+            crypto::b64(&old_seed)
+        );
+        let on_disk: SavedIdentity =
+            serde_json::from_slice(&std::fs::read(dir.path().join("identity.json")).unwrap())
+                .unwrap();
+        assert_ne!(on_disk.client_id, old_identity.client_id);
+        assert!(on_disk.device_id.is_empty() && on_disk.server.is_empty());
+    }
+
+    #[tokio::test]
+    async fn server_config_uses_only_explicit_canonical_origin_pins() {
+        let mut pins = BTreeMap::new();
+        pins.insert("https://example.com:8443".to_owned(), "ab".repeat(32));
+        let cfg = server_config("EXAMPLE.com:8443/some/path?q=1", &pins)
+            .await
+            .unwrap();
+        assert_eq!(cfg.origin(), "https://example.com:8443");
+        assert_eq!(
+            cfg.pinned_fingerprint().as_deref(),
+            Some("ab".repeat(32).as_str())
+        );
+
+        let unpinned = server_config("https://other.example:8443", &pins)
+            .await
+            .unwrap();
+        assert_eq!(unpinned.pinned_fingerprint(), None);
+
+        #[cfg(not(feature = "local-test-tls"))]
+        {
+            // Default build never silently pins loopback or any other cert.
+            let loopback = server_config("https://127.0.0.1:18443", &BTreeMap::new())
+                .await
+                .unwrap();
+            assert_eq!(loopback.pinned_fingerprint(), None);
+            // Explicit user pin on loopback is honored from Preferences.
+            pins.insert("https://127.0.0.1:18443".to_owned(), "cd".repeat(32));
+            let explicit = server_config("127.0.0.1:18443", &pins).await.unwrap();
+            assert_eq!(
+                explicit.pinned_fingerprint().as_deref(),
+                Some("cd".repeat(32).as_str())
+            );
+        }
     }
 }

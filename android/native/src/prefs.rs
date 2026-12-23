@@ -5,7 +5,9 @@
 //! `session.start` carries — so the saved file, the settings page and the
 //! offer cannot drift apart.
 
-use anyhow::{Context, Result};
+use crate::secret_store::{SecretStore, default_secret_store};
+use crate::ui::devices::DeviceRow;
+use anyhow::{Context, Result, ensure};
 use farwing_protocol::session::{Quality, StreamSettings, WeakNetwork};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -31,59 +33,73 @@ pub struct SavedSession {
 
 impl SavedSession {
     /// The token to send, reading the Keystore when the file keeps none.
+    /// Empty or whitespace tokens and unreadable Keystore entries are errors.
     pub fn token(&self) -> Result<String> {
-        if !self.keyring {
-            return Ok(self.token.clone());
-        }
-        load_token()?.context("Android Keystore has no session token")
+        self.token_with(default_secret_store().as_ref())
+    }
+
+    pub fn token_with(&self, store: &dyn SecretStore) -> Result<String> {
+        let raw = if self.keyring {
+            store
+                .get(SESSION_TOKEN_ENTRY)
+                .map_err(anyhow::Error::new)?
+                .context("Android Keystore has no session token")?
+        } else {
+            self.token.clone()
+        };
+        let token = raw.trim();
+        ensure!(!token.is_empty(), "saved session token is empty");
+        Ok(token.to_owned())
     }
 }
 
 /// The Keystore entry the login token is filed under.
-const TOKEN_ENTRY: &str = "session-token";
+const SESSION_TOKEN_ENTRY: &str = crate::secret_store::SESSION_TOKEN_ENTRY;
 
-#[cfg(target_os = "android")]
-fn token_entry() -> Result<keyring::Entry> {
-    keyring::Entry::new(env!("ANDROID_PACKAGE"), TOKEN_ENTRY).context("open Android Keystore entry")
+/// Non-sensitive cached copy of one device row for offline cold starts.
+/// Lives here (not on `DeviceRow`) so `src/ui/` stays free of serde for
+/// `tools/ui-preview`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CachedDevice {
+    pub alias: String,
+    pub platform: String,
+    pub status: String,
+    pub device_id: String,
+    pub current: bool,
+    pub shared: bool,
+    pub version: String,
+    pub owner: String,
 }
 
-#[cfg(target_os = "android")]
-fn store_token(token: &str) -> Result<()> {
-    token_entry()?
-        .set_password(token)
-        .context("store session token in Android Keystore")
-}
-
-#[cfg(target_os = "android")]
-fn load_token() -> Result<Option<String>> {
-    match token_entry()?.get_password() {
-        Ok(token) => Ok(Some(token)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(error).context("read session token from Android Keystore"),
+impl From<&DeviceRow> for CachedDevice {
+    fn from(row: &DeviceRow) -> Self {
+        Self {
+            alias: row.alias.clone(),
+            platform: row.platform.clone(),
+            status: row.status.clone(),
+            device_id: row.device_id.clone(),
+            current: row.current,
+            shared: row.shared,
+            version: row.version.clone(),
+            owner: row.owner.clone(),
+        }
     }
 }
 
-#[cfg(target_os = "android")]
-fn forget_token() -> Result<()> {
-    match token_entry()?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(error).context("remove session token from Android Keystore"),
+impl From<&CachedDevice> for DeviceRow {
+    fn from(row: &CachedDevice) -> Self {
+        Self {
+            alias: row.alias.clone(),
+            platform: row.platform.clone(),
+            status: row.status.clone(),
+            device_id: row.device_id.clone(),
+            current: row.current,
+            shared: row.shared,
+            version: row.version.clone(),
+            owner: row.owner.clone(),
+        }
     }
-}
-
-#[cfg(not(target_os = "android"))]
-fn store_token(_token: &str) -> Result<()> {
-    anyhow::bail!("Android Keystore unavailable")
-}
-
-#[cfg(not(target_os = "android"))]
-fn forget_token() -> Result<()> {
-    Ok(())
-}
-
-#[cfg(not(target_os = "android"))]
-fn load_token() -> Result<Option<String>> {
-    Ok(None)
 }
 
 /// Everything the app restores on launch.
@@ -107,7 +123,8 @@ pub struct Preferences {
     /// that lets a two-finger double tap zoom instead).
     pub two_finger_right: bool,
     /// Light phone haptics on pinch lock and drag arming.
-    pub gesture_haptics: bool,    /// How the phone's keyboard gets text across: true types straight into
+    pub gesture_haptics: bool,
+    /// How the phone's keyboard gets text across: true types straight into
     /// the remote caret, false collects a string in a field and sends it
     /// whole. Also a habit, so it is kept the same way.
     pub direct_typing: bool,
@@ -132,6 +149,19 @@ pub struct Preferences {
     pub crosshair: bool,
     pub grid: bool,
     pub pip: bool,
+    /// Last non-sensitive server address and username, kept across sign-out so
+    /// a fresh launch can prefill them. Password is never saved here.
+    pub last_server: String,
+    pub last_username: String,
+    /// Explicitly trusted certificate pins: canonical origin -> lower-case hex
+    /// SHA-256. Never protocol state and never populated by `local-test-tls`.
+    pub certificate_pins: BTreeMap<String, String>,
+    /// Non-sensitive cached device list and last successful sync time (Unix ms)
+    /// for offline mode when the server cannot be reached at cold start.
+    pub cached_devices: Vec<CachedDevice>,
+    pub last_synced_at: i64,
+    /// Canonical origin the cached device list belongs to.
+    pub cached_devices_server: String,
 }
 
 /// The transport a phone starts at: automatic quality, the link decides the
@@ -174,6 +204,12 @@ impl Default for Preferences {
             crosshair: false,
             grid: false,
             pip: false,
+            last_server: String::new(),
+            last_username: String::new(),
+            certificate_pins: BTreeMap::new(),
+            cached_devices: Vec::new(),
+            last_synced_at: 0,
+            cached_devices_server: String::new(),
         }
     }
 }
@@ -196,9 +232,14 @@ impl Preferences {
         stream
     }
 
-    /// Forget the login but keep the transport choices.
+    /// Forget the login but keep transport choices, `last_server`,
+    /// `last_username`, certificate pins and the offline device cache.
     pub fn sign_out(&mut self) {
-        self.clear_token();
+        self.sign_out_with(default_secret_store().as_ref());
+    }
+
+    pub fn sign_out_with(&mut self, store: &dyn SecretStore) {
+        self.clear_token_with(store);
         self.session = None;
     }
 
@@ -228,7 +269,17 @@ impl Preferences {
     }
 
     pub fn signed_in_with(&mut self, server: &str, username: &str, token: &str) -> SavedSession {
-        let keyring = store_token(token).is_ok();
+        self.signed_in_with_store(server, username, token, default_secret_store().as_ref())
+    }
+
+    pub fn signed_in_with_store(
+        &mut self,
+        server: &str,
+        username: &str,
+        token: &str,
+        store: &dyn SecretStore,
+    ) -> SavedSession {
+        let keyring = !token.trim().is_empty() && store.set(SESSION_TOKEN_ENTRY, token).is_ok();
         if !keyring {
             log::warn!(
                 "Android Keystore unavailable; keeping the session token in private app files"
@@ -245,6 +296,8 @@ impl Preferences {
             keyring,
         };
         self.session = Some(session.clone());
+        self.last_server = server.to_owned();
+        self.last_username = username.trim().to_owned();
         session
     }
 
@@ -252,13 +305,58 @@ impl Preferences {
     /// pointed at. A revoked token left in the Keystore is still a live secret
     /// on the device, so signing out removes it rather than orphaning it.
     pub fn clear_token(&mut self) {
-        if let Err(error) = forget_token() {
-            log::warn!("could not clear the Android Keystore token: {error:#}");
+        self.clear_token_with(default_secret_store().as_ref());
+    }
+
+    pub fn clear_token_with(&mut self, store: &dyn SecretStore) {
+        if let Err(error) = store.delete(SESSION_TOKEN_ENTRY) {
+            log::warn!("could not clear the Android Keystore token: {error}");
         }
         if let Some(session) = &mut self.session {
             session.token.clear();
             session.keyring = false;
         }
+    }
+
+    /// Look up a pin by canonical origin (or a raw address that parses to it).
+    pub fn pin_for(&self, address_or_origin: &str) -> Option<&str> {
+        let origin = crate::cert_pin::canonical_origin(address_or_origin).ok()?;
+        self.certificate_pins.get(&origin).map(String::as_str)
+    }
+
+    /// Explicit user-confirmed pin storage by canonical origin. Returns the
+    /// canonical origin key used.
+    pub fn set_pin_for(&mut self, address_or_origin: &str, sha256: &str) -> Result<String> {
+        let origin = crate::cert_pin::canonical_origin(address_or_origin)?;
+        let normalized =
+            crate::cert_pin::normalize_sha256(sha256).context("invalid SHA-256 pin")?;
+        self.certificate_pins.insert(origin.clone(), normalized);
+        Ok(origin)
+    }
+
+    pub fn remove_pin_for(&mut self, address_or_origin: &str) -> bool {
+        if let Ok(origin) = crate::cert_pin::canonical_origin(address_or_origin) {
+            self.certificate_pins.remove(&origin).is_some()
+        } else {
+            self.certificate_pins.remove(address_or_origin).is_some()
+        }
+    }
+
+    pub fn cache_devices(&mut self, server_origin: &str, rows: &[DeviceRow], synced_at_ms: i64) {
+        self.cached_devices = rows.iter().map(CachedDevice::from).collect();
+        self.cached_devices_server = server_origin.to_owned();
+        self.last_synced_at = synced_at_ms;
+    }
+
+    pub fn has_cached_devices_for(&self, server_origin: &str) -> bool {
+        self.last_synced_at > 0 && self.cached_devices_server == server_origin
+    }
+
+    pub fn cached_rows_for(&self, server_origin: &str) -> Vec<DeviceRow> {
+        if !self.has_cached_devices_for(server_origin) {
+            return Vec::new();
+        }
+        self.cached_devices.iter().map(DeviceRow::from).collect()
     }
 }
 
@@ -475,13 +573,15 @@ mod tests {
 
 /// A scratch directory for the tests that write files.
 #[cfg(test)]
-mod tempdir {
-    pub struct Dir(std::path::PathBuf);
+pub(crate) mod tempdir {
+    pub(crate) struct Dir(std::path::PathBuf);
 
     impl Dir {
-        pub fn new() -> Self {
+        pub(crate) fn new() -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "yonder-android-prefs-{}-{:?}",
+                "yonder-android-prefs-{}-{:?}-{seq}",
                 std::process::id(),
                 std::thread::current().id()
             ));
@@ -489,7 +589,7 @@ mod tempdir {
             std::fs::create_dir_all(&path).expect("create test directory");
             Self(path)
         }
-        pub fn path(&self) -> &std::path::Path {
+        pub(crate) fn path(&self) -> &std::path::Path {
             &self.0
         }
     }
@@ -511,5 +611,117 @@ mod gesture_pref_tests {
         assert!(p.smart_gestures && p.two_finger_right && p.gesture_haptics);
         let old: Preferences = serde_json::from_str("{}").expect("defaults from empty json");
         assert!(old.smart_gestures && old.two_finger_right && old.gesture_haptics);
+    }
+}
+
+#[cfg(test)]
+mod credential_pin_tests {
+    use super::*;
+    use crate::secret_store::{DEVICE_KEY_ENTRY, FakeSecretStore, SESSION_TOKEN_ENTRY};
+
+    #[test]
+    fn last_server_and_username_survive_sign_out_and_disk_reload() {
+        let dir = tempdir::Dir::new();
+        let store = Store::new(dir.path());
+        let keystore = FakeSecretStore::new();
+        let mut prefs = Preferences::default();
+        prefs.signed_in_with_store(
+            "https://yonder.example.com:8443",
+            "alice",
+            "secret-token-xyz",
+            &keystore,
+        );
+        store.save(&prefs).unwrap();
+        // Token is in Keystore (Fake), never written to preferences.json.
+        let raw = std::fs::read_to_string(dir.path().join("preferences.json")).unwrap();
+        assert!(!raw.contains("secret-token-xyz"));
+        assert_eq!(
+            keystore.peek(SESSION_TOKEN_ENTRY).as_deref(),
+            Some("secret-token-xyz")
+        );
+
+        prefs.sign_out_with(&keystore);
+        assert_eq!(
+            keystore.peek(SESSION_TOKEN_ENTRY),
+            None,
+            "Keystore token removed"
+        );
+        store.save(&prefs).unwrap();
+        let loaded = store.load();
+        assert!(loaded.signed_in().is_none());
+        assert_eq!(loaded.last_server, "https://yonder.example.com:8443");
+        assert_eq!(loaded.last_username, "alice");
+    }
+
+    #[test]
+    fn empty_or_unreadable_tokens_are_rejected() {
+        let keystore = FakeSecretStore::new();
+        let plain_empty = SavedSession {
+            server: "https://a".into(),
+            username: "u".into(),
+            token: "  ".into(),
+            keyring: false,
+        };
+        assert!(plain_empty.token_with(&keystore).is_err());
+
+        let in_ks = SavedSession {
+            server: "https://a".into(),
+            username: "u".into(),
+            token: String::new(),
+            keyring: true,
+        };
+        assert!(
+            in_ks.token_with(&keystore).is_err(),
+            "missing Keystore entry"
+        );
+        keystore.insert(SESSION_TOKEN_ENTRY, "");
+        assert!(in_ks.token_with(&keystore).is_err(), "empty Keystore entry");
+        keystore.insert(SESSION_TOKEN_ENTRY, "tok-ok");
+        assert_eq!(in_ks.token_with(&keystore).unwrap(), "tok-ok");
+        keystore
+            .fail_get
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(in_ks.token_with(&keystore).is_err(), "Keystore read error");
+    }
+
+    #[test]
+    fn pins_use_canonical_origin_and_offline_cache_is_origin_scoped() {
+        let mut prefs = Preferences::default();
+        assert_eq!(
+            prefs
+                .set_pin_for("Example.COM:8443/path", &("AB:".repeat(31) + "AB"))
+                .unwrap(),
+            "https://example.com:8443"
+        );
+        assert!(prefs.pin_for("https://EXAMPLE.com:8443/other").is_some());
+        assert!(prefs.pin_for("https://example.com").is_none());
+        assert!(prefs.set_pin_for("https://example.com", "short").is_err());
+        assert!(
+            prefs
+                .set_pin_for("http://example.com", &"ab".repeat(32))
+                .is_err()
+        );
+        assert!(prefs.remove_pin_for("EXAMPLE.COM:8443"));
+        assert!(prefs.certificate_pins.is_empty());
+
+        let row = DeviceRow {
+            alias: "Desk".into(),
+            platform: "Windows".into(),
+            status: "online".into(),
+            device_id: "a1b2c3d4e5f6g7h8".into(),
+            ..Default::default()
+        };
+        prefs.cache_devices("https://a.example", &[row], 1_700_000_000_000);
+        assert!(prefs.has_cached_devices_for("https://a.example"));
+        assert!(!prefs.has_cached_devices_for("https://b.example"));
+        assert_eq!(
+            prefs.cached_rows_for("https://a.example")[0].device_id,
+            "a1b2c3d4e5f6g7h8"
+        );
+        let json = serde_json::to_string(&prefs).unwrap();
+        let back: Preferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.last_synced_at, 1_700_000_000_000);
+        assert_eq!(back.cached_devices[0].alias, "Desk");
+        assert_eq!(DEVICE_KEY_ENTRY, "device-key");
     }
 }
