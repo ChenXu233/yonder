@@ -69,7 +69,7 @@ Android 当前只提供主控。
 各分类内容：
 - **画质**：画质档位勾选列表（自动 / 流畅 / 高清 / 超清 / 原画 / 自定义 / 无损，含被控端实际执行档位读数）、自定义码率步进与预设、帧率步进与预设（含被控端实际帧率读数）、弱网时优先降低策略子页、分享链接与「复制链接」。
 - **编码**：优先编码格式子页（自动 / 优先 H.264 / 优先 H.265 / 优先 AV1）、10-bit 解码、4:4:4 软解、无损画质、原画质档位 4:4:4、请求 HDR，以及当前开关组合下声明的解码器摘要。
-- **声音**：被控端音量（0–200%）与静音开关、影院模式开关；会话内麦克风监听与手机麦克风上行在观看页「操作 → 声音」面板控制。
+- **声音**：被控端音量（0–200%）与静音开关、影院模式开关、「后台继续播放声音」开关（`background_audio` 默认关闭，即退后台暂停远端声音）；会话内麦克风监听与手机麦克风上行在观看页「操作 → 声音」面板控制。
 - **扩展**：剪贴板同步（文字与图片、文件列表）与手动拉取被控端剪贴板、内置画面工具（锐化、色彩滤镜列表、准星、三分网格）、所有文件访问权限状态与开关及系统权限设置入口。
 
 编码偏好、10-bit 或 4:4:4 许可在会话进行中修改时会保存后自动重连，以更新 HELLO 解码器声明；普通画质、帧率、HDR、4:4:4 色度、音量与静音可即时下发或生效。
@@ -114,12 +114,18 @@ Android 当前只提供主控。
 - **光标合成与触控反馈**：触控板模式下通过 `MouseMode::Remote`（保持 `relative=false` 绝对定位）开启采集端光标合成（`StreamRequest.cursor=true`），由远端画面自带真实光标，本地不再绘制独立的白色鼠标箭头避免双光标漂移；手指触屏即时反馈只画短暂淡出的本地触点圈（本地下落即画，不等远端 RTT）。离开触控板或交还/暂停控制时恢复原鼠标模式并释放已按输入。
 - **缩放边界与复位**：本地缩放范围为全图 1× 至 6×；放大后屏幕底部中央显示「当前倍率 × 还原」胶囊（点一下回全图，首次放大还会短暂显示一行手势提示），「操作 → 画面缩放」可随时选全图 / 2.5× / 4× 或按系统返回键退出放大。横竖屏保持当前缩放语义，切换被控屏幕时自动回到全图。
 - **仅观看（未持控制权）**：双指捏合缩放、双指平行滑动平移画面和（放大后）单指滑动平移画面都在本机生效，不发送任何远端输入；单指轻点画面仍用于切换工具栏显隐。
-- **触控归属与 HUD 隔离**：每个触点按下时记录归属（远端画布 / 本地 HUD 与工具按钮 / 本地视口平移），后续移动与抬起严格按归属路由并清理归属表，不再出现在 HUD 按下却在画布派发 `up`/`move` 的错配。HUD 按钮的按下、抬起与工具栏计时独立工作，不会误发远端点击。震动反馈使用 `View.performHapticFeedback`（无需 `VIBRATE` 权限），可在「双指与反馈」关闭。「双指右键」关闭时双指轻点不发右键。
+- **触控归属与 HUD 隔离**：每个触点按下时记录归属（远端画布 / 本地 HUD 与工具按钮 / 本地视口平移），后续移动与抬起严格按归属路由并清理归属表，不再出现在 HUD 按下却在画布派发 `up`/`move` 的错配。HUD 按钮的按下、抬起与工具栏计时独立工作，不会误发远端点击。震动反馈统一由 `src/haptics.rs` 走 `View.performHapticFeedback(code, 0)`（`flags=0`，无需 `VIBRATE` 权限），可在「双指与反馈」关闭。「双指右键」关闭时双指轻点不发右键。
 - **触控板参数与持久化**：连接前「设置 → 扩展 → 触控板」和会话内「操作 → 触控板」均可调触控灵敏度与加速档位及「自然滚动方向（Mac 风格）」开关（默认关闭即 Windows 方向：手指上滑内容下滚；开启后内容朝手指方向移动）。参数持久化在 `Preferences`（`trackpad_sensitivity` 默认 1.0、范围 0.5–3.0，`trackpad_accel` 默认 1，`trackpad_natural_scroll` 默认 false），修改即保存，不触发重连。锁定的 latch 修饰键会包裹触控板点击（含双击拖与鼠标键小组件），消费一次后自动清除。
 - **输入源四分流**：物理鼠标（`Source::Mouse` / `ToolType::Mouse`）走独立指针分支，按画面绝对定位，支持左、中、右、侧键、拖动与 `AXIS_HSCROLL`/`AXIS_VSCROLL` 双轴滚轮，不经过手指轻点/长按/双击识别；外接触控板（`Source::Touchpad`）只按指针/滚轮处理，其非按压裸触点流不进入手机软件触控板状态机；手写笔（`ToolType::Stylus`）优先于手指（笔落下时取消进行中的手指手势并抑制后续掌触误点），当前未协商远端 PEN 压感注入时笔位置降级按鼠标绝对位置与按键发送；系统 `ACTION_CANCEL` 与 `FLAG_CANCELED`（掌触拒绝）一律走取消路径释放已按按钮、绝不触发点击。
 - **实体键盘**：按物理键发送，字符由远端布局和输入法决定。支持按住、重复和左右修饰键；Esc 发给远端，
   Android 返回、音量等系统键留在本地。剪贴板展开卡片（Expanded）、画笔标注、工具面板（操作/快捷键）打开期间外接物理键盘同样暂停发送（吸底进度胶囊 Capsule 不阻断）（Esc 优先用于本地关闭浮层；按键释放始终穿透门禁送达远端防卡键）；快捷键面板里的屏幕按键芯片仍可点击。系统或模拟器拦截的按键不会到达应用。
 - **快捷键**：点亮 Ctrl、Alt、Shift 或 Win，再点普通键即可组合，例如 Alt → Tab；用后自动清除修饰键。
+
+### 触控热区、对比度与震动反馈标准
+
+- **热区与间距**：交互触控目标 ≥48×48dp（`theme::CONTROL_HEIGHT=48`、`metrics::MIN_TOUCH=48`），相邻独立目标净间距 ≥8dp（`layout` 的 `RAIL`/`CELL`/`ROW`/`BAR`/`TOOL_MIN` 统一按此排布：顶栏返回 48×48、收起把手 48×64、工具列按钮 48×48、缩放还原胶囊高 48、画笔色块与工具按钮 ≥48dp 且行列间距均 8）。快捷键面板改 3 列（`KEY_COLUMNS=3`），chip 文字按 `chip_text_max_width` 截断不溢出；`nav_row` 右侧值限宽（≤42% 行宽）不推挤左标签；画质选项拆行显示且保持 `Tier` 顺序；设置开关/滑块/提交按钮高度均 ≥48dp。测试 `all_touch_targets_48_and_gap_8` 在 360×640、640×360、1080×2400、320×640 分辨率下实测真实绘制矩形达标。
+- **对比度与状态线索（`src/contrast.rs` + `ui/theme.rs` `ThemePalette`/`pal()`）**：语义色统一走 `pal()`（当前默认 `contrast::DARK`，`contrast::LIGHT` 调色板已内置并通过 WCAG 对比测试，供主题切换复用）。品牌 `accent`（`#009993`）仅用于图标/装饰，**带白字的主按钮填充统一用 `primary_fill`（`#007772`，白字对比 5.41:1 ≥4.5）**；禁用行的原因/说明文字恒用 `MUTED`（`reason_text()`，绝不使用低对比 `DISABLED`，禁用只弱化标题/图标）；`menu_row` 只有 `selected && enabled`（`metrics::menu_row_paints_selection`）才刷选中底色（避免 `MUTED` 在选中底上掉到 4.5 以下），选中行与 chip 对勾用高对比 `accent_text`、选中边框与焦点描边用 `border_focus`（组件对比 ≥3:1）；浮层读数/胶囊用不透明 `wash` 底衬防止远端白底画面降低文字可读性。画笔工具条显示当前颜色名称文本（不只靠颜色或 hover），6 个 48×48 色块按 `annotation_check_mark` 画高对比对勾并带 `swatch_border_color` 边框。开关行/胶囊用滑块位置或高亮填充+文字双重区分状态。
+- **震动反馈规范**：所有震动经 `haptics::perform` 调 `View.performHapticFeedback(code, 0)`，**flags 恒为 0**（绝不传忽略视图或全局设置的标志）；执行前同时要求 App「震动反馈」开关（`gesture_haptics`，实时同步到 `haptics` 原子开关）、`View.isHapticFeedbackEnabled()` 与系统 `Settings.System.HAPTIC_FEEDBACK_ENABLED` 三者全开。常量按 API 级别下限选值并逐级安全回退（`javap` 实测值：`VIRTUAL_KEY=1` API 5+、`CLOCK_TICK=4` API 21+、`CONTEXT_CLICK=6` API 23+、`VIRTUAL_KEY_RELEASE=8` API 27+、`CONFIRM=16`/`REJECT=17` API 30+、`TOGGLE_ON=21`/`TOGGLE_OFF=22` API 34+，低版本回退到已支持的低常量或跳过）。连续移动、滚动、平移过程中不震动；拖拽锁定/捏合锁定等阈值确认一次接触只震一次；设置开关行切换经队列触发 `ToggleOn`/`ToggleOff` 轻反馈。
 
 ### 本地原生输入覆盖层、键盘与 Insets 避让
 
@@ -178,7 +184,9 @@ Android 当前只提供主控。
 
 ## 声音与麦克风
 
-- **被控声音播放**：`AudioDevices` 把 `farwing-audio` 播放端点接入 `ControlEndpoints::audio`，共享 `PlaybackOutput` 自动把 `audio_0` 送进播放并做音画同步；支持 0–200% 音量、静音与影院模式（音画同步平滑优先）。手机退后台或失焦时释放音频焦点，回前台恢复焦点。
+- **被控声音播放与焦点**：`AudioDevices` 把 `farwing-audio` 播放端点接入 `ControlEndpoints::audio`，共享 `PlaybackOutput` 自动把 `audio_0` 送进播放并做音画同步；支持 0–200% 音量、静音与影院模式（音画同步平滑优先）。`AudioBridge` 的类加载器与 `JClass` 在进程级 `OnceLock` 中缓存为同一实例（不再每次调用新建 `InMemoryDexClassLoader` 导致 `static listener` 分裂），`abandonFocus` 调用 Java `AudioManager.abandonAudioFocus` 真正释放音频焦点。
+- **后台声音策略与状态文字**：「声音」页「后台继续播放声音」开关（`preferences.background_audio`，默认 `false` 并持久化）控制退后台策略：默认关闭时，`poll_audio_power` / `WindowFocused(false)` 退后台暂停远端播放（`suspend_playback`）并释放音频焦点，回前台 `WindowFocused(true)` 自动恢复播放（`resume_playback`）并重取焦点（`focus_audio`）；开启时后台继续播放。开关切换立即保存不拆会话。播放状态经 `classify_audio_ui_state` 输出 `AudioUiStatus`（`Muted` 已静音 / `Paused` 已暂停 / `Error` 异常 / `Playing` 播放中 / `Idle` 空闲），静音时明确显示「已静音」不再误报「正在播放」。
+- **Viewer 常驻声音与麦克风徽标**：Viewer 常驻显示可点的麦克风与静音状态徽标（麦克风上行中 / 等待开启中 / 已静音，点击分别立即关闭上行或取消等待（复用统一 `handle_mic_enable_click` / 取消挂起权限路径，不绕过权限机）、切换静音或恢复音量）。徽标高 ≥48dp，位于安全区内并自动避开控制胶囊、通知卡片、屏幕鼠标键与缩放胶囊，在 `drive()`/`ui_rects` 前通过 `hud.add_capsule` 加入 `Layout.capsules`/`regions()`，点击不穿透到远端画布，且不随 HUD 自动隐藏而消失。
 - **收听被控麦克风**：在「声音」页开关调用 `StreamControlHandle::set_listening`，接收被控端麦克风轨（`audio_1`，由 `PlaybackOutput` 路由进语音播放）。
 - **手机麦克风上行（先能力后权限 + 授权后自动开启）**：所有开启入口统一经 `PermissionMachine`（`mic_perm`）处理。先通过 `classify_mic_capability` 检查被控端麦克风编码参数协商/可用性与被控端授予的麦克风能力（`caps::MICROPHONE`）——设备不支持或权限策略未放行时直接给 `MicCapUnsupported`/`MicNoPermission` 琥珀 Warning 通知，**不会先弹系统录音权限框**。能力就绪后才检查 Android `RECORD_AUDIO` 运行时权限：
   - 已授权直接开启；未授权弹出系统权限申请（`requestPermissions` 请求码 7001）并用中性 Info 显示等待状态（`persistent` 不受 TTL 过期）；等待用户授权期间把开启意图记在状态机里，授权后（或从系统设置返回触发 `WindowFocused(true)` 立即检查，平时每 180 ms 按需轮询）**自动完成开启，不需要再点一次开关**。
@@ -198,7 +206,15 @@ Android 当前只提供主控。
 
 删除远端选中项先打开固定位置的模态确认框，显示项目数量、最多 3 个代表文件名（更多时另起固定行显示剩余数量）以及位置固定的「取消」「确认删除」按钮。确认框记录打开时的完整远端路径快照，只删除该快照；远端选择集发生任何增减或同数量换选、远端文件权限失效或满 5 秒未操作都会自动解除。点「取消」、点遮罩、系统返回或页头返回只解除确认框，不执行删除。新增与修改的删除确认文案提供简体中文与英文（取消按钮复用共享 `common.cancel`）。
 
-默认在本机根目录下浏览。开启存储开关后可在系统设置授予 `MANAGE_EXTERNAL_STORAGE` 以浏览整机公共存储；也可把本地文件导出到系统 `Download` 目录。权限状态每秒自动刷新，从系统设置返回后自动生效。后台传输由 `FileManager` 监督运行，仅在关闭或结束会话时停止。
+默认在本机根目录下浏览。开启存储开关后可在系统设置授予 `MANAGE_EXTERNAL_STORAGE` 以浏览整机公共存储；也可把本地文件导出到系统 `Download` 目录。权限状态每秒自动刷新，从系统设置返回后自动生效（存储权限设置往返的等待提示与结果走全局通知队列，见「统一通知」节）。后台传输由 `FileManager` 监督运行，切离文件页或返回观看页不会停止，仅在关闭或结束会话时停止；若开启会话离开后台传输确认，退出会话会按选择取消或保留后台传输。
+
+### 文件传输前台服务（FGS）与通知权限降级
+
+传输期间通过 `TransferService`（Manifest `foregroundServiceType="dataSync"`、`START_NOT_STICKY`、处理 `onTimeout`）维持 `dataSync` 前台服务与进度通知（`src/transfer_fg.rs` 的 `TransferFgController` 纯状态机 + JNI 调度）：
+
+- **启动/更新/停止时机**：有活动传输任务时维持服务；**新起 FGS `start` 只在 App 位于前台（`in_foreground`，随窗口焦点维护）发起**，避免触发 Android 12+ 后台启动前台服务限制（已在运行的服务退后台后仍可按节流更新）。`ProgressThrottle` 按 1 秒节流普通进度更新，任务数量变化等关键节点强制立即更新。没有活动任务、结束会话（`close_session`）或应用销毁（`Drop`）时执行 `stop`（幂等，不重复发送停止）。通知标题、正文与渠道名（`TransferService.setChannelName`）全部由 Rust 侧当前语言文案经 JNI 传入，小图标用 `yonder_mark`。
+- **5.5 小时主动预算保护**：`FgBudget` 连续运行预算设为 5.5 小时（低于系统 `dataSync` 6 小时硬超时）。到期且仍有任务时主动停止前台服务并做 latch 防后台反复重启（回到前台后重置新预算窗口），同时推 `TransferTimeoutWarning` 警告通知（带「查看传输」动作 `OpenTransferList`），不丢传输任务本身。
+- **失败与 `POST_NOTIFICATIONS` 拒绝不阻塞传输**：`TransferService.start/update` 返回 `false`（系统拒绝、后台限制、权限异常等）或 JNI 异常时，**绝不暂停或取消 `FileManager` 传输任务**，只把服务状态置为不可用并推 `TransferFgUnavailable` 持续条件警告（key `"fg-unavailable"`，服务恢复正常或任务结束后自动清除）。API 33+ 未授予 `POST_NOTIFICATIONS` 时也可在前台启动服务（抽屉里不显示通知但任务管理器仍可见运行中服务），只额外给一次可选 Info 提示（`NotificationPermOptional`，key `"notification-perm-optional"`，带「允许通知」`RequestNotifications` 动作申请权限，本会话同状态不反复弹），用户拒绝授权通知权限同样不影响传输与前台服务运行。
 
 ## 协作标注与画面工具
 

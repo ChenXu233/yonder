@@ -11,6 +11,7 @@
 //! reachable from the viewer, so a tier can be changed while watching.
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
+use crate::ui::theme::pal;
 use eframe::egui;
 use farwing_protocol::session::StreamSettings;
 use std::path::PathBuf;
@@ -31,11 +32,13 @@ mod clipboard;
 mod clipboard_android;
 mod clipboard_formats;
 mod color_convert;
+mod contrast;
 mod control;
 mod deeplink;
 mod display_tools;
 mod display_ui;
 mod editor;
+mod fgs;
 #[allow(dead_code)]
 mod field_ime;
 mod field_overlay;
@@ -56,6 +59,7 @@ mod login_strings;
 mod login_tls_tests;
 #[cfg(target_os = "android")]
 mod media_codec;
+mod metrics;
 mod native_fields;
 mod net;
 mod notices;
@@ -70,12 +74,15 @@ mod session;
 mod session_actions;
 mod settings_extra;
 mod software_decode;
+mod transfer_fg;
 mod ui;
 mod video_output;
 mod video_receive;
 mod video_tracks;
 #[cfg(test)]
 mod w12_integration_tests;
+#[cfg(test)]
+mod w13_metrics_tests;
 mod yuv;
 
 use crate::auth_flow::{AuthStage, FieldTarget, PresenceStatus, strings_for};
@@ -315,6 +322,9 @@ struct ControllerApp {
     back_preview: back::BackPreview,
     pending_back_invokes: usize,
     window_focused: bool,
+    audio_bg_suspended: bool,
+    transfer_fg: crate::transfer_fg::TransferFgController,
+    transfer_notif_probe: Option<(u64, bool)>,
     /// Session-local orientation override (memory only, never persisted).
     pub(crate) orientation_choice: lifecycle_core::ViewerOrientationChoice,
     /// Last `requestedOrientation` sent to Android (`fullUser` = 13 at start).
@@ -484,6 +494,9 @@ impl ControllerApp {
             back_preview: back::BackPreview::default(),
             pending_back_invokes: 0,
             window_focused: true,
+            audio_bg_suspended: false,
+            transfer_fg: crate::transfer_fg::TransferFgController::new(),
+            transfer_notif_probe: None,
             orientation_choice: lifecycle_core::ViewerOrientationChoice::default(),
             last_orientation_applied: 13,
             restore_epoch_gate: lifecycle_core::RestoreEpochGate::new(),
@@ -828,6 +841,8 @@ impl ControllerApp {
         self.pip_screen = None;
         self.audio.suspend_playback();
         self.audio.release_audio();
+        self.audio_bg_suspended = false;
+        self.stop_transfer_fg_now();
         if let Some(manager) = self.file_manager.take() {
             manager.shutdown();
         }
@@ -1642,6 +1657,8 @@ impl ControllerApp {
             self.retry_pending_link();
         }
         self.last_presence_online = online_now;
+        self.poll_audio_power();
+        self.poll_transfer_fg();
         self.poll_w12();
     }
 
@@ -1901,8 +1918,8 @@ impl ControllerApp {
         let outer_w = ((screen_w - 32.0).max(240.0)).min(380.0);
         let content_w = (outer_w - 34.0).max(200.0);
         let frame = egui::Frame::new()
-            .fill(ui::theme::SURFACE)
-            .stroke(egui::Stroke::new(1.0, ui::theme::LINE))
+            .fill(pal().surface)
+            .stroke(egui::Stroke::new(1.0, pal().line))
             .corner_radius(ui::theme::PANEL_RADIUS)
             .inner_margin(egui::Margin::symmetric(17, 17));
 
@@ -1950,7 +1967,7 @@ impl ControllerApp {
                     egui::Align2::LEFT_CENTER,
                     strings.switch_title,
                     egui::FontId::proportional(17.0),
-                    ui::theme::TEXT,
+                    pal().text,
                 );
                 let body_rect = egui::Rect::from_min_size(
                     egui::pos2(rect.left(), rect.top() + 42.0),
@@ -1961,7 +1978,7 @@ impl ControllerApp {
                     egui::Label::new(
                         egui::RichText::new(body)
                             .size(ui::theme::SMALL)
-                            .color(ui::theme::MUTED),
+                            .color(pal().muted),
                     )
                     .wrap(),
                 );
@@ -1971,15 +1988,15 @@ impl ControllerApp {
                     cancel_rect,
                     "yonder-deep-link-switch-cancel",
                     strings.switch_cancel,
-                    ui::theme::SIDEBAR,
-                    ui::theme::TEXT,
+                    pal().sidebar,
+                    pal().text,
                 );
                 let confirm = modal_button(
                     ui,
                     confirm_rect,
                     "yonder-deep-link-switch-confirm",
                     strings.switch_confirm,
-                    ui::theme::ACCENT,
+                    pal().primary_fill,
                     egui::Color32::WHITE,
                 );
                 (cancel.clicked(), confirm.clicked())
@@ -2526,6 +2543,7 @@ impl Drop for ControllerApp {
         // Synchronous, best-effort teardown only. NEVER writes preferences to
         // disk and NEVER calls `runtime().block_on` / `Handle::block_on`.
         debug_assert!(!lifecycle_core::DROP_SAVES_PREFERENCES);
+        self.stop_transfer_fg_now();
 
         // 1) Cancel tokens first, then abort all owned background task handles.
         if let Some(token) = self.presence_cancel.take() {
@@ -2893,6 +2911,14 @@ impl ControllerApp {
     ) {
         let ctx = ui.ctx().clone();
         crate::native_fields::begin_frame(&ctx);
+        crate::haptics::set_app_enabled(self.preferences.gesture_haptics);
+        for on in crate::ui::settings::take_switch_toggles(&ctx) {
+            crate::haptics::perform(if on {
+                crate::ui::gesture::Haptic::ToggleOn
+            } else {
+                crate::ui::gesture::Haptic::ToggleOff
+            });
+        }
         let display = display_pixels(&ctx, &self.overlay_bridge.insets);
         self.display = display;
         let language_en = matches!(
@@ -2988,11 +3014,15 @@ impl ControllerApp {
         if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(false))) {
             self.window_focused = false;
             self.on_window_focus_lost();
+            self.poll_audio_power();
+            self.poll_transfer_fg();
         }
         if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
             self.window_focused = true;
             self.audio.focus_audio();
             self.poll_mic_permission(true);
+            self.poll_audio_power();
+            self.poll_transfer_fg();
         }
 
         // Unified HUD safe margins (already in points, never re-scaled):
@@ -3058,7 +3088,7 @@ impl ControllerApp {
                             "系统剪贴板暂不可写。请长按下方完整链接进行选择复制："
                         })
                         .size(ui::theme::SMALL)
-                        .color(ui::theme::TEXT),
+                        .color(pal().text),
                     )
                     .wrap());
                     let mut display_link = link_text.clone();

@@ -5,14 +5,13 @@
 //! status dot, and one detail line. The row itself is the tap target; the
 //! desktop's action buttons arrive with the transport phase.
 
+use crate::ui::theme::pal;
 use egui::{Align, Color32, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::controls::{self, card, chip, status_dot};
 use super::icons::{self, Icon};
-use super::theme::{
-    self, ACCENT_LIGHT, BG, LINE, MUTED, ROW_HEIGHT, ROW_RADIUS, SECTION, SMALL, SURFACE, TILE_SIZE,
-};
+use super::theme::{self, ROW_HEIGHT, ROW_RADIUS, SECTION, SMALL, TILE_SIZE};
 use crate::i18n::Lang;
 use crate::i18n::devices::{DeviceListEmptyKind, devices_t, empty_body, empty_title};
 use crate::login_strings::text_for;
@@ -117,7 +116,7 @@ fn device_status_dot(ui: &mut egui::Ui, device: &DeviceRow, server_online: bool)
     let color = if server_online {
         controls::status_color(&device.status)
     } else {
-        MUTED
+        pal().muted
     };
     status_dot(ui, status_label(&device.status, server_online), color);
 }
@@ -150,8 +149,8 @@ fn paint_tile(ui: &mut egui::Ui, rect: Rect, row: &DeviceRow) {
     icons::system_icon(&painter, icon, &row.platform);
     if row.shared {
         let badge = Rect::from_min_size(rect.right_bottom() - vec2(24.0, 24.0), vec2(20.0, 20.0));
-        painter.rect_filled(badge, 6.0, BG);
-        icons::paint_icon(&painter, badge.shrink(3.0), Icon::User, MUTED);
+        painter.rect_filled(badge, 6.0, pal().bg);
+        icons::paint_icon(&painter, badge.shrink(3.0), Icon::User, pal().muted);
     }
 }
 
@@ -166,7 +165,7 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
         return response.clicked();
     }
     let pressed = response.is_pointer_button_down_on();
-    let fill = if pressed { theme::HOVER } else { SURFACE };
+    let fill = if pressed { pal().hover } else { pal().surface };
     ui.painter().rect_filled(rect, ROW_RADIUS, fill);
     ui.painter().rect_stroke(
         rect,
@@ -174,9 +173,9 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
         Stroke::new(
             if row.current { 1.5 } else { 1.0 },
             if row.current {
-                theme::BORDER_FOCUS
+                pal().border_focus
             } else {
-                LINE
+                pal().line
             },
         ),
         StrokeKind::Inside,
@@ -226,7 +225,7 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
         let badges = |ui: &mut egui::Ui| {
             device_status_dot(ui, row, !stale);
             if row.current {
-                chip(ui, "本机", ACCENT_LIGHT);
+                chip(ui, "本机", pal().accent_light);
             }
         };
         // Measure the same widgets with the installed font. A short name
@@ -250,7 +249,7 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
             short_id(&row.device_id)
         )
     };
-    text.add(egui::Label::new(RichText::new(detail).size(SMALL).color(MUTED)).truncate());
+    text.add(egui::Label::new(RichText::new(detail).size(SMALL).color(pal().muted)).truncate());
     response.clicked()
 }
 
@@ -318,21 +317,21 @@ pub fn header(
                     refresh_rect,
                     8.0,
                     if refresh_resp.hovered() {
-                        theme::HOVER
+                        pal().hover
                     } else {
-                        SURFACE
+                        pal().surface
                     },
                 );
                 p.rect_stroke(
                     refresh_rect,
                     8.0,
-                    Stroke::new(1.0, LINE),
+                    Stroke::new(1.0, pal().line),
                     StrokeKind::Inside,
                 );
                 if refreshing {
                     egui::Spinner::new()
                         .size(20.0)
-                        .color(MUTED)
+                        .color(pal().muted)
                         .paint_at(ui, refresh_rect.shrink(14.0));
                 } else {
                     icons::paint_icon(
@@ -342,12 +341,12 @@ pub fn header(
                             vec2(20.0, 20.0),
                         ),
                         Icon::Refresh,
-                        theme::TEXT,
+                        pal().text,
                     );
                     let galley = p.layout_no_wrap(
                         refresh_text.to_owned(),
                         egui::FontId::proportional(theme::SMALL),
-                        theme::TEXT,
+                        pal().text,
                     );
                     p.galley(
                         egui::pos2(
@@ -355,7 +354,7 @@ pub fn header(
                             refresh_rect.center().y - galley.size().y * 0.5,
                         ),
                         galley,
-                        theme::TEXT,
+                        pal().text,
                     );
                 }
             }
@@ -371,7 +370,11 @@ pub fn header(
             }
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                 ui.label(RichText::new("设备").size(theme::TITLE).strong());
-                ui.label(RichText::new(count.to_string()).size(SMALL).color(MUTED));
+                ui.label(
+                    RichText::new(count.to_string())
+                        .size(SMALL)
+                        .color(pal().muted),
+                );
             });
         },
     );
@@ -388,11 +391,13 @@ pub fn header(
             } else {
                 "未连接 · 上次同步的状态"
             },
-            if online { theme::GREEN } else { MUTED },
+            if online { pal().green } else { pal().muted },
         );
         if !status.is_empty() {
-            ui.label(RichText::new("·").size(SMALL).color(MUTED));
-            ui.add(egui::Label::new(RichText::new(status).size(SMALL).color(MUTED)).truncate());
+            ui.label(RichText::new("·").size(SMALL).color(pal().muted));
+            ui.add(
+                egui::Label::new(RichText::new(status).size(SMALL).color(pal().muted)).truncate(),
+            );
         }
     });
     ui.add_space(10.0);
@@ -428,7 +433,7 @@ pub fn list_with_options(
             if !last_synced_text.is_empty() {
                 let synced_line = (s.offline_cached_banner)(last_synced_text);
                 ui.add(
-                    egui::Label::new(RichText::new(synced_line).size(SMALL).color(theme::TEXT))
+                    egui::Label::new(RichText::new(synced_line).size(SMALL).color(pal().text))
                         .wrap(),
                 );
                 let count_line = if ui_lang().is_zh() {
@@ -436,14 +441,14 @@ pub fn list_with_options(
                 } else {
                     format!("{} cached devices", devices.len())
                 };
-                ui.label(RichText::new(count_line).size(SMALL).color(MUTED));
+                ui.label(RichText::new(count_line).size(SMALL).color(pal().muted));
             }
             let reason = if error.is_empty() {
                 s.offline_cached_fallback
             } else {
                 error
             };
-            ui.add(egui::Label::new(RichText::new(reason).size(SMALL).color(theme::AMBER)).wrap());
+            ui.add(egui::Label::new(RichText::new(reason).size(SMALL).color(pal().amber)).wrap());
             if controls::sized_button(ui, s.offline_retry_button, vec2(ui.available_width(), 48.0))
                 .clicked()
             {
@@ -452,7 +457,7 @@ pub fn list_with_options(
         });
         ui.add_space(10.0);
     } else if online && !error.is_empty() && !devices.is_empty() {
-        controls::banner(ui, Icon::Alert, error, theme::RED);
+        controls::banner(ui, Icon::Alert, error, pal().red);
         ui.add_space(10.0);
     }
 
@@ -469,15 +474,15 @@ pub fn list_with_options(
                             let (r, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
                             egui::Spinner::new()
                                 .size(26.0)
-                                .color(theme::ACCENT_LIGHT)
+                                .color(pal().accent_light)
                                 .paint_at(ui, r.shrink(8.0));
                             ui.add_space(8.0);
-                            ui.label(RichText::new(empty_title(lang, kind)).color(theme::TEXT));
+                            ui.label(RichText::new(empty_title(lang, kind)).color(pal().text));
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(empty_body(lang, kind))
                                         .size(SMALL)
-                                        .color(MUTED),
+                                        .color(pal().muted),
                                 )
                                 .wrap(),
                             );
@@ -488,12 +493,12 @@ pub fn list_with_options(
                     card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 10.0;
-                        ui.label(RichText::new(s.offline_empty_title).color(theme::TEXT));
+                        ui.label(RichText::new(s.offline_empty_title).color(pal().text));
                         ui.add(
                             egui::Label::new(
                                 RichText::new(empty_body(lang, kind))
                                     .size(SMALL)
-                                    .color(MUTED),
+                                    .color(pal().muted),
                             )
                             .wrap(),
                         );
@@ -512,7 +517,7 @@ pub fn list_with_options(
                     card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 10.0;
-                        ui.label(RichText::new(empty_title(lang, kind)).color(theme::TEXT));
+                        ui.label(RichText::new(empty_title(lang, kind)).color(pal().text));
                         ui.add(
                             egui::Label::new(
                                 RichText::new(if error.is_empty() {
@@ -521,7 +526,7 @@ pub fn list_with_options(
                                     error.to_owned()
                                 })
                                 .size(SMALL)
-                                .color(theme::AMBER),
+                                .color(pal().amber),
                             )
                             .wrap(),
                         );
@@ -608,16 +613,16 @@ pub fn detail_header(ui: &mut egui::Ui, refreshing: bool) -> DetailAction {
                         r,
                         8.0,
                         if resp.hovered() && !refreshing {
-                            theme::HOVER
+                            pal().hover
                         } else {
-                            SURFACE
+                            pal().surface
                         },
                     );
-                    p.rect_stroke(r, 8.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+                    p.rect_stroke(r, 8.0, Stroke::new(1.0, pal().line), StrokeKind::Inside);
                     if refreshing {
                         egui::Spinner::new()
                             .size(20.0)
-                            .color(MUTED)
+                            .color(pal().muted)
                             .paint_at(ui, r.shrink(14.0));
                     } else {
                         icons::paint_icon(
@@ -627,17 +632,17 @@ pub fn detail_header(ui: &mut egui::Ui, refreshing: bool) -> DetailAction {
                                 vec2(20.0, 20.0),
                             ),
                             Icon::Refresh,
-                            theme::TEXT,
+                            pal().text,
                         );
                         let galley = p.layout_no_wrap(
                             dt.refresh.to_owned(),
                             egui::FontId::proportional(theme::SMALL),
-                            theme::TEXT,
+                            pal().text,
                         );
                         p.galley(
                             egui::pos2(r.left() + 38.0, r.center().y - galley.size().y * 0.5),
                             galley,
-                            theme::TEXT,
+                            pal().text,
                         );
                     }
                 }
@@ -685,7 +690,7 @@ pub fn detail_body(
 ) -> DetailPage {
     let mut page = DetailPage::default();
     if !list_error.is_empty() {
-        controls::banner(ui, Icon::Alert, list_error, theme::RED);
+        controls::banner(ui, Icon::Alert, list_error, pal().red);
         ui.add_space(10.0);
     }
     hero(ui, device, online);
@@ -694,7 +699,7 @@ pub fn detail_body(
     ui.add_space(14.0);
     let blocked = connection_blocked(device, online, connecting);
     if let Some(reason) = blocked {
-        ui.add(egui::Label::new(RichText::new(reason).size(SMALL).color(MUTED)).wrap());
+        ui.add(egui::Label::new(RichText::new(reason).size(SMALL).color(pal().muted)).wrap());
     }
     if !device.current {
         // Both modes need a live host. Viewing settings are local.
@@ -717,7 +722,9 @@ pub fn detail_body(
     }
     if !session_status.is_empty() && blocked != Some(session_status) {
         ui.add_space(10.0);
-        ui.add(egui::Label::new(RichText::new(session_status).size(SMALL).color(MUTED)).wrap());
+        ui.add(
+            egui::Label::new(RichText::new(session_status).size(SMALL).color(pal().muted)).wrap(),
+        );
     }
     page
 }
@@ -750,10 +757,10 @@ fn hero(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     device_status_dot(ui, device, online);
                     if device.current {
-                        chip(ui, "本机", ACCENT_LIGHT);
+                        chip(ui, "本机", pal().accent_light);
                     }
                     if device.shared && !device.owner.is_empty() {
-                        chip(ui, &device.owner, theme::AMBER);
+                        chip(ui, &device.owner, pal().amber);
                     }
                 });
                 let summary = if device.version.is_empty() {
@@ -762,7 +769,8 @@ fn hero(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
                     format!("{} · {}", device.platform, device.version)
                 };
                 ui.add(
-                    egui::Label::new(RichText::new(summary).size(SMALL).color(MUTED)).truncate(),
+                    egui::Label::new(RichText::new(summary).size(SMALL).color(pal().muted))
+                        .truncate(),
                 );
             });
         });

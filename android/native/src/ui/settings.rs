@@ -11,11 +11,12 @@
 //! Pure egui over `ui::transport` types so `tools/ui-preview` renders the
 //! page off-device without the protocol crate.
 
+use crate::ui::theme::pal;
 use egui::{Align, RichText, Stroke, vec2};
 
 use super::controls;
 use super::icons::Icon;
-use super::theme::{self, DISABLED, LINE, MUTED, SMALL, TEXT};
+use super::theme::{self, SMALL};
 use super::transport::{Model, Tier};
 use crate::prefs::FOLLOW_SCREEN_FPS;
 
@@ -101,8 +102,8 @@ pub fn header(ui: &mut egui::Ui, title: &str) -> SettingsAction {
 /// The four-category bar shown below the header: one row, never wrapping.
 pub fn category_bar(ui: &mut egui::Ui, current: &mut Category) -> bool {
     let width = ui.available_width();
-    let gap = 6.0;
-    let segment = ((width - gap * 3.0) / 4.0).max(40.0);
+    let gap = 8.0;
+    let segment = ((width - gap * 3.0) / 4.0).max(48.0);
     let mut changed = false;
     ui.allocate_ui_with_layout(
         vec2(width, theme::CONTROL_HEIGHT),
@@ -116,15 +117,22 @@ pub fn category_bar(ui: &mut egui::Ui, current: &mut Category) -> bool {
                     egui::Button::new(RichText::new(label).size(theme::BODY).color(if picked {
                         egui::Color32::WHITE
                     } else {
-                        TEXT
+                        pal().text
                     }))
                     .min_size(vec2(segment, theme::CONTROL_HEIGHT))
                     .fill(if picked {
-                        theme::ACCENT
+                        pal().primary_fill
                     } else {
-                        theme::SURFACE
+                        pal().surface
                     })
-                    .stroke(Stroke::new(1.0, if picked { theme::ACCENT } else { LINE })),
+                    .stroke(Stroke::new(
+                        if picked { 1.5 } else { 1.0 },
+                        if picked {
+                            pal().border_focus
+                        } else {
+                            pal().line
+                        },
+                    )),
                 );
                 if response.clicked() && !picked {
                     *current = category;
@@ -139,14 +147,14 @@ pub fn category_bar(ui: &mut egui::Ui, current: &mut Category) -> bool {
 
 fn draw_checkmark(painter: &egui::Painter, rect: egui::Rect) {
     let origin = rect.left_center() + vec2(17.0, 0.0);
-    let stroke = Stroke::new(2.0, theme::ACCENT);
+    let stroke = Stroke::new(2.0, pal().checkmark_color());
     painter.line_segment([origin + vec2(-4.0, 0.0), origin + vec2(-0.5, 3.2)], stroke);
     painter.line_segment([origin + vec2(-0.5, 3.2), origin + vec2(5.5, -3.8)], stroke);
 }
 
 fn draw_chevron(painter: &egui::Painter, rect: egui::Rect) {
     let center = rect.right_center() - vec2(15.0, 0.0);
-    let stroke = Stroke::new(1.5, MUTED);
+    let stroke = Stroke::new(1.5, pal().muted);
     painter.line_segment([center + vec2(-2.5, -4.5), center + vec2(2.0, 0.0)], stroke);
     painter.line_segment([center + vec2(2.0, 0.0), center + vec2(-2.5, 4.5)], stroke);
 }
@@ -203,18 +211,20 @@ pub fn menu_row(
         )
     });
     if ui.is_rect_visible(rect) {
-        if selected == Some(true) || (response.hovered() && enabled) {
-            ui.painter().rect_filled(
+        if crate::metrics::menu_row_paints_selection(selected, enabled) {
+            ui.painter()
+                .rect_filled(rect, theme::CONTROL_RADIUS, pal().selection);
+            ui.painter().rect_stroke(
                 rect,
                 theme::CONTROL_RADIUS,
-                if selected == Some(true) {
-                    theme::SELECTION
-                } else {
-                    theme::HOVER
-                },
+                Stroke::new(1.5, pal().border_focus),
+                egui::StrokeKind::Inside,
             );
+        } else if response.hovered() && enabled {
+            ui.painter()
+                .rect_filled(rect, theme::CONTROL_RADIUS, pal().hover);
         }
-        let color = if enabled { TEXT } else { DISABLED };
+        let color = if enabled { pal().text } else { pal().disabled };
         if selected == Some(true) {
             draw_checkmark(ui.painter(), rect);
         }
@@ -223,7 +233,7 @@ pub fn menu_row(
         let detail_galley = ui.painter().layout_job(single_line_job(
             detail,
             SMALL,
-            if enabled { MUTED } else { DISABLED },
+            pal().reason_text(),
             rect.width() * 0.45,
         ));
         let detail_width = if detail.is_empty() {
@@ -247,7 +257,7 @@ pub fn menu_row(
                     rect.center().y - detail_galley.size().y / 2.0,
                 ),
                 detail_galley,
-                if enabled { MUTED } else { DISABLED },
+                pal().reason_text(),
             );
         }
         if more {
@@ -268,7 +278,7 @@ pub fn row_separator(ui: &mut egui::Ui) {
             egui::pos2(cursor.left() + 12.0, y),
             egui::pos2(cursor.right() - 12.0, y),
         ],
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, pal().line),
     );
     ui.add_space(2.0);
 }
@@ -291,6 +301,23 @@ pub fn settings_group(
         });
     ui.add_space(10.0);
 }
+fn switch_toggle_queue_id() -> egui::Id {
+    egui::Id::new("yonder-settings-switch-toggles")
+}
+
+/// Drain switch toggle states queued by `switch_row` during this frame so the
+/// root module can emit `ToggleOn`/`ToggleOff` haptics without `ui/` touching JNI.
+pub fn take_switch_toggles(ctx: &egui::Context) -> Vec<bool> {
+    let id = switch_toggle_queue_id();
+    ctx.data_mut(|d| {
+        let q = d.get_temp::<Vec<bool>>(id).unwrap_or_default();
+        if !q.is_empty() {
+            d.insert_temp(id, Vec::<bool>::new());
+        }
+        q
+    })
+}
+
 /// Touch-sized port of the desktop `switch_row`: the whole row toggles the
 /// switch, label and hint sit on the left, the pill switch on the right.
 pub fn switch_row(
@@ -307,7 +334,7 @@ pub fn switch_row(
     let label_galley = ui.painter().layout(
         label.to_owned(),
         egui::FontId::proportional(theme::BODY),
-        if enabled { TEXT } else { DISABLED },
+        if enabled { pal().text } else { pal().disabled },
         text_width,
     );
     let hint_galley = if hint.is_empty() {
@@ -316,7 +343,7 @@ pub fn switch_row(
         Some(ui.painter().layout(
             hint.to_owned(),
             egui::FontId::proportional(SMALL),
-            if enabled { MUTED } else { DISABLED },
+            pal().reason_text(),
             text_width,
         ))
     };
@@ -336,6 +363,12 @@ pub fn switch_row(
     if enabled && response.clicked() {
         *value = !*value;
         response.mark_changed();
+        let id = switch_toggle_queue_id();
+        ui.ctx().data_mut(|d| {
+            let mut q = d.get_temp::<Vec<bool>>(id).unwrap_or_default();
+            q.push(*value);
+            d.insert_temp(id, q);
+        });
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, label)
@@ -343,20 +376,20 @@ pub fn switch_row(
     if ui.is_rect_visible(rect) {
         if enabled && response.hovered() {
             ui.painter()
-                .rect_filled(rect, theme::CONTROL_RADIUS, theme::HOVER);
+                .rect_filled(rect, theme::CONTROL_RADIUS, pal().hover);
         }
         let top = rect.top() + 10.0;
         let label_h = label_galley.size().y;
         ui.painter().galley(
             egui::pos2(rect.left() + 12.0, top),
             label_galley,
-            if enabled { TEXT } else { DISABLED },
+            if enabled { pal().text } else { pal().disabled },
         );
         if let Some(hg) = hint_galley {
             ui.painter().galley(
                 egui::pos2(rect.left() + 12.0, top + label_h + 4.0),
                 hg,
-                if enabled { MUTED } else { DISABLED },
+                pal().reason_text(),
             );
         }
         let track = egui::Rect::from_center_size(
@@ -364,17 +397,17 @@ pub fn switch_row(
             track_size,
         );
         let track_color = if !enabled {
-            theme::LINE
+            pal().line
         } else if *value {
-            theme::ACCENT
+            pal().primary_fill
         } else {
-            theme::HOVER
+            pal().hover
         };
         ui.painter().rect_filled(track, 12.0, track_color);
         ui.painter().rect_stroke(
             track,
             12.0,
-            Stroke::new(1.0, LINE),
+            Stroke::new(1.0, pal().line),
             egui::StrokeKind::Inside,
         );
         let center = egui::pos2(
@@ -391,7 +424,7 @@ pub fn switch_row(
             if enabled || *value {
                 egui::Color32::WHITE
             } else {
-                theme::MUTED
+                pal().muted
             },
         );
     }
@@ -412,10 +445,16 @@ pub fn form_row(ui: &mut egui::Ui, label: &str, hint: &str, content: impl FnOnce
                 ui.label(
                     RichText::new(label)
                         .size(theme::BODY)
-                        .color(if ui.is_enabled() { TEXT } else { DISABLED }),
+                        .color(if ui.is_enabled() {
+                            pal().text
+                        } else {
+                            pal().disabled
+                        }),
                 );
                 if !hint.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(hint).size(SMALL).color(MUTED)).wrap());
+                    ui.add(
+                        egui::Label::new(RichText::new(hint).size(SMALL).color(pal().muted)).wrap(),
+                    );
                 }
             },
         );
@@ -526,7 +565,7 @@ pub(crate) fn rate_editor(
                 egui::Label::new(
                     RichText::new(unit.trim())
                         .size(theme::SMALL)
-                        .color(theme::MUTED),
+                        .color(pal().muted),
                 ),
             );
             let more = ui.add_enabled(*value < max, step("+")).clicked();
@@ -572,7 +611,7 @@ pub(crate) fn rate_editor(
                     egui::Align2::LEFT_CENTER,
                     text,
                     egui::FontId::proportional(theme::TINY),
-                    if is_err { theme::RED } else { theme::MUTED },
+                    if is_err { pal().red } else { pal().muted },
                 );
             }
         });
@@ -596,51 +635,79 @@ pub(crate) fn rate_editor(
 }
 
 fn rate_presets(ui: &mut egui::Ui, value: &mut u32, choices: &[u32], max: u32) {
+    let items: Vec<u32> = choices.iter().copied().filter(|&p| p <= max).collect();
+    if items.is_empty() {
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
-        let gap = 6.0;
+        let gap = 8.0;
         ui.spacing_mut().item_spacing = vec2(gap, gap);
-        let available = ui.available_width() + gap;
-        let columns = if available >= choices.len() as f32 * (theme::CONTROL_HEIGHT + gap) {
-            choices.len()
-        } else {
-            3
-        };
-        let width = (available / columns as f32 - gap)
+        let avail = ui.available_width();
+        let columns = crate::metrics::grid_columns(avail, 48.0, gap, 4).min(items.len());
+        let width = crate::metrics::cell_width(avail, columns, gap)
             .floor()
-            .max(theme::CONTROL_HEIGHT);
-        for &preset in choices.iter().filter(|&&preset| preset <= max) {
+            .max(48.0);
+        for &preset in &items {
             let label = if preset == 0 {
                 "自动".to_owned()
             } else {
                 preset.to_string()
             };
-            let (rect, response) =
-                ui.allocate_exact_size(vec2(width, theme::CONTROL_HEIGHT), egui::Sense::click());
+            let (rect, response) = ui.allocate_exact_size(
+                vec2(width, theme::CONTROL_HEIGHT.max(48.0)),
+                egui::Sense::click(),
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::Button,
+                    ui.is_enabled(),
+                    preset == *value,
+                    &label,
+                )
+            });
             let picked = preset == *value;
             if ui.is_rect_visible(rect) {
                 ui.painter().rect_filled(
                     rect,
                     theme::CONTROL_RADIUS,
                     if picked {
-                        theme::ACCENT
+                        pal().primary_fill
                     } else {
-                        theme::SURFACE
+                        pal().surface
                     },
                 );
                 ui.painter().rect_stroke(
                     rect,
                     theme::CONTROL_RADIUS,
-                    Stroke::new(1.0, if picked { theme::ACCENT } else { LINE }),
+                    Stroke::new(
+                        if picked { 1.5 } else { 1.0 },
+                        if picked {
+                            pal().border_focus
+                        } else {
+                            pal().line
+                        },
+                    ),
                     egui::StrokeKind::Inside,
                 );
-                let color = if picked { egui::Color32::WHITE } else { TEXT };
-                let galley = ui.painter().layout_no_wrap(
-                    label.clone(),
-                    egui::FontId::proportional(SMALL.max(13.0)),
+                let color = if picked {
+                    egui::Color32::WHITE
+                } else {
+                    pal().text
+                };
+                let galley = ui.painter().layout_job(single_line_job(
+                    &label,
+                    SMALL.max(13.0),
+                    color,
+                    (rect.width() - 10.0).max(8.0),
+                ));
+                ui.painter().with_clip_rect(rect).galley(
+                    egui::pos2(
+                        rect.center().x - galley.size().x * 0.5,
+                        rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
                     color,
                 );
-                ui.painter()
-                    .galley(rect.center() - galley.size() / 2.0, galley, color);
             }
             if response.clicked() {
                 *value = preset;
@@ -679,7 +746,7 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
     let (effective, effective_fps, max_mbps) =
         (view.effective, view.effective_fps, view.max_mbps.max(1));
     if !view.error.is_empty() {
-        controls::banner(ui, Icon::Alert, &view.error, theme::RED);
+        controls::banner(ui, Icon::Alert, &view.error, pal().red);
         ui.add_space(8.0);
     }
 
@@ -748,7 +815,7 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
             ui.label(
                 RichText::new("开启「编码」页的 4:4:4 软解后可选无损")
                     .size(theme::TINY)
-                    .color(MUTED),
+                    .color(pal().muted),
             );
         }
     });
@@ -806,7 +873,7 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
                 RichText::new(&view.link)
                     .size(SMALL)
                     .monospace()
-                    .color(TEXT),
+                    .color(pal().text),
             )
             .wrap(),
         );
@@ -820,7 +887,7 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
                 egui::Label::new(
                     RichText::new(view.copy_note.as_str())
                         .size(SMALL)
-                        .color(MUTED),
+                        .color(pal().muted),
                 )
                 .wrap(),
             );
@@ -1058,7 +1125,9 @@ mod page_tests {
                     text.galley.job.text.clone(),
                     text.pos + text.galley.rect.center().to_vec2(),
                 )),
-                Shape::Rect(rect) if rect.fill == theme::ACCENT => self.selected.push(rect.rect),
+                Shape::Rect(rect) if rect.fill == pal().primary_fill => {
+                    self.selected.push(rect.rect)
+                }
                 _ => {}
             }
         }
@@ -1366,10 +1435,10 @@ mod page_tests {
         let height = render(&ctx, &mut model, &view, vec![]).height;
         // The same page, with a paragraph under each card, came to 1419 pt in
         // the preview: the sentences cost more than the controls they explain.
-        // The readouts beside the headings bring it under 1150; this keeps it
-        // there.
+        // W-13 raised touch minimum height from 46 to 48 dp (+2 pt on each
+        // button row, ~+8 pt total on this page); keep a tight 1170 pt budget.
         assert!(
-            height <= 1150.0,
+            height <= 1170.0,
             "the settings page came out {height} pt tall at phone width: \
              a sentence under a card costs more room than the card's own controls"
         );
@@ -1441,5 +1510,336 @@ mod page_tests {
         nf::request_commit(&ctx, &fps_key);
         render(&ctx, &mut model, &view, vec![]);
         assert_eq!(model.fps, 72, "explicit commit writes the preserved draft");
+    }
+}
+
+#[cfg(test)]
+mod w13_settings_tests {
+    use super::*;
+    use crate::metrics::{rects_meet_gap, target_meets_minimum};
+    use egui::{Color32, Pos2, Rect, Shape, vec2};
+
+    fn run_two(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+        mut f: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| f(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    fn walk_rects(s: &Shape, v: &mut Vec<Rect>) {
+        match s {
+            Shape::Vec(items) => {
+                for i in items {
+                    walk_rects(i, v);
+                }
+            }
+            Shape::Rect(r) if r.fill.a() > 0 => v.push(r.rect),
+            _ => {}
+        }
+    }
+
+    fn height_rects(out: &egui::FullOutput, h: f32) -> Vec<Rect> {
+        let mut all = Vec::new();
+        for c in &out.shapes {
+            walk_rects(&c.shape, &mut all);
+        }
+        let mut out_r: Vec<Rect> = Vec::new();
+        for r in all {
+            if (r.height() - h).abs() < 0.05 && !out_r.contains(&r) {
+                out_r.push(r);
+            }
+        }
+        out_r
+    }
+
+    fn walk_text_colors(s: &Shape, out_t: &mut Vec<(String, Color32, Rect)>) {
+        match s {
+            Shape::Vec(items) => {
+                for i in items {
+                    walk_text_colors(i, out_t);
+                }
+            }
+            Shape::Text(t) => {
+                let col = t
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|sec| sec.format.color)
+                    .unwrap_or(Color32::WHITE);
+                out_t.push((
+                    t.galley.job.text.clone(),
+                    col,
+                    Rect::from_min_size(t.pos, t.galley.size()),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    fn texts_with_colors(out: &egui::FullOutput) -> Vec<(String, Color32, Rect)> {
+        let mut v = Vec::new();
+        for c in &out.shapes {
+            walk_text_colors(&c.shape, &mut v);
+        }
+        v
+    }
+
+    #[test]
+    fn rate_presets_grid_3_or_4_columns_all_48_and_gap_8() {
+        for avail in [180.0, 200.0, 260.0, 300.0, 360.0] {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            let mut value = 60u32;
+            let mut out = None;
+            for _ in 0..2 {
+                let o = run_two(&ctx, vec2(avail, 500.0), vec![], |ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    ui.set_max_width(avail);
+                    rate_presets(ui, &mut value, &[0, 30, 60, 90, 144], 144);
+                });
+                out = Some(o);
+            }
+            let rects = height_rects(out.as_ref().unwrap(), 48.0);
+            assert_eq!(rects.len(), 5, "5 fps presets rendered at width {avail}");
+            for r in &rects {
+                assert!(
+                    target_meets_minimum(r.width(), r.height(), false),
+                    "preset {r:?}"
+                );
+            }
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    let a = rects[i];
+                    let b = rects[j];
+                    assert!(
+                        rects_meet_gap(
+                            a.left(),
+                            a.top(),
+                            a.right(),
+                            a.bottom(),
+                            b.left(),
+                            b.top(),
+                            b.right(),
+                            b.bottom(),
+                            8.0
+                        ),
+                        "preset gap <8: {a:?} vs {b:?} at width {avail}"
+                    );
+                }
+            }
+            let min_left = rects.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+            let first_row: Vec<&Rect> = rects
+                .iter()
+                .filter(|r| (r.left() - min_left).abs() < 200.0)
+                .collect();
+            let _ = first_row;
+            // Count items sharing the topmost row.
+            let min_top = rects.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+            let top_count = rects
+                .iter()
+                .filter(|r| (r.top() - min_top).abs() < 1.0)
+                .count();
+            if avail >= 200.0 {
+                assert!(
+                    (3..=4).contains(&top_count),
+                    "3-4 columns expected at {avail}, got {top_count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn menu_row_disabled_reason_and_selection_guard_and_checkmark() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let pal = pal();
+        // Disabled + selected must NOT paint selection fill; detail stays muted.
+        let out = run_two(&ctx, vec2(360.0, 200.0), vec![], |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let _ = menu_row(
+                ui,
+                "不可用选项",
+                "不可用原因说明文字",
+                Some(true),
+                false,
+                false,
+            );
+            let _ = menu_row(ui, "可用选项", "当前值详情", Some(true), true, false);
+            let _ = menu_row(ui, "普通禁用行", "禁用原因文字", None, false, false);
+        });
+        let rows_fills: Vec<(Color32, Rect)> = {
+            let mut rects = Vec::new();
+            walk_rects_list(&out, &mut rects);
+            rects
+        };
+        // At least enabled selected row paints selection; disabled selected does not add extra selection fills.
+        let sel_count = rows_fills
+            .iter()
+            .filter(|(c, _)| *c == pal.selection)
+            .count();
+        assert_eq!(
+            sel_count, 1,
+            "only enabled selected row paints SELECTION fill, got {rows_fills:?}"
+        );
+        let ts = texts_with_colors(&out);
+        for needle in ["不可用原因说明文字", "当前值详情", "禁用原因文字"] {
+            let (_, col, _) = ts
+                .iter()
+                .find(|(t, _, _)| t.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}: {ts:?}"));
+            assert_eq!(
+                *col,
+                pal.reason_text(),
+                "detail {needle} uses muted reason color"
+            );
+            assert_ne!(*col, pal.disabled);
+        }
+        // Checkmark stroke uses checkmark_color() (accent_text).
+        let mut strokes = Vec::new();
+        for c in &out.shapes {
+            collect_line_strokes(&c.shape, &mut strokes);
+        }
+        assert!(
+            strokes.iter().any(|s| s.color == pal.checkmark_color()),
+            "selected checkmark uses accent_text color"
+        );
+    }
+
+    fn walk_rects_list(out: &egui::FullOutput, v: &mut Vec<(Color32, Rect)>) {
+        fn rec(s: &Shape, v: &mut Vec<(Color32, Rect)>) {
+            match s {
+                Shape::Vec(items) => {
+                    for i in items {
+                        rec(i, v);
+                    }
+                }
+                Shape::Rect(r) if r.fill.a() > 0 => v.push((r.fill, r.rect)),
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            rec(&c.shape, v);
+        }
+    }
+
+    fn collect_line_strokes(s: &Shape, out_s: &mut Vec<Stroke>) {
+        match s {
+            Shape::Vec(items) => {
+                for i in items {
+                    collect_line_strokes(i, out_s);
+                }
+            }
+            Shape::LineSegment { stroke, .. } => out_s.push(*stroke),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn switch_row_disabled_hint_muted_and_toggle_queue_emits_on_off() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let pal = pal();
+        let mut v_off = false;
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(run_two(&ctx, vec2(360.0, 200.0), vec![], |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let _ = switch_row(ui, "禁用开关", "禁用原因说明", &mut v_off, false);
+            }));
+        }
+        let ts = texts_with_colors(out.as_ref().unwrap());
+        let (_, col, _) = ts
+            .iter()
+            .find(|(t, _, _)| t.contains("禁用原因说明"))
+            .expect("hint text");
+        assert_eq!(*col, pal.reason_text());
+
+        // Enabled switch: tap row center via pointer press/release -> queue [true], then [false].
+        let mut val = false;
+        let mut center = Pos2::ZERO;
+        for _ in 0..2 {
+            center = Pos2::ZERO;
+            let _ = run_two(&ctx, vec2(360.0, 200.0), vec![], |ui| {
+                let r = switch_row(ui, "开关", "", &mut val, true);
+                center = r.rect.center();
+            });
+        }
+        assert!(center != Pos2::ZERO);
+        let _ = take_switch_toggles(&ctx); // drain any warmup residue
+        for expected in [true, false] {
+            let _ = run_two(
+                &ctx,
+                vec2(360.0, 200.0),
+                vec![egui::Event::PointerMoved(center)],
+                |ui| {
+                    let _ = switch_row(ui, "开关", "", &mut val, true);
+                },
+            );
+            let down = egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let up = egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = run_two(&ctx, vec2(360.0, 200.0), vec![down], |ui| {
+                let _ = switch_row(ui, "开关", "", &mut val, true);
+            });
+            let _ = run_two(&ctx, vec2(360.0, 200.0), vec![up], |ui| {
+                let _ = switch_row(ui, "开关", "", &mut val, true);
+            });
+            assert_eq!(take_switch_toggles(&ctx), vec![expected]);
+            assert_eq!(take_switch_toggles(&ctx), Vec::<bool>::new());
+        }
+        assert!(!val);
+    }
+
+    #[test]
+    fn nav_row_narrow_title_and_value_never_overlap() {
+        for w in [280.0, 320.0, 360.0] {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            let out = run_two(&ctx, vec2(w, 200.0), vec![], |ui| {
+                let _ = controls::nav_row(
+                    ui,
+                    Icon::Refresh,
+                    "超长的设置项标题名称用来挤压空间",
+                    "",
+                    "超级长的右侧数值详情文本",
+                );
+            });
+            let ts = texts_with_colors(&out);
+            let mut rects: Vec<Rect> = ts.iter().map(|(_, _, r)| *r).collect();
+            assert!(rects.len() >= 2, "title and value galleys present");
+            let row_right = w - 12.0; // page/child fills width w in root ui? root ui available_width == w
+            rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+            let first = rects[0];
+            let last = *rects.last().unwrap();
+            assert!(
+                first.right() <= last.left() + 0.5,
+                "nav_row texts overlap at {w}: {rects:?}"
+            );
+            assert!(
+                last.right() <= w + 0.5,
+                "nav_row value overflows row at {w}: {rects:?}"
+            );
+            let _ = row_right;
+        }
     }
 }

@@ -141,6 +141,9 @@ pub struct Preferences {
     /// Playback volume in percent (0..=200, 100 = unity gain).
     pub audio_volume: u8,
     pub audio_muted: bool,
+    /// Keep playing remote audio after the app leaves the foreground. Off by
+    /// default: backgrounding suspends playback and abandons audio focus.
+    pub background_audio: bool,
     /// Automatic clipboard synchronisation (text and images).
     pub clipboard_sync: bool,
     /// Synchronise clipboard file lists where the host permits files.
@@ -212,6 +215,7 @@ impl Default for Preferences {
             secure_keyboard_compat: false,
             audio_volume: 100,
             audio_muted: false,
+            background_audio: false,
             clipboard_sync: true,
             clipboard_files: true,
             lossless444: false,

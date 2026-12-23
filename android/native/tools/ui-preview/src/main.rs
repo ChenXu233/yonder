@@ -40,6 +40,12 @@ mod login_strings;
 #[path = "../../../src/i18n/mod.rs"]
 mod i18n;
 
+#[path = "../../../src/contrast.rs"]
+mod contrast;
+
+#[path = "../../../src/metrics.rs"]
+mod metrics;
+
 /// How many frames a shot is laid out over. More than the two a static page
 /// needs, so a state that animates in or out settles before it is saved.
 const PASSES: usize = 6;
@@ -592,6 +598,7 @@ fn devices_page(ui: &mut egui::Ui, state: &mut State) {
         });
     });
     w12_preview_overlays(ui);
+    w13_preview_overlays(ui);
 }
 
 /// Offscreen W-12 preview sanity calls so notice cards, clipboard cards and all
@@ -1095,3 +1102,52 @@ fn install_cjk_font(ctx: &egui::Context) {
 /// Keeps the vertex type in scope for readers of the rasteriser.
 #[allow(dead_code)]
 fn _vertex_type(_: &Vertex) {}
+
+/// Offscreen W-13 preview sanity calls so audio badges and palette helpers are
+/// compiled and exercised into the preview binary without altering shots.
+fn w13_preview_overlays(ui: &mut egui::Ui) {
+    ui::viewer::set_audio_badges_input(
+        ui.ctx(),
+        ui::viewer::AudioBadgesInput {
+            mic_on: true,
+            mic_starting: false,
+            mic_waiting_perm: false,
+            muted: true,
+            zh: true,
+        },
+    );
+    let input = ui::viewer::audio_badges_input(ui.ctx());
+    let items = ui::viewer::viewer_audio_badges(&input);
+    let hud = ui::layout::Layout::new(ui::layout::Input {
+        area: Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 600.0)),
+        size: Vec2::new(1920.0, 1080.0),
+        chrome: true,
+        tools: 4,
+        sheet: None,
+        sheet_height: 300.0,
+    });
+    let rects = ui::viewer::viewer_audio_badge_rects(&hud, None, None, &[], &items);
+    let mut off = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
+        Pos2::new(-4000.0, -4000.0),
+        Vec2::new(500.0, 500.0),
+    )));
+    off.set_clip_rect(Rect::from_min_size(
+        Pos2::new(-4000.0, -4000.0),
+        Vec2::new(500.0, 500.0),
+    ));
+    for (it, r) in items.iter().zip(rects.iter()) {
+        let shifted = r.translate(egui::vec2(-4000.0, -4000.0));
+        let _ = ui::viewer::paint_audio_badge(&mut off, shifted, it);
+    }
+    let p = ui::theme::pal();
+    let _ = p.primary_button_text();
+    let _ = ui::settings::take_switch_toggles(ui.ctx());
+    use ui::gesture::Haptic;
+    let _ = [
+        Haptic::Confirm,
+        Haptic::Reject,
+        Haptic::ToggleOn,
+        Haptic::ToggleOff,
+        Haptic::KeyRelease,
+    ];
+}

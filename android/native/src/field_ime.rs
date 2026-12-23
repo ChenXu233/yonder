@@ -9,6 +9,7 @@
 //! Events from Java arrive as newline-delimited strings with Base64 text
 //! payloads; parsing and conversion are pure functions tested on the host.
 
+use crate::ui::theme::pal;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use egui::{Event, ImeEvent, Key, Modifiers};
@@ -417,28 +418,26 @@ impl LocalIme {
             .fixed_pos(anchor)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
-                    .fill(egui::Color32::from_rgb(31, 37, 47))
+                    .fill(pal().surface)
                     .corner_radius(10.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             let paste = ui.add(
                                 egui::Button::new(
                                     egui::RichText::new("粘贴")
                                         .size(14.0)
-                                        .color(egui::Color32::from_rgb(130, 220, 213)),
+                                        .color(pal().accent_text),
                                 )
                                 .frame(false)
-                                .min_size(egui::vec2(48.0, 36.0)),
+                                .min_size(egui::vec2(48.0, 48.0)),
                             );
                             let all = ui.add(
                                 egui::Button::new(
-                                    egui::RichText::new("全选")
-                                        .size(14.0)
-                                        .color(egui::Color32::from_rgb(200, 208, 220)),
+                                    egui::RichText::new("全选").size(14.0).color(pal().text),
                                 )
                                 .frame(false)
-                                .min_size(egui::vec2(48.0, 36.0)),
+                                .min_size(egui::vec2(48.0, 48.0)),
                             );
                             (paste.clicked(), all.clicked())
                         })

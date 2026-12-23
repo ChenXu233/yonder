@@ -4,6 +4,7 @@
 //! imports crate-root modules (`crate::notices`, JNI, etc.); root `lib.rs` maps
 //! `NoticeQueue` entries into [`UiNoticeItem`] and maps events back to actions.
 
+use crate::ui::theme::pal;
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use super::layout::Layout;
@@ -138,9 +139,9 @@ pub fn clipboard_overlay_model(ctx: &egui::Context) -> Option<ClipboardOverlayMo
 
 fn level_color(level: UiNoticeLevel) -> Color32 {
     match level {
-        UiNoticeLevel::Info => theme::ACCENT_LIGHT,
-        UiNoticeLevel::Warning => theme::AMBER,
-        UiNoticeLevel::Error => theme::RED,
+        UiNoticeLevel::Info => pal().accent_light,
+        UiNoticeLevel::Warning => pal().amber,
+        UiNoticeLevel::Error => pal().red,
     }
 }
 
@@ -339,18 +340,18 @@ fn paint_button_at(ui: &egui::Ui, id: egui::Id, rect: Rect, label: &str, enabled
     });
     if ui.is_rect_visible(rect) {
         let fill = if !enabled {
-            theme::SURFACE
+            pal().surface
         } else if response.is_pointer_button_down_on() {
-            theme::ACTIVE
+            pal().active
         } else if response.hovered() {
-            theme::HOVER
+            pal().hover
         } else {
-            theme::HOVER.gamma_multiply(0.85)
+            pal().hover.gamma_multiply(0.85)
         };
         let p = ui.painter();
         p.rect_filled(rect, 8.0, fill);
-        p.rect_stroke(rect, 8.0, Stroke::new(1.0, theme::LINE), StrokeKind::Inside);
-        let fg = if enabled { theme::TEXT } else { theme::MUTED };
+        p.rect_stroke(rect, 8.0, Stroke::new(1.0, pal().line), StrokeKind::Inside);
+        let fg = if enabled { pal().text } else { pal().muted };
         let galley = p.layout(
             label.to_owned(),
             FontId::proportional(theme::SMALL),
@@ -377,10 +378,10 @@ fn paint_close_x(ui: &egui::Ui, id: egui::Id, rect: Rect, label: &str) -> bool {
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if response.hovered() || response.is_pointer_button_down_on() {
-            p.rect_filled(rect, 8.0, theme::HOVER);
+            p.rect_filled(rect, 8.0, pal().hover);
         }
         let inner = rect.shrink(15.0);
-        let stroke = Stroke::new(2.0, theme::TEXT);
+        let stroke = Stroke::new(2.0, pal().text);
         p.line_segment([inner.left_top(), inner.right_bottom()], stroke);
         p.line_segment([inner.left_bottom(), inner.right_top()], stroke);
     }
@@ -395,18 +396,13 @@ pub fn paint_notice_card(ui: &mut egui::Ui, rect: Rect, item: &UiNoticeItem) -> 
     }
     let p = ui.painter().with_clip_rect(rect);
     let accent = level_color(item.level);
-    p.rect_filled(rect, 10.0, theme::SURFACE);
+    p.rect_filled(rect, 10.0, pal().surface);
     p.rect_filled(
         Rect::from_min_max(rect.left_top(), pos2(rect.left() + 4.0, rect.bottom())),
         2.0,
         accent,
     );
-    p.rect_stroke(
-        rect,
-        10.0,
-        Stroke::new(1.0, theme::LINE),
-        StrokeKind::Inside,
-    );
+    p.rect_stroke(rect, 10.0, Stroke::new(1.0, pal().line), StrokeKind::Inside);
 
     let x_rect = Rect::from_min_size(
         pos2(rect.right() - MIN_TOUCH - 4.0, rect.top() + 4.0),
@@ -441,13 +437,13 @@ pub fn paint_notice_card(ui: &mut egui::Ui, rect: Rect, item: &UiNoticeItem) -> 
         0.0,
         egui::TextFormat {
             font_id: FontId::proportional(theme::SMALL),
-            color: theme::TEXT,
+            color: pal().text,
             ..Default::default()
         },
     );
     job.wrap.max_width = text_rect.width().max(16.0);
     let galley = p.layout_job(job);
-    p.galley(text_rect.left_top(), galley, theme::TEXT);
+    p.galley(text_rect.left_top(), galley, pal().text);
 
     if item.has_buttons() {
         let band_top = rect.top() + 56.0;
@@ -480,7 +476,7 @@ pub fn paint_notice_card(ui: &mut egui::Ui, rect: Rect, item: &UiNoticeItem) -> 
                     .layout_no_wrap(
                         item.action_label.to_owned(),
                         FontId::proportional(theme::SMALL),
-                        theme::TEXT,
+                        pal().text,
                     )
                     .size()
                     .x;
@@ -525,7 +521,7 @@ pub fn paint_notice_card(ui: &mut egui::Ui, rect: Rect, item: &UiNoticeItem) -> 
                                 egui::Label::new(
                                     RichText::new(item.detail.as_deref().unwrap_or_default())
                                         .size(theme::TINY)
-                                        .color(theme::TEXT),
+                                        .color(pal().text),
                                 )
                                 .wrap()
                                 .selectable(true),
@@ -549,13 +545,8 @@ pub fn paint_clipboard_overlay(
         return events;
     }
     let p = ui.painter().with_clip_rect(rect);
-    p.rect_filled(rect, 10.0, theme::SURFACE);
-    p.rect_stroke(
-        rect,
-        10.0,
-        Stroke::new(1.0, theme::LINE),
-        StrokeKind::Inside,
-    );
+    p.rect_filled(rect, 10.0, pal().surface);
+    p.rect_stroke(rect, 10.0, Stroke::new(1.0, pal().line), StrokeKind::Inside);
 
     let close_rect = Rect::from_min_size(
         pos2(rect.right() - MIN_TOUCH - 4.0, rect.top() + 4.0),
@@ -579,7 +570,7 @@ pub fn paint_clipboard_overlay(
         });
         if ui.is_rect_visible(rect) {
             if resp.hovered() {
-                p.rect_filled(rect.shrink(1.0), 10.0, theme::HOVER);
+                p.rect_filled(rect.shrink(1.0), 10.0, pal().hover);
             }
             let frac = model.progress_frac.clamp(0.0, 1.0);
             if model.active_download && frac > 0.0 {
@@ -590,7 +581,7 @@ pub fn paint_clipboard_overlay(
                         rect.bottom() - 3.0,
                     ),
                 );
-                p.rect_filled(bar, 1.0, theme::ACCENT);
+                p.rect_filled(bar, 1.0, pal().accent);
             }
             let text_rect = Rect::from_min_max(
                 pos2(rect.left() + 12.0, rect.top()),
@@ -599,7 +590,7 @@ pub fn paint_clipboard_overlay(
             let galley = p.layout(
                 model.capsule_text.clone(),
                 FontId::proportional(theme::SMALL),
-                theme::TEXT,
+                pal().text,
                 text_rect.width().max(16.0),
             );
             p.galley(
@@ -608,7 +599,7 @@ pub fn paint_clipboard_overlay(
                     (text_rect.center().y - galley.size().y * 0.5).max(rect.top() + 2.0),
                 ),
                 galley,
-                theme::TEXT,
+                pal().text,
             );
         }
         if paint_close_x(
@@ -632,12 +623,12 @@ pub fn paint_clipboard_overlay(
     let title_galley = p.layout_no_wrap(
         model.title.clone(),
         FontId::proportional(theme::SECTION),
-        theme::TEXT,
+        pal().text,
     );
     p.galley(
         title_rect.left_center() - vec2(0.0, title_galley.size().y * 0.5),
         title_galley,
-        theme::TEXT,
+        pal().text,
     );
     if paint_close_x(
         ui,
@@ -676,11 +667,11 @@ pub fn paint_clipboard_overlay(
                         });
                     };
                     if let Some(summary) = &model.offer_summary {
-                        ui.add(egui::Label::new(RichText::new(summary).color(theme::TEXT)).wrap());
+                        ui.add(egui::Label::new(RichText::new(summary).color(pal().text)).wrap());
                         for line in &model.offer_lines {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(line).size(theme::TINY).color(theme::MUTED),
+                                    RichText::new(line).size(theme::TINY).color(pal().muted),
                                 )
                                 .wrap(),
                             );
@@ -690,7 +681,7 @@ pub fn paint_clipboard_overlay(
                             if ui
                                 .add_sized(
                                     [bw, MIN_TOUCH],
-                                    egui::Button::new(model.download_label).fill(theme::HOVER),
+                                    egui::Button::new(model.download_label).fill(pal().hover),
                                 )
                                 .clicked()
                             {
@@ -700,7 +691,7 @@ pub fn paint_clipboard_overlay(
                             if ui
                                 .add_sized(
                                     [bw2, MIN_TOUCH],
-                                    egui::Button::new(model.dismiss_offer_label).fill(theme::HOVER),
+                                    egui::Button::new(model.dismiss_offer_label).fill(pal().hover),
                                 )
                                 .clicked()
                             {
@@ -714,18 +705,16 @@ pub fn paint_clipboard_overlay(
                                 .show_percentage(),
                         );
                         ui.add(
-                            egui::Label::new(
-                                RichText::new(&model.progress_text).color(theme::TEXT),
-                            )
-                            .wrap(),
+                            egui::Label::new(RichText::new(&model.progress_text).color(pal().text))
+                                .wrap(),
                         );
                     } else if let Some(msg) = &model.message_text {
-                        ui.add(egui::Label::new(RichText::new(msg).color(theme::TEXT)).wrap());
+                        ui.add(egui::Label::new(RichText::new(msg).color(pal().text)).wrap());
                     }
                     if let Some(err) = &model.error_text {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("{}: {err}", model.title)).color(theme::RED),
+                                RichText::new(format!("{}: {err}", model.title)).color(pal().red),
                             )
                             .wrap(),
                         );
@@ -736,7 +725,7 @@ pub fn paint_clipboard_overlay(
                             if ui
                                 .add_sized(
                                     [bw, MIN_TOUCH],
-                                    egui::Button::new(model.minimize_label).fill(theme::HOVER),
+                                    egui::Button::new(model.minimize_label).fill(pal().hover),
                                 )
                                 .clicked()
                             {
@@ -747,7 +736,7 @@ pub fn paint_clipboard_overlay(
                                 .add_sized(
                                     [bw2, MIN_TOUCH],
                                     egui::Button::new(model.cancel_download_label)
-                                        .fill(theme::HOVER),
+                                        .fill(pal().hover),
                                 )
                                 .clicked()
                             {
@@ -759,7 +748,7 @@ pub fn paint_clipboard_overlay(
                             if ui
                                 .add_sized(
                                     [ui.available_width().max(48.0), MIN_TOUCH],
-                                    egui::Button::new(model.minimize_label).fill(theme::HOVER),
+                                    egui::Button::new(model.minimize_label).fill(pal().hover),
                                 )
                                 .clicked()
                             {
@@ -771,7 +760,7 @@ pub fn paint_clipboard_overlay(
                         if ui
                             .add_sized(
                                 [ui.available_width().max(48.0), MIN_TOUCH],
-                                egui::Button::new(model.pull_label).fill(theme::HOVER),
+                                egui::Button::new(model.pull_label).fill(pal().hover),
                             )
                             .clicked()
                         {
@@ -782,7 +771,7 @@ pub fn paint_clipboard_overlay(
                         egui::Label::new(
                             RichText::new(model.hint_text)
                                 .size(theme::TINY)
-                                .color(theme::MUTED),
+                                .color(pal().muted),
                         )
                         .wrap(),
                     );

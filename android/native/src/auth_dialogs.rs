@@ -6,6 +6,7 @@
 //! positions therefore never move when probe results, pin state or error text
 //! change, and every touch target is >=48dp.
 
+use crate::ui::theme::pal;
 use eframe::egui;
 use egui::{Align, Align2, Color32, Layout, Order, RichText, Sense, Stroke, vec2};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,8 +45,8 @@ pub(crate) fn clear_password_undoer(ctx: &egui::Context) {
 
 fn dialog_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(ui::theme::SURFACE)
-        .stroke(Stroke::new(1.0, ui::theme::LINE))
+        .fill(pal().surface)
+        .stroke(Stroke::new(1.0, pal().line))
         .corner_radius(ui::theme::PANEL_RADIUS)
         .inner_margin(egui::Margin::symmetric(18, 16))
 }
@@ -71,7 +72,7 @@ fn modal_title(ui: &mut egui::Ui, title: &str) {
                     RichText::new(title)
                         .size(ui::theme::DIALOG_TITLE - 2.0)
                         .strong()
-                        .color(ui::theme::TEXT),
+                        .color(pal().text),
                 )
                 .truncate(),
             )
@@ -136,15 +137,11 @@ fn controls_button(
     primary: bool,
 ) -> egui::Response {
     let fill = if primary {
-        ui::theme::ACCENT
+        pal().primary_fill
     } else {
-        ui::theme::SIDEBAR
+        pal().sidebar
     };
-    let text_color = if primary {
-        Color32::WHITE
-    } else {
-        ui::theme::TEXT
-    };
+    let text_color = if primary { Color32::WHITE } else { pal().text };
     let response = ui.add_sized(
         size,
         egui::Button::new(
@@ -154,7 +151,14 @@ fn controls_button(
                 .strong(),
         )
         .fill(fill)
-        .stroke(Stroke::new(1.0, ui::theme::LINE))
+        .stroke(Stroke::new(
+            1.0,
+            if primary {
+                pal().border_focus
+            } else {
+                pal().line
+            },
+        ))
         .corner_radius(ui::theme::CONTROL_RADIUS)
         .truncate(),
     );
@@ -531,7 +535,7 @@ impl ControllerApp {
                 dialog_frame().show(ui, |ui| {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    body_label(ui, &self.link_error, ui::theme::RED);
+                    body_label(ui, &self.link_error, pal().red);
                     ui.allocate_ui_with_layout(
                         vec2(width, ACTION_HEIGHT),
                         Layout::right_to_left(Align::Center),
@@ -567,7 +571,7 @@ impl ControllerApp {
                 ui.set_max_width(width);
                 modal_title(ui, s.logout_confirm_title);
                 body_scroll(ui, "sign-out", 88.0, |ui| {
-                    body_label(ui, s.logout_confirm_body, ui::theme::TEXT);
+                    body_label(ui, s.logout_confirm_body, pal().text);
                 });
                 action_slot(ui, |ui| {
                     let half = (ui.available_width() - ACTION_GAP) / 2.0;
@@ -604,8 +608,8 @@ impl ControllerApp {
                 ui.set_max_width(width);
                 modal_title(ui, s.reset_identity_confirm_title);
                 body_scroll(ui, "reset-identity", body_h, |ui| {
-                    body_label(ui, s.reset_identity_confirm_body, ui::theme::TEXT);
-                    body_label(ui, s.reset_identity_hint, ui::theme::MUTED);
+                    body_label(ui, s.reset_identity_confirm_body, pal().text);
+                    body_label(ui, s.reset_identity_hint, pal().muted);
                 });
                 action_slot(ui, |ui| {
                     let half = (ui.available_width() - ACTION_GAP) / 2.0;
@@ -651,33 +655,29 @@ impl ControllerApp {
                 modal_title(ui, s.cert_dialog_title);
 
                 body_scroll(ui, "cert-card", body_h, |ui| {
-                    body_label(ui, s.cert_origin_label, ui::theme::MUTED);
-                    body_label(ui, &origin_display, ui::theme::TEXT);
+                    body_label(ui, s.cert_origin_label, pal().muted);
+                    body_label(ui, &origin_display, pal().text);
 
                     if self.cert_card_probing {
                         ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().size(16.0).color(ui::theme::MUTED));
-                            body_label(ui, s.cert_probing, ui::theme::MUTED);
+                            ui.add(egui::Spinner::new().size(16.0).color(pal().muted));
+                            body_label(ui, s.cert_probing, pal().muted);
                         });
                     }
 
                     if let Some(info) = &self.cert_card_info {
-                        body_label(ui, s.cert_sha_label, ui::theme::MUTED);
-                        body_mono(
-                            ui,
-                            &cert_pin::format_fingerprint(&info.sha256),
-                            ui::theme::TEXT,
-                        );
-                        body_label(ui, s.cert_subject_label, ui::theme::MUTED);
-                        body_label(ui, &info.subject, ui::theme::TEXT);
-                        body_label(ui, s.cert_issuer_label, ui::theme::MUTED);
-                        body_label(ui, &info.issuer, ui::theme::TEXT);
-                        body_label(ui, s.cert_validity_label, ui::theme::MUTED);
-                        body_label(ui, &info.validity_text(), ui::theme::TEXT);
+                        body_label(ui, s.cert_sha_label, pal().muted);
+                        body_mono(ui, &cert_pin::format_fingerprint(&info.sha256), pal().text);
+                        body_label(ui, s.cert_subject_label, pal().muted);
+                        body_label(ui, &info.subject, pal().text);
+                        body_label(ui, s.cert_issuer_label, pal().muted);
+                        body_label(ui, &info.issuer, pal().text);
+                        body_label(ui, s.cert_validity_label, pal().muted);
+                        body_label(ui, &info.validity_text(), pal().text);
                         if !info.valid_at(now_unix_secs()) {
-                            body_label(ui, s.cert_expired_warn, ui::theme::RED);
+                            body_label(ui, s.cert_expired_warn, pal().red);
                         }
-                        body_label(ui, s.cert_trust_label, ui::theme::MUTED);
+                        body_label(ui, s.cert_trust_label, pal().muted);
                         body_label(
                             ui,
                             if info.trusted_by_system {
@@ -686,17 +686,17 @@ impl ControllerApp {
                                 s.cert_untrusted_system
                             },
                             if info.trusted_by_system {
-                                ui::theme::GREEN
+                                pal().green
                             } else {
-                                ui::theme::AMBER
+                                pal().amber
                             },
                         );
                     }
 
-                    body_label(ui, s.cert_saved_pin_label, ui::theme::MUTED);
+                    body_label(ui, s.cert_saved_pin_label, pal().muted);
                     if let Some(expected) = &self.cert_card_expected_pin {
-                        body_mono(ui, &cert_pin::format_fingerprint(expected), ui::theme::TEXT);
-                        body_label(ui, s.cert_pin_present_note, ui::theme::MUTED);
+                        body_mono(ui, &cert_pin::format_fingerprint(expected), pal().text);
+                        body_label(ui, s.cert_pin_present_note, pal().muted);
                         if let Some(info) = &self.cert_card_info {
                             let matches = info.matches_pin(expected);
                             body_label(
@@ -706,25 +706,21 @@ impl ControllerApp {
                                 } else {
                                     s.cert_pin_mismatch
                                 },
-                                if matches {
-                                    ui::theme::GREEN
-                                } else {
-                                    ui::theme::RED
-                                },
+                                if matches { pal().green } else { pal().red },
                             );
                         }
                     } else {
-                        body_label(ui, s.cert_no_pin_note, ui::theme::MUTED);
+                        body_label(ui, s.cert_no_pin_note, pal().muted);
                     }
 
                     if !self.cert_card_error.is_empty() {
-                        body_label(ui, &self.cert_card_error, ui::theme::RED);
+                        body_label(ui, &self.cert_card_error, pal().red);
                     }
 
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(4.0);
-                    body_label(ui, s.reset_identity_hint, ui::theme::MUTED);
+                    body_label(ui, s.reset_identity_hint, pal().muted);
                     if plain_action_button(
                         ui,
                         s.reset_identity_button,

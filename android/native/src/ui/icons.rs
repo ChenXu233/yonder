@@ -1,9 +1,10 @@
 //! The device center's line icons, drawn as vectors so they stay sharp at
 //! any density. Same shapes as `src/ui/center_icon.rs` on the desktop.
 
+use crate::ui::theme::pal;
 use egui::{Color32, Painter, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
 
-use super::theme::{BG, ICON_STROKE, MUTED};
+use super::theme::ICON_STROKE;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -223,7 +224,7 @@ pub fn system_icon(p: &Painter, rect: Rect, platform: &str) {
                         r.min + vec2(r.width() * x, r.height() * 0.3),
                         r.min + vec2(r.width() * x, r.height() * 0.43),
                     ],
-                    Stroke::new(1.4, BG),
+                    Stroke::new(1.4, pal().bg),
                 );
             }
             p.add(Shape::line(
@@ -232,7 +233,7 @@ pub fn system_icon(p: &Painter, rect: Rect, platform: &str) {
                     r.min + vec2(r.width() * 0.5, r.height() * 0.75),
                     r.min + vec2(r.width() * 0.76, r.height() * 0.66),
                 ],
-                Stroke::new(1.4, BG),
+                Stroke::new(1.4, pal().bg),
             ));
         }
         "Android" => {
@@ -255,7 +256,7 @@ pub fn system_icon(p: &Painter, rect: Rect, platform: &str) {
                 p.circle_filled(
                     r.min + vec2(r.width() * x, r.height() * 0.48),
                     r.width() * 0.045,
-                    BG,
+                    pal().bg,
                 );
                 p.line_segment(
                     [
@@ -273,7 +274,7 @@ pub fn system_icon(p: &Painter, rect: Rect, platform: &str) {
                 egui::Align2::CENTER_CENTER,
                 "iOS",
                 egui::FontId::proportional(r.width() * 0.35),
-                BG,
+                pal().bg,
             );
         }
         "Web" => {
@@ -299,6 +300,6 @@ pub fn system_icon(p: &Painter, rect: Rect, platform: &str) {
                 stroke,
             ));
         }
-        _ => paint_icon(p, r, Icon::Monitor, MUTED),
+        _ => paint_icon(p, r, Icon::Monitor, pal().muted),
     }
 }

@@ -18,15 +18,15 @@
 use egui::{Pos2, Rect, Vec2, pos2, vec2};
 
 /// The width of the tool rail at the right edge.
-pub const RAIL: f32 = 50.0;
+pub const RAIL: f32 = 56.0;
 /// One tool: a finger, not a mouse.
-pub const CELL: f32 = 50.0;
+pub const CELL: f32 = 56.0;
 /// Between the rail and the sheet it opened.
-pub const GAP: f32 = 6.0;
+pub const GAP: f32 = 8.0;
 /// The padding inside a sheet.
 pub const PAD: f32 = 12.0;
 /// One row of the operations sheet.
-pub const ROW: f32 = 39.0;
+pub const ROW: f32 = 48.0;
 /// A caption line, or the readout under a heading.
 pub const CAPTION: f32 = 20.0;
 /// The bar above the picture: the way out and the device's name (≥48 dp touch height).
@@ -261,7 +261,7 @@ impl Layout {
     /// its side). When the picture fills the panel edge to edge there is no
     /// band, and the rail lies over the picture's own edge.
     fn rail_rect(&self, tools: usize) -> Rect {
-        let length = (CELL * tools as f32).min(self.safe.height());
+        let length = CELL * tools as f32;
         let band = (self.safe.bottom() - self.target.bottom()).max(0.0);
         let hold = band >= length;
         let center = if hold && !self.style.is_strip() {
@@ -307,10 +307,13 @@ impl Layout {
         let Some(rail) = self.rail else {
             return Rect::NOTHING;
         };
-        let pitch = rail.height() / tools.max(1) as f32;
+        let _ = tools;
         Rect::from_min_size(
-            pos2(rail.left(), rail.top() + pitch * index as f32),
-            vec2(rail.width(), pitch),
+            pos2(
+                rail.left() + (RAIL - TOOL_MIN) * 0.5,
+                rail.top() + CELL * index as f32 + (CELL - TOOL_MIN) * 0.5,
+            ),
+            vec2(TOOL_MIN, TOOL_MIN),
         )
     }
 

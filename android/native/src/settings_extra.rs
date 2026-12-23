@@ -4,6 +4,7 @@
 //! can apply it with one value-diff pass.
 
 use crate::prefs::Preferences;
+use crate::ui::theme::pal;
 use eframe::egui;
 use farwing_protocol::session::{Codec, Quality, StreamSettings};
 
@@ -120,7 +121,7 @@ pub fn codec_label(codec: Option<Codec>) -> &'static str {
 
 fn note_card(ui: &mut egui::Ui, text: &str) {
     egui::Frame::group(ui.style())
-        .fill(theme::SURFACE)
+        .fill(pal().surface)
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -128,7 +129,7 @@ fn note_card(ui: &mut egui::Ui, text: &str) {
                 egui::Label::new(
                     egui::RichText::new(text)
                         .size(theme::SMALL)
-                        .color(theme::MUTED),
+                        .color(pal().muted),
                 )
                 .wrap(),
             );
@@ -250,7 +251,7 @@ pub fn show_codec_category(
                     names.join(" · ")
                 })
                 .size(theme::SMALL)
-                .color(theme::TEXT),
+                .color(pal().text),
             )
             .wrap(),
         );
@@ -258,7 +259,7 @@ pub fn show_codec_category(
         ui.label(
             egui::RichText::new("此处按 1080p 示例尺寸估算；实际协商按当前手机屏幕尺寸过滤。")
                 .size(theme::TINY)
-                .color(theme::MUTED),
+                .color(pal().muted),
         );
     });
 
@@ -274,7 +275,7 @@ pub fn show_sound_category(
     let note = format!("{}%", s.audio_volume);
     crate::ui::settings::settings_group(ui, "被控声音音量", &note, |ui| {
         ui.add_sized(
-            [ui.available_width(), 40.0],
+            [ui.available_width(), 48.0],
             egui::Slider::new(&mut s.audio_volume, 0..=200u8).show_value(false),
         );
         ui::row_separator(ui);
@@ -317,10 +318,10 @@ pub fn show_extra_category(
             ui.label(
                 egui::RichText::new(format!("灵敏度 {:.2}×", s.trackpad_sensitivity))
                     .size(theme::SMALL)
-                    .color(theme::TEXT),
+                    .color(pal().text),
             );
             ui.add_sized(
-                [ui.available_width(), 40.0],
+                [ui.available_width(), 48.0],
                 egui::Slider::new(&mut s.trackpad_sensitivity, 0.5..=3.0)
                     .step_by(0.05)
                     .show_value(false),
@@ -329,7 +330,7 @@ pub fn show_extra_category(
             ui.label(
                 egui::RichText::new("加速曲线")
                     .size(theme::SMALL)
-                    .color(theme::MUTED),
+                    .color(pal().muted),
             );
             for (code, label, detail) in [
                 (0u8, "线性", "指针移动速度与手指滑动严格成比例"),
@@ -361,7 +362,7 @@ pub fn show_extra_category(
             ui.label(
                 egui::RichText::new("双指轻点右键立即触发；三指轻点开/关远端键盘；锁定的修饰键会包在画面点击上；2.5× 缩放请用「操作 → 画面缩放」按钮。")
                     .size(theme::TINY)
-                    .color(theme::MUTED),
+                    .color(pal().muted),
             )
             .on_hover_text("触控板提示");
         },
@@ -404,7 +405,7 @@ pub fn show_extra_category(
             ui.label(
                 egui::RichText::new("连接会话后可手动拉取被控端剪贴板。")
                     .size(theme::TINY)
-                    .color(theme::MUTED),
+                    .color(pal().muted),
             );
         }
     });
@@ -426,7 +427,7 @@ pub fn show_extra_category(
             ui.label(
                 egui::RichText::new("色彩滤镜")
                     .size(theme::SMALL)
-                    .color(theme::MUTED),
+                    .color(pal().muted),
             );
             ui.add_space(4.0);
             for (code, label, detail) in FILTERS {

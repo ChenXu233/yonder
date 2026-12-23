@@ -1,5 +1,6 @@
 //! Touch-friendly file transfer page over an in-session `FileManager`.
 
+use crate::ui::theme::pal;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -196,13 +197,13 @@ fn human_bytes(n: u64) -> String {
 
 fn state_color(row: &FileTaskRow) -> Color32 {
     if row.error.is_some() || row.state_text == "失败" {
-        theme::RED
+        pal().red
     } else if row.finished {
-        theme::GREEN
+        pal().green
     } else if row.paused {
-        theme::AMBER
+        pal().amber
     } else {
-        theme::MUTED
+        pal().muted
     }
 }
 
@@ -215,7 +216,7 @@ fn toggle_btree(set: &mut BTreeSet<String>, key: &str) {
 }
 
 fn small_note(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL).color(theme::MUTED)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL).color(pal().muted)).wrap());
 }
 
 /// Render the full file transfer page.
@@ -287,7 +288,7 @@ pub fn show_at(
                     ui,
                     Icon::Alert,
                     "被控端未协商 files 文件传输能力",
-                    theme::AMBER,
+                    pal().amber,
                 );
                 ui.add_space(8.0);
             } else if !snapshot.allowed {
@@ -295,13 +296,13 @@ pub fn show_at(
                     ui,
                     Icon::Alert,
                     "没有 files 权限 / 被控端未授权文件访问",
-                    theme::RED,
+                    pal().red,
                 );
                 ui.add_space(8.0);
             }
 
             if !snapshot.notice.is_empty() {
-                controls::banner(ui, Icon::Alert, &snapshot.notice, theme::ACCENT_LIGHT);
+                controls::banner(ui, Icon::Alert, &snapshot.notice, pal().accent_light);
                 ui.add_space(8.0);
             }
 
@@ -330,7 +331,7 @@ pub fn show_at(
                     };
                     ui.add(
                         egui::Label::new(
-                            RichText::new(label).size(theme::SMALL).color(theme::MUTED),
+                            RichText::new(label).size(theme::SMALL).color(pal().muted),
                         )
                         .wrap(),
                     );
@@ -338,7 +339,7 @@ pub fn show_at(
 
                 if let Some(err) = &snapshot.remote_error {
                     ui.add_space(4.0);
-                    controls::banner(ui, Icon::Alert, err, theme::RED);
+                    controls::banner(ui, Icon::Alert, err, pal().red);
                 }
                 ui.add_space(6.0);
 
@@ -554,7 +555,7 @@ pub fn show_at(
                         egui::Label::new(
                             RichText::new(&snapshot.local_path)
                                 .size(theme::SMALL)
-                                .color(theme::MUTED),
+                                .color(pal().muted),
                         )
                         .wrap(),
                     );
@@ -781,7 +782,7 @@ fn modal_button(
         ui.painter().rect_stroke(
             rect,
             theme::CONTROL_RADIUS,
-            egui::Stroke::new(1.0, theme::LINE),
+            egui::Stroke::new(1.0, pal().line),
             egui::StrokeKind::Inside,
         );
         let mut job = egui::text::LayoutJob::simple_singleline(
@@ -817,8 +818,8 @@ fn delete_confirm_modal(
     let outer_w = (screen_w - 2.0 * theme::PAGE_MARGIN).clamp(280.0, 380.0);
     let content_w = (outer_w - 36.0).max(200.0);
     let frame = egui::Frame::new()
-        .fill(theme::SURFACE)
-        .stroke(egui::Stroke::new(1.0, theme::LINE))
+        .fill(pal().surface)
+        .stroke(egui::Stroke::new(1.0, pal().line))
         .corner_radius(theme::PANEL_RADIUS)
         .inner_margin(egui::Margin::symmetric(17, 17));
 
@@ -839,7 +840,7 @@ fn delete_confirm_modal(
                     egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(w, 32.0)),
                     (t.delete_title)(pending.paths.len()),
                     theme::SECTION,
-                    theme::TEXT,
+                    pal().text,
                     true,
                 );
                 put_modal_label(
@@ -847,14 +848,14 @@ fn delete_confirm_modal(
                     egui::Rect::from_min_size(egui::pos2(x, top + 38.0), egui::vec2(w, 24.0)),
                     t.delete_consequence.to_owned(),
                     theme::BODY,
-                    theme::MUTED,
+                    pal().muted,
                     false,
                 );
 
                 let preview_rect =
                     egui::Rect::from_min_size(egui::pos2(x, top + 74.0), egui::vec2(w, 96.0));
                 ui.painter()
-                    .rect_filled(preview_rect, theme::CONTROL_RADIUS, theme::SIDEBAR);
+                    .rect_filled(preview_rect, theme::CONTROL_RADIUS, pal().sidebar);
                 for i in 0..3 {
                     if let Some(path) = pending.paths.get(i) {
                         put_modal_label(
@@ -865,7 +866,7 @@ fn delete_confirm_modal(
                             ),
                             remote_display_name(path, entries),
                             theme::SMALL,
-                            theme::TEXT,
+                            pal().text,
                             false,
                         );
                     }
@@ -879,7 +880,7 @@ fn delete_confirm_modal(
                         ),
                         (t.delete_more)(pending.paths.len() - 3),
                         theme::SMALL,
-                        theme::MUTED,
+                        pal().muted,
                         false,
                     );
                 }
@@ -899,8 +900,8 @@ fn delete_confirm_modal(
                     cancel_rect,
                     egui::Id::new("file-delete-cancel"),
                     cancel_label,
-                    theme::SIDEBAR,
-                    theme::TEXT,
+                    pal().sidebar,
+                    pal().text,
                 );
                 let confirm = modal_button(
                     ui,
@@ -942,9 +943,9 @@ fn remote_row(
     let selected = state.selected_remote.contains(&key);
     egui::Frame::new()
         .fill(if selected {
-            theme::SELECTION
+            pal().selection
         } else {
-            theme::SIDEBAR
+            pal().sidebar
         })
         .corner_radius(theme::CONTROL_RADIUS)
         .inner_margin(egui::Margin::symmetric(10, 8))
@@ -955,7 +956,7 @@ fn remote_row(
                     toggle_btree(&mut state.selected_remote, &key);
                 }
                 if ui
-                    .selectable_label(selected, RichText::new(&e.name).color(theme::TEXT))
+                    .selectable_label(selected, RichText::new(&e.name).color(pal().text))
                     .clicked()
                 {
                     toggle_btree(&mut state.selected_remote, &key);
@@ -965,7 +966,7 @@ fn remote_row(
                 } else {
                     human_bytes(e.size)
                 };
-                ui.label(RichText::new(meta).size(theme::TINY).color(theme::MUTED));
+                ui.label(RichText::new(meta).size(theme::TINY).color(pal().muted));
 
                 if is_dir
                     && ui
@@ -994,9 +995,9 @@ fn local_row(ui: &mut egui::Ui, e: &FileEntry, state: &mut FilesPageState, manag
     let selected = state.selected_local.contains(&key);
     egui::Frame::new()
         .fill(if selected {
-            theme::SELECTION
+            pal().selection
         } else {
-            theme::SIDEBAR
+            pal().sidebar
         })
         .corner_radius(theme::CONTROL_RADIUS)
         .inner_margin(egui::Margin::symmetric(10, 8))
@@ -1007,7 +1008,7 @@ fn local_row(ui: &mut egui::Ui, e: &FileEntry, state: &mut FilesPageState, manag
                     toggle_btree(&mut state.selected_local, &key);
                 }
                 if ui
-                    .selectable_label(selected, RichText::new(&e.name).color(theme::TEXT))
+                    .selectable_label(selected, RichText::new(&e.name).color(pal().text))
                     .clicked()
                 {
                     toggle_btree(&mut state.selected_local, &key);
@@ -1017,7 +1018,7 @@ fn local_row(ui: &mut egui::Ui, e: &FileEntry, state: &mut FilesPageState, manag
                 } else {
                     human_bytes(e.size)
                 };
-                ui.label(RichText::new(meta).size(theme::TINY).color(theme::MUTED));
+                ui.label(RichText::new(meta).size(theme::TINY).color(pal().muted));
                 if is_dir && ui.button("进入").clicked() {
                     manager.open_local(PathBuf::from(&e.full_path));
                     state.selected_local.clear();
@@ -1028,7 +1029,7 @@ fn local_row(ui: &mut egui::Ui, e: &FileEntry, state: &mut FilesPageState, manag
 
 fn task_row(ui: &mut egui::Ui, row: &FileTaskRow, manager: &FileManager) {
     egui::Frame::new()
-        .fill(theme::SIDEBAR)
+        .fill(pal().sidebar)
         .corner_radius(theme::CONTROL_RADIUS)
         .inner_margin(egui::Margin::symmetric(10, 10))
         .show(ui, |ui| {
@@ -1042,9 +1043,9 @@ fn task_row(ui: &mut egui::Ui, row: &FileTaskRow, manager: &FileManager) {
                 ui.label(
                     RichText::new(arrow)
                         .size(theme::SMALL)
-                        .color(theme::ACCENT_LIGHT),
+                        .color(pal().accent_light),
                 );
-                ui.add(egui::Label::new(RichText::new(&row.name).color(theme::TEXT)).wrap());
+                ui.add(egui::Label::new(RichText::new(&row.name).color(pal().text)).wrap());
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -1063,7 +1064,7 @@ fn task_row(ui: &mut egui::Ui, row: &FileTaskRow, manager: &FileManager) {
                         human_bytes(row.done_bytes)
                     })
                     .size(theme::TINY)
-                    .color(theme::MUTED),
+                    .color(pal().muted),
                 );
             });
             if row.total_bytes > 0 {
@@ -1072,8 +1073,7 @@ fn task_row(ui: &mut egui::Ui, row: &FileTaskRow, manager: &FileManager) {
             }
             if let Some(err) = &row.error {
                 ui.add(
-                    egui::Label::new(RichText::new(err).size(theme::SMALL).color(theme::RED))
-                        .wrap(),
+                    egui::Label::new(RichText::new(err).size(theme::SMALL).color(pal().red)).wrap(),
                 );
             }
             ui.horizontal_wrapped(|ui| {

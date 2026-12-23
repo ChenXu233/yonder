@@ -3,15 +3,13 @@
 //! push the login button. Pure egui/std + `crate::login_strings` so
 //! `tools/ui-preview` can render the exact same form.
 
+use crate::ui::theme::pal;
 use egui::{Align, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, vec2};
 
 use super::branding;
 use super::controls;
 use super::icons::paint_icon;
-use super::theme::{
-    self, LINE, LOGIN_CARD_MARGIN, LOGIN_CARD_WIDTH, LOGO_HEIGHT, MUTED, PANEL_RADIUS, RED, SMALL,
-    SURFACE, TEXT,
-};
+use super::theme::{self, LOGIN_CARD_MARGIN, LOGIN_CARD_WIDTH, LOGO_HEIGHT, PANEL_RADIUS, SMALL};
 use crate::login_strings::{UiLang, text_for};
 
 pub const CHANGED_SERVER: u8 = 1;
@@ -131,11 +129,11 @@ pub fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
         PANEL_RADIUS,
         Color32::from_black_alpha(36),
     );
-    painter.rect_filled(card, PANEL_RADIUS, SURFACE);
+    painter.rect_filled(card, PANEL_RADIUS, pal().surface);
     painter.rect_stroke(
         card,
         PANEL_RADIUS,
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, pal().line),
         StrokeKind::Inside,
     );
 
@@ -145,14 +143,14 @@ pub fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
         card.center().x - logo.x * 0.5,
         card.top() + LOGO_BAND * 0.5,
         LOGO_HEIGHT,
-        TEXT,
+        pal().text,
     );
     painter.text(
         egui::pos2(card.center().x, card.top() + LOGO_BAND),
         egui::Align2::CENTER_CENTER,
         "心向彼方，振翅翱翔",
         FontId::proportional(SMALL),
-        MUTED,
+        pal().muted,
     );
 
     let column = Rect::from_min_max(
@@ -197,7 +195,7 @@ fn step_title(ui: &mut egui::Ui, title: &str) {
         egui::Align2::LEFT_CENTER,
         title,
         FontId::proportional(theme::DIALOG_TITLE),
-        TEXT,
+        pal().text,
     );
 }
 
@@ -214,14 +212,14 @@ fn field_label(ui: &mut egui::Ui, icon: super::icons::Icon, label: &str) {
             vec2(16.0, 16.0),
         ),
         icon,
-        MUTED,
+        pal().muted,
     );
     painter.text(
         egui::pos2(rect.left() + 20.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
         FontId::proportional(SMALL),
-        MUTED,
+        pal().muted,
     );
 }
 
@@ -231,7 +229,7 @@ fn draw_support_slot(ui: &mut egui::Ui, text: &str, error: bool) -> egui::Respon
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, SUPPORTING_HEIGHT), Sense::hover());
     if !text.is_empty() && ui.is_rect_visible(rect) {
-        let color = if error { RED } else { MUTED };
+        let color = if error { pal().red } else { pal().muted };
         let painter = ui.painter().with_clip_rect(rect);
         let x = if error {
             paint_icon(

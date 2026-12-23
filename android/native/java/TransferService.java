@@ -24,6 +24,13 @@ public class TransferService extends Service {
 
     public static final String CHANNEL_ID = "yonder_transfers";
     public static final int NOTIFICATION_ID = 4201;
+    private static volatile String channelName = "Transfers";
+
+    public static void setChannelName(String name) {
+        if (name != null && name.length() > 0) {
+            channelName = name;
+        }
+    }
 
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_BODY = "body";
@@ -100,20 +107,27 @@ public class TransferService extends Service {
         return i;
     }
 
-    @Override
-    public void onCreate() {
-        super.onCreate();
+    private void ensureChannel() {
+        if (Build.VERSION.SDK_INT < 26) {
+            return;
+        }
         try {
             NotificationManager nm =
                     (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             if (nm != null) {
                 NotificationChannel ch = new NotificationChannel(
-                        CHANNEL_ID, "Transfers", NotificationManager.IMPORTANCE_LOW);
+                        CHANNEL_ID, channelName, NotificationManager.IMPORTANCE_LOW);
                 ch.setShowBadge(false);
                 nm.createNotificationChannel(ch);
             }
         } catch (Exception ignored) {
         }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        ensureChannel();
     }
 
     @Override
@@ -166,6 +180,7 @@ public class TransferService extends Service {
 
     private Notification buildNotification(String title, String body,
                                            int progress, int max) {
+        ensureChannel();
         Notification.Builder b = new Notification.Builder(this, CHANNEL_ID);
         int icon = getResources().getIdentifier("yonder_mark", "drawable", getPackageName());
         if (icon == 0) {

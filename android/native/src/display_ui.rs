@@ -5,6 +5,7 @@
 //! of mutating transport state itself, so the caller owns screen switching and
 //! async work (`handle.open_camera`).
 
+use crate::ui::theme::pal;
 use eframe::egui;
 use egui::{RichText, vec2};
 use farwing_client_core::features::stream_control::camera::{CameraControlKind, CameraInfo};
@@ -111,7 +112,7 @@ fn choice_cell(
     enabled: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
-        vec2(width.max(36.0), theme::CONTROL_HEIGHT),
+        vec2(width.max(48.0), theme::CONTROL_HEIGHT.max(48.0)),
         if enabled {
             egui::Sense::click()
         } else {
@@ -124,11 +125,11 @@ fn choice_cell(
     });
     if ui.is_rect_visible(rect) {
         let fill = if picked && active {
-            theme::ACCENT
+            pal().primary_fill
         } else if active && (response.hovered() || response.is_pointer_button_down_on()) {
-            theme::HOVER
+            pal().hover
         } else {
-            theme::SURFACE
+            pal().surface
         };
         ui.painter().rect_filled(rect, theme::CONTROL_RADIUS, fill);
         ui.painter().rect_stroke(
@@ -137,26 +138,28 @@ fn choice_cell(
             egui::Stroke::new(
                 1.0,
                 if picked && active {
-                    theme::ACCENT_LIGHT
+                    pal().border_focus
                 } else {
-                    theme::LINE
+                    pal().line
                 },
             ),
             egui::StrokeKind::Inside,
         );
         let color = if !active {
-            theme::DISABLED
+            pal().disabled
         } else if picked {
             egui::Color32::WHITE
         } else {
-            theme::TEXT
+            pal().text
         };
-        let galley = ui.painter().layout_no_wrap(
+        let mut job = egui::text::LayoutJob::simple_singleline(
             label.to_owned(),
             egui::FontId::proportional(theme::SMALL),
             color,
         );
-        let x = (rect.center().x - galley.size().x / 2.0).max(rect.left() + 4.0);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 12.0).max(8.0));
+        let galley = ui.painter().layout_job(job);
+        let x = (rect.center().x - galley.size().x / 2.0).max(rect.left() + 6.0);
         ui.painter().galley(
             egui::pos2(x, rect.center().y - galley.size().y / 2.0),
             galley,
@@ -174,8 +177,12 @@ fn choice_grid<T: Copy + PartialEq>(
     selected: Option<T>,
 ) -> Option<usize> {
     let mut tapped = None;
-    let gap = ui.spacing().item_spacing.x;
-    let width = ((ui.available_width() - gap) / 2.0).max(36.0);
+    let gap = ui.spacing().item_spacing.x.max(8.0);
+    let vgap = ui.spacing().item_spacing.y.max(8.0);
+    ui.spacing_mut().item_spacing.y = vgap;
+    let width = crate::metrics::cell_width(ui.available_width(), 2, gap)
+        .floor()
+        .max(48.0);
     for (row_idx, row) in options.chunks(2).enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -199,7 +206,7 @@ fn tap_button(
     primary: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
-        vec2(width.max(36.0), theme::CONTROL_HEIGHT),
+        vec2(width.max(48.0), theme::CONTROL_HEIGHT.max(48.0)),
         if enabled {
             egui::Sense::click()
         } else {
@@ -210,17 +217,13 @@ fn tap_button(
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, active, label));
     if ui.is_rect_visible(rect) {
         let fill = if !active {
-            theme::SIDEBAR
+            pal().sidebar
         } else if primary {
-            if response.is_pointer_button_down_on() {
-                theme::ACTIVE
-            } else {
-                theme::ACCENT
-            }
+            pal().primary_fill
         } else if response.is_pointer_button_down_on() || response.hovered() {
-            theme::HOVER
+            pal().hover
         } else {
-            theme::SURFACE
+            pal().surface
         };
         ui.painter().rect_filled(rect, theme::CONTROL_RADIUS, fill);
         ui.painter().rect_stroke(
@@ -229,27 +232,32 @@ fn tap_button(
             egui::Stroke::new(
                 1.0,
                 if primary && active {
-                    theme::ACCENT
+                    pal().border_focus
                 } else {
-                    theme::LINE
+                    pal().line
                 },
             ),
             egui::StrokeKind::Inside,
         );
         let color = if !active {
-            theme::DISABLED
+            pal().disabled
         } else if primary {
             egui::Color32::WHITE
         } else {
-            theme::TEXT
+            pal().text
         };
-        let galley = ui.painter().layout_no_wrap(
+        let mut job = egui::text::LayoutJob::simple_singleline(
             label.to_owned(),
             egui::FontId::proportional(theme::SMALL),
             color,
         );
-        ui.painter()
-            .galley(rect.center() - galley.size() / 2.0, galley, color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 12.0).max(8.0));
+        let galley = ui.painter().layout_job(job);
+        ui.painter().with_clip_rect(rect).galley(
+            rect.center() - galley.size() / 2.0,
+            galley,
+            color,
+        );
     }
     response
 }
@@ -257,11 +265,14 @@ fn tap_button(
 /// Row of up to three equal-width buttons. Items are `(label, enabled, primary)`.
 fn button_strip(ui: &mut egui::Ui, items: &[(String, bool, bool)]) -> Option<usize> {
     let mut hit = None;
-    let gap = ui.spacing().item_spacing.x;
+    let gap = ui.spacing().item_spacing.x.max(8.0);
+    let vgap = ui.spacing().item_spacing.y.max(8.0);
+    ui.spacing_mut().item_spacing.y = vgap;
     for (row_idx, row) in items.chunks(3).enumerate() {
         let avail = ui.available_width();
-        let n = row.len().max(1) as f32;
-        let w = ((avail - gap * (n - 1.0)) / n).max(36.0);
+        let w = crate::metrics::cell_width(avail, row.len().max(1), gap)
+            .floor()
+            .max(48.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (col_idx, (label, enabled, primary)) in row.iter().enumerate() {
@@ -276,7 +287,7 @@ fn button_strip(ui: &mut egui::Ui, items: &[(String, bool, bool)]) -> Option<usi
 }
 
 fn muted_label(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL).color(theme::MUTED)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL).color(pal().muted)).wrap());
 }
 
 fn kind_label(kind: DisplayKind) -> &'static str {
@@ -378,16 +389,16 @@ pub fn show_screen_picker(
                 let enabled = !blocked;
                 egui::Frame::new()
                     .fill(if is_current {
-                        theme::ACTIVE
+                        pal().selection
                     } else {
-                        theme::SIDEBAR
+                        pal().sidebar
                     })
                     .stroke(egui::Stroke::new(
                         1.0,
                         if is_current {
-                            theme::BORDER_FOCUS
+                            pal().border_focus
                         } else {
-                            theme::LINE
+                            pal().line
                         },
                     ))
                     .corner_radius(theme::CONTROL_RADIUS)
@@ -402,18 +413,18 @@ pub fn show_screen_picker(
                                         .size(theme::BODY)
                                         .strong()
                                         .color(if is_current {
-                                            theme::ACCENT_LIGHT
+                                            pal().accent_light
                                         } else {
-                                            theme::TEXT
+                                            pal().text
                                         }),
                                 )
                                 .truncate(),
                             );
                             if screen.primary {
-                                controls::chip(ui, "主屏", theme::ACCENT_LIGHT);
+                                controls::chip(ui, "主屏", pal().accent_light);
                             }
                             if is_current {
-                                controls::chip(ui, "当前", theme::GREEN);
+                                controls::chip(ui, "当前", pal().green);
                             }
                         });
                         let detail = if screen.refresh_hz > 0 {
@@ -438,7 +449,7 @@ pub fn show_screen_picker(
                                 ui.label(
                                     RichText::new("切换中…")
                                         .size(theme::SMALL)
-                                        .color(theme::AMBER),
+                                        .color(pal().amber),
                                 );
                             });
                         }
@@ -480,7 +491,7 @@ pub fn show_screen_picker(
                 ui.label(
                     RichText::new(camera_name(cam))
                         .size(theme::BODY)
-                        .color(theme::TEXT),
+                        .color(pal().text),
                 );
                 let mut detail = format!("ID {}", cam.id);
                 if let Some(s) = snapshot
@@ -501,7 +512,7 @@ pub fn show_screen_picker(
                         egui::Label::new(
                             RichText::new(&cam.unavailable)
                                 .size(theme::SMALL)
-                                .color(theme::AMBER),
+                                .color(pal().amber),
                         )
                         .wrap(),
                     );
@@ -530,7 +541,7 @@ pub fn show_screen_picker(
                 ui.label(
                     RichText::new(screen_title(s))
                         .size(theme::BODY)
-                        .color(theme::TEXT),
+                        .color(pal().text),
                 );
                 let can_open = !snapshot.topology.blocks(s.id);
                 if let Some(0) = button_strip(ui, &[("观看摄像头".to_owned(), can_open, true)])
@@ -566,11 +577,11 @@ fn draw_topology_banner(
     let mut action = None;
     if !status.dismissed && (status.pending || status.error || !status.message.is_empty()) {
         let color = if status.error {
-            theme::RED
+            pal().red
         } else if status.pending {
-            theme::AMBER
+            pal().amber
         } else {
-            theme::MUTED
+            pal().muted
         };
         controls::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -615,7 +626,7 @@ fn draw_topology_controls(
         ui.label(
             RichText::new("新建虚拟屏幕")
                 .size(theme::BODY)
-                .color(theme::TEXT),
+                .color(pal().text),
         );
         let presets = [(1920u32, 1080u32), (2560, 1440), (1280, 720)];
         let preset_opts: Vec<(u32, String, bool)> = presets
@@ -711,7 +722,7 @@ fn draw_topology_controls(
             ui.label(
                 RichText::new("移除虚拟屏幕")
                     .size(theme::BODY)
-                    .color(theme::TEXT),
+                    .color(pal().text),
             );
             let removable = base_enabled
                 && snapshot.topology_support.resolution_conversion
@@ -814,7 +825,7 @@ fn draw_topology_controls(
         ui.label(
             RichText::new("超级屏缩放（DPI）")
                 .size(theme::SMALL)
-                .color(theme::MUTED),
+                .color(pal().muted),
         );
         let cur_dpi = state.custom_dpi;
         let row = [
@@ -904,7 +915,7 @@ pub fn show_display_settings(
     });
 
     if !state.notice.is_empty() {
-        controls::banner(ui, Icon::Alert, &state.notice, theme::RED);
+        controls::banner(ui, Icon::Alert, &state.notice, pal().red);
         ui.add_space(8.0);
     }
 
@@ -935,14 +946,14 @@ pub fn show_display_settings(
             ui.label(
                 RichText::new(&info_line)
                     .size(theme::SMALL)
-                    .color(theme::TEXT),
+                    .color(pal().text),
             );
             if !snapshot.display_settings_supported {
                 controls::banner(
                     ui,
                     Icon::Alert,
                     "被控端显示设置能力或权限不可用：无法直接修改分辨率或 DPI，请检查被控端权限与平台支持（下方允许的拓扑操作仍可用）。",
-                    theme::AMBER,
+                    pal().amber,
                 );
             }
         });
@@ -1096,11 +1107,11 @@ pub fn show_display_settings(
             if pending || !status.message.is_empty() {
                 controls::section(ui, "应用状态", "", |ui| {
                     let color = if status.error {
-                        theme::RED
+                        pal().red
                     } else if pending {
-                        theme::TEXT
+                        pal().text
                     } else {
-                        theme::MUTED
+                        pal().muted
                     };
                     ui.horizontal(|ui| {
                         if pending {
@@ -1160,7 +1171,7 @@ pub fn show_camera_controls(
     let mut out = None;
     let cameras = handle.cameras();
     if let Some(err) = handle.camera_error() {
-        controls::banner(ui, Icon::Alert, &err, theme::RED);
+        controls::banner(ui, Icon::Alert, &err, pal().red);
         ui.add_space(8.0);
     }
 
@@ -1180,7 +1191,7 @@ pub fn show_camera_controls(
                     ui.label(
                         RichText::new(screen_title(s))
                             .size(theme::BODY)
-                            .color(theme::TEXT),
+                            .color(pal().text),
                     );
                     if let Some(0) = button_strip(ui, &[("打开画面".to_owned(), true, true)]) {
                         out = Some(CameraAction::Open(s.id));
@@ -1214,7 +1225,7 @@ pub fn show_camera_controls(
     let effective = chosen.unwrap_or(current);
 
     if !info.unavailable.is_empty() {
-        controls::banner(ui, Icon::Alert, &info.unavailable, theme::AMBER);
+        controls::banner(ui, Icon::Alert, &info.unavailable, pal().amber);
         ui.add_space(8.0);
     } else if !info.chosen_by.is_empty() {
         muted_label(ui, &(t().camera.chosen_by)(&info.chosen_by));
@@ -1227,7 +1238,7 @@ pub fn show_camera_controls(
         ui.label(
             RichText::new(format!("当前模式：{mode_text}"))
                 .size(theme::BODY)
-                .color(theme::TEXT),
+                .color(pal().text),
         );
         muted_label(
             ui,
@@ -1271,7 +1282,7 @@ pub fn show_camera_controls(
                 &mut mirror,
                 RichText::new(t().camera.mirror)
                     .size(theme::BODY)
-                    .color(theme::TEXT),
+                    .color(pal().text),
             )
             .changed()
         {
@@ -1286,7 +1297,7 @@ pub fn show_camera_controls(
         ui.label(
             RichText::new(t().camera.rotation)
                 .size(theme::SMALL)
-                .color(theme::MUTED),
+                .color(pal().muted),
         );
         let turns_opts: Vec<(u8, String, bool)> = (0..4u8)
             .map(|t| (t, format!("{}°", u32::from(t) * 90), true))
@@ -1311,7 +1322,7 @@ pub fn show_camera_controls(
             ui.label(
                 RichText::new(t().camera.mode)
                     .size(theme::SMALL)
-                    .color(theme::MUTED),
+                    .color(pal().muted),
             );
             let mut unique: Vec<Mode> = Vec::new();
             for m in info.modes.iter().filter_map(|m| m.mode()) {
@@ -1361,7 +1372,7 @@ pub fn show_camera_controls(
                 ui.label(
                     RichText::new(control_label(control))
                         .size(theme::BODY)
-                        .color(theme::TEXT),
+                        .color(pal().text),
                 );
                 if ctl.can_auto {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1371,7 +1382,7 @@ pub fn show_camera_controls(
                                 &mut auto,
                                 RichText::new(t().camera.automatic)
                                     .size(theme::SMALL)
-                                    .color(theme::MUTED),
+                                    .color(pal().muted),
                             )
                             .changed()
                         {
@@ -1406,13 +1417,13 @@ pub fn show_camera_controls(
                 let galley = ui.painter().layout_no_wrap(
                     val_text,
                     egui::FontId::proportional(theme::SMALL),
-                    if ctl.auto { theme::MUTED } else { theme::TEXT },
+                    if ctl.auto { pal().muted } else { pal().text },
                 );
                 if ui.is_rect_visible(rect) {
                     ui.painter().galley(
                         rect.center() - galley.size() / 2.0,
                         galley,
-                        if ctl.auto { theme::MUTED } else { theme::TEXT },
+                        if ctl.auto { pal().muted } else { pal().text },
                     );
                 }
                 let more = tap_button(ui, side, "+", can_more, false).clicked();

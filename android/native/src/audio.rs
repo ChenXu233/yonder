@@ -26,6 +26,7 @@ const RECORD_AUDIO_REQUEST_CODE: i32 = 7001;
 struct AudioMirror {
     settings: AudioSettings,
     cinema: bool,
+    suspended: bool,
 }
 
 #[cfg(target_os = "android")]
@@ -52,6 +53,8 @@ pub struct AudioUiState {
     pub volume: u8,
     pub muted: bool,
     pub receiving: bool,
+    pub playback_suspended: bool,
+    pub playback_error: Option<String>,
     pub mic_enabled: bool,
     pub mic_capturing: bool,
     pub mic_pending: bool,
@@ -83,6 +86,7 @@ impl AudioDevices {
                 mirror: Arc::new(Mutex::new(AudioMirror {
                     settings,
                     cinema: false,
+                    suspended: false,
                 })),
                 inner: AndroidAudioInner {
                     playback,
@@ -95,6 +99,7 @@ impl AudioDevices {
             mirror: Arc::new(Mutex::new(AudioMirror {
                 settings,
                 cinema: false,
+                suspended: false,
             })),
         }
     }
@@ -184,6 +189,8 @@ impl AudioDevices {
                 volume: settings.volume,
                 muted: settings.muted,
                 receiving: playback.receiving,
+                playback_suspended: lock(&self.mirror).suspended,
+                playback_error: playback.error,
                 mic_enabled: mic.enabled,
                 mic_capturing: mic.capturing,
                 mic_pending: mic.pending,
@@ -199,6 +206,8 @@ impl AudioDevices {
             volume: settings.volume,
             muted: settings.muted,
             receiving: false,
+            playback_suspended: lock(&self.mirror).suspended,
+            playback_error: None,
             mic_enabled: false,
             mic_capturing: false,
             mic_pending: false,
@@ -226,8 +235,17 @@ impl AudioDevices {
 
     /// Stop making sound audible without closing the playback worker.
     pub fn suspend_playback(&self) {
+        lock(&self.mirror).suspended = true;
         #[cfg(target_os = "android")]
         self.inner.playback.suspend();
+    }
+
+    pub fn resume_playback(&self) {
+        lock(&self.mirror).suspended = false;
+        #[cfg(target_os = "android")]
+        if let Err(error) = self.inner.playback.start() {
+            log::warn!("audio playback resume failed: {error}");
+        }
     }
 
     /// Ask the host to start or stop sending its microphone (`audio_1`).
@@ -268,6 +286,15 @@ impl AudioDevices {
 /// Activity's class loader (covers an APK-packaged dex); fall back to the
 /// `classes.dex` compiled into this native library by `build.rs` through
 /// `InMemoryDexClassLoader`, the same way `editor.rs` loads `RemoteEditor`.
+#[cfg(target_os = "android")]
+static AUDIO_BRIDGE_CLASS: std::sync::OnceLock<
+    jni::objects::Global<jni::objects::JClass<'static>>,
+> = std::sync::OnceLock::new();
+#[cfg(target_os = "android")]
+static AUDIO_BRIDGE_LOADER: std::sync::OnceLock<
+    jni::objects::Global<jni::objects::JObject<'static>>,
+> = std::sync::OnceLock::new();
+
 #[cfg(target_os = "android")]
 fn audio_bridge_class<'local>(
     env: &mut jni::Env<'local>,
@@ -332,6 +359,9 @@ fn audio_bridge_class<'local>(
         jni_sig!("(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
         &[JValue::Object(&buffer), JValue::Object(&parent)],
     )?;
+    let loader_g: jni::objects::Global<jni::objects::JObject<'static>> =
+        env.new_global_ref(&dex_loader)?;
+    let _ = AUDIO_BRIDGE_LOADER.set(loader_g);
     let class = env
         .call_method(
             &dex_loader,
@@ -341,6 +371,21 @@ fn audio_bridge_class<'local>(
         )?
         .l()?;
     env.cast_local::<JClass>(class)
+}
+
+#[cfg(target_os = "android")]
+fn cached_audio_bridge_class(
+    env: &mut jni::Env<'_>,
+    activity: &jni::objects::JObject<'_>,
+) -> jni::errors::Result<&'static jni::objects::Global<jni::objects::JClass<'static>>> {
+    if let Some(g) = AUDIO_BRIDGE_CLASS.get() {
+        return Ok(g);
+    }
+    let class = audio_bridge_class(env, activity)?;
+    clear_exception(env);
+    let g: jni::objects::Global<jni::objects::JClass<'static>> = env.new_global_ref(&class)?;
+    let _ = AUDIO_BRIDGE_CLASS.set(g);
+    Ok(AUDIO_BRIDGE_CLASS.get().expect("audio bridge class cached"))
 }
 
 #[cfg(target_os = "android")]
@@ -373,11 +418,11 @@ fn call_audio_bridge(request: bool) {
         if activity.is_null() {
             return Ok(false);
         }
-        let class = audio_bridge_class(env, &activity)?;
+        let class = cached_audio_bridge_class(env, &activity)?;
         let context: &JObject<'_> = &activity;
         if request {
             env.call_static_method(
-                &class,
+                class,
                 jni_str!("requestFocus"),
                 jni_sig!("(Landroid/content/Context;)Z"),
                 &[JValue::Object(context)],
@@ -385,7 +430,7 @@ fn call_audio_bridge(request: bool) {
             .z()
         } else {
             env.call_static_method(
-                &class,
+                class,
                 jni_str!("abandonFocus"),
                 jni_sig!("(Landroid/content/Context;)V"),
                 &[JValue::Object(context)],
@@ -554,6 +599,8 @@ mod tests {
                 volume: 110,
                 muted: false,
                 receiving: false,
+                playback_suspended: false,
+                playback_error: None,
                 mic_enabled: false,
                 mic_capturing: false,
                 mic_pending: false,
@@ -589,5 +636,273 @@ mod tests {
         audio.suspend_playback();
         assert_eq!(audio.settings().volume, 100);
         assert!(!audio.state().receiving);
+    }
+}
+
+/// Generic once-only slot (mirrors the `OnceLock<Global<JClass>>` pattern used
+/// for JNI bridge classes; host-testable for init-once semantics).
+#[allow(dead_code)] // Once-only slot semantics verified by host concurrency tests.
+pub struct SharedSlot<T>(std::sync::OnceLock<T>);
+
+impl<T> Default for SharedSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
+impl<T> SharedSlot<T> {
+    pub const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    pub fn get_or_init(&self, f: impl FnOnce() -> T) -> &T {
+        self.0.get_or_init(f)
+    }
+}
+
+/// Presentation status of remote audio playback for settings and HUD badges.
+/// Named `AudioUiStatus` so `AudioUiState` stays the device snapshot struct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioUiStatus {
+    Muted,
+    Paused,
+    Error,
+    Playing,
+    Idle,
+}
+
+impl AudioUiStatus {
+    pub const fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::Muted, true) => "已静音",
+            (Self::Muted, false) => "Muted",
+            (Self::Paused, true) => "已暂停",
+            (Self::Paused, false) => "Paused",
+            (Self::Error, true) => "播放异常",
+            (Self::Error, false) => "Playback error",
+            (Self::Playing, true) => "正在播放",
+            (Self::Playing, false) => "Playing",
+            (Self::Idle, true) => "等待音频流",
+            (Self::Idle, false) => "Waiting for audio",
+        }
+    }
+}
+
+/// Priority: muted > suspended (paused) > error > receiving (playing) > idle.
+pub const fn classify_audio_ui_state(
+    muted: bool,
+    output_running: bool,
+    suspended: bool,
+    error: Option<&str>,
+) -> AudioUiStatus {
+    if muted {
+        AudioUiStatus::Muted
+    } else if suspended {
+        AudioUiStatus::Paused
+    } else if let Some(e) = error {
+        if !e.is_empty() {
+            return AudioUiStatus::Error;
+        }
+        if output_running {
+            AudioUiStatus::Playing
+        } else {
+            AudioUiStatus::Idle
+        }
+    } else if output_running {
+        AudioUiStatus::Playing
+    } else {
+        AudioUiStatus::Idle
+    }
+}
+
+pub fn audio_ui_status_of(s: &AudioUiState) -> AudioUiStatus {
+    classify_audio_ui_state(
+        s.muted || s.volume == 0,
+        s.receiving,
+        s.playback_suspended,
+        s.playback_error.as_deref(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioPowerAction {
+    None,
+    SuspendForBackground,
+    ResumeForForeground,
+}
+
+/// Pure background-audio policy: `(next_bg_suspended, action)`.
+/// - Foreground or `keep_bg_audio == true`: clear flag and resume only when we
+///   ourselves suspended during this session (`in_session` required).
+/// - Background with `keep_bg_audio == false`: suspend once while in session.
+pub const fn audio_power_step(
+    in_session: bool,
+    in_foreground: bool,
+    keep_bg_audio: bool,
+    cur_bg_suspended: bool,
+) -> (bool, AudioPowerAction) {
+    if in_foreground || keep_bg_audio {
+        if cur_bg_suspended {
+            if in_session {
+                return (false, AudioPowerAction::ResumeForForeground);
+            }
+            return (false, AudioPowerAction::None);
+        }
+        return (false, AudioPowerAction::None);
+    }
+    if in_session && !cur_bg_suspended {
+        return (true, AudioPowerAction::SuspendForBackground);
+    }
+    (cur_bg_suspended, AudioPowerAction::None)
+}
+
+#[cfg(test)]
+mod w13_audio_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn shared_slot_initializes_once_across_threads() {
+        let slot = SharedSlot::new();
+        let count = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let v = slot.get_or_init(|| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        42
+                    });
+                    assert_eq!(*v, 42);
+                });
+            }
+        });
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn audio_bridge_source_caches_class_and_loader_globals() {
+        let src = include_str!("audio.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(code.contains("AUDIO_BRIDGE_CLASS"));
+        assert!(code.contains("AUDIO_BRIDGE_LOADER"));
+        assert!(code.contains("cached_audio_bridge_class"));
+        assert!(code.contains("abandonFocus"));
+    }
+
+    #[test]
+    fn audio_ui_status_four_states_and_idle_priority() {
+        assert_eq!(
+            classify_audio_ui_state(true, true, false, None),
+            AudioUiStatus::Muted
+        );
+        assert_eq!(
+            classify_audio_ui_state(true, true, true, Some("x")),
+            AudioUiStatus::Muted
+        );
+        assert_eq!(
+            classify_audio_ui_state(false, true, true, None),
+            AudioUiStatus::Paused
+        );
+        assert_eq!(
+            classify_audio_ui_state(false, true, true, Some("err")),
+            AudioUiStatus::Paused
+        );
+        assert_eq!(
+            classify_audio_ui_state(false, true, false, Some("err")),
+            AudioUiStatus::Error
+        );
+        assert_eq!(
+            classify_audio_ui_state(false, false, false, Some("err")),
+            AudioUiStatus::Error
+        );
+        assert_eq!(
+            classify_audio_ui_state(false, true, false, None),
+            AudioUiStatus::Playing
+        );
+        assert_eq!(
+            classify_audio_ui_state(false, true, false, Some("")),
+            AudioUiStatus::Playing
+        );
+        assert_eq!(
+            classify_audio_ui_state(false, false, false, None),
+            AudioUiStatus::Idle
+        );
+        assert_eq!(
+            classify_audio_ui_state(false, false, false, Some("")),
+            AudioUiStatus::Idle
+        );
+        assert_eq!(AudioUiStatus::Muted.label(true), "已静音");
+        assert_eq!(AudioUiStatus::Paused.label(false), "Paused");
+        assert_eq!(AudioUiStatus::Error.label(true), "播放异常");
+        assert_eq!(AudioUiStatus::Playing.label(false), "Playing");
+        assert_eq!(AudioUiStatus::Idle.label(true), "等待音频流");
+
+        let mut s = AudioDevices::new(100, false).state();
+        assert_eq!(audio_ui_status_of(&s), AudioUiStatus::Idle);
+        s.receiving = true;
+        assert_eq!(audio_ui_status_of(&s), AudioUiStatus::Playing);
+        s.muted = true;
+        assert_eq!(audio_ui_status_of(&s), AudioUiStatus::Muted);
+    }
+
+    #[test]
+    fn audio_power_step_covers_four_combinations_and_idempotence() {
+        for in_session in [false, true] {
+            for fg in [false, true] {
+                for keep in [false, true] {
+                    let (flag1, act1) = audio_power_step(in_session, fg, keep, false);
+                    let (flag2, act2) = audio_power_step(in_session, fg, keep, flag1);
+                    if fg || keep || !in_session {
+                        assert_eq!(flag1, false);
+                        assert_eq!(act1, AudioPowerAction::None);
+                        assert_eq!(act2, AudioPowerAction::None);
+                    } else {
+                        assert_eq!(flag1, true);
+                        assert_eq!(act1, AudioPowerAction::SuspendForBackground);
+                        assert_eq!(flag2, true);
+                        assert_eq!(act2, AudioPowerAction::None);
+                        // Foreground return resumes only once and clears flag.
+                        let (flag3, act3) = audio_power_step(in_session, true, keep, flag2);
+                        assert!(!flag3);
+                        assert_eq!(act3, AudioPowerAction::ResumeForForeground);
+                        assert_eq!(
+                            audio_power_step(in_session, true, keep, flag3).1,
+                            AudioPowerAction::None
+                        );
+                    }
+                }
+            }
+        }
+        // Never resume when no session is open even if flag was somehow set.
+        assert_eq!(
+            audio_power_step(false, true, false, true),
+            (false, AudioPowerAction::None)
+        );
+        // Background with keep=true (user opted into background audio) resumes our suspension.
+        assert_eq!(
+            audio_power_step(true, false, true, true),
+            (false, AudioPowerAction::ResumeForForeground)
+        );
+    }
+
+    #[test]
+    fn audio_devices_suspend_resume_preserve_volume_and_mute() {
+        let d = AudioDevices::new(135, true);
+        d.suspend_playback();
+        assert!(d.state().playback_suspended);
+        assert_eq!(d.settings().volume, 135);
+        assert!(d.settings().muted);
+        // Idempotent second suspend.
+        d.suspend_playback();
+        assert!(d.state().playback_suspended);
+        d.resume_playback();
+        assert!(!d.state().playback_suspended);
+        assert_eq!(d.settings().volume, 135);
+        assert!(d.settings().muted);
+        d.resume_playback();
+        assert!(!d.state().playback_suspended);
+        d.set_muted(false);
+        assert!(!d.settings().muted);
     }
 }

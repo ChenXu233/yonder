@@ -6,6 +6,7 @@
 //! actions (`request_leave_session`), which guards active file transfers.
 
 use super::{ControllerApp, Screen};
+use crate::ui::theme::pal;
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -398,8 +399,8 @@ pub(crate) fn draw_leave_confirm_modal(
     let outer_w = ((screen_w - 32.0).max(240.0)).min(380.0);
     let content_w = (outer_w - 34.0).max(200.0);
     let frame = egui::Frame::new()
-        .fill(theme::SURFACE)
-        .stroke(egui::Stroke::new(1.0, theme::LINE))
+        .fill(pal().surface)
+        .stroke(egui::Stroke::new(1.0, pal().line))
         .corner_radius(theme::PANEL_RADIUS)
         .inner_margin(egui::Margin::symmetric(17, 17));
 
@@ -416,22 +417,22 @@ pub(crate) fn draw_leave_confirm_modal(
                 egui::Align2::LEFT_CENTER,
                 t.title,
                 egui::FontId::proportional(17.0),
-                theme::TEXT,
+                pal().text,
             );
             ui.painter().text(
                 egui::pos2(rect.left(), rect.top() + 56.0),
                 egui::Align2::LEFT_CENTER,
                 t.note,
                 egui::FontId::proportional(13.0),
-                theme::MUTED,
+                pal().muted,
             );
             let bg = leave_modal_button(
                 ui,
                 buttons[0],
                 egui::Id::new("session-leave-background"),
                 t.background,
-                theme::SIDEBAR,
-                theme::ACCENT_LIGHT,
+                pal().sidebar,
+                pal().accent_light,
             );
             let cancel_all = leave_modal_button(
                 ui,
@@ -446,8 +447,8 @@ pub(crate) fn draw_leave_confirm_modal(
                 buttons[2],
                 egui::Id::new("session-leave-stay"),
                 t.stay,
-                theme::SIDEBAR,
-                theme::TEXT,
+                pal().sidebar,
+                pal().text,
             );
             if cancel_all.clicked() {
                 LeaveModalAction::CancelTransfersAndExit

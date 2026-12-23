@@ -130,9 +130,8 @@ const DISPLAY: Section = Section {
             Slot::Quality(Tier::Auto),
             Slot::Quality(Tier::Low),
             Slot::Quality(Tier::Standard),
-            Slot::Quality(Tier::High),
-            Slot::Quality(Tier::Ultra),
         ]),
+        row(&[Slot::Quality(Tier::High), Slot::Quality(Tier::Ultra)]),
         row(&[Slot::Settings]),
     ],
 };

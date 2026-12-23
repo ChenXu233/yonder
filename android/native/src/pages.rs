@@ -5,6 +5,7 @@
 //! keeps its fixed header outside its scrolling body, so a long list cannot
 //! push the controls off the top of a phone.
 
+use crate::ui::theme::pal;
 use crate::ui::transport::{Model, Tier, Weak};
 use eframe::egui;
 use farwing_protocol::session::{Quality, StreamSettings};
@@ -15,7 +16,7 @@ use crate::ui;
 impl crate::ControllerApp {
     pub(crate) fn sign_in_screen(&mut self, ui: &mut egui::Ui) {
         let bounds = ui.available_rect_before_wrap();
-        ui.painter().rect_filled(bounds, 0.0, ui::theme::BG);
+        ui.painter().rect_filled(bounds, 0.0, pal().bg);
         ui::login::card(ui, |ui| {
             let action = ui::login::form(
                 ui,
@@ -30,7 +31,7 @@ impl crate::ControllerApp {
                     ui.label(
                         egui::RichText::new("正在恢复上次的登录…")
                             .size(ui::theme::SMALL)
-                            .color(ui::theme::MUTED),
+                            .color(pal().muted),
                     );
                 });
             }
@@ -134,7 +135,7 @@ impl crate::ControllerApp {
                     egui::Panel::bottom("device-background-session-bar")
                         .frame(
                             egui::Frame::new()
-                                .fill(ui::theme::SIDEBAR)
+                                .fill(pal().sidebar)
                                 .inner_margin(egui::Margin::symmetric(12, 10)),
                         )
                         .show(ui, |ui| {
@@ -226,7 +227,7 @@ impl crate::ControllerApp {
     /// so the picture is never pushed under a scrolled page.
     pub(crate) fn viewer_screen(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(ui::theme::BG))
+            .frame(egui::Frame::NONE.fill(pal().bg))
             .show(ui, |ui| {
                 let mut action = ui::viewer::ViewerAction::default();
                 let transport = self.transport.clone();
@@ -400,6 +401,21 @@ impl crate::ControllerApp {
                         ui.ctx(),
                         crate::build_notice_items(&self.notices, crate::notice_lang()),
                     );
+                    {
+                        let astate = self.audio.state();
+                        ui::viewer::set_audio_badges_input(
+                            ui.ctx(),
+                            ui::viewer::AudioBadgesInput {
+                                mic_on: astate.mic_enabled
+                                    || astate.mic_capturing
+                                    || astate.mic_remote_active,
+                                mic_starting: astate.mic_pending,
+                                mic_waiting_perm: self.mic_perm.pending_mic_enable,
+                                muted: astate.muted || astate.volume == 0,
+                                zh: !crate::native_fields::lang_en(ui.ctx()),
+                            },
+                        );
+                    }
                     ui::notices_ui::set_clipboard_overlay_model(
                         ui.ctx(),
                         self.clipboard_overlay_model(),
@@ -454,6 +470,12 @@ impl crate::ControllerApp {
                         let evs = std::mem::take(&mut action.clipboard_events);
                         self.handle_clipboard_ui_events(evs);
                     }
+                    if !action.audio_badge_events.is_empty() {
+                        let evs = std::mem::take(&mut action.audio_badge_events);
+                        for ev in evs {
+                            self.handle_audio_badge_action(ev);
+                        }
+                    }
                     if let Some((_bar_rect, strip_rect)) = remote_bar_and_strip {
                         let status_text = token
                             .as_ref()
@@ -473,12 +495,12 @@ impl crate::ControllerApp {
                                         ui.painter().rect_filled(
                                             strip_rect,
                                             ui::theme::CONTROL_RADIUS,
-                                            ui::theme::SIDEBAR,
+                                            pal().sidebar,
                                         );
                                         ui.painter().rect_stroke(
                                             strip_rect,
                                             ui::theme::CONTROL_RADIUS,
-                                            egui::Stroke::new(1.0, ui::theme::LINE),
+                                            egui::Stroke::new(1.0, pal().line),
                                             egui::StrokeKind::Inside,
                                         );
                                         let text_w = (strip_rect.width() - 48.0 - 32.0).max(40.0);
@@ -492,7 +514,7 @@ impl crate::ControllerApp {
                                             let galley = painter.layout(
                                                 status_text,
                                                 egui::FontId::proportional(ui::theme::SMALL),
-                                                ui::theme::TEXT,
+                                                pal().text,
                                                 text_w,
                                             );
                                             let ty = (text_rect.center().y - galley.size().y * 0.5)
@@ -500,7 +522,7 @@ impl crate::ControllerApp {
                                             painter.galley(
                                                 egui::pos2(text_rect.left(), ty),
                                                 galley,
-                                                ui::theme::TEXT,
+                                                pal().text,
                                             );
                                         }
                                         let btn_rect = egui::Rect::from_min_size(
@@ -518,7 +540,7 @@ impl crate::ControllerApp {
                                                 egui::Button::new(
                                                     egui::RichText::new("重试")
                                                         .size(ui::theme::SMALL)
-                                                        .color(ui::theme::TEXT),
+                                                        .color(pal().text),
                                                 ),
                                             )
                                             .clicked();
@@ -641,7 +663,7 @@ impl crate::ControllerApp {
                         ui.painter().rect_stroke(
                             pip_rect,
                             4.0,
-                            egui::Stroke::new(1.0, ui::theme::ACCENT_LIGHT),
+                            egui::Stroke::new(1.0, pal().accent_light),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -684,17 +706,21 @@ impl crate::ControllerApp {
                                     ui, target, &tool, screen_id,
                                 );
                             });
+                        let bottom_margin = self.overlay_bridge.insets.bottom_chrome_margin(false);
                         let _ = egui::Window::new("协作画笔")
                             .id(egui::Id::new("yonder-annotation-toolbar"))
                             .order(egui::Order::Foreground)
-                            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
+                            .anchor(
+                                egui::Align2::CENTER_BOTTOM,
+                                egui::vec2(0.0, -bottom_margin.max(8.0)),
+                            )
                             .movable(false)
                             .resizable(false)
                             .collapsible(false)
                             .title_bar(false)
                             .frame(
                                 egui::Frame::window(ui.style())
-                                    .fill(ui::theme::SURFACE)
+                                    .fill(pal().surface)
                                     .inner_margin(egui::Margin::symmetric(10, 8)),
                             )
                             .show(ui.ctx(), |ui| {
@@ -1238,6 +1264,7 @@ impl crate::ControllerApp {
                     all_files_access: crate::file_saf::is_all_files_access(),
                 };
                 let mut cinema_draft = stream.cinema;
+                let mut background_audio_draft = self.preferences.background_audio;
                 let state = self.transport.as_ref().and_then(|t| t.state());
                 let effective = state
                     .as_ref()
@@ -1304,7 +1331,7 @@ impl crate::ControllerApp {
                                 ui.label(
                                     egui::RichText::new("默认「自动」由被控端在双方都能解码的格式里挑选；指定编码会在重连后优先协商该格式。")
                                         .size(ui::theme::SMALL)
-                                        .color(ui::theme::MUTED),
+                                        .color(pal().muted),
                                 );
                             }
                             crate::ui::settings::Subpage::WeakNetwork => {
@@ -1335,7 +1362,7 @@ impl crate::ControllerApp {
                                 ui.label(
                                     egui::RichText::new("网络变差时：优先降低码率能保住流畅帧率，画面细节会波动；优先降低帧率能保住清晰度，动作流畅度会下降。")
                                         .size(ui::theme::SMALL)
-                                        .color(ui::theme::MUTED),
+                                        .color(pal().muted),
                                 );
                             }
                         }
@@ -1394,6 +1421,20 @@ impl crate::ControllerApp {
                                         "影院模式",
                                         "音画同步平滑优先，端到端延迟略高；实时作用于当前播放",
                                         &mut cinema_draft,
+                                        true,
+                                    );
+                                });
+                                ui::controls::section(ui, "后台声音", "", |ui| {
+                                    let en = crate::native_fields::lang_en(ui.ctx());
+                                    ui::settings::switch_row(
+                                        ui,
+                                        if en { "Background audio" } else { "后台继续播放声音" },
+                                        if en {
+                                            "Off pauses remote sound and releases audio focus in background; resumes on return"
+                                        } else {
+                                            "关闭时切到后台自动暂停远端声音并释放音频焦点，回前台恢复；开启时后台继续播放"
+                                        },
+                                        &mut background_audio_draft,
                                         true,
                                     );
                                 });
@@ -1478,6 +1519,7 @@ impl crate::ControllerApp {
                     };
                     extra.apply_to(&mut next_prefs, &mut merged);
                     merged.cinema = cinema_draft;
+                    next_prefs.background_audio = background_audio_draft;
                     merged = next_prefs.clean_stream(merged);
 
                     let stream_changed = merged.quality != stream.quality
@@ -1509,7 +1551,9 @@ impl crate::ControllerApp {
                         || next_prefs.trackpad_accel != self.preferences.trackpad_accel
                         || next_prefs.trackpad_natural_scroll != self.preferences.trackpad_natural_scroll
                         || next_prefs.secure_keyboard_compat
-                            != self.preferences.secure_keyboard_compat;
+                            != self.preferences.secure_keyboard_compat
+                        || next_prefs.background_audio != self.preferences.background_audio
+                        || next_prefs.gesture_haptics != self.preferences.gesture_haptics;
 
                     if audio_changed {
                         self.audio.set_volume(next_prefs.audio_volume);

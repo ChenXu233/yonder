@@ -63,6 +63,36 @@ pub fn request_record_audio(vm: *mut std::ffi::c_void) -> bool {
     request_permission(vm, RECORD_AUDIO_PERMISSION, MIC_PERMISSION_REQUEST_CODE)
 }
 
+/// Whether `POST_NOTIFICATIONS` is required (SDK >= 33) and NOT granted.
+/// Pure probe: never launches a permission request dialog. Host returns false.
+pub fn post_notifications_permission_needed(vm: *mut std::ffi::c_void) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let res = crate::intent::with_activity(vm, |env, activity| {
+            let r = (|| -> jni::errors::Result<bool> {
+                if sdk_int_in(env)? < 33 {
+                    return Ok(false);
+                }
+                Ok(!check_perm_in(
+                    env,
+                    activity,
+                    POST_NOTIFICATIONS_PERMISSION,
+                )?)
+            })();
+            if r.is_err() && env.exception_check() {
+                env.exception_clear();
+            }
+            r
+        });
+        return res.unwrap_or(false);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = vm;
+        false
+    }
+}
+
 pub fn request_post_notifications(vm: *mut std::ffi::c_void) -> bool {
     #[cfg(target_os = "android")]
     {

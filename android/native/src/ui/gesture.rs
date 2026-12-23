@@ -118,6 +118,14 @@ pub enum LocalEvent {
 pub enum Haptic {
     Tick,
     Click,
+    #[allow(dead_code)] // Used by haptics constant resolution and tests.
+    Confirm,
+    #[allow(dead_code)]
+    Reject,
+    ToggleOn,
+    ToggleOff,
+    #[allow(dead_code)]
+    KeyRelease,
 }
 
 /// Direct-touch entry point; touch input is ignored in `Mode::Trackpad`.

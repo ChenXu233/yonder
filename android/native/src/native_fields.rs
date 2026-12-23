@@ -6,6 +6,7 @@
 //! field descriptors into `egui::Context` temp data here, and the root-only
 //! `overlay_bridge` reads the table once per frame to drive Java `FieldOverlay`.
 
+use crate::ui::theme::pal;
 use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Color32, FontId, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
@@ -126,8 +127,8 @@ impl NativeFieldSpec {
             content_desc: content_desc.to_owned(),
             autofill_hint,
             text_size_sp: theme::BODY,
-            text_color: theme::TEXT,
-            hint_color: theme::MUTED,
+            text_color: pal().text,
+            hint_color: pal().muted,
             min_value: None,
             max_value: None,
         }
@@ -541,16 +542,16 @@ pub fn register_field(ui: &mut egui::Ui, size: Vec2, mut spec: NativeFieldSpec) 
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, theme::CONTROL_RADIUS, theme::SIDEBAR);
+        painter.rect_filled(rect, theme::CONTROL_RADIUS, pal().sidebar);
         painter.rect_stroke(
             rect,
             theme::CONTROL_RADIUS,
             Stroke::new(
                 if focused { 1.5 } else { 1.0 },
                 if focused {
-                    theme::ACCENT_LIGHT
+                    pal().accent_light
                 } else {
-                    theme::LINE
+                    pal().line
                 },
             ),
             StrokeKind::Inside,
@@ -561,7 +562,7 @@ pub fn register_field(ui: &mut egui::Ui, size: Vec2, mut spec: NativeFieldSpec) 
                 egui::Align2::LEFT_CENTER,
                 hint,
                 FontId::proportional(theme::BODY),
-                theme::MUTED,
+                pal().muted,
             );
         }
     }

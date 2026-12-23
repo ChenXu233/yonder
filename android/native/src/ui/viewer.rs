@@ -6,6 +6,7 @@
 //! offers is [`super::panels`]'s. This module paints what those two decide and
 //! turns a finger into the host's keyboard and mouse.
 
+use crate::ui::theme::pal;
 use egui::{
     Align2, Color32, CornerRadius, Event, FontId, PointerButton, Pos2, Rect, Sense, Stroke,
     StrokeKind, TouchPhase, Vec2, pos2, vec2,
@@ -16,12 +17,224 @@ use super::icons::{Icon, paint_icon};
 use super::keys;
 use super::layout::{self, Layout, Sheet};
 use super::panels::{self, Section, Slot, Typing};
-use super::theme::{self, ACCENT_LIGHT, MUTED, SMALL, TEXT, TINY};
+use super::theme::{self, SMALL, TINY};
 use super::trackpad::{self, Trackpad};
 use super::transport::Tier;
 use super::viewport::{Viewport, ZoomPreset};
 use crate::lifecycle_core::{CapsuleKind, CapsuleTapAction, CapsuleView, ViewerOrientationChoice};
 use std::collections::BTreeMap;
+
+/// Action triggered by tapping a resident audio status badge in the viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioBadgeAction {
+    ToggleMic,
+    CancelMicWait,
+    ToggleMute,
+}
+
+/// Snapshot fed from the root app each frame into the viewer's context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioBadgesInput {
+    pub mic_on: bool,
+    pub mic_starting: bool,
+    pub mic_waiting_perm: bool,
+    pub muted: bool,
+    pub zh: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioBadgeTone {
+    Active,
+    Warn,
+    Neutral,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioBadgeItem {
+    pub text: &'static str,
+    pub action: AudioBadgeAction,
+    pub tone: AudioBadgeTone,
+}
+
+/// Build up to two resident badges: microphone state first, then muted state.
+pub fn viewer_audio_badges(input: &AudioBadgesInput) -> Vec<AudioBadgeItem> {
+    let zh = input.zh;
+    let mut out = Vec::with_capacity(2);
+    if input.mic_on {
+        out.push(AudioBadgeItem {
+            text: if zh {
+                "麦克风上行中·点按关"
+            } else {
+                "Mic on · tap to stop"
+            },
+            action: AudioBadgeAction::ToggleMic,
+            tone: AudioBadgeTone::Active,
+        });
+    } else if input.mic_starting {
+        out.push(AudioBadgeItem {
+            text: if zh {
+                "麦克风开启中…"
+            } else {
+                "Starting mic…"
+            },
+            action: AudioBadgeAction::ToggleMic,
+            tone: AudioBadgeTone::Warn,
+        });
+    } else if input.mic_waiting_perm {
+        out.push(AudioBadgeItem {
+            text: if zh {
+                "麦克风待授权·取消"
+            } else {
+                "Mic perm · cancel"
+            },
+            action: AudioBadgeAction::CancelMicWait,
+            tone: AudioBadgeTone::Warn,
+        });
+    }
+    if input.muted {
+        out.push(AudioBadgeItem {
+            text: if zh {
+                "已静音·点按取消"
+            } else {
+                "Muted · unmute"
+            },
+            action: AudioBadgeAction::ToggleMute,
+            tone: AudioBadgeTone::Neutral,
+        });
+    }
+    out
+}
+
+fn audio_badges_input_id() -> egui::Id {
+    egui::Id::new("yonder-viewer-audio-badges-input")
+}
+
+/// Store the per-frame audio badge input in egui temp memory.
+pub fn set_audio_badges_input(ctx: &egui::Context, input: AudioBadgesInput) {
+    ctx.data_mut(|d| d.insert_temp(audio_badges_input_id(), input));
+}
+
+/// Read the per-frame audio badge input (defaults to all-off).
+pub fn audio_badges_input(ctx: &egui::Context) -> AudioBadgesInput {
+    ctx.data(|d| {
+        d.get_temp::<AudioBadgesInput>(audio_badges_input_id())
+            .unwrap_or_default()
+    })
+}
+
+/// Non-overlapping rects for audio badges inside `hud.safe`, avoiding every
+/// `hud.regions()` rect (bar, rail, handle, sheet, readout, registered capsules
+/// such as W-11's control capsule), the mouse pad, zoom pill and `extra_avoid`.
+/// Every returned rect is exactly 48dp tall and at least 48dp wide, with >=8dp
+/// clear separation from occupied rects and from each other.
+pub fn viewer_audio_badge_rects(
+    hud: &Layout,
+    pad: Option<Rect>,
+    pill: Option<Rect>,
+    extra_avoid: &[Rect],
+    items: &[AudioBadgeItem],
+) -> Vec<Rect> {
+    if items.is_empty() || !hud.safe.is_positive() {
+        return Vec::new();
+    }
+    let max_w = (hud.safe.width() - 16.0).clamp(48.0, 248.0);
+    let sizes: Vec<Vec2> = items
+        .iter()
+        .take(2)
+        .map(|it| {
+            let w = (it.text.chars().count() as f32 * 12.0 + 38.0)
+                .clamp(104.0, 248.0)
+                .min(max_w)
+                .max(48.0);
+            vec2(w, 48.0)
+        })
+        .collect();
+    let mut occ: Vec<Rect> = hud.regions().collect();
+    occ.extend(pad);
+    occ.extend(pill);
+    occ.extend(extra_avoid.iter().copied());
+    crate::ui::notices_ui::place_overlay_items(hud.safe, &sizes, 2, hud.safe.height(), &occ)
+}
+
+#[cfg(test)]
+pub fn w13_badge_rects_id() -> egui::Id {
+    egui::Id::new("w13-audio-badge-rects")
+}
+
+#[cfg(test)]
+pub fn w13_avoid_rects_id() -> egui::Id {
+    egui::Id::new("w13-audio-badge-avoid-rects")
+}
+
+#[cfg(test)]
+pub fn last_audio_badge_rects(ctx: &egui::Context) -> Vec<Rect> {
+    ctx.data(|d| {
+        d.get_temp::<Vec<Rect>>(w13_badge_rects_id())
+            .unwrap_or_default()
+    })
+}
+
+#[cfg(test)]
+pub fn last_audio_badge_avoid_rects(ctx: &egui::Context) -> Vec<Rect> {
+    ctx.data(|d| {
+        d.get_temp::<Vec<Rect>>(w13_avoid_rects_id())
+            .unwrap_or_default()
+    })
+}
+
+/// Paint one opaque-wash audio badge; returns `true` on tap.
+pub fn paint_audio_badge(ui: &mut egui::Ui, rect: Rect, item: &AudioBadgeItem) -> bool {
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        let mut v = d
+            .get_temp::<Vec<Rect>>(w13_badge_rects_id())
+            .unwrap_or_default();
+        v.push(rect);
+        d.insert_temp(w13_badge_rects_id(), v);
+    });
+    let response = ui.interact(
+        rect,
+        ui.id().with(("viewer-audio-badge", item.text)),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), item.text)
+    });
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let theme_pal = theme::pal();
+    ui.painter().rect_filled(rect, 10.0, theme_pal.wash);
+    ui.painter().rect_stroke(
+        rect,
+        10.0,
+        Stroke::new(1.5, theme_pal.border_focus),
+        StrokeKind::Inside,
+    );
+    let dot_color = match item.tone {
+        AudioBadgeTone::Active => theme_pal.green,
+        AudioBadgeTone::Warn => theme_pal.amber,
+        AudioBadgeTone::Neutral => theme_pal.accent_text,
+    };
+    ui.painter().circle_filled(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        4.5,
+        dot_color,
+    );
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        item.text.to_owned(),
+        FontId::proportional(SMALL),
+        theme_pal.text,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 32.0).max(8.0));
+    let galley = ui.painter().layout_job(job);
+    ui.painter().with_clip_rect(rect).galley(
+        egui::pos2(rect.left() + 22.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        theme_pal.text,
+    );
+    response.clicked()
+}
 
 /// What the viewer's controls asked for.
 #[derive(Default)]
@@ -66,9 +279,11 @@ pub struct ViewerAction {
     /// Tap on the resident control capsule.
     pub capsule_tap: Option<CapsuleTapAction>,
     /// W-12 notice stack UI events collected from the resident overlay.
-    pub notice_events: Vec<super::notices_ui::NoticeUiEvent>,
+    pub notice_events: Vec<crate::ui::notices_ui::NoticeUiEvent>,
     /// W-12 clipboard card / progress capsule UI events.
-    pub clipboard_events: Vec<super::notices_ui::ClipboardUiEvent>,
+    pub clipboard_events: Vec<crate::ui::notices_ui::ClipboardUiEvent>,
+    /// W-13 resident audio badge actions.
+    pub audio_badge_events: Vec<AudioBadgeAction>,
 }
 
 /// Everything the viewer draws from.
@@ -512,12 +727,12 @@ impl ViewerState {
 /// 48 dp touch height, kept inside the safe `area` bottom edge.
 pub(crate) fn zoom_pill_rect(area: Rect) -> Rect {
     Rect::from_center_size(
-        pos2(area.center().x, area.bottom() - 30.0),
+        pos2(area.center().x, area.bottom() - 32.0),
         vec2(132.0, 48.0),
     )
 }
 
-const KEY_COLUMNS: usize = 5;
+pub const KEY_COLUMNS: usize = 3;
 
 #[derive(Clone, Copy, Debug)]
 struct CapsuleStrings {
@@ -716,21 +931,14 @@ fn paint_control_capsule(ui: &mut egui::Ui, rect: Rect, view: &CapsuleView, lang
         )
     });
     if ui.is_rect_visible(rect) {
-        let (fill, accent) = match view.kind {
-            CapsuleKind::Controlling => (Color32::from_rgb(18, 62, 54), theme::GREEN),
-            CapsuleKind::ViewOnly => (
-                Color32::from_rgba_unmultiplied(19, 25, 35, 245),
-                ACCENT_LIGHT,
-            ),
-            CapsuleKind::Requesting => (
-                Color32::from_rgba_unmultiplied(24, 28, 36, 245),
-                theme::AMBER,
-            ),
-            CapsuleKind::Unavailable => {
-                (Color32::from_rgba_unmultiplied(30, 24, 30, 245), theme::RED)
-            }
+        let accent = match view.kind {
+            CapsuleKind::Controlling => pal().green,
+            CapsuleKind::ViewOnly => pal().accent_light,
+            CapsuleKind::Requesting => pal().amber,
+            CapsuleKind::Unavailable => pal().red,
         };
-        ui.painter().rect_filled(rect, 10.0, fill);
+        ui.painter().rect_filled(rect, 10.0, pal().wash);
+
         ui.painter()
             .rect_stroke(rect, 10.0, Stroke::new(1.2, accent), StrokeKind::Inside);
         ui.painter()
@@ -744,13 +952,13 @@ fn paint_control_capsule(ui: &mut egui::Ui, rect: Rect, view: &CapsuleView, lang
         );
         let p = ui.painter().with_clip_rect(text_clip);
         let mut job =
-            egui::text::LayoutJob::simple_singleline(label, FontId::proportional(12.5), TEXT);
+            egui::text::LayoutJob::simple_singleline(label, FontId::proportional(12.5), pal().text);
         job.wrap = egui::text::TextWrapping::truncate_at_width(text_clip.width());
         let galley = p.layout_job(job);
         p.galley(
             pos2(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5),
             galley,
-            TEXT,
+            pal().text,
         );
     }
     response.clicked()
@@ -775,7 +983,7 @@ fn sheet_height(sheet: Sheet, view: &Picture<'_>) -> f32 {
             height
         }
         Sheet::Shortcuts => {
-            // A heading, then the four modifiers and eleven keys, five to a row.
+            // A heading, then the four modifiers and eleven keys, three to a row.
             let rows = (keys::MODIFIERS.len() + keys::BAR.len()).div_ceil(KEY_COLUMNS) as f32;
             layout::CAPTION + layout::GAP + rows * (layout::ROW + layout::GAP)
         }
@@ -854,17 +1062,17 @@ fn pad_button(
         egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, picked, label)
     });
     let fill = if picked {
-        theme::SELECTION
+        pal().selection
     } else if response.hovered() && enabled {
-        theme::HOVER
+        pal().hover
     } else {
-        theme::SURFACE
+        pal().surface
     };
     ui.painter().rect_filled(rect, 8.0, fill);
     ui.painter().rect_stroke(
         rect,
         8.0,
-        Stroke::new(1.0, if picked { theme::ACCENT } else { theme::LINE }),
+        Stroke::new(1.0, if picked { pal().accent } else { pal().line }),
         StrokeKind::Inside,
     );
     ui.painter().text(
@@ -872,7 +1080,7 @@ fn pad_button(
         Align2::CENTER_CENTER,
         label,
         FontId::proportional(SMALL),
-        if enabled { TEXT } else { MUTED },
+        if enabled { pal().text } else { pal().muted },
     );
     enabled && response.clicked()
 }
@@ -915,7 +1123,7 @@ fn draw_mouse_pad(
     ui.painter().rect_stroke(
         bounds,
         10.0,
-        Stroke::new(1.0, theme::ACCENT),
+        Stroke::new(1.0, pal().accent),
         StrokeKind::Inside,
     );
     let origin = bounds.min + vec2(6.0, 6.0);
@@ -1085,30 +1293,62 @@ pub fn picture(
     // so `hud.regions()`/`contains()` exclude it from remote touches and clicks.
     let capsule_overlay_view = capsule_overlay(ui.ctx());
     let capsule_lang_en = crate::native_fields::lang_en(ui.ctx());
+    let mut control_capsule_draw_rect: Option<Rect> = None;
     if let Some(cv) = capsule_overlay_view.as_ref() {
         let label = capsule_label(cv, capsule_lang_en);
         let text_w = ui
             .painter()
-            .layout_no_wrap(label, FontId::proportional(12.5), TEXT)
+            .layout_no_wrap(label, FontId::proportional(12.5), pal().text)
             .size()
             .x;
         let max_w = (hud.safe.width() - 8.0).max(48.0);
         let width = (text_w + 40.0).clamp(132.0, 280.0).min(max_w);
         let cr = control_capsule_rect(&hud, pad_rect, pill_rect, vec2(width, 48.0));
         hud.add_capsule(cr);
+        control_capsule_draw_rect = Some(cr);
     }
     // W-12 resident clipboard card/capsule and notice stack: register rects into
     // `hud.capsules` BEFORE `ui_rects` and `drive()` so touches never reach remote.
     let w12_block_extra = crate::native_fields::all_touch_block_rects(ui.ctx());
-    let w12_clip_model = super::notices_ui::clipboard_overlay_model(ui.ctx());
+    // W-13 resident audio badges: registered in `hud.capsules` before `ui_rects`,
+    // `drive()` and W-12 cards so touches never pass through and cards avoid them.
+    #[cfg(test)]
+    {
+        let mut avoid: Vec<Rect> = hud.regions().collect();
+        avoid.extend(pill_rect);
+        avoid.extend(pad_rect);
+        avoid.extend(w12_block_extra.iter().copied());
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(w13_badge_rects_id(), Vec::<Rect>::new());
+            d.insert_temp(w13_avoid_rects_id(), avoid);
+        });
+    }
+    let w13_audio_items = viewer_audio_badges(&audio_badges_input(ui.ctx()));
+    let w13_audio_rects = viewer_audio_badge_rects(
+        &hud,
+        pad_rect,
+        pill_rect,
+        &w12_block_extra,
+        &w13_audio_items,
+    );
+    for r in &w13_audio_rects {
+        hud.add_capsule(*r);
+    }
+    let w12_clip_model = crate::ui::notices_ui::clipboard_overlay_model(ui.ctx());
     let w12_clip_rect = w12_clip_model.as_ref().map(|m| {
-        super::notices_ui::clipboard_overlay_rect(&hud, pad_rect, pill_rect, &w12_block_extra, m)
+        crate::ui::notices_ui::clipboard_overlay_rect(
+            &hud,
+            pad_rect,
+            pill_rect,
+            &w12_block_extra,
+            m,
+        )
     });
     if let Some(r) = w12_clip_rect {
         hud.add_capsule(r);
     }
-    let w12_notice_items = super::notices_ui::notice_overlay_items(ui.ctx());
-    let w12_notice_rects = super::notices_ui::viewer_notice_rects(
+    let w12_notice_items = crate::ui::notices_ui::notice_overlay_items(ui.ctx());
+    let w12_notice_rects = crate::ui::notices_ui::viewer_notice_rects(
         &hud,
         pad_rect,
         pill_rect,
@@ -1118,6 +1358,15 @@ pub fn picture(
     for r in &w12_notice_rects {
         hud.add_capsule(*r);
     }
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        let mut avoid = d
+            .get_temp::<Vec<Rect>>(w13_avoid_rects_id())
+            .unwrap_or_default();
+        avoid.extend(w12_clip_rect);
+        avoid.extend(w12_notice_rects.iter().copied());
+        d.insert_temp(w13_avoid_rects_id(), avoid);
+    });
     // Native bar bounds + egui status strip + native field rects: never reach remote.
     let block_extra = crate::native_fields::all_touch_block_rects(ui.ctx());
     let mut drive_extra: Vec<Rect> = pad_slice.clone();
@@ -1290,15 +1539,15 @@ pub fn picture(
         let galley = ui.painter().layout(
             message.to_owned(),
             FontId::proportional(theme::BODY),
-            TEXT,
+            pal().text,
             area.width() * 0.7,
         );
         let origin = area.center() - galley.size() * 0.5;
-        ui.painter().galley(origin, galley, TEXT);
+        ui.painter().galley(origin, galley, pal().text);
         if view.connecting {
             let rect =
                 Rect::from_center_size(pos2(area.center().x, origin.y - 24.0), Vec2::splat(26.0));
-            ui.put(rect, egui::Spinner::new().color(theme::ACCENT));
+            ui.put(rect, egui::Spinner::new().color(pal().accent));
         }
     }
 
@@ -1354,18 +1603,24 @@ pub fn picture(
         }
     }
 
-    if let (Some(cv), Some(&cr)) = (capsule_overlay_view.as_ref(), hud.capsules.last())
+    if let (Some(cv), Some(cr)) = (capsule_overlay_view.as_ref(), control_capsule_draw_rect)
         && paint_control_capsule(ui, cr, cv, capsule_lang_en)
     {
         action.capsule_tap = Some(cv.tap);
         action.interacting = true;
     }
+    for (it, r) in w13_audio_items.iter().zip(w13_audio_rects.iter()) {
+        if paint_audio_badge(ui, *r, it) {
+            action.audio_badge_events.push(it.action);
+            action.interacting = true;
+        }
+    }
     if let (Some(m), Some(r)) = (w12_clip_model.as_ref(), w12_clip_rect) {
-        let evs = super::notices_ui::paint_clipboard_overlay(ui, r, m);
+        let evs = crate::ui::notices_ui::paint_clipboard_overlay(ui, r, m);
         action.clipboard_events.extend(evs);
     }
     for (it, r) in w12_notice_items.iter().zip(w12_notice_rects.iter()) {
-        let evs = super::notices_ui::paint_notice_card(ui, *r, it);
+        let evs = crate::ui::notices_ui::paint_notice_card(ui, *r, it);
         action.notice_events.extend(evs);
     }
 
@@ -1468,8 +1723,8 @@ pub fn picture(
         ui.painter().rect(
             pill,
             18,
-            Color32::from_black_alpha(218),
-            Stroke::new(1.0, theme::ACCENT),
+            pal().wash,
+            Stroke::new(1.5, pal().border_focus),
             StrokeKind::Inside,
         );
         ui.painter().text(
@@ -1477,7 +1732,7 @@ pub fn picture(
             Align2::CENTER_CENTER,
             format!("{:.1}× 还原", state.viewport.zoom),
             FontId::proportional(SMALL),
-            ACCENT_LIGHT,
+            pal().accent_light,
         );
         if response.clicked() {
             state.viewport.reset();
@@ -1507,7 +1762,7 @@ pub fn picture(
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     text.to_owned(),
                     FontId::proportional(TINY),
-                    TEXT,
+                    pal().text,
                 );
                 job.wrap =
                     egui::text::TextWrapping::truncate_at_width((area.width() - 32.0).max(40.0));
@@ -1519,9 +1774,9 @@ pub fn picture(
                 ui.painter().rect_filled(
                     Rect::from_min_size(gpos - vec2(8.0, 4.0), galley.size() + vec2(16.0, 8.0)),
                     8,
-                    Color32::from_black_alpha(195),
+                    pal().wash,
                 );
-                ui.painter().galley(gpos, galley, TEXT);
+                ui.painter().galley(gpos, galley, pal().text);
                 ui.ctx()
                     .request_repaint_after(until.saturating_duration_since(now));
             } else if now >= until {
@@ -1531,12 +1786,6 @@ pub fn picture(
     }
 }
 
-const OUTLINE: Stroke = Stroke {
-    width: 0.8,
-    color: Color32::from_rgb(66, 79, 98),
-};
-const WASH: Color32 = Color32::from_rgb(19, 25, 35);
-
 fn edge(ui: &egui::Ui, rect: Rect) {
     let corners = CornerRadius {
         nw: 13,
@@ -1544,8 +1793,13 @@ fn edge(ui: &egui::Ui, rect: Rect) {
         ne: 0,
         se: 0,
     };
-    ui.painter()
-        .rect(rect, corners, WASH, OUTLINE, StrokeKind::Inside);
+    ui.painter().rect(
+        rect,
+        corners,
+        pal().wash,
+        Stroke::new(0.8, pal().line),
+        StrokeKind::Inside,
+    );
 }
 
 fn tool(ui: &egui::Ui, rect: Rect, icon: Icon, label: &str, selected: bool, marked: bool) -> bool {
@@ -1559,16 +1813,16 @@ fn tool(ui: &egui::Ui, rect: Rect, icon: Icon, label: &str, selected: bool, mark
             rect.shrink(3.0),
             9,
             if selected {
-                theme::SELECTION
+                pal().selection
             } else {
-                theme::HOVER
+                pal().hover
             },
         );
     }
     let color = if selected || icon == Icon::Expand {
-        ACCENT_LIGHT
+        pal().accent_light
     } else {
-        TEXT
+        pal().text
     };
     let caption = rect.height() >= 40.0 && icon != Icon::Expand;
     let center = if caption {
@@ -1584,14 +1838,14 @@ fn tool(ui: &egui::Ui, rect: Rect, icon: Icon, label: &str, selected: bool, mark
         color,
     );
     if marked {
-        p.circle_filled(center + vec2(12.0, -7.0), 2.6, theme::GREEN);
+        p.circle_filled(center + vec2(12.0, -7.0), 2.6, pal().green);
     }
     if caption {
         p.text(
             rect.center() + vec2(0.0, 10.0),
             Align2::CENTER_CENTER,
             label,
-            FontId::proportional(11.5),
+            FontId::proportional(TINY),
             color,
         );
     }
@@ -1616,7 +1870,7 @@ fn bar_tools(
             se: 0,
             ..Default::default()
         },
-        WASH,
+        pal().wash,
         Stroke::NONE,
         StrokeKind::Inside,
     );
@@ -1624,9 +1878,9 @@ fn bar_tools(
         let response = ui.interact(rect, ui.id().with("viewer-back"), Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "返回"));
         let tint = if response.hovered() {
-            ACCENT_LIGHT
+            pal().accent_light
         } else {
-            TEXT
+            pal().text
         };
         paint_icon(
             p,
@@ -1638,19 +1892,19 @@ fn bar_tools(
             action.back = true;
         }
     }
-    let left = back.map_or(bar.left() + 12.0, |rect| rect.right() + 4.0);
+    let left = back.map_or(bar.left() + 12.0, |rect| rect.right() + layout::GAP);
     let mut right = bar.right() - 12.0;
     // The control word goes on the right, in the colour of what it means.
     let capsule = capsule_overlay(ui.ctx());
     let lang_en = crate::native_fields::lang_en(ui.ctx());
     let word = view.control.word_for(capsule.as_ref(), lang_en);
     let color = match capsule.as_ref().map(|c| c.kind) {
-        Some(CapsuleKind::Controlling) => theme::GREEN,
-        Some(CapsuleKind::Requesting) | Some(CapsuleKind::Unavailable) => theme::AMBER,
-        Some(CapsuleKind::ViewOnly) => ACCENT_LIGHT,
-        None if view.control.holding() => theme::GREEN,
-        None if view.control.state == ControlState::Asking => theme::AMBER,
-        None => ACCENT_LIGHT,
+        Some(CapsuleKind::Controlling) => pal().green,
+        Some(CapsuleKind::Requesting) | Some(CapsuleKind::Unavailable) => pal().amber,
+        Some(CapsuleKind::ViewOnly) => pal().accent_light,
+        None if view.control.holding() => pal().green,
+        None if view.control.state == ControlState::Asking => pal().amber,
+        None => pal().accent_light,
     };
     let note = p.text(
         pos2(right, bar.center().y),
@@ -1667,7 +1921,7 @@ fn bar_tools(
             Align2::RIGHT_CENTER,
             view.limit,
             FontId::proportional(TINY),
-            MUTED,
+            pal().muted,
         );
         right = note.left() - layout::GAP;
     }
@@ -1679,14 +1933,14 @@ fn bar_tools(
     let mut job = egui::text::LayoutJob::simple_singleline(
         title.to_owned(),
         FontId::proportional(SMALL),
-        TEXT,
+        pal().text,
     );
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(1.0));
     let galley = p.layout_job(job);
     p.galley(
         pos2(left, bar.center().y - galley.size().y * 0.5),
         galley,
-        TEXT,
+        pal().text,
     );
 }
 
@@ -1699,13 +1953,13 @@ fn readout(ui: &egui::Ui, hud: &Layout, view: &Picture<'_>, paint: bool) -> Opti
         .stats
         .lines()
         .enumerate()
-        .map(|(i, text)| (text, if i == 0 { theme::GREEN } else { TEXT }))
+        .map(|(i, text)| (text, if i == 0 { pal().green } else { pal().text }))
         .collect::<Vec<_>>();
     if let Some(reason) = view.control.blocked() {
-        lines.push((reason, theme::AMBER));
+        lines.push((reason, pal().amber));
     }
     if !view.error.is_empty() {
-        lines.push((view.error, theme::RED));
+        lines.push((view.error, pal().red));
     }
     if lines.is_empty() {
         return None;
@@ -1717,7 +1971,7 @@ fn readout(ui: &egui::Ui, hud: &Layout, view: &Picture<'_>, paint: bool) -> Opti
         .map(|(text, color)| {
             let mut job = egui::text::LayoutJob::simple_singleline(
                 text.to_owned(),
-                FontId::monospace(10.5),
+                FontId::monospace(TINY),
                 color,
             );
             job.wrap = egui::text::TextWrapping::truncate_at_width(width);
@@ -1743,20 +1997,18 @@ fn readout(ui: &egui::Ui, hud: &Layout, view: &Picture<'_>, paint: bool) -> Opti
     if !paint {
         return Some(rect);
     }
-    if rect.intersects(hud.target) {
-        p.rect_filled(
-            rect,
-            CornerRadius {
-                se: 9,
-                ..Default::default()
-            },
-            Color32::from_black_alpha(202),
-        );
-    }
+    p.rect_filled(
+        rect,
+        CornerRadius {
+            se: 9,
+            ..Default::default()
+        },
+        pal().wash,
+    );
     let mut pos = rect.min + padding;
     for line in galleys {
         let height = line.size().y;
-        p.galley(pos, line, TEXT);
+        p.galley(pos, line, pal().text);
         pos.y += height;
     }
     Some(rect)
@@ -1781,11 +2033,11 @@ fn section(ui: &mut egui::Ui, section: &Section, view: &Picture<'_>, action: &mu
         }
     };
     let color = match section.readout {
-        panels::Readout::Control if view.control.holding() => theme::GREEN,
-        panels::Readout::Control if view.control.state == ControlState::Asking => theme::AMBER,
-        panels::Readout::Control => ACCENT_LIGHT,
-        panels::Readout::Zoom => ACCENT_LIGHT,
-        _ => MUTED,
+        panels::Readout::Control if view.control.holding() => pal().green,
+        panels::Readout::Control if view.control.state == ControlState::Asking => pal().amber,
+        panels::Readout::Control => pal().accent_light,
+        panels::Readout::Zoom => pal().accent_light,
+        _ => pal().muted,
     };
     caption(ui, section.title, &note, color);
     for row in section.rows {
@@ -1797,9 +2049,9 @@ fn section(ui: &mut egui::Ui, section: &Section, view: &Picture<'_>, action: &mu
                 Slot::SmartGestures | Slot::TwoFingerRight | Slot::NaturalScroll | Slot::Haptics
             );
             let color = if *slot == Slot::Close {
-                theme::RED
+                pal().red
             } else {
-                TEXT
+                pal().text
             };
             if !chip(ui, rect, slot.label(), picked, color) || (picked && !is_toggle) {
                 continue;
@@ -1852,7 +2104,7 @@ fn picked(slot: Slot, view: &Picture<'_>) -> bool {
 /// Session-local screen orientation row (≥48dp chips, ≥8dp gaps), top of sheet.
 fn orientation_section(ui: &mut egui::Ui, action: &mut ViewerAction) {
     let strings = capsule_strings(crate::native_fields::lang_en(ui.ctx()));
-    caption(ui, strings.orientation_title, "", MUTED);
+    caption(ui, strings.orientation_title, "", pal().muted);
     let choice = orientation_choice_for_ui(ui.ctx());
     let labels = [
         strings.orient_follow,
@@ -1875,7 +2127,11 @@ fn orientation_section(ui: &mut egui::Ui, action: &mut ViewerAction) {
             r,
             label,
             picked,
-            if picked { ACCENT_LIGHT } else { TEXT },
+            if picked {
+                pal().accent_light
+            } else {
+                pal().text
+            },
         ) {
             action.orientation_choice = Some(*c);
             action.interacting = true;
@@ -1923,7 +2179,7 @@ fn operations_sheet(ui: &mut egui::Ui, rect: Rect, view: &Picture<'_>, action: &
             Align2::CENTER_CENTER,
             label,
             FontId::proportional(SMALL),
-            TEXT,
+            pal().text,
         );
         if response.clicked() {
             action.leave_session = true;
@@ -1938,7 +2194,7 @@ fn shortcuts(ui: &mut egui::Ui, rect: Rect, view: &Picture<'_>, action: &mut Vie
 }
 
 fn shortcut_rows(ui: &mut egui::Ui, view: &Picture<'_>, action: &mut ViewerAction) {
-    caption(ui, "快捷键", "点亮修饰键以组合", MUTED);
+    caption(ui, "快捷键", "点亮修饰键以组合", pal().muted);
     let mut keys = keys::MODIFIERS
         .iter()
         .chain(keys::BAR)
@@ -1954,7 +2210,11 @@ fn shortcut_rows(ui: &mut egui::Ui, view: &Picture<'_>, action: &mut ViewerActio
                 rect,
                 key.label,
                 picked,
-                if modifier { ACCENT_LIGHT } else { TEXT },
+                if modifier {
+                    pal().accent_light
+                } else {
+                    pal().text
+                },
             ) {
                 if modifier {
                     action.toggle_modifier = Some(key.usage);
@@ -1974,7 +2234,7 @@ fn sheet(ui: &mut egui::Ui, rect: Rect, salt: &str, body: impl FnOnce(&mut egui:
         rect,
         14,
         Color32::from_rgba_unmultiplied(19, 25, 35, 248),
-        OUTLINE,
+        Stroke::new(0.8, pal().line),
         StrokeKind::Inside,
     );
     let inner = rect.shrink(layout::PAD);
@@ -2016,7 +2276,7 @@ fn caption(ui: &mut egui::Ui, title: &str, note: &str, color: Color32) {
     let mut job = egui::text::LayoutJob::simple_singleline(
         title.to_owned(),
         FontId::proportional(SMALL),
-        TEXT,
+        pal().text,
     );
     job.wrap = egui::text::TextWrapping::truncate_at_width(
         (note.left() - rect.left() - layout::GAP).max(1.0),
@@ -2025,32 +2285,66 @@ fn caption(ui: &mut egui::Ui, title: &str, note: &str, color: Color32) {
     p.galley(
         rect.left_center() - vec2(0.0, galley.size().y * 0.5),
         galley,
-        TEXT,
+        pal().text,
     );
 }
 
 fn chip(ui: &egui::Ui, rect: Rect, text: &str, picked: bool, color: Color32) -> bool {
-    let response = ui.interact(rect, ui.id().with(("chip", text)), Sense::click());
+    let response = ui.interact(
+        rect,
+        ui.id()
+            .with(("chip", text, rect.min.x.to_bits(), rect.min.y.to_bits())),
+        Sense::click(),
+    );
     response
         .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, picked, text));
     let fill = if picked || response.is_pointer_button_down_on() {
-        theme::SELECTION
+        pal().selection
     } else if response.hovered() {
-        theme::HOVER
+        pal().hover
     } else {
-        Color32::from_rgb(36, 45, 58)
+        pal().surface
     };
     ui.painter().rect_filled(rect, 8, fill);
     if picked {
-        ui.painter()
-            .rect_stroke(rect, 8, Stroke::new(1.0, theme::ACCENT), StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rect,
+            8,
+            Stroke::new(1.5, pal().border_focus),
+            StrokeKind::Inside,
+        );
+        let cy = rect.center().y;
+        let ck = Stroke::new(2.0, pal().checkmark_color());
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left() + 5.0, cy),
+                egui::pos2(rect.left() + 8.5, cy + 3.5),
+            ],
+            ck,
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left() + 8.5, cy + 3.5),
+                egui::pos2(rect.left() + 14.0, cy - 4.0),
+            ],
+            ck,
+        );
     }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
+    let text_left = rect.left() + if picked { 18.0 } else { 6.0 };
+    let text_w = (rect.right() - 6.0 - text_left).max(4.0);
+    let text_color = if picked { pal().accent_light } else { color };
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
         FontId::proportional(SMALL),
-        if picked { ACCENT_LIGHT } else { color },
+        text_color,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
+    let galley = ui.painter().layout_job(job);
+    let gx = text_left + ((text_w - galley.size().x) * 0.5).max(0.0);
+    ui.painter().with_clip_rect(rect).galley(
+        egui::pos2(gx, rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_color,
     );
     response.clicked()
 }
@@ -5091,6 +5385,416 @@ mod w11_capsule_tests {
         ] {
             assert!(!capsule_label(&sample_view(kind), false).is_empty());
             assert!(!capsule_label(&sample_view(kind), true).is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod w13_viewer_tests {
+    use super::*;
+    use crate::metrics::{rects_meet_gap, target_meets_minimum};
+
+    fn pic<'a>(holding: bool, tex: Option<&'a egui::TextureHandle>) -> Picture<'a> {
+        Picture {
+            texture: tex,
+            size: vec2(1920.0, 1080.0),
+            connecting: false,
+            status: "",
+            stats: "P2P · UDP",
+            summary: "超清 · 60 FPS",
+            limit: "上限 原画",
+            held: Tier::High,
+            typing: Typing::Direct,
+            error: "",
+            chrome: true,
+            alias: "Workstation".to_owned(),
+            control: Control {
+                state: if holding {
+                    ControlState::Holding
+                } else {
+                    ControlState::Viewing
+                },
+                granted: true,
+                held_by: None,
+                mode: gesture::Mode::Direct,
+            },
+            zoom: 1.0,
+            smart_gestures: true,
+            two_finger_right: true,
+            haptics: false,
+            trackpad_sensitivity: 1.0,
+            trackpad_natural_scroll: false,
+            trackpad_accel: 1,
+            latched: &[],
+        }
+    }
+
+    fn run_pic(
+        ctx: &egui::Context,
+        state: &mut ViewerState,
+        holding: bool,
+        tex: Option<&egui::TextureHandle>,
+        action: &mut ViewerAction,
+        tapped: &mut bool,
+        events: Vec<Event>,
+        size: Vec2,
+        mut gesture: Option<&mut Gesture>,
+        sent: &mut Vec<Action>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut send = |a: &[Action]| sent.extend_from_slice(a);
+        let mut out = ctx.run_ui(input, |ui| {
+            let v = pic(holding, tex);
+            picture(
+                ui,
+                state,
+                v,
+                action,
+                tapped,
+                gesture.as_deref_mut(),
+                None,
+                &[],
+                &mut send,
+            );
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    fn button_ev(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn sample_notice() -> crate::ui::notices_ui::UiNoticeItem {
+        use crate::ui::notices_ui::{UiNoticeAction, UiNoticeItem, UiNoticeLevel};
+        UiNoticeItem {
+            id: 99,
+            level: UiNoticeLevel::Info,
+            text: "通知卡片测试".to_owned(),
+            detail: None,
+            expanded: false,
+            action: Some(UiNoticeAction::RetryMic),
+            action_label: "重试",
+            details_label: "详情",
+            collapse_label: "收起",
+            close_label: "关闭",
+            level_label: "提示",
+        }
+    }
+
+    #[test]
+    fn audio_badges_geometry_and_avoidance_across_sizes() {
+        for (w, h) in [(640.0, 360.0), (360.0, 640.0), (1080.0, 2400.0)] {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            let size = vec2(w, h);
+            set_capsule_overlay(
+                &ctx,
+                Some(CapsuleView {
+                    kind: CapsuleKind::ViewOnly,
+                    tap: CapsuleTapAction::None,
+                    reason_code: None,
+                    detail: None,
+                }),
+            );
+            crate::ui::notices_ui::set_notice_overlay_items(&ctx, vec![sample_notice()]);
+            set_audio_badges_input(
+                &ctx,
+                AudioBadgesInput {
+                    mic_on: true,
+                    mic_starting: false,
+                    mic_waiting_perm: false,
+                    muted: true,
+                    zh: true,
+                },
+            );
+            let mut state = ViewerState::default();
+            let mut action = ViewerAction::default();
+            let mut tapped = false;
+            let mut sent = Vec::new();
+            for _ in 0..3 {
+                let _ = run_pic(
+                    &ctx,
+                    &mut state,
+                    false,
+                    None,
+                    &mut action,
+                    &mut tapped,
+                    vec![],
+                    size,
+                    None,
+                    &mut sent,
+                );
+            }
+            let badges = last_audio_badge_rects(&ctx);
+            assert!(!badges.is_empty(), "at least one badge placed at {w}x{h}");
+            let avoid = last_audio_badge_avoid_rects(&ctx);
+            for (i, b) in badges.iter().enumerate() {
+                assert!(
+                    target_meets_minimum(b.width(), b.height(), false),
+                    "badge {b:?}"
+                );
+                for (j, b2) in badges.iter().enumerate().skip(i + 1) {
+                    assert!(
+                        rects_meet_gap(
+                            b.left(),
+                            b.top(),
+                            b.right(),
+                            b.bottom(),
+                            b2.left(),
+                            b2.top(),
+                            b2.right(),
+                            b2.bottom(),
+                            8.0
+                        ),
+                        "badges too close: {b:?} vs {b2:?}"
+                    );
+                }
+                for o in &avoid {
+                    if !o.is_positive() {
+                        continue;
+                    }
+                    assert!(
+                        rects_meet_gap(
+                            b.left(),
+                            b.top(),
+                            b.right(),
+                            b.bottom(),
+                            o.left(),
+                            o.top(),
+                            o.right(),
+                            o.bottom(),
+                            8.0
+                        ),
+                        "badge {b:?} closer than 8dp to HUD/capsule/notice {o:?} at {w}x{h}"
+                    );
+                }
+            }
+
+            // Clean viewer (no notice card): both mic and muted badges fit on phone sizes.
+            if w >= 1080.0 || h >= 640.0 {
+                crate::ui::notices_ui::set_notice_overlay_items(&ctx, vec![]);
+                let mut s2 = ViewerState::default();
+                for _ in 0..2 {
+                    let mut a2 = ViewerAction::default();
+                    let mut t2 = false;
+                    let _ = run_pic(
+                        &ctx,
+                        &mut s2,
+                        false,
+                        None,
+                        &mut a2,
+                        &mut t2,
+                        vec![],
+                        size,
+                        None,
+                        &mut Vec::new(),
+                    );
+                }
+                let b2 = last_audio_badge_rects(&ctx);
+                assert_eq!(
+                    b2.len(),
+                    2,
+                    "mic + muted badges both placed on clean {w}x{h}"
+                );
+                assert!(b2[0] != b2[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn audio_badge_tap_emits_action_without_remote_passthrough() {
+        let size = vec2(640.0, 360.0);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let tex = ctx.load_texture(
+            "w13-badge-test",
+            egui::ColorImage::filled([32, 32], Color32::GRAY),
+            egui::TextureOptions::LINEAR,
+        );
+        set_audio_badges_input(
+            &ctx,
+            AudioBadgesInput {
+                mic_on: true,
+                mic_starting: false,
+                mic_waiting_perm: false,
+                muted: false,
+                zh: true,
+            },
+        );
+        let view = pic(true, Some(&tex));
+        let mut state = ViewerState::default();
+        let mut gesture = Gesture::default();
+        for _ in 0..3 {
+            let mut a = ViewerAction::default();
+            let mut t = false;
+            let _ = run_pic(
+                &ctx,
+                &mut state,
+                true,
+                Some(&tex),
+                &mut a,
+                &mut t,
+                vec![],
+                size,
+                Some(&mut gesture),
+                &mut Vec::new(),
+            );
+        }
+        let badges = last_audio_badge_rects(&ctx);
+        assert!(!badges.is_empty());
+        let pos = badges[0].center();
+
+        let mut action = ViewerAction::default();
+        let mut tapped = false;
+        let mut sent = Vec::new();
+        let _ = run_pic(
+            &ctx,
+            &mut state,
+            true,
+            Some(&tex),
+            &mut action,
+            &mut tapped,
+            vec![Event::PointerMoved(pos)],
+            size,
+            Some(&mut gesture),
+            &mut sent,
+        );
+        let _ = run_pic(
+            &ctx,
+            &mut state,
+            true,
+            Some(&tex),
+            &mut action,
+            &mut tapped,
+            vec![button_ev(pos, true)],
+            size,
+            Some(&mut gesture),
+            &mut sent,
+        );
+        let _ = run_pic(
+            &ctx,
+            &mut state,
+            true,
+            Some(&tex),
+            &mut action,
+            &mut tapped,
+            vec![button_ev(pos, false)],
+            size,
+            Some(&mut gesture),
+            &mut sent,
+        );
+
+        assert_eq!(
+            action.audio_badge_events,
+            vec![AudioBadgeAction::ToggleMic],
+            "tap on mic badge emits ToggleMic"
+        );
+        assert!(!tapped, "badge tap must not count as picture tap");
+        assert!(
+            !sent
+                .iter()
+                .any(|a| matches!(a, Action::Button { down: true, .. })),
+            "badge tap must not reach remote desktop buttons: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn shortcut_chips_three_columns_and_chip_text_never_overflows() {
+        assert_eq!(KEY_COLUMNS, 3);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut chip_rects = Vec::new();
+        for _ in 0..2 {
+            chip_rects.clear();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(250.0, 200.0))),
+                focused: true,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(layout::GAP);
+                let rects: Vec<Rect> = row_rects(ui, KEY_COLUMNS).collect();
+                chip_rects = rects.clone();
+                for (i, r) in rects.iter().enumerate() {
+                    let label = if i == 0 {
+                        "超级长的快捷键标签用来验证截断不会溢出格子"
+                    } else {
+                        "Esc"
+                    };
+                    let _ = chip(ui, *r, label, i == 0, pal().text);
+                }
+            });
+            out.textures_delta.clear();
+            assert_eq!(chip_rects.len(), 3);
+            for r in &chip_rects {
+                assert!((r.height() - layout::ROW).abs() < 0.01);
+                assert!(
+                    r.height() >= 48.0 && r.width() >= 48.0,
+                    "chip too small: {r:?}"
+                );
+            }
+            for i in 0..chip_rects.len() {
+                for j in (i + 1)..chip_rects.len() {
+                    let a = chip_rects[i];
+                    let b = chip_rects[j];
+                    assert!(rects_meet_gap(
+                        a.left(),
+                        a.top(),
+                        a.right(),
+                        a.bottom(),
+                        b.left(),
+                        b.top(),
+                        b.right(),
+                        b.bottom(),
+                        8.0
+                    ));
+                }
+            }
+            // Collect text galley rects and assert each stays inside its chip rect.
+            fn collect_texts(s: &egui::Shape, v: &mut Vec<(Pos2, Vec2)>) {
+                match s {
+                    egui::Shape::Vec(items) => {
+                        for i in items {
+                            collect_texts(i, v);
+                        }
+                    }
+                    egui::Shape::Text(t) => v.push((t.pos, t.galley.size())),
+                    _ => {}
+                }
+            }
+            let mut ts = Vec::new();
+            for c in &out.shapes {
+                collect_texts(&c.shape, &mut ts);
+            }
+            assert_eq!(
+                ts.len(),
+                3,
+                "only the 3 chip labels draw text (no duplicate-Id warnings)"
+            );
+            let mut long_checked = false;
+            for (pos, gsize) in ts {
+                let tr = Rect::from_min_size(pos, gsize);
+                let containing = chip_rects.iter().find(|r| r.contains(tr.center()));
+                if let Some(cr) = containing {
+                    assert!(
+                        tr.left() >= cr.left() - 0.5 && tr.right() <= cr.right() + 0.5,
+                        "chip text rect {tr:?} overflows chip {cr:?}"
+                    );
+                    long_checked = true;
+                }
+            }
+            assert!(long_checked, "text galley checked");
         }
     }
 }

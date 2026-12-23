@@ -2174,6 +2174,24 @@ impl FileManager {
             .any(|s| !is_finished_state(s.record.state))
     }
 
+    /// Lightweight `(active_count, done_tasks, total_tasks)` progress summary
+    /// for the foreground-service notification without deep-copying records.
+    pub fn active_transfer_summary(&self) -> (usize, i64, i64) {
+        let guard = lock(&self.inner.state);
+        let total = guard.tasks.len();
+        let active = guard
+            .tasks
+            .iter()
+            .filter(|s| !is_finished_state(s.record.state))
+            .count();
+        let done = total.saturating_sub(active);
+        (
+            active,
+            done.min(i64::MAX as usize) as i64,
+            total.min(i64::MAX as usize) as i64,
+        )
+    }
+
     /// Cancel every task that is not in a finished state; finished tasks keep
     /// their recorded outcome. State flips to `Cancelled` synchronously.
     pub fn cancel_active_tasks(&self) {

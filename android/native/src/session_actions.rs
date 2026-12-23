@@ -1,6 +1,7 @@
 //! Cross-page session actions shared by the viewer, audio, screens and
 //! display pages. Keeps `lib.rs` and `pages.rs` focused on layout and state.
 
+use crate::ui::theme::pal;
 use std::time::{Duration, Instant};
 
 use farwing_client_core::media::audio::MAX_VOLUME;
@@ -975,6 +976,7 @@ impl crate::ControllerApp {
                     crate::perm_bridge::request_post_notifications(self.native.vm);
                 }
                 self.notices.dismiss_key("notification-perm");
+                self.notices.dismiss_key("notification-perm-optional");
             }
             NoticeAction::OpenTransferList => {
                 if self.transport.is_some() {
@@ -1178,11 +1180,10 @@ impl crate::ControllerApp {
             }
             ui.label(format!(
                 "桌面声音：{}",
-                if state.receiving {
-                    "正在播放"
-                } else {
-                    "等待音频流"
-                }
+                crate::audio::audio_ui_status_of(&state).label(!matches!(
+                    farwing_client_core::i18n::language(),
+                    farwing_client_core::i18n::Language::En
+                ),)
             ));
         });
         ui.add_space(8.0);
@@ -1264,13 +1265,13 @@ impl crate::ControllerApp {
             ui.label(
                 eframe::egui::RichText::new(mic_status)
                     .size(13.0)
-                    .color(crate::ui::theme::MUTED),
+                    .color(pal().muted),
             );
             if let Some(err) = &state.mic_error {
                 ui.label(
                     eframe::egui::RichText::new(format!("麦克风状态：{err}"))
                         .size(12.0)
-                        .color(crate::ui::theme::MUTED),
+                        .color(pal().muted),
                 );
             }
             let mut cinema = self.stream_for_open_device().cinema;
@@ -1464,5 +1465,104 @@ pub(crate) fn notice_action_label(
                 "View transfers"
             }
         }
+    }
+}
+
+impl crate::ControllerApp {
+    pub(crate) fn handle_audio_badge_action(
+        &mut self,
+        action: crate::ui::viewer::AudioBadgeAction,
+    ) {
+        use crate::ui::viewer::AudioBadgeAction as A;
+        match action {
+            A::ToggleMic => self.handle_mic_enable_click(),
+            A::CancelMicWait => {
+                let out = self.mic_perm.cancel_pending();
+                self.consume_permission_outcome(crate::perm_bridge::mono_ms(), out);
+                self.notices.dismiss_key("mic-perm");
+            }
+            A::ToggleMute => {
+                let settings = self.audio.settings();
+                let next_muted = !settings.muted;
+                if !next_muted && settings.volume == 0 {
+                    self.audio.set_volume(50);
+                    self.preferences.audio_volume = 50;
+                }
+                self.audio.set_muted(next_muted);
+                self.preferences.audio_muted = next_muted;
+                self.save_preferences();
+            }
+        }
+    }
+
+    pub(crate) fn poll_audio_power(&mut self) {
+        let in_session = self.transport.is_some() || self.control.is_some();
+        let (next_flag, action) = crate::audio::audio_power_step(
+            in_session,
+            self.window_focused,
+            self.preferences.background_audio,
+            self.audio_bg_suspended,
+        );
+        self.audio_bg_suspended = next_flag;
+        match action {
+            crate::audio::AudioPowerAction::SuspendForBackground => {
+                self.audio.suspend_playback();
+                self.audio.release_audio();
+            }
+            crate::audio::AudioPowerAction::ResumeForForeground => {
+                self.audio.resume_playback();
+                self.audio.focus_audio();
+            }
+            crate::audio::AudioPowerAction::None => {}
+        }
+    }
+
+    pub(crate) fn poll_transfer_fg(&mut self) {
+        use std::time::Instant;
+        let now_ms = crate::perm_bridge::mono_ms().max(0) as u64;
+        let (active_count, done, total) = self
+            .file_manager
+            .as_ref()
+            .map(|m| m.active_transfer_summary())
+            .unwrap_or((0, 0, 0));
+        let has_active_tasks = active_count > 0;
+        let notif_needed = match self.transfer_notif_probe {
+            Some((at, val)) if now_ms.saturating_sub(at) < 1000 => val,
+            _ => {
+                let val = crate::perm_bridge::post_notifications_permission_needed(self.native.vm);
+                self.transfer_notif_probe = Some((now_ms, val));
+                val
+            }
+        };
+        let zh = matches!(
+            farwing_client_core::i18n::language(),
+            farwing_client_core::i18n::Language::ZhCn
+        );
+        let input = crate::transfer_fg::TransferFgInput {
+            has_active_tasks,
+            active_count,
+            progress: done,
+            max: total,
+            in_foreground: self.window_focused,
+            session_gen: self.session_generation,
+            notifications_permission_needed: notif_needed,
+            zh,
+        };
+        let mut backend = crate::transfer_fg::AndroidTransferFgBackend { vm: self.native.vm };
+        let outcome = self.transfer_fg.step(now_ms, &input, &mut backend);
+        crate::transfer_fg::apply_outcome_to_notices(
+            &outcome,
+            &mut self.notices,
+            self.session_generation,
+            Instant::now(),
+        );
+    }
+
+    pub(crate) fn stop_transfer_fg_now(&mut self) {
+        let mut backend = crate::transfer_fg::AndroidTransferFgBackend { vm: self.native.vm };
+        self.transfer_fg.stop_now(&mut backend);
+        self.notices
+            .dismiss_key(crate::transfer_fg::FG_UNAVAILABLE_KEY);
+        self.notices.dismiss_key(crate::transfer_fg::FG_BUDGET_KEY);
     }
 }

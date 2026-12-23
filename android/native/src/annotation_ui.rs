@@ -6,6 +6,7 @@
 
 use crate::annotation::{AnnotationTool, DrawMode, Point, stroke_screen_points, to_remote_point};
 use crate::ui::theme;
+use crate::ui::theme::pal;
 use egui::{Color32, Id, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, vec2};
 use std::time::Duration;
 
@@ -115,123 +116,274 @@ fn paint_ink(painter: &egui::Painter, target: Rect, points: &[Point], line_w: f3
     }
 }
 
-/// Draws touch-friendly drawing controls into `ui`. Returns `true` when
+fn rgb_of_color32(c: Color32) -> [u8; 3] {
+    [c.r(), c.g(), c.b()]
+}
+
+fn color32_of_rgb(rgb: [u8; 3]) -> Color32 {
+    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
+fn swatch_rgb(argb: u32) -> [u8; 3] {
+    [
+        ((argb >> 16) & 0xff) as u8,
+        ((argb >> 8) & 0xff) as u8,
+        (argb & 0xff) as u8,
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ann_tool_button(
+    ui: &mut Ui,
+    size: egui::Vec2,
+    label: &str,
+    a11y_label: &str,
+    selected: bool,
+    enabled: bool,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(
+        size,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, a11y_label)
+    });
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let p = pal();
+    let fill = if selected {
+        p.selection
+    } else if response.hovered() && enabled {
+        p.hover
+    } else {
+        p.surface
+    };
+    ui.painter().rect_filled(rect, theme::CONTROL_RADIUS, fill);
+    ui.painter().rect_stroke(
+        rect,
+        theme::CONTROL_RADIUS,
+        Stroke::new(
+            if selected { 1.5 } else { 1.0 },
+            if selected { p.border_focus } else { p.line },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    if selected {
+        let ck = Stroke::new(2.0, p.checkmark_color());
+        let cy = rect.top() + 9.0;
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left() + 4.0, cy),
+                egui::pos2(rect.left() + 7.0, cy + 3.0),
+            ],
+            ck,
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left() + 7.0, cy + 3.0),
+                egui::pos2(rect.left() + 12.0, cy - 3.0),
+            ],
+            ck,
+        );
+    }
+    let t_left = rect.left() + if selected { 15.0 } else { 5.0 };
+    let t_w = (rect.right() - 5.0 - t_left).max(6.0);
+    let text_color = if enabled { p.text } else { p.muted };
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_owned(),
+        egui::FontId::proportional(theme::TINY.max(12.0)),
+        text_color,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(t_w);
+    let galley = ui.painter().layout_job(job);
+    let gx = t_left + ((t_w - galley.size().x) * 0.5).max(0.0);
+    ui.painter().with_clip_rect(rect).galley(
+        egui::pos2(gx, rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_color,
+    );
+    if response.clicked() && enabled {
+        true
+    } else {
+        false
+    }
+}
+
+/// Draws touch-friendly drawing controls into `ui` (all targets >=48x48 dp,
+/// adjacent independent targets separated by >=8 dp, selected swatch marked by
+/// a high-contrast checkmark plus visible color-name text). Returns `true` when
 /// 「退出画笔」 is clicked (the caller disables annotation and restores
 /// control if desired).
 pub fn paint_draw_toolbar(ui: &mut Ui, tool: &AnnotationTool) -> bool {
     let state = tool.snapshot();
     let mut exit = false;
+    let lang_en = crate::native_fields::lang_en(ui.ctx());
+    let lang = crate::i18n::Lang::from_en(lang_en);
+    let color_names = crate::i18n::viewer::annotation_color_names(lang);
+    let max_toolbar_w = (ui.ctx().input(|i| i.viewport_rect().width()) - 56.0).max(220.0);
 
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
+        ui.set_max_width(max_toolbar_w);
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
 
-        // Row 1: color chips and widths.
+        // Row group 1: 6 color swatches (48x48, checkmark when selected) and widths (48x48).
         ui.horizontal_wrapped(|ui| {
-            for (name, argb) in COLOR_CHOICES {
-                let selected = state.color_argb == argb;
-                let stroke = if selected {
-                    Stroke::new(2.5, theme::ACCENT_LIGHT)
-                } else {
-                    Stroke::new(1.0, theme::LINE)
-                };
-                let button = egui::Button::new("")
-                    .fill(argb_to_color32(argb))
-                    .stroke(stroke);
-                if ui
-                    .add_sized(vec2(28.0, 34.0), button)
-                    .on_hover_text(name)
-                    .clicked()
-                {
-                    tool.set_style(argb, state.width);
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for (idx, (name, argb)) in COLOR_CHOICES.iter().enumerate() {
+                let selected = state.color_argb == *argb;
+                let size = vec2(48.0, 48.0);
+                let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                let a11y = color_names.get(idx).copied().unwrap_or(name);
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, a11y)
+                });
+                if ui.is_rect_visible(rect) {
+                    let p = pal();
+                    let rgb = swatch_rgb(*argb);
+                    ui.painter()
+                        .rect_filled(rect, theme::CONTROL_RADIUS, argb_to_color32(*argb));
+                    let border = if selected {
+                        Stroke::new(2.5, p.border_focus)
+                    } else {
+                        let bc = crate::contrast::swatch_border_color(
+                            rgb,
+                            rgb_of_color32(p.surface),
+                            rgb_of_color32(p.muted),
+                        );
+                        Stroke::new(1.0, color32_of_rgb(bc))
+                    };
+                    ui.painter().rect_stroke(
+                        rect,
+                        theme::CONTROL_RADIUS,
+                        border,
+                        egui::StrokeKind::Inside,
+                    );
+                    if selected {
+                        let ck_rgb = crate::contrast::annotation_check_mark(rgb);
+                        let ck_col = color32_of_rgb(ck_rgb);
+                        let ck = Stroke::new(3.0, ck_col);
+                        let c = rect.center();
+                        ui.painter()
+                            .line_segment([c + vec2(-9.0, 0.5), c + vec2(-2.5, 7.0)], ck);
+                        ui.painter()
+                            .line_segment([c + vec2(-2.5, 7.0), c + vec2(10.0, -7.0)], ck);
+                    }
+                }
+                if response.clicked() {
+                    tool.set_style(*argb, state.width);
                 }
             }
             for (label, width) in WIDTH_CHOICES {
                 let selected = (state.width - width).abs() < 0.25;
-                let mut button = egui::Button::new(label);
-                if selected {
-                    button = button
-                        .selected(true)
-                        .stroke(Stroke::new(1.5, theme::ACCENT_LIGHT));
-                }
-                if ui
-                    .add_sized(vec2(40.0, 34.0), button)
-                    .on_hover_text(format!("线宽 {label}"))
-                    .clicked()
-                {
+                if ann_tool_button(ui, vec2(48.0, 48.0), label, label, selected, true) {
                     tool.set_style(state.color_argb, width);
                 }
             }
         });
 
-        // Row 2: modes, history, clear and exit.
+        // Visible current color name (non-color-only selection cue, AA on surface).
+        let sel_idx = COLOR_CHOICES
+            .iter()
+            .position(|(_, argb)| *argb == state.color_argb)
+            .unwrap_or(0);
+        let cname = color_names
+            .get(sel_idx)
+            .copied()
+            .unwrap_or(COLOR_CHOICES[sel_idx].0);
+        let prefix = if lang_en {
+            "Color: "
+        } else {
+            "当前颜色："
+        };
+        ui.label(
+            RichText::new(format!("{prefix}{cname}"))
+                .size(theme::SMALL)
+                .color(pal().text),
+        );
+
+        // Row group 2: modes, history, clear and exit — all >=48dp tall, 8dp gaps.
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             for mode in DrawMode::ALL {
                 let selected = state.mode == mode;
-                let mut button = egui::Button::new(mode.label());
-                if selected {
-                    button = button
-                        .selected(true)
-                        .stroke(Stroke::new(1.5, theme::ACCENT_LIGHT));
-                }
-                if ui.add_sized(vec2(52.0, 34.0), button).clicked() {
+                if ann_tool_button(
+                    ui,
+                    vec2(56.0, 48.0),
+                    mode.label(),
+                    mode.label(),
+                    selected,
+                    true,
+                ) {
                     tool.set_mode(mode);
                 }
             }
-            if ui
-                .add_enabled(
-                    state.can_undo,
-                    egui::Button::new("撤销").min_size(vec2(48.0, 34.0)),
-                )
-                .clicked()
-            {
+            if ann_tool_button(ui, vec2(52.0, 48.0), "撤销", "撤销", false, state.can_undo) {
                 let _ = tool.undo();
             }
-            if ui
-                .add_enabled(
-                    state.can_redo,
-                    egui::Button::new("重做").min_size(vec2(48.0, 34.0)),
-                )
-                .clicked()
-            {
+            if ann_tool_button(ui, vec2(52.0, 48.0), "重做", "重做", false, state.can_redo) {
                 let _ = tool.redo();
             }
-            if ui
-                .add_enabled(
-                    state.enabled && !state.busy,
-                    egui::Button::new("清空").min_size(vec2(48.0, 34.0)),
-                )
-                .clicked()
-            {
+            if ann_tool_button(
+                ui,
+                vec2(52.0, 48.0),
+                "清空",
+                "清空",
+                false,
+                state.enabled && !state.busy,
+            ) {
                 let _ = tool.clear();
             }
-            let exit_btn = egui::Button::new(RichText::new("退出画笔").color(theme::TEXT))
-                .stroke(Stroke::new(1.2, theme::ACCENT));
-            if ui.add_sized(vec2(84.0, 34.0), exit_btn).clicked() {
+            if ann_tool_button(ui, vec2(88.0, 48.0), "退出画笔", "退出画笔", false, true) {
                 exit = true;
             }
         });
 
         if state.toggling {
             ui.label(
-                RichText::new("正在切换画笔…")
-                    .size(theme::SMALL)
-                    .color(theme::MUTED),
+                RichText::new(if lang_en {
+                    "Switching pen…"
+                } else {
+                    "正在切换画笔…"
+                })
+                .size(theme::SMALL)
+                .color(pal().reason_text()),
             );
         }
         if !state.supported {
             ui.label(
-                RichText::new("当前主机不支持协作标注")
-                    .size(theme::SMALL)
-                    .color(theme::AMBER),
+                RichText::new(if lang_en {
+                    "This host does not support annotation"
+                } else {
+                    "当前主机不支持协作标注"
+                })
+                .size(theme::SMALL)
+                .color(pal().amber),
             );
         }
         if let Some(err) = state.error.as_deref() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(err).size(theme::SMALL).color(theme::RED));
-                if ui
-                    .add_sized(vec2(44.0, 28.0), egui::Button::new("关闭"))
-                    .clicked()
-                {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                let close_w = 52.0;
+                let label_w = (ui.available_width() - close_w - 8.0).max(48.0);
+                ui.allocate_ui_with_layout(
+                    vec2(label_w, 48.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().interact_size.y = 0.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err).size(theme::SMALL).color(pal().red),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+                if ann_tool_button(ui, vec2(close_w, 48.0), "关闭", "关闭", false, true) {
                     tool.take_error();
                 }
             });
