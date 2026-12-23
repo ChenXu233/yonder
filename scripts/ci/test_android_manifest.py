@@ -82,6 +82,15 @@ class ManifestPolicyPureTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             am.decode_enum("bogusMode", am.LAUNCH_MODE_VALUES)
 
+    def test_w13_w14_spec_constants_are_safe(self):
+        self.assertFalse(am.TRANSFER_SERVICE_SPEC["exported"])
+        self.assertEqual(am.TRANSFER_SERVICE_SPEC["foreground_service_type"], "dataSync")
+        self.assertFalse(am.BRIDGE_ACTIVITY_SPEC["no_history"])
+        self.assertTrue(am.BRIDGE_ACTIVITY_SPEC["exclude_from_recents"])
+        self.assertFalse(am.BRIDGE_ACTIVITY_SPEC["exported"])
+        self.assertIn("android.permission.FOREGROUND_SERVICE_DATA_SYNC", am.FGS_DATA_SYNC_PERMISSIONS)
+        self.assertIn("android.permission.POST_NOTIFICATIONS", am.FGS_DATA_SYNC_PERMISSIONS)
+
     def test_parse_xmltree_handles_indentation_attrs_and_hex_flags(self):
         dump = (
             "N: android=http://schemas.android.com/apk/res/android (line=1)\n"
@@ -333,6 +342,59 @@ class ManifestPostprocessRealSdkTests(unittest.TestCase):
         self.assertEqual(found, dex_path)
         with self.assertRaises(RuntimeError):
             am.find_built_classes_dex(self.dir / "empty_target", profile="release", triple="aarch64-linux-android")
+
+    def test_w13_w14_policy_specs_real_aapt2_assertions(self):
+        (self.res / "values" / "styles.xml").write_text(
+            '<resources><style name="YonderTheme" parent="android:style/Theme.Material.NoActionBar">'
+            '<item name="android:windowBackground">#FF161A21</item></style></resources>',
+            encoding="utf-8",
+        )
+        apk = self.build_plain_apk()
+        dex_src = self.make_fake_dex(b"w13w14")
+        am.postprocess_apk_manifest(
+            apk,
+            manifest_xml=apk.parent / "AndroidManifest.xml",
+            res_dir=self.res,
+            profile="dev",
+            keystore=self.keystore,
+            keystore_password="testpass123",
+            sdk_dir=self.tools["sdk"],
+            build_tools_version=self.tools["build_tools"].name,
+            theme="@style/YonderTheme",
+            extra_permissions=list(am.FGS_DATA_SYNC_PERMISSIONS),
+            extra_services=[dict(am.TRANSFER_SERVICE_SPEC)],
+            extra_activities=[dict(am.BRIDGE_ACTIVITY_SPEC)],
+            extra_files={"classes.dex": dex_src},
+        )
+        am.assert_manifest_policy(
+            apk,
+            sdk_dir=self.tools["sdk"],
+            expected_theme_style="style/YonderTheme",
+            expected_activity_name="cool.cnb.yonder.YonderActivity",
+            expected_has_code=True,
+            expected_extra_permissions=list(am.FGS_DATA_SYNC_PERMISSIONS),
+            expected_services=[dict(am.TRANSFER_SERVICE_SPEC)],
+            expected_extra_activities=[dict(am.BRIDGE_ACTIVITY_SPEC)],
+        )
+        # Negative checks: noHistory flipped, missing configChanges, stopWithTask flipped.
+        with self.assertRaises(RuntimeError):
+            am.assert_manifest_policy(
+                apk,
+                sdk_dir=self.tools["sdk"],
+                expected_extra_activities=[{**am.BRIDGE_ACTIVITY_SPEC, "no_history": True}],
+            )
+        with self.assertRaises(RuntimeError):
+            am.assert_manifest_policy(
+                apk,
+                sdk_dir=self.tools["sdk"],
+                expected_extra_activities=[{**am.BRIDGE_ACTIVITY_SPEC, "config_changes": ["mcc"]}],
+            )
+        with self.assertRaises(RuntimeError):
+            am.assert_manifest_policy(
+                apk,
+                sdk_dir=self.tools["sdk"],
+                expected_services=[{**am.TRANSFER_SERVICE_SPEC, "stop_with_task": True}],
+            )
 
     def make_fake_dex(self, tag: bytes, descriptor: bytes = b"Lcool/cnb/yonder/YonderActivity;") -> Path:
         d = self.dir / "dex_fixtures"

@@ -59,6 +59,28 @@ DEFAULT_CONFIG_CHANGES = (
 
 # Extra components/permissions that cargo-apk cannot express in Cargo.toml.
 # Extended alongside their Java implementations; asserted via aapt2 on every build.
+FGS_DATA_SYNC_PERMISSIONS = (
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+)
+TRANSFER_SERVICE_SPEC: dict = {
+    "name": "cool.cnb.yonder.TransferService",
+    "exported": False,
+    "foreground_service_type": "dataSync",
+    "stop_with_task": False,
+}
+# BridgeActivity must NOT set noHistory=true: launching an external SAF picker would
+# destroy the proxy and lose onActivityResult.
+BRIDGE_ACTIVITY_SPEC: dict = {
+    "name": "cool.cnb.yonder.BridgeActivity",
+    "exported": False,
+    "theme": "@android:style/Theme.Translucent.NoTitleBar",
+    "exclude_from_recents": True,
+    "no_history": False,
+    "config_changes": ["orientation", "screenSize", "keyboardHidden", "uiMode"],
+}
+
 POLICY_EXTRA_PERMISSIONS: tuple[str, ...] = ()
 POLICY_EXTRA_SERVICES: tuple[dict, ...] = ()
 POLICY_EXTRA_ACTIVITIES: tuple[dict, ...] = ()
@@ -743,13 +765,27 @@ def assert_manifest_policy(
             raise RuntimeError(f"expected <activity android:name=\"{name}\"> is missing")
         if (act.attr("exported", "false") == "true") != bool(spec.get("exported", False)):
             raise RuntimeError(f"extra activity {name} exported mismatch")
-        if spec.get("theme") and act.attr("theme") is None:
+        if spec.get("theme") and not (act.attr("theme") or "").startswith("@"):
             raise RuntimeError(f"extra activity {name} missing theme resource reference")
         if spec.get("launch_mode"):
             got_lm = decode_enum(act.attr("launchMode"), LAUNCH_MODE_VALUES)
             want_lm = decode_enum(spec["launch_mode"], LAUNCH_MODE_VALUES)
             if got_lm != want_lm:
                 raise RuntimeError(f"extra activity {name} launchMode {act.attr('launchMode')} != {spec['launch_mode']}")
+        if spec.get("orientation"):
+            got_orient = decode_enum(act.attr("screenOrientation"), SCREEN_ORIENTATION_VALUES)
+            want_orient = decode_enum(spec["orientation"], SCREEN_ORIENTATION_VALUES)
+            if got_orient != want_orient:
+                raise RuntimeError(
+                    f"extra activity {name} screenOrientation {act.attr('screenOrientation')} != {spec['orientation']}"
+                )
+        if spec.get("config_changes"):
+            got_cc = parse_config_changes(act.attr("configChanges") or "0")
+            want_cc = parse_config_changes(spec["config_changes"])
+            if got_cc & want_cc != want_cc:
+                raise RuntimeError(
+                    f"extra activity {name} configChanges {hex(got_cc)} missing {hex(want_cc & ~got_cc)}"
+                )
         for flag_key, attr_name in (("no_history", "noHistory"), ("exclude_from_recents", "excludeFromRecents")):
             if flag_key in spec:
                 got_flag = act.attr(attr_name) == "true"
@@ -775,6 +811,10 @@ def assert_manifest_policy(
         want_exported = bool(spec.get("exported", False))
         if exported != want_exported:
             raise RuntimeError(f"service {name} exported={exported}, expected {want_exported}")
+        if spec.get("stop_with_task") is not None:
+            got_swt = svc.attr("stopWithTask") == "true"
+            if got_swt != bool(spec["stop_with_task"]):
+                raise RuntimeError(f"service {name} stopWithTask={got_swt} != {spec['stop_with_task']}")
         if spec.get("foreground_service_type"):
             got_fst = decode_enum(svc.attr("foregroundServiceType"), FOREGROUND_SERVICE_BITS) or 0
             raw_fst = spec["foreground_service_type"]
