@@ -95,6 +95,11 @@ fn decode_seed(text: &str) -> Option<[u8; 32]> {
 
 impl SavedIdentity {
     fn fresh(store: &dyn SecretStore, key_regenerated: bool) -> (Self, IdentityFlags) {
+        if key_regenerated {
+            // Invalidate any stale token immediately alongside identity rebuild
+            // so no timing window can pair an old token with a new identity.
+            let _ = store.delete(SESSION_TOKEN_ENTRY);
+        }
         let mut flags = IdentityFlags {
             key_regenerated,
             ..Default::default()
@@ -150,6 +155,21 @@ impl SavedIdentity {
         Ok((identity, flags))
     }
 
+    /// Read-only identity load for authenticated background/API calls
+    /// (device list, presence loop, logout). Never creates or rewrites
+    /// `identity.json`, never generates a device key and never deletes
+    /// `SESSION_TOKEN_ENTRY`: only `login`/`restore` (and the UI session
+    /// lifecycle they report to) may rebuild identity or retire tokens.
+    fn load_for_account(data_dir: Option<&Path>, store: &dyn SecretStore) -> Option<Self> {
+        let path = data_dir?.join("identity.json");
+        let bytes = std::fs::read(&path).ok()?;
+        let identity: Self = serde_json::from_slice(&bytes).ok()?;
+        if identity.device_id.trim().is_empty() || identity.key_with(store).is_err() {
+            return None;
+        }
+        Some(identity)
+    }
+
     fn ensure_usable_key(
         &mut self,
         path: &Path,
@@ -199,6 +219,10 @@ impl SavedIdentity {
         store: &dyn SecretStore,
         flags: &mut IdentityFlags,
     ) -> Result<()> {
+        // The old token is bound to the previous key/device_id: delete it in the
+        // same synchronous step that replaces the seed (and writes identity.json)
+        // instead of relying on a later UI error branch to clean it up.
+        let _ = store.delete(SESSION_TOKEN_ENTRY);
         let seed = DeviceKey::generate().seed();
         let encoded = crypto::b64(&seed);
         if store.set(DEVICE_KEY_ENTRY, &encoded).is_ok() {
@@ -321,15 +345,14 @@ pub(crate) async fn account_with(
     store: &dyn SecretStore,
 ) -> Result<ServerApi> {
     let server = server_config(address, pins).await?;
-    let (identity, flags) = SavedIdentity::load_or_create_with(store, dir)?;
-    if flags.key_regenerated || identity.device_id.is_empty() {
+    let Some(identity) = SavedIdentity::load_for_account(dir, store) else {
         let mut failure = ApiFailure::new(
             ErrorCode::DeviceMismatch,
-            "device identity was rebuilt or is not registered",
+            "device identity was rebuilt, missing, or is not registered",
         );
         failure.status = 401;
         return Err(failure.into());
-    }
+    };
     authenticated(&server, &identity, token, store)
 }
 
@@ -1650,6 +1673,98 @@ mod keystore_pin_tests {
     }
 
     #[test]
+    fn corrupt_identity_rebuild_also_deletes_stale_token_atomically() {
+        let dir = prefs::tempdir::Dir::new();
+        let store = FakeSecretStore::new();
+        let (mut original, _) =
+            SavedIdentity::load_or_create_with(&store, Some(dir.path())).unwrap();
+        original.device_id = "dev-corrupt-case".into();
+        original.server = "https://old.example:8443".into();
+        save_identity(&dir.path().join("identity.json"), &original).unwrap();
+        store.insert(SESSION_TOKEN_ENTRY, "orphan-token-with-corrupt-identity");
+
+        std::fs::write(dir.path().join("identity.json"), b"{ not valid json").unwrap();
+        let (rebuilt, flags) =
+            SavedIdentity::load_or_create_with(&store, Some(dir.path())).unwrap();
+        assert!(flags.key_regenerated);
+        assert!(rebuilt.device_id.is_empty() && rebuilt.server.is_empty());
+        assert_eq!(store.peek(SESSION_TOKEN_ENTRY), None);
+    }
+
+    #[test]
+    fn account_identity_load_is_read_only_and_never_wipes_token() {
+        let dir = prefs::tempdir::Dir::new();
+        let store = FakeSecretStore::new();
+        // No identity.json yet: must not create one or touch token.
+        store.insert(SESSION_TOKEN_ENTRY, "keep-me-token");
+        assert!(SavedIdentity::load_for_account(Some(dir.path()), &store).is_none());
+        assert!(!dir.path().join("identity.json").exists());
+        assert_eq!(
+            store.peek(SESSION_TOKEN_ENTRY).as_deref(),
+            Some("keep-me-token")
+        );
+
+        let (mut original, _) =
+            SavedIdentity::load_or_create_with(&store, Some(dir.path())).unwrap();
+        original.device_id = "dev-readonly".into();
+        original.server = "https://srv.example:8443".into();
+        save_identity(&dir.path().join("identity.json"), &original).unwrap();
+        store.insert(SESSION_TOKEN_ENTRY, "keep-me-token");
+        assert!(SavedIdentity::load_for_account(Some(dir.path()), &store).is_some());
+
+        // Device key wiped while background presence/list call runs: read-only
+        // load must refuse WITHOUT regenerating identity or deleting token.
+        store.remove(DEVICE_KEY_ENTRY);
+        let before_bytes = std::fs::read(dir.path().join("identity.json")).unwrap();
+        assert!(SavedIdentity::load_for_account(Some(dir.path()), &store).is_none());
+        assert_eq!(
+            std::fs::read(dir.path().join("identity.json")).unwrap(),
+            before_bytes
+        );
+        assert_eq!(
+            store.peek(SESSION_TOKEN_ENTRY).as_deref(),
+            Some("keep-me-token")
+        );
+        assert_eq!(store.peek(DEVICE_KEY_ENTRY), None);
+    }
+
+    #[tokio::test]
+    async fn list_devices_with_lost_device_key_reports_auth_expired_without_side_effects() {
+        let dir = prefs::tempdir::Dir::new();
+        let store = std::sync::Arc::new(FakeSecretStore::new());
+        let secrets: std::sync::Arc<dyn SecretStore> = store.clone();
+        let (mut original, _) =
+            SavedIdentity::load_or_create_with(store.as_ref(), Some(dir.path())).unwrap();
+        original.device_id = "dev-lost-key".into();
+        original.server = "https://127.0.0.1:1".into();
+        save_identity(&dir.path().join("identity.json"), &original).unwrap();
+        store.insert(SESSION_TOKEN_ENTRY, "still-present-token");
+        store.remove(DEVICE_KEY_ENTRY);
+        let before_bytes = std::fs::read(dir.path().join("identity.json")).unwrap();
+
+        let err = list_devices(
+            "https://127.0.0.1:1",
+            "still-present-token",
+            Some(dir.path().to_path_buf()),
+            std::collections::BTreeMap::new(),
+            secrets,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ListError::AuthExpired { status: 401 }));
+        assert_eq!(
+            std::fs::read(dir.path().join("identity.json")).unwrap(),
+            before_bytes
+        );
+        assert_eq!(
+            store.peek(SESSION_TOKEN_ENTRY).as_deref(),
+            Some("still-present-token")
+        );
+        assert_eq!(store.peek(DEVICE_KEY_ENTRY), None);
+    }
+
+    #[test]
     fn missing_keystore_device_key_rebuilds_and_clears_device_id() {
         let dir = prefs::tempdir::Dir::new();
         let store = FakeSecretStore::new();
@@ -1661,10 +1776,17 @@ mod keystore_pin_tests {
         original.server = "https://old.example:8443".into();
         save_identity(&dir.path().join("identity.json"), &original).unwrap();
 
-        // Simulate backup restore: identity.json survives, Keystore key is gone.
+        // Simulate backup restore: identity.json survives, Keystore key is gone,
+        // while the old session token still sits in Keystore.
+        store.insert(SESSION_TOKEN_ENTRY, "token-bound-to-old-device-key");
         store.remove(DEVICE_KEY_ENTRY);
         let (healed, flags) = SavedIdentity::load_or_create_with(&store, Some(dir.path())).unwrap();
         assert!(flags.key_regenerated, "must report key regeneration");
+        assert_eq!(
+            store.peek(SESSION_TOKEN_ENTRY),
+            None,
+            "key regeneration must synchronously delete stale token in the same step"
+        );
         assert!(!flags.fallback_plaintext);
         assert!(healed.keyring && healed.key.is_empty());
         assert!(healed.device_id.is_empty() && healed.server.is_empty());
