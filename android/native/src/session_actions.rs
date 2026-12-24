@@ -474,7 +474,7 @@ impl crate::ControllerApp {
         };
         let capsule_text = if dl.active {
             if zh {
-                format!("正在下载 {pct}%")
+                crate::i18n::viewer::fmt_downloading_pct(crate::i18n::lang(), pct)
             } else {
                 format!("Downloading {pct}%")
             }
@@ -492,10 +492,10 @@ impl crate::ControllerApp {
                 .map(|i| i.size)
                 .sum();
             offer_summary = Some(if zh {
-                format!(
-                    "被控端剪贴板含 {} 项文件（约 {:.1} MB）",
+                crate::i18n::viewer::fmt_clipboard_files_summary(
+                    crate::i18n::lang(),
                     off.items.len(),
-                    total_bytes as f64 / (1024.0 * 1024.0)
+                    total_bytes as f64 / (1024.0 * 1024.0),
                 )
             } else {
                 format!(
@@ -509,7 +509,7 @@ impl crate::ControllerApp {
             }
             if off.items.len() > 3 {
                 offer_lines.push(if zh {
-                    format!("… 以及另外 {} 项", off.items.len() - 3)
+                    crate::i18n::files::fmt_delete_more(crate::i18n::lang(), off.items.len() - 3)
                 } else {
                     format!("… and {} more", off.items.len() - 3)
                 });
@@ -551,7 +551,7 @@ impl crate::ControllerApp {
             close_label: t.close,
             expand_label: t.expand_details,
             hint_text: if zh {
-                "最小化后下载继续且不阻断远端触控；关闭卡片会清理未下载的文件列表"
+                crate::i18n::settings::settings_t(crate::i18n::lang()).dl_continue_min_note
             } else {
                 "Minimize keeps downloading without blocking remote touch; X clears pending file offers"
             },
@@ -1175,9 +1175,9 @@ impl crate::ControllerApp {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let label = if state.muted {
-                "取消静音"
+                crate::i18n::viewer::session_t(crate::i18n::lang()).unmute
             } else {
-                "静音"
+                crate::i18n::viewer::session_t(crate::i18n::lang()).mute
             };
             if ui
                 .add_sized([96.0, 48.0], eframe::egui::Button::new(label))
@@ -1187,18 +1187,21 @@ impl crate::ControllerApp {
                 self.preferences.audio_muted = !state.muted;
                 self.save_preferences();
             }
-            ui.label(format!(
-                "桌面声音：{}",
-                crate::audio::audio_ui_status_of(&state).label(!matches!(
+            ui.label(crate::i18n::viewer::fmt_desktop_audio_status(
+                crate::i18n::lang(),
+                &(crate::audio::audio_ui_status_of(&state).label(!matches!(
                     farwing_client_core::i18n::language(),
                     farwing_client_core::i18n::Language::En
-                ),)
+                ))),
             ));
         });
         ui.add_space(8.0);
         let mut volume = state.volume.min(MAX_VOLUME);
         if ui
-            .add(eframe::egui::Slider::new(&mut volume, 0..=MAX_VOLUME).text("音量"))
+            .add(
+                eframe::egui::Slider::new(&mut volume, 0..=MAX_VOLUME)
+                    .text(crate::i18n::viewer::session_t(crate::i18n::lang()).volume),
+            )
             .changed()
         {
             self.audio.set_volume(volume);
@@ -1210,9 +1213,9 @@ impl crate::ControllerApp {
         if let Some(handle) = self.stream_handle() {
             let listening = handle.listening();
             let listen_label = if listening {
-                "停止收听被控端麦克风"
+                crate::i18n::viewer::session_t(crate::i18n::lang()).stop_listen_mic
             } else {
-                "收听被控端麦克风"
+                crate::i18n::viewer::session_t(crate::i18n::lang()).listen_mic
             };
             if ui
                 .add_sized(
@@ -1237,9 +1240,9 @@ impl crate::ControllerApp {
             ui.add_space(8.0);
             let mic_on = state.mic_enabled || state.mic_pending;
             let mic_label = if mic_on {
-                "关闭手机麦克风（停止发送）"
+                crate::i18n::viewer::session_t(crate::i18n::lang()).mic_disable
             } else {
-                "开启手机麦克风（发送给被控端）"
+                crate::i18n::viewer::session_t(crate::i18n::lang()).mic_enable
             };
             if ui
                 .add_sized(
@@ -1251,17 +1254,17 @@ impl crate::ControllerApp {
                 self.handle_mic_enable_click();
             }
             ui.add_space(8.0);
-            let mic_status = format!(
-                "麦克风：{}{}{}",
+            let mic_status = crate::i18n::viewer::fmt_mic_status_line(
+                crate::i18n::lang(),
                 if state.mic_capturing {
-                    "正在采集"
+                    crate::i18n::viewer::session_t(crate::i18n::lang()).mic_capturing
                 } else if mic_on || self.mic_perm.needs_poll() {
-                    "等待开启"
+                    crate::i18n::viewer::session_t(crate::i18n::lang()).mic_waiting
                 } else {
-                    "已关闭"
+                    crate::i18n::viewer::session_t(crate::i18n::lang()).mic_off
                 },
                 if state.mic_remote_active {
-                    " · 被控端正在接收"
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).mic_host_receiving_suffix
                 } else {
                     ""
                 },
@@ -1278,14 +1281,20 @@ impl crate::ControllerApp {
             );
             if let Some(err) = &state.mic_error {
                 ui.label(
-                    eframe::egui::RichText::new(format!("麦克风状态：{err}"))
-                        .size(12.0)
-                        .color(pal().muted),
+                    eframe::egui::RichText::new(crate::i18n::viewer::fmt_mic_status_error(
+                        crate::i18n::lang(),
+                        err,
+                    ))
+                    .size(12.0)
+                    .color(pal().muted),
                 );
             }
             let mut cinema = self.stream_for_open_device().cinema;
             if ui
-                .checkbox(&mut cinema, "影院模式（音画同步优先平滑，延迟略高）")
+                .checkbox(
+                    &mut cinema,
+                    crate::i18n::viewer::session_t(crate::i18n::lang()).cinema_live,
+                )
                 .changed()
             {
                 self.audio.set_cinema(cinema);
@@ -1297,10 +1306,13 @@ impl crate::ControllerApp {
                 }
             }
         } else {
-            ui.label("连接建立后可收听被控端麦克风、开启手机麦克风或调整音量。");
+            ui.label(crate::i18n::viewer::session_t(crate::i18n::lang()).audio_connect_hint);
             let mut cinema = self.stream_for_open_device().cinema;
             if ui
-                .checkbox(&mut cinema, "影院模式（下次连接生效）")
+                .checkbox(
+                    &mut cinema,
+                    crate::i18n::viewer::session_t(crate::i18n::lang()).cinema_next_connect,
+                )
                 .changed()
             {
                 self.audio.set_cinema(cinema);
@@ -1323,7 +1335,10 @@ impl crate::ControllerApp {
             if ui
                 .add_sized(
                     [ui.available_width(), 48.0],
-                    eframe::egui::Button::new("取消麦克风开启等待"),
+                    eframe::egui::Button::new(
+                        crate::i18n::settings::settings_t(crate::i18n::lang())
+                            .mic_cancel_start_wait,
+                    ),
                 )
                 .clicked()
             {
@@ -1385,91 +1400,91 @@ pub(crate) fn notice_action_label(
     match action {
         NoticeAction::RetryScreen(_) | NoticeAction::RetryPip(_) | NoticeAction::RetryCamera(_) => {
             if zh {
-                "重试"
+                crate::i18n::settings::controls_t(crate::i18n::lang()).retry
             } else {
                 "Retry"
             }
         }
         NoticeAction::RetryMic => {
             if zh {
-                "重试开启"
+                crate::i18n::settings::settings_t(crate::i18n::lang()).mic_retry_enable
             } else {
                 "Retry mic"
             }
         }
         NoticeAction::RetryMicPermission => {
             if zh {
-                "重新申请"
+                crate::i18n::settings::settings_t(crate::i18n::lang()).retry_request_again
             } else {
                 "Request again"
             }
         }
         NoticeAction::OpenSettings => {
             if zh {
-                "去系统设置"
+                crate::i18n::sysmsg::sys_t(crate::i18n::lang()).go_settings_label
             } else {
                 "Open settings"
             }
         }
         NoticeAction::RetryStorageSettings => {
             if zh {
-                "去系统设置"
+                crate::i18n::sysmsg::sys_t(crate::i18n::lang()).go_settings_label
             } else {
                 "Open settings"
             }
         }
         NoticeAction::RetryPullClipboard => {
             if zh {
-                "重试拉取"
+                crate::i18n::clipboard::clipboard_t(crate::i18n::lang()).retry_pull
             } else {
                 "Retry pull"
             }
         }
         NoticeAction::OpenClipboardCard => {
             if zh {
-                "打开剪贴板卡片"
+                crate::i18n::settings::settings_t(crate::i18n::lang()).open_clipboard_card
             } else {
                 "Open clipboard"
             }
         }
         NoticeAction::RetryListRefresh => {
             if zh {
-                "重试刷新"
+                crate::i18n::settings::settings_t(crate::i18n::lang()).retry_refresh_action
             } else {
                 "Retry refresh"
             }
         }
         NoticeAction::RetryPrefsSave => {
             if zh {
-                "重试保存"
+                crate::i18n::settings::settings_t(crate::i18n::lang()).retry_save_action
             } else {
                 "Retry save"
             }
         }
         NoticeAction::OpenDeviceList => {
             if zh {
-                "设备列表"
+                crate::i18n::devices::devices_t(crate::i18n::lang()).device_list_title
             } else {
                 "Devices"
             }
         }
         NoticeAction::Relogin => {
             if zh {
-                "重新登录"
+                crate::i18n::settings::settings_t(crate::i18n::lang()).relogin_action
             } else {
                 "Sign in again"
             }
         }
         NoticeAction::RequestNotifications => {
             if zh {
-                "申请通知权限"
+                crate::i18n::settings::settings_t(crate::i18n::lang()).request_notification_perm
             } else {
                 "Allow notifications"
             }
         }
         NoticeAction::OpenTransferList => {
             if zh {
-                "查看传输"
+                crate::i18n::settings::settings_t(crate::i18n::lang()).view_transfer_action
             } else {
                 "View transfers"
             }

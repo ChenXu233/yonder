@@ -148,7 +148,7 @@ pub fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     painter.text(
         egui::pos2(card.center().x, card.top() + LOGO_BAND),
         egui::Align2::CENTER_CENTER,
-        "心向彼方，振翅翱翔",
+        crate::i18n::settings::settings_t(crate::i18n::lang()).brand_slogan,
         FontId::proportional(SMALL),
         pal().muted,
     );

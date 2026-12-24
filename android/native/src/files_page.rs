@@ -1331,7 +1331,11 @@ fn show_new_folder_form(
             nf::clear_field_error(ui.ctx(), key);
             nf::request_hide_ime(ui.ctx());
         } else if confirm_ev && !ok {
-            nf::set_field_error(ui.ctx(), key, "名称无效或当前目录不可写入");
+            nf::set_field_error(
+                ui.ctx(),
+                key,
+                crate::i18n::files::t(crate::i18n::lang()).invalid_or_unwritable_name,
+            );
         }
         if ui
             .button(i18n::messages(i18n::language()).common.cancel)
@@ -1393,7 +1397,11 @@ fn show_rename_form(
             nf::clear_field_error(ui.ctx(), key);
             nf::request_hide_ime(ui.ctx());
         } else if confirm_ev && !ok {
-            nf::set_field_error(ui.ctx(), key, "名称无效或当前目录不可写入");
+            nf::set_field_error(
+                ui.ctx(),
+                key,
+                crate::i18n::files::t(crate::i18n::lang()).invalid_or_unwritable_name,
+            );
         }
         if ui
             .button(i18n::messages(i18n::language()).common.cancel)

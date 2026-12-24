@@ -587,3 +587,10 @@ mod tests {
         assert!(device_load_failed(Lang::En, "  ").is_ascii());
     }
 }
+
+pub fn fmt_cached_device_count(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("缓存 {} 台设备", p0),
+        Lang::En => format!("{} devices cached", p0),
+    }
+}

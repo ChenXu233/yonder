@@ -142,8 +142,8 @@ pub fn password_row_sized(
         out.changed = response.changed();
         let (rect, toggle) = ui.allocate_exact_size(vec2(height, height), Sense::click());
         let eye_label = match (*reveal, lang_en) {
-            (true, false) => "隐藏密码",
-            (false, false) => "显示密码",
+            (true, false) => crate::i18n::settings::controls_t(crate::i18n::lang()).hide_password,
+            (false, false) => crate::i18n::settings::controls_t(crate::i18n::lang()).show_password,
             (true, true) => "Hide password",
             (false, true) => "Show password",
         };
@@ -410,14 +410,14 @@ pub fn empty_state(ui: &mut egui::Ui, icon: Icon, title: &str, detail: &str) {
 
 /// Whether a device's status string means it is online.
 pub fn is_online(status: &str) -> bool {
-    status == "online" || status == "在线"
+    status.eq_ignore_ascii_case("online")
 }
 
 /// The color of a device status: green online, muted offline, amber otherwise.
 pub fn status_color(status: &str) -> Color32 {
     if is_online(status) {
         pal().green
-    } else if status == "offline" || status == "离线" {
+    } else if status.eq_ignore_ascii_case("offline") {
         pal().muted
     } else {
         pal().amber

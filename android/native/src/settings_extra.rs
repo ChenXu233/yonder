@@ -34,6 +34,7 @@ pub struct ExtraSettings {
     pub trackpad_natural_scroll: bool,
     pub secure_keyboard_compat: bool,
     pub theme: theme::ThemeChoice,
+    pub language: String,
 }
 
 impl ExtraSettings {
@@ -61,6 +62,7 @@ impl ExtraSettings {
             trackpad_natural_scroll: prefs.trackpad_natural_scroll,
             secure_keyboard_compat: prefs.secure_keyboard_compat,
             theme: prefs.theme_choice(),
+            language: prefs.language.clone(),
         }
     }
 
@@ -83,6 +85,7 @@ impl ExtraSettings {
         prefs.trackpad_natural_scroll = self.trackpad_natural_scroll;
         prefs.secure_keyboard_compat = self.secure_keyboard_compat;
         prefs.set_theme_choice(self.theme);
+        prefs.set_language_choice(&self.language);
 
         stream.codec = self.codec;
         stream.hdr = self.hdr;
@@ -112,14 +115,15 @@ pub struct ExtraSettingsAction {
     pub open_all_files_settings: bool,
     pub pull_clipboard: bool,
     pub theme: Option<theme::ThemeChoice>,
+    pub language: Option<&'static str>,
 }
 
 pub fn codec_label(codec: Option<Codec>) -> &'static str {
     match codec {
-        None => "自动（跟随双方）",
-        Some(Codec::H264) => "优先 H.264",
-        Some(Codec::Hevc) => "优先 H.265",
-        Some(Codec::Av1) => "优先 AV1",
+        None => crate::i18n::settings::settings_t(crate::i18n::lang()).codec_auto,
+        Some(Codec::H264) => crate::i18n::settings::settings_t(crate::i18n::lang()).codec_h264,
+        Some(Codec::Hevc) => crate::i18n::settings::settings_t(crate::i18n::lang()).codec_h265,
+        Some(Codec::Av1) => crate::i18n::settings::settings_t(crate::i18n::lang()).codec_av1,
     }
 }
 
@@ -149,123 +153,166 @@ pub fn show_codec_category(
     let mut out = ExtraSettingsAction::default();
     note_card(
         ui,
-        "修改编码偏好、10-bit 或 4:4:4 开关时，若正在观看会自动重连以更新解码器声明；未连接时保存供下次使用。",
+        crate::i18n::settings::settings_t(crate::i18n::lang()).codec_change_note,
     );
 
-    crate::ui::settings::settings_group(ui, "编码偏好", "", |ui| {
-        if ui::menu_row(ui, "优先编码格式", codec_label(s.codec), None, true, true).clicked()
-        {
-            out.open_codec = true;
-        }
-    });
-
-    crate::ui::settings::settings_group(ui, "解码与色彩", "", |ui| {
-        ui::switch_row(
-            ui,
-            "允许 10-bit 解码（H.265 Main10）",
-            "需手机硬解支持 Main10；BT.2020/PQ 画面会映射到屏幕显示",
-            &mut s.ten_bit,
-            true,
-        );
-        ui::row_separator(ui);
-        let mut l444 = s.lossless444;
-        if ui::switch_row(
-            ui,
-            "软件 4:4:4 真彩解码",
-            "开启后可请求无损与 4:4:4；H.264 纯 CPU 软解功耗较高",
-            &mut l444,
-            true,
-        )
-        .changed()
-        {
-            s.lossless444 = l444;
-            if !l444 {
-                s.quality_lossless = false;
-                s.chroma444 = false;
-            }
-        }
-        ui::row_separator(ui);
-        let mut lossless = s.quality_lossless;
-        ui::switch_row(
-            ui,
-            "无损画质",
-            if s.lossless444 {
-                "无损 4:4:4 传输与解码，也可在「画质」列表直接选"
-            } else {
-                "需先开启上方「软件 4:4:4 真彩解码」"
-            },
-            &mut lossless,
-            s.lossless444,
-        );
-        if s.lossless444 {
-            s.quality_lossless = lossless;
-        }
-        ui::row_separator(ui);
-        let mut chroma = s.chroma444 || s.quality_lossless;
-        let chroma_hint = if !s.lossless444 {
-            "需先开启上方「软件 4:4:4 真彩解码」"
-        } else if s.quality_lossless {
-            "开启无损画质时已自动包含 4:4:4"
-        } else {
-            "仅传输 4:4:4 色度，保留上方选择的画质档位"
-        };
-        ui::switch_row(
-            ui,
-            "4:4:4 真彩（原画质档位）",
-            chroma_hint,
-            &mut chroma,
-            s.lossless444 && !s.quality_lossless,
-        );
-        if s.lossless444 && !s.quality_lossless {
-            s.chroma444 = chroma;
-        }
-        ui::row_separator(ui);
-        ui::switch_row(
-            ui,
-            "请求 HDR 流",
-            "需被控端支持 HDR；高动态范围画面映射到本机屏幕显示",
-            &mut s.hdr,
-            true,
-        );
-    });
-
-    crate::ui::settings::settings_group(ui, "当前配置的解码器声明", "", |ui| {
-        let decoders = crate::capabilities::media_decoders(1920, 1080, s.ten_bit, s.lossless444);
-        let mut names: Vec<&str> = Vec::new();
-        for d in &decoders {
-            let name = match (d.codec, d.chroma444, d.bit10, d.hardware) {
-                (Codec::H264, false, _, true) => "H.264 硬解",
-                (Codec::H264, false, _, false) => "H.264 软解",
-                (Codec::H264, true, _, _) => "H.264 4:4:4 软解",
-                (Codec::Hevc, _, true, _) => "HEVC Main10 10-bit",
-                (Codec::Hevc, _, false, true) => "H.265 硬解",
-                (Codec::Hevc, _, false, false) => "H.265 软解",
-                (Codec::Av1, _, _, true) => "AV1 硬解",
-                (Codec::Av1, _, _, false) => "AV1 软解",
-            };
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(if names.is_empty() {
-                    "无可用解码器".to_owned()
-                } else {
-                    names.join(" · ")
-                })
-                .size(theme::SMALL)
-                .color(pal().text),
+    crate::ui::settings::settings_group(
+        ui,
+        crate::i18n::settings::settings_t(crate::i18n::lang()).codec_preference_group,
+        "",
+        |ui| {
+            if ui::menu_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).subpage_codec,
+                codec_label(s.codec),
+                None,
+                true,
+                true,
             )
-            .wrap(),
-        );
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new("此处按 1080p 示例尺寸估算；实际协商按当前手机屏幕尺寸过滤。")
+            .clicked()
+            {
+                out.open_codec = true;
+            }
+        },
+    );
+
+    crate::ui::settings::settings_group(
+        ui,
+        crate::i18n::settings::settings_t(crate::i18n::lang()).decode_color_group,
+        "",
+        |ui| {
+            ui::switch_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).allow_10bit,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).allow_10bit_hint,
+                &mut s.ten_bit,
+                true,
+            );
+            ui::row_separator(ui);
+            let mut l444 = s.lossless444;
+            if ui::switch_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).software_444,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).software_444_hint,
+                &mut l444,
+                true,
+            )
+            .changed()
+            {
+                s.lossless444 = l444;
+                if !l444 {
+                    s.quality_lossless = false;
+                    s.chroma444 = false;
+                }
+            }
+            ui::row_separator(ui);
+            let mut lossless = s.quality_lossless;
+            ui::switch_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).lossless_quality,
+                if s.lossless444 {
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).lossless_quality_hint_on
+                } else {
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).need_software_444_first
+                },
+                &mut lossless,
+                s.lossless444,
+            );
+            if s.lossless444 {
+                s.quality_lossless = lossless;
+            }
+            ui::row_separator(ui);
+            let mut chroma = s.chroma444 || s.quality_lossless;
+            let chroma_hint = if !s.lossless444 {
+                crate::i18n::settings::settings_t(crate::i18n::lang()).need_software_444_first
+            } else if s.quality_lossless {
+                crate::i18n::settings::settings_t(crate::i18n::lang())
+                    .chroma_444_included_in_lossless
+            } else {
+                crate::i18n::settings::settings_t(crate::i18n::lang()).chroma_444_only_hint
+            };
+            ui::switch_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).chroma_444_keep_tier,
+                chroma_hint,
+                &mut chroma,
+                s.lossless444 && !s.quality_lossless,
+            );
+            if s.lossless444 && !s.quality_lossless {
+                s.chroma444 = chroma;
+            }
+            ui::row_separator(ui);
+            ui::switch_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).request_hdr,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).request_hdr_hint,
+                &mut s.hdr,
+                true,
+            );
+        },
+    );
+
+    crate::ui::settings::settings_group(
+        ui,
+        crate::i18n::settings::settings_t(crate::i18n::lang()).decoder_declaration_group,
+        "",
+        |ui| {
+            let decoders =
+                crate::capabilities::media_decoders(1920, 1080, s.ten_bit, s.lossless444);
+            let mut names: Vec<&str> = Vec::new();
+            for d in &decoders {
+                let name = match (d.codec, d.chroma444, d.bit10, d.hardware) {
+                    (Codec::H264, false, _, true) => {
+                        crate::i18n::settings::settings_t(crate::i18n::lang()).dec_h264_hw
+                    }
+                    (Codec::H264, false, _, false) => {
+                        crate::i18n::settings::settings_t(crate::i18n::lang()).dec_h264_sw
+                    }
+                    (Codec::H264, true, _, _) => {
+                        crate::i18n::settings::settings_t(crate::i18n::lang()).dec_h264_444_sw
+                    }
+                    (Codec::Hevc, _, true, _) => "HEVC Main10 10-bit",
+                    (Codec::Hevc, _, false, true) => {
+                        crate::i18n::settings::settings_t(crate::i18n::lang()).dec_h265_hw
+                    }
+                    (Codec::Hevc, _, false, false) => {
+                        crate::i18n::settings::settings_t(crate::i18n::lang()).dec_h265_sw
+                    }
+                    (Codec::Av1, _, _, true) => {
+                        crate::i18n::settings::settings_t(crate::i18n::lang()).dec_av1_hw
+                    }
+                    (Codec::Av1, _, _, false) => {
+                        crate::i18n::settings::settings_t(crate::i18n::lang()).dec_av1_sw
+                    }
+                };
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(if names.is_empty() {
+                        crate::i18n::settings::settings_t(crate::i18n::lang())
+                            .no_decoder_available
+                            .to_owned()
+                    } else {
+                        names.join(" · ")
+                    })
+                    .size(theme::SMALL)
+                    .color(pal().text),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).decoder_estimate_note,
+                )
                 .size(theme::TINY)
                 .color(pal().muted),
-        );
-    });
+            );
+        },
+    );
 
     out
 }
@@ -277,34 +324,61 @@ pub fn show_sound_category(
 ) -> ExtraSettingsAction {
     let out = ExtraSettingsAction::default();
     let note = format!("{}%", s.audio_volume);
-    crate::ui::settings::settings_group(ui, "被控声音音量", &note, |ui| {
-        ui.add_sized(
-            [ui.available_width(), 48.0],
-            egui::Slider::new(&mut s.audio_volume, 0..=200u8).show_value(false),
-        );
-        ui::row_separator(ui);
-        ui::switch_row(
-            ui,
-            "静音被控端声音",
-            "音量与静音立即作用于当前播放；离开会话后保留供下次使用",
-            &mut s.audio_muted,
-            true,
-        );
-    });
+    crate::ui::settings::settings_group(
+        ui,
+        crate::i18n::settings::settings_t(crate::i18n::lang()).host_volume,
+        &note,
+        |ui| {
+            ui.add_sized(
+                [ui.available_width(), 48.0],
+                egui::Slider::new(&mut s.audio_volume, 0..=200u8).show_value(false),
+            );
+            ui::row_separator(ui);
+            ui::switch_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).mute_host,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).mute_host_hint,
+                &mut s.audio_muted,
+                true,
+            );
+        },
+    );
     note_card(
         ui,
-        "被控端麦克风监听与手机麦克风上行在观看页「操作 → 声音」面板中实时开关。",
+        crate::i18n::settings::settings_t(crate::i18n::lang()).mic_panel_note,
     );
     out
 }
 
-const FILTERS: [(u8, &str, &str); 5] = [
-    (0, "标准", "还原原色"),
-    (1, "鲜艳", "增强饱和与对比"),
-    (2, "夜间", "暖暗护眼"),
-    (3, "黑白", "纯灰度"),
-    (4, "暖色", "柔和暖色调"),
-];
+fn filter_rows() -> [(u8, &'static str, &'static str); 5] {
+    [
+        (
+            0,
+            crate::i18n::settings::settings_t(crate::i18n::lang()).filter_standard,
+            crate::i18n::settings::settings_t(crate::i18n::lang()).filter_standard_hint,
+        ),
+        (
+            1,
+            crate::i18n::settings::settings_t(crate::i18n::lang()).filter_vivid,
+            crate::i18n::settings::settings_t(crate::i18n::lang()).filter_vivid_hint,
+        ),
+        (
+            2,
+            crate::i18n::settings::settings_t(crate::i18n::lang()).filter_night,
+            crate::i18n::settings::settings_t(crate::i18n::lang()).filter_night_hint,
+        ),
+        (
+            3,
+            crate::i18n::settings::settings_t(crate::i18n::lang()).filter_mono,
+            crate::i18n::settings::settings_t(crate::i18n::lang()).filter_mono_hint,
+        ),
+        (
+            4,
+            crate::i18n::settings::settings_t(crate::i18n::lang()).filter_warm,
+            crate::i18n::settings::settings_t(crate::i18n::lang()).filter_warm_hint,
+        ),
+    ]
+}
 
 pub fn show_extra_category(
     ui: &mut egui::Ui,
@@ -313,10 +387,7 @@ pub fn show_extra_category(
 ) -> ExtraSettingsAction {
     let mut out = ExtraSettingsAction::default();
 
-    let lang = crate::i18n::Lang::from_en(matches!(
-        farwing_client_core::i18n::language(),
-        farwing_client_core::i18n::Language::En
-    ));
+    let lang = crate::i18n::lang();
     let st = crate::i18n::settings::settings_t(lang);
     crate::ui::settings::settings_group(ui, st.appearance_theme, st.theme_hint, |ui| {
         // Standalone >=48dp choice rows separated by an explicit >=8dp gap.
@@ -335,16 +406,35 @@ pub fn show_extra_category(
         }
     });
 
+    crate::ui::settings::settings_group(ui, st.ui_language, "", |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let options = [
+            ("system", st.theme_system),
+            ("zh-CN", st.lang_zh_cn),
+            ("en", st.lang_en),
+        ];
+        for (value, label) in options {
+            let picked = s.language == value;
+            if ui::menu_row(ui, label, "", Some(picked), true, false).clicked() {
+                s.language = value.to_owned();
+                out.language = Some(value);
+            }
+        }
+    });
+
     crate::ui::settings::settings_group(
         ui,
-        "触控板",
-        "软件触控板模式的指针手感与双指滚动方向；直接触控不受影响",
+        crate::i18n::viewer::panels_t(crate::i18n::lang()).mode_trackpad,
+        crate::i18n::settings::settings_t(crate::i18n::lang()).trackpad_note_long,
         |ui| {
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new(format!("灵敏度 {:.2}×", s.trackpad_sensitivity))
-                    .size(theme::SMALL)
-                    .color(pal().text),
+                egui::RichText::new(crate::i18n::settings::fmt_sensitivity_ratio(
+                    crate::i18n::lang(),
+                    s.trackpad_sensitivity,
+                ))
+                .size(theme::SMALL)
+                .color(pal().text),
             );
             ui.add_sized(
                 [ui.available_width(), 48.0],
@@ -354,14 +444,28 @@ pub fn show_extra_category(
             );
             ui::row_separator(ui);
             ui.label(
-                egui::RichText::new("加速曲线")
-                    .size(theme::SMALL)
-                    .color(pal().muted),
+                egui::RichText::new(
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).accel_curve_label,
+                )
+                .size(theme::SMALL)
+                .color(pal().muted),
             );
             for (code, label, detail) in [
-                (0u8, "线性", "指针移动速度与手指滑动严格成比例"),
-                (1u8, "标准", "慢滑精确、快滑略有加速（默认）"),
-                (2u8, "高速", "大幅跨屏滑动更省力，最高 2× 加速"),
+                (
+                    0u8,
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).curve_linear,
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).accel_linear_note,
+                ),
+                (
+                    1u8,
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).filter_standard,
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).accel_std_note,
+                ),
+                (
+                    2u8,
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).curve_high,
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).accel_fast_note,
+                ),
             ] {
                 if ui::menu_row(
                     ui,
@@ -379,84 +483,108 @@ pub fn show_extra_category(
             ui::row_separator(ui);
             ui::switch_row(
                 ui,
-                "自然滚动（Mac 方向）",
-                "关闭（默认 Windows）：手指上滑时屏幕内容向下移动；开启：内容朝手指方向移动（手指上滑、内容向上移）",
+                crate::i18n::settings::settings_t(crate::i18n::lang()).natural_scroll,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).natural_scroll_mac_note,
                 &mut s.trackpad_natural_scroll,
                 true,
             );
             ui.add_space(4.0);
             ui.label(
-                egui::RichText::new("双指轻点右键立即触发；三指轻点开/关远端键盘；锁定的修饰键会包在画面点击上；2.5× 缩放请用「操作 → 画面缩放」按钮。")
-                    .size(theme::TINY)
-                    .color(pal().muted),
+                egui::RichText::new(
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).trackpad_gesture_tips,
+                )
+                .size(theme::TINY)
+                .color(pal().muted),
             )
-            .on_hover_text("触控板提示");
+            .on_hover_text(
+                crate::i18n::settings::settings_t(crate::i18n::lang()).trackpad_tip_a11y,
+            );
         },
     );
 
-    crate::ui::settings::settings_group(ui, "本地键盘", "", |ui| {
-        ui::switch_row(
-            ui,
-            "安全键盘兼容模式",
-            "部分国产系统的密码安全键盘会劫持输入框：开启后改用普通文本类型接收密码（无 0x90 变体），本地掩码、禁联想与禁剪切复制保持不变",
-            &mut s.secure_keyboard_compat,
-            true,
-        );
-    });
-
-    crate::ui::settings::settings_group(ui, "剪贴板", "", |ui| {
-        ui::switch_row(
-            ui,
-            "自动同步剪贴板（文字与图片）",
-            "关闭后仍可用下方按钮手动拉取被控端剪贴板",
-            &mut s.clipboard_sync,
-            true,
-        );
-        ui::row_separator(ui);
-        ui::switch_row(
-            ui,
-            "同步剪贴板文件列表",
-            "需被控端协商 clipboard.files 并授予文件权限",
-            &mut s.clipboard_files,
-            true,
-        );
-        ui.add_space(6.0);
-        ui.add_enabled_ui(ctx.in_session, |ui| {
-            if crate::ui::controls::secondary_row(ui, "立即拉取被控端剪贴板").clicked() {
-                out.pull_clipboard = true;
-            }
-        });
-        if !ctx.in_session {
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("连接会话后可手动拉取被控端剪贴板。")
-                    .size(theme::TINY)
-                    .color(pal().muted),
-            );
-        }
-    });
-
     crate::ui::settings::settings_group(
         ui,
-        "画面工具（仅本机显示，不改远端流）",
+        crate::i18n::settings::settings_t(crate::i18n::lang()).local_keyboard_group,
         "",
         |ui| {
             ui::switch_row(
                 ui,
-                "锐化增强",
-                "3×3 锐化卷积，提升文字边缘清晰度",
+                crate::i18n::settings::settings_t(crate::i18n::lang()).secure_kb_compat_label,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).secure_kb_compat_note,
+                &mut s.secure_keyboard_compat,
+                true,
+            );
+        },
+    );
+
+    crate::ui::settings::settings_group(
+        ui,
+        crate::i18n::settings::settings_t(crate::i18n::lang()).clipboard_group,
+        "",
+        |ui| {
+            ui::switch_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).clipboard_sync,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).clipboard_sync_hint,
+                &mut s.clipboard_sync,
+                true,
+            );
+            ui::row_separator(ui);
+            ui::switch_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).clipboard_files,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).clipboard_files_hint,
+                &mut s.clipboard_files,
+                true,
+            );
+            ui.add_space(6.0);
+            ui.add_enabled_ui(ctx.in_session, |ui| {
+                if crate::ui::controls::secondary_row(
+                    ui,
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).pull_clipboard_now,
+                )
+                .clicked()
+                {
+                    out.pull_clipboard = true;
+                }
+            });
+            if !ctx.in_session {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        crate::i18n::settings::settings_t(crate::i18n::lang())
+                            .pull_clipboard_need_session,
+                    )
+                    .size(theme::TINY)
+                    .color(pal().muted),
+                );
+            }
+        },
+    );
+
+    crate::ui::settings::settings_group(
+        ui,
+        crate::i18n::settings::settings_t(crate::i18n::lang()).picture_tools_group,
+        "",
+        |ui| {
+            ui::switch_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).sharpen,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).sharpen_hint,
                 &mut s.sharpen,
                 true,
             );
             ui::row_separator(ui);
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new("色彩滤镜")
-                    .size(theme::SMALL)
-                    .color(pal().muted),
+                egui::RichText::new(
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).color_filter,
+                )
+                .size(theme::SMALL)
+                .color(pal().muted),
             );
             ui.add_space(4.0);
-            for (code, label, detail) in FILTERS {
+            for (code, label, detail) in filter_rows() {
                 if ui::menu_row(ui, label, detail, Some(s.color_filter == code), true, false)
                     .clicked()
                 {
@@ -466,56 +594,66 @@ pub fn show_extra_category(
             ui::row_separator(ui);
             ui::switch_row(
                 ui,
-                "显示准星",
-                "画面中心十字线，不发送给远端",
+                crate::i18n::settings::settings_t(crate::i18n::lang()).show_crosshair,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).show_crosshair_hint,
                 &mut s.crosshair,
                 true,
             );
             ui::row_separator(ui);
             ui::switch_row(
                 ui,
-                "三分网格",
-                "画面三等分参考线，不发送给远端",
+                crate::i18n::settings::settings_t(crate::i18n::lang()).show_grid,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).show_grid_hint,
                 &mut s.grid,
                 true,
             );
         },
     );
 
-    crate::ui::settings::settings_group(ui, "存储与权限", "", |ui| {
-        ui::menu_row(
-            ui,
-            "所有文件访问权限",
-            if ctx.all_files_access {
-                "已授予"
-            } else {
-                "未授予（可选）"
-            },
-            None,
-            true,
-            false,
-        );
-        ui::row_separator(ui);
-        let mut storage = s.storage_all;
-        if ui::switch_row(
-            ui,
-            "浏览全部公共存储",
-            "开启需要系统「所有文件访问」授权；未授权时会引导前往系统设置",
-            &mut storage,
-            true,
-        )
-        .changed()
-        {
-            s.storage_all = storage;
-            if storage && !ctx.all_files_access {
+    crate::ui::settings::settings_group(
+        ui,
+        crate::i18n::settings::settings_t(crate::i18n::lang()).storage_permissions_group,
+        "",
+        |ui| {
+            ui::menu_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).all_files_access,
+                if ctx.all_files_access {
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).permission_granted
+                } else {
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).permission_not_granted
+                },
+                None,
+                true,
+                false,
+            );
+            ui::row_separator(ui);
+            let mut storage = s.storage_all;
+            if ui::switch_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).browse_all_storage,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).browse_all_storage_hint,
+                &mut storage,
+                true,
+            )
+            .changed()
+            {
+                s.storage_all = storage;
+                if storage && !ctx.all_files_access {
+                    out.open_all_files_settings = true;
+                }
+            }
+            ui.add_space(6.0);
+            if crate::ui::controls::secondary_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).open_system_permissions,
+            )
+            .clicked()
+            {
                 out.open_all_files_settings = true;
             }
-        }
-        ui.add_space(6.0);
-        if crate::ui::controls::secondary_row(ui, "打开系统权限设置").clicked() {
-            out.open_all_files_settings = true;
-        }
-    });
+        },
+    );
 
     out
 }
@@ -542,6 +680,7 @@ mod tests {
         draft.trackpad_accel = 2;
         draft.trackpad_natural_scroll = true;
         draft.theme = theme::ThemeChoice::Light;
+        draft.language = "en".to_owned();
         // Lossless stays off while lossless444 switch is off.
         draft.quality_lossless = true;
         draft.apply_to(&mut prefs, &mut stream);
@@ -565,6 +704,7 @@ mod tests {
         assert_eq!(prefs.trackpad_accel, 2);
         assert!(prefs.trackpad_natural_scroll);
         assert_eq!(prefs.theme, "light");
+        assert_eq!(prefs.language, "en");
         assert_eq!(reloaded.theme, theme::ThemeChoice::Light);
         assert_eq!(reloaded, draft);
     }

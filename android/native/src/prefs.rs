@@ -178,6 +178,21 @@ pub struct Preferences {
     /// UI appearance preference: `"system"`, `"dark"` or `"light"`.
     #[serde(default = "default_theme_pref_str")]
     pub theme: String,
+    /// UI language preference: `"system"`, `"zh-CN"` or `"en"` (normalized on load).
+    #[serde(
+        default = "default_language_pref_str",
+        deserialize_with = "deserialize_language_pref"
+    )]
+    pub language: String,
+}
+
+fn default_language_pref_str() -> String {
+    "system".to_owned()
+}
+
+fn deserialize_language_pref<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    Ok(crate::i18n::normalize_language_pref(&s).to_owned())
 }
 
 fn default_theme_pref_str() -> String {
@@ -240,6 +255,7 @@ impl Default for Preferences {
             last_synced_at: 0,
             cached_devices_server: String::new(),
             theme: default_theme_pref_str(),
+            language: default_language_pref_str(),
         }
     }
 }
@@ -252,6 +268,14 @@ impl Preferences {
 
     pub fn set_theme_choice(&mut self, choice: crate::ui::theme::ThemeChoice) {
         self.theme = choice.pref_id().to_owned();
+    }
+
+    pub fn set_language_choice(&mut self, value: &str) {
+        self.language = crate::i18n::normalize_language_pref(value).to_owned();
+    }
+
+    pub fn language_pref(&self) -> &'static str {
+        crate::i18n::normalize_language_pref(&self.language)
     }
 
     pub fn stream_for(&self, device_id: &str) -> StreamSettings {
@@ -846,6 +870,55 @@ mod w14_theme_prefs_tests {
         }
         let disk = std::fs::read_to_string(dir.join("preferences.json")).unwrap();
         assert!(disk.contains("\"theme\": \"system\""), "disk json: {disk}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod w14_language_prefs_tests {
+    use super::*;
+
+    #[test]
+    fn language_default_serde_and_normalization() {
+        let p: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(p.language, "system");
+        assert_eq!(p.language_pref(), "system");
+        for (input, want) in [
+            ("system", "system"),
+            ("zh-CN", "zh-CN"),
+            ("zh-cn", "zh-CN"),
+            ("en", "en"),
+            ("fr", "system"),
+            ("", "system"),
+        ] {
+            let mut p = Preferences::default();
+            p.set_language_choice(input);
+            assert_eq!(p.language, want);
+            assert_eq!(p.language_pref(), want);
+            let json = serde_json::to_string(&p).unwrap();
+            let back: Preferences = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.language, want);
+        }
+        let bad: Preferences = serde_json::from_str(r#"{"language":"neon"}"#).unwrap();
+        assert_eq!(bad.language, "system");
+    }
+
+    #[test]
+    fn language_store_persists_across_reload() {
+        let dir = std::env::temp_dir().join(format!("fw-w14-prefs-lang-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(&dir);
+        for val in ["zh-CN", "en", "system"] {
+            let mut prefs = Preferences::default();
+            prefs.set_language_choice(val);
+            store.save(&prefs).expect("save prefs");
+            let loaded = store.load();
+            assert_eq!(loaded.language, val);
+        }
+        let disk = std::fs::read_to_string(dir.join("preferences.json")).unwrap();
+        assert!(
+            disk.contains("\"language\": \"system\""),
+            "disk json: {disk}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

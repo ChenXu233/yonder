@@ -22,16 +22,18 @@ pub enum Typing {
 impl Typing {
     pub fn label(self) -> &'static str {
         match self {
-            Typing::Direct => "直输",
-            Typing::Segment => "整段输入",
+            Typing::Direct => crate::i18n::viewer::panels_t(crate::i18n::lang()).typing_direct,
+            Typing::Segment => crate::i18n::viewer::panels_t(crate::i18n::lang()).typing_segment,
         }
     }
 
     /// One line saying what the style does, for the row's own caption.
     pub fn note(self) -> &'static str {
         match self {
-            Typing::Direct => "键盘直接打到远端，不经过本机输入框",
-            Typing::Segment => "在输入框里写好再整段发送",
+            Typing::Direct => crate::i18n::viewer::panels_t(crate::i18n::lang()).typing_direct_note,
+            Typing::Segment => {
+                crate::i18n::viewer::panels_t(crate::i18n::lang()).typing_segment_note
+            }
         }
     }
 
@@ -79,23 +81,31 @@ impl Slot {
             Self::Mode(mode) => mode.label(),
             Self::Typing(typing) => typing.label(),
             Self::Zoom(preset) => preset.label(),
-            Self::SmartGestures => "智能双指",
-            Self::TwoFingerRight => "双指右键",
-            Self::NaturalScroll => "自然滚动",
-            Self::SensLow => "灵敏度 0.8×",
-            Self::SensStd => "灵敏度 1.0×",
-            Self::SensHigh => "灵敏度 1.5×",
-            Self::Haptics => "震动反馈",
-            Self::Settings => "观看设置",
-            Self::Reconnect => "重新连接",
+            Self::SmartGestures => {
+                crate::i18n::viewer::panels_t(crate::i18n::lang()).smart_gestures
+            }
+            Self::TwoFingerRight => {
+                crate::i18n::viewer::panels_t(crate::i18n::lang()).two_finger_right
+            }
+            Self::NaturalScroll => {
+                crate::i18n::settings::settings_t(crate::i18n::lang()).natural_scroll_short
+            }
+            Self::SensLow => crate::i18n::settings::settings_t(crate::i18n::lang()).sens_preset_low,
+            Self::SensStd => crate::i18n::settings::settings_t(crate::i18n::lang()).sens_preset_std,
+            Self::SensHigh => {
+                crate::i18n::settings::settings_t(crate::i18n::lang()).sens_preset_high
+            }
+            Self::Haptics => crate::i18n::viewer::panels_t(crate::i18n::lang()).haptics,
+            Self::Settings => crate::i18n::viewer::panels_t(crate::i18n::lang()).watch_settings,
+            Self::Reconnect => crate::i18n::viewer::panels_t(crate::i18n::lang()).reconnect,
             Self::Quality(tier) => tier.label(),
-            Self::Audio => "声音",
-            Self::Screens => "屏幕/小窗",
-            Self::Cameras => "摄像头",
-            Self::DisplayTools => "显示/拓扑",
-            Self::Annotate => "画笔标注",
-            Self::Files => "文件传输",
-            Self::Close => "断开连接",
+            Self::Audio => crate::i18n::viewer::panels_t(crate::i18n::lang()).audio,
+            Self::Screens => crate::i18n::viewer::panels_t(crate::i18n::lang()).screens,
+            Self::Cameras => crate::i18n::viewer::panels_t(crate::i18n::lang()).cameras,
+            Self::DisplayTools => crate::i18n::viewer::panels_t(crate::i18n::lang()).display_tools,
+            Self::Annotate => crate::i18n::viewer::panels_t(crate::i18n::lang()).annotate,
+            Self::Files => crate::i18n::viewer::panels_t(crate::i18n::lang()).files,
+            Self::Close => crate::i18n::viewer::panels_t(crate::i18n::lang()).close,
         }
     }
 }
@@ -122,90 +132,155 @@ const fn row(entries: &'static [Slot]) -> Row {
     Row { entries }
 }
 
-const DISPLAY: Section = Section {
-    title: "显示",
-    readout: Readout::Stream,
-    rows: &[
-        row(&[
-            Slot::Quality(Tier::Auto),
-            Slot::Quality(Tier::Low),
-            Slot::Quality(Tier::Standard),
-        ]),
-        row(&[Slot::Quality(Tier::High), Slot::Quality(Tier::Ultra)]),
-        row(&[Slot::Settings]),
-    ],
-};
+fn build_sections(holding: bool, _lang: crate::i18n::Lang) -> Vec<Section> {
+    let display: Section = Section {
+        title: crate::i18n::viewer::panels_t(crate::i18n::lang()).section_display,
+        readout: Readout::Stream,
+        rows: Box::leak(
+            vec![
+                row(Box::leak(
+                    vec![
+                        Slot::Quality(Tier::Auto),
+                        Slot::Quality(Tier::Low),
+                        Slot::Quality(Tier::Standard),
+                    ]
+                    .into_boxed_slice(),
+                )),
+                row(Box::leak(
+                    vec![Slot::Quality(Tier::High), Slot::Quality(Tier::Ultra)].into_boxed_slice(),
+                )),
+                row(Box::leak(vec![Slot::Settings].into_boxed_slice())),
+            ]
+            .into_boxed_slice(),
+        ),
+    };
+    let session_tools: Section = Section {
+        title: crate::i18n::viewer::panels_t(crate::i18n::lang()).section_tools,
+        readout: Readout::None,
+        rows: Box::leak(
+            vec![
+                row(Box::leak(
+                    vec![Slot::Audio, Slot::Screens, Slot::Cameras].into_boxed_slice(),
+                )),
+                row(Box::leak(
+                    vec![Slot::DisplayTools, Slot::Annotate, Slot::Files].into_boxed_slice(),
+                )),
+            ]
+            .into_boxed_slice(),
+        ),
+    };
+    let session: Section = Section {
+        title: crate::i18n::viewer::panels_t(crate::i18n::lang()).section_session,
+        readout: Readout::None,
+        rows: Box::leak(
+            vec![row(Box::leak(
+                vec![Slot::Reconnect, Slot::Close].into_boxed_slice(),
+            ))]
+            .into_boxed_slice(),
+        ),
+    };
+    let zoom: Section = Section {
+        title: crate::i18n::viewer::panels_t(crate::i18n::lang()).section_zoom,
+        readout: Readout::Zoom,
+        rows: Box::leak(
+            vec![row(Box::leak(
+                vec![
+                    Slot::Zoom(ZoomPreset::Fit),
+                    Slot::Zoom(ZoomPreset::Detail),
+                    Slot::Zoom(ZoomPreset::Fine),
+                ]
+                .into_boxed_slice(),
+            ))]
+            .into_boxed_slice(),
+        ),
+    };
+    let gesture_options: Section = Section {
+        title: crate::i18n::viewer::panels_t(crate::i18n::lang()).section_gestures,
+        readout: Readout::None,
+        rows: Box::leak(
+            vec![row(Box::leak(
+                vec![Slot::SmartGestures, Slot::TwoFingerRight, Slot::Haptics].into_boxed_slice(),
+            ))]
+            .into_boxed_slice(),
+        ),
+    };
+    let trackpad: Section = Section {
+        title: crate::i18n::viewer::panels_t(crate::i18n::lang()).mode_trackpad,
+        readout: Readout::None,
+        rows: Box::leak(
+            vec![
+                row(Box::leak(
+                    vec![Slot::SensLow, Slot::SensStd, Slot::SensHigh].into_boxed_slice(),
+                )),
+                row(Box::leak(vec![Slot::NaturalScroll].into_boxed_slice())),
+            ]
+            .into_boxed_slice(),
+        ),
+    };
+    if holding {
+        vec![
+            Section {
+                title: crate::i18n::viewer::panels_t(crate::i18n::lang()).section_control_input,
+                readout: Readout::Control,
+                rows: Box::leak(
+                    vec![
+                        row(Box::leak(
+                            vec![
+                                Slot::Mode(gesture::Mode::Direct),
+                                Slot::Mode(gesture::Mode::Trackpad),
+                            ]
+                            .into_boxed_slice(),
+                        )),
+                        row(Box::leak(
+                            vec![Slot::Typing(Typing::Direct), Slot::Typing(Typing::Segment)]
+                                .into_boxed_slice(),
+                        )),
+                    ]
+                    .into_boxed_slice(),
+                ),
+            },
+            zoom,
+            gesture_options,
+            trackpad,
+            display,
+            session_tools,
+            session,
+        ]
+    } else {
+        vec![zoom, gesture_options, display, session_tools, session]
+    }
+}
 
-const SESSION_TOOLS: Section = Section {
-    title: "设备与工具",
-    readout: Readout::None,
-    rows: &[
-        row(&[Slot::Audio, Slot::Screens, Slot::Cameras]),
-        row(&[Slot::DisplayTools, Slot::Annotate, Slot::Files]),
-    ],
-};
+fn holding_sections() -> &'static [Section] {
+    static ZH: std::sync::OnceLock<Vec<Section>> = std::sync::OnceLock::new();
+    static EN: std::sync::OnceLock<Vec<Section>> = std::sync::OnceLock::new();
+    let cell = if crate::i18n::lang().is_zh() {
+        &ZH
+    } else {
+        &EN
+    };
+    cell.get_or_init(|| build_sections(true, crate::i18n::lang()))
+        .as_slice()
+}
 
-const SESSION: Section = Section {
-    title: "会话",
-    readout: Readout::None,
-    rows: &[row(&[Slot::Reconnect, Slot::Close])],
-};
-
-/// Local magnification and the two-finger recognizer options: available
-/// both while controlling and while only watching the picture.
-const ZOOM: Section = Section {
-    title: "画面缩放",
-    readout: Readout::Zoom,
-    rows: &[row(&[
-        Slot::Zoom(ZoomPreset::Fit),
-        Slot::Zoom(ZoomPreset::Detail),
-        Slot::Zoom(ZoomPreset::Fine),
-    ])],
-};
-
-const GESTURE_OPTIONS: Section = Section {
-    title: "双指与反馈",
-    readout: Readout::None,
-    rows: &[row(&[
-        Slot::SmartGestures,
-        Slot::TwoFingerRight,
-        Slot::Haptics,
-    ])],
-};
-
-const TRACKPAD: Section = Section {
-    title: "触控板",
-    readout: Readout::None,
-    rows: &[
-        row(&[Slot::SensLow, Slot::SensStd, Slot::SensHigh]),
-        row(&[Slot::NaturalScroll]),
-    ],
-};
-
-pub const HOLDING: &[Section] = &[
-    Section {
-        title: "控制与输入",
-        readout: Readout::Control,
-        rows: &[
-            row(&[
-                Slot::Mode(gesture::Mode::Direct),
-                Slot::Mode(gesture::Mode::Trackpad),
-            ]),
-            row(&[Slot::Typing(Typing::Direct), Slot::Typing(Typing::Segment)]),
-        ],
-    },
-    ZOOM,
-    GESTURE_OPTIONS,
-    TRACKPAD,
-    DISPLAY,
-    SESSION_TOOLS,
-    SESSION,
-];
-
-pub const WATCHING: &[Section] = &[ZOOM, GESTURE_OPTIONS, DISPLAY, SESSION_TOOLS, SESSION];
+fn watching_sections() -> &'static [Section] {
+    static ZH: std::sync::OnceLock<Vec<Section>> = std::sync::OnceLock::new();
+    static EN: std::sync::OnceLock<Vec<Section>> = std::sync::OnceLock::new();
+    let cell = if crate::i18n::lang().is_zh() {
+        &ZH
+    } else {
+        &EN
+    };
+    cell.get_or_init(|| build_sections(false, crate::i18n::lang()))
+        .as_slice()
+}
 
 pub fn operations(holding: bool) -> &'static [Section] {
-    if holding { HOLDING } else { WATCHING }
+    if holding {
+        holding_sections()
+    } else {
+        watching_sections()
+    }
 }
 
 #[cfg(test)]
@@ -221,7 +296,7 @@ mod tests {
 
     #[test]
     fn each_row_has_named_unique_choices() {
-        for sheet in [HOLDING, WATCHING] {
+        for sheet in [holding_sections(), watching_sections()] {
             for section in sheet {
                 assert!(!section.title.is_empty());
                 for row in section.rows {
@@ -237,7 +312,7 @@ mod tests {
 
     #[test]
     fn all_quality_presets_and_both_typing_modes_are_available() {
-        for sheet in [HOLDING, WATCHING] {
+        for sheet in [holding_sections(), watching_sections()] {
             let tiers: Vec<_> = slots(sheet)
                 .filter_map(|slot| {
                     if let Slot::Quality(tier) = slot {
@@ -249,7 +324,7 @@ mod tests {
                 .collect();
             assert_eq!(tiers, Tier::STRIP);
         }
-        let typing: Vec<_> = slots(HOLDING)
+        let typing: Vec<_> = slots(holding_sections())
             .filter_map(|slot| {
                 if let Slot::Typing(typing) = slot {
                     Some(typing)
@@ -266,8 +341,10 @@ mod tests {
 
     #[test]
     fn watching_has_no_input_actions_and_session_actions_are_last() {
-        assert!(!slots(WATCHING).any(|slot| matches!(slot, Slot::Mode(_) | Slot::Typing(_))));
-        for sheet in [HOLDING, WATCHING] {
+        assert!(
+            !slots(watching_sections()).any(|slot| matches!(slot, Slot::Mode(_) | Slot::Typing(_)))
+        );
+        for sheet in [holding_sections(), watching_sections()] {
             let last = sheet.last().unwrap();
             assert_eq!(last.title, "会话");
             assert_eq!(last.rows[0].entries, [Slot::Reconnect, Slot::Close]);

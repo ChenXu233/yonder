@@ -63,7 +63,7 @@ pub fn viewer_audio_badges(input: &AudioBadgesInput) -> Vec<AudioBadgeItem> {
     if input.mic_on {
         out.push(AudioBadgeItem {
             text: if zh {
-                "麦克风上行中·点按关"
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).mic_up_active
             } else {
                 "Mic on · tap to stop"
             },
@@ -73,7 +73,7 @@ pub fn viewer_audio_badges(input: &AudioBadgesInput) -> Vec<AudioBadgeItem> {
     } else if input.mic_starting {
         out.push(AudioBadgeItem {
             text: if zh {
-                "麦克风开启中…"
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).mic_starting
             } else {
                 "Starting mic…"
             },
@@ -83,7 +83,7 @@ pub fn viewer_audio_badges(input: &AudioBadgesInput) -> Vec<AudioBadgeItem> {
     } else if input.mic_waiting_perm {
         out.push(AudioBadgeItem {
             text: if zh {
-                "麦克风待授权·取消"
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).mic_perm_pending
             } else {
                 "Mic perm · cancel"
             },
@@ -94,7 +94,7 @@ pub fn viewer_audio_badges(input: &AudioBadgesInput) -> Vec<AudioBadgeItem> {
     if input.muted {
         out.push(AudioBadgeItem {
             text: if zh {
-                "已静音·点按取消"
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).mic_muted_tap
             } else {
                 "Muted · unmute"
             },
@@ -261,7 +261,7 @@ pub fn transfer_badge_input(ctx: &egui::Context) -> TransferBadgeInput {
 
 pub fn transfer_badge_label(input: &TransferBadgeInput) -> String {
     if input.zh {
-        format!("传输中 {}", input.active)
+        crate::i18n::viewer::fmt_transferring_badge(crate::i18n::lang(), input.active)
     } else {
         format!("Transferring {}", input.active)
     }
@@ -508,7 +508,7 @@ impl Control {
     /// Why control is not available, in one sentence; empty when it is.
     pub fn blocked(&self) -> Option<&str> {
         if !self.granted {
-            return Some("这台设备没有共享键鼠控制");
+            return Some(crate::i18n::viewer::viewer_t(crate::i18n::lang()).no_shared_control);
         }
         self.held_by.as_deref()
     }
@@ -516,9 +516,11 @@ impl Control {
     /// What the bar says about the token, in one word.
     fn word(&self) -> &'static str {
         match self.state {
-            ControlState::Holding if self.holding() => "控制中",
-            ControlState::Asking => "请求中…",
-            _ => "观看中",
+            ControlState::Holding if self.holding() => {
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).word_controlling
+            }
+            ControlState::Asking => crate::i18n::viewer::viewer_t(crate::i18n::lang()).word_asking,
+            _ => crate::i18n::viewer::viewer_t(crate::i18n::lang()).word_watching,
         }
     }
 
@@ -528,19 +530,24 @@ impl Control {
         if let Some(cv) = capsule {
             match cv.kind {
                 CapsuleKind::Controlling => {
-                    return (if lang_en { "Controlling" } else { "控制中" }).to_owned();
+                    return (if lang_en {
+                        "Controlling"
+                    } else {
+                        crate::i18n::viewer::viewer_t(crate::i18n::lang()).word_controlling
+                    })
+                    .to_owned();
                 }
                 CapsuleKind::Requesting => {
                     return (if cv.reason_code == Some("transport_recovering") {
                         if lang_en {
                             "Recovering…"
                         } else {
-                            "恢复中…"
+                            crate::i18n::viewer::viewer_t(crate::i18n::lang()).control_resuming
                         }
                     } else if lang_en {
                         "Requesting…"
                     } else {
-                        "请求中…"
+                        crate::i18n::viewer::viewer_t(crate::i18n::lang()).word_asking
                     })
                     .to_owned();
                 }
@@ -549,19 +556,28 @@ impl Control {
                         if lang_en {
                             "No permission"
                         } else {
-                            "无权限"
+                            crate::i18n::files::t(crate::i18n::lang()).err_permission_denied
                         }
                     } else if cv.reason_code == Some("disconnected") {
-                        if lang_en { "Offline" } else { "未连接" }
+                        if lang_en {
+                            "Offline"
+                        } else {
+                            crate::i18n::viewer::viewer_t(crate::i18n::lang()).status_not_connected
+                        }
                     } else if lang_en {
                         "Refused"
                     } else {
-                        "被拒"
+                        crate::i18n::viewer::viewer_t(crate::i18n::lang()).control_denied_short
                     })
                     .to_owned();
                 }
                 CapsuleKind::ViewOnly => {
-                    return (if lang_en { "View only" } else { "仅观看" }).to_owned();
+                    return (if lang_en {
+                        "View only"
+                    } else {
+                        crate::i18n::viewer::viewer_t(crate::i18n::lang()).view_only
+                    })
+                    .to_owned();
                 }
             }
         }
@@ -917,18 +933,26 @@ fn capsule_strings(lang_en: bool) -> CapsuleStrings {
         }
     } else {
         CapsuleStrings {
-            controlling_give_back: "控制中 · 点击交还",
-            view_only_request: "仅观看 · 申请控制",
-            acquiring: "正在获取控制权…",
-            transport_recovering: "传输恢复中…",
-            no_permission: "无控制权限",
-            disconnected: "未连接 · 控制不可用",
-            refused_prefix: "控制权被拒",
-            retry: "重试申请",
-            orientation_title: "屏幕方向",
-            orient_follow: "跟随系统",
-            orient_landscape: "锁定横屏",
-            orient_portrait: "锁定竖屏",
+            controlling_give_back: crate::i18n::viewer::viewer_t(crate::i18n::lang())
+                .control_tap_release,
+            view_only_request: crate::i18n::viewer::viewer_t(crate::i18n::lang())
+                .watch_tap_request_control,
+            acquiring: crate::i18n::viewer::control_capsule_t(crate::i18n::lang())
+                .acquiring_control,
+            transport_recovering: crate::i18n::viewer::viewer_t(crate::i18n::lang())
+                .stream_recovering,
+            no_permission: crate::i18n::viewer::control_capsule_t(crate::i18n::lang())
+                .no_control_permission,
+            disconnected: crate::i18n::viewer::viewer_t(crate::i18n::lang())
+                .not_connected_no_control,
+            refused_prefix: crate::i18n::viewer::viewer_t(crate::i18n::lang())
+                .control_request_denied,
+            retry: crate::i18n::viewer::control_capsule_t(crate::i18n::lang()).retry_request,
+            orientation_title: crate::i18n::viewer::viewer_t(crate::i18n::lang())
+                .screen_orientation,
+            orient_follow: crate::i18n::settings::settings_t(crate::i18n::lang()).theme_system,
+            orient_landscape: crate::i18n::viewer::viewer_t(crate::i18n::lang()).lock_landscape,
+            orient_portrait: crate::i18n::viewer::viewer_t(crate::i18n::lang()).lock_portrait,
         }
     }
 }
@@ -1133,7 +1157,8 @@ fn sheet_height(sheet: Sheet, view: &Picture<'_>) -> f32 {
         }
         Sheet::Shortcuts => {
             // A heading, then the four modifiers and eleven keys, three to a row.
-            let rows = (keys::MODIFIERS.len() + keys::BAR.len()).div_ceil(KEY_COLUMNS) as f32;
+            let rows =
+                (keys::MODIFIERS.len() + keys::bar_chips().len()).div_ceil(KEY_COLUMNS) as f32;
             layout::CAPTION + layout::GAP + rows * (layout::ROW + layout::GAP)
         }
     }
@@ -1256,7 +1281,14 @@ fn draw_mouse_pad(
     };
     if !state.mouse_pad_open {
         let rect = mouse_pad_bounds(area, false);
-        if pad_button(ui, rect, mouse_pad_id(), "鼠标键", false, true) {
+        if pad_button(
+            ui,
+            rect,
+            mouse_pad_id(),
+            crate::i18n::viewer::viewer_t(crate::i18n::lang()).mouse_buttons_title,
+            false,
+            true,
+        ) {
             state.mouse_pad_open = true;
             action.interacting = true;
             ui.ctx().request_repaint();
@@ -1279,29 +1311,62 @@ fn draw_mouse_pad(
     let cell = |col: f32, row: f32| {
         Rect::from_min_size(origin + vec2(col * 56.0, row * 54.0), vec2(52.0, 48.0))
     };
+    #[derive(Clone, Copy)]
+    enum PadMouseKind {
+        Left,
+        Hold,
+        Right,
+        Middle,
+        Collapse,
+    }
     let entries = [
-        ("左键", cell(0.0, 0.0), false, holding),
         (
-            "按住",
+            PadMouseKind::Left,
+            crate::i18n::viewer::viewer_t(crate::i18n::lang()).mouse_left,
+            cell(0.0, 0.0),
+            false,
+            holding,
+        ),
+        (
+            PadMouseKind::Hold,
+            crate::i18n::viewer::viewer_t(crate::i18n::lang()).mouse_hold,
             cell(1.0, 0.0),
             state.pad_left_held,
             holding || state.pad_left_held,
         ),
-        ("右键", cell(2.0, 0.0), false, holding),
-        ("中键", cell(0.0, 1.0), false, holding),
-        ("收起", cell(1.0, 1.0), false, true),
+        (
+            PadMouseKind::Right,
+            crate::i18n::viewer::viewer_t(crate::i18n::lang()).key_context_menu,
+            cell(2.0, 0.0),
+            false,
+            holding,
+        ),
+        (
+            PadMouseKind::Middle,
+            crate::i18n::viewer::viewer_t(crate::i18n::lang()).mouse_middle,
+            cell(0.0, 1.0),
+            false,
+            holding,
+        ),
+        (
+            PadMouseKind::Collapse,
+            crate::i18n::viewer::viewer_t(crate::i18n::lang()).collapse,
+            cell(1.0, 1.0),
+            false,
+            true,
+        ),
     ];
-    for (label, rect, picked, enabled) in entries {
+    for (kind, label, rect, picked, enabled) in entries {
         if !pad_button(ui, rect, mouse_pad_id().with(label), label, picked, enabled) {
             continue;
         }
         action.interacting = true;
         ui.ctx().request_repaint();
-        match label {
-            "左键" => send(&click_pair(gesture::LEFT)),
-            "右键" => send(&click_pair(gesture::RIGHT)),
-            "中键" => send(&click_pair(16)),
-            "按住" => {
+        match kind {
+            PadMouseKind::Left => send(&click_pair(gesture::LEFT)),
+            PadMouseKind::Right => send(&click_pair(gesture::RIGHT)),
+            PadMouseKind::Middle => send(&click_pair(16)),
+            PadMouseKind::Hold => {
                 let mut one = Vec::new();
                 if state.pad_left_held {
                     state.pad_left_held = false;
@@ -1318,7 +1383,7 @@ fn draw_mouse_pad(
                 }
                 send(&one);
             }
-            "收起" => {
+            PadMouseKind::Collapse => {
                 if state.pad_left_held {
                     state.pad_left_held = false;
                     send(&[Action::Button {
@@ -1328,7 +1393,6 @@ fn draw_mouse_pad(
                 }
                 state.mouse_pad_open = false;
             }
-            _ => {}
         }
     }
 }
@@ -1367,23 +1431,62 @@ pub fn picture(
     let tools: &[(Icon, &str)] = if view.texture.is_none() {
         state.sheet = None;
         if view.connecting {
-            &[(Icon::ArrowLeft, "返回"), (Icon::Collapse, "收起")]
+            &[
+                (
+                    Icon::ArrowLeft,
+                    crate::i18n::viewer::viewer_t(crate::i18n::lang()).back,
+                ),
+                (
+                    Icon::Collapse,
+                    crate::i18n::viewer::viewer_t(crate::i18n::lang()).collapse,
+                ),
+            ]
         } else {
             &[
-                (Icon::ArrowLeft, "返回"),
-                (Icon::Refresh, "重连"),
-                (Icon::Collapse, "收起"),
+                (
+                    Icon::ArrowLeft,
+                    crate::i18n::viewer::viewer_t(crate::i18n::lang()).back,
+                ),
+                (
+                    Icon::Refresh,
+                    crate::i18n::viewer::viewer_t(crate::i18n::lang()).reconnect,
+                ),
+                (
+                    Icon::Collapse,
+                    crate::i18n::viewer::viewer_t(crate::i18n::lang()).collapse,
+                ),
             ]
         }
     } else if holding {
         &[
-            (Icon::Sliders, "操作"),
-            (Icon::Keyboard, "键盘"),
-            (Icon::Shortcuts, "快捷键"),
-            (Icon::Collapse, "收起"),
+            (
+                Icon::Sliders,
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).operations,
+            ),
+            (
+                Icon::Keyboard,
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).keyboard,
+            ),
+            (
+                Icon::Shortcuts,
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).shortcuts,
+            ),
+            (
+                Icon::Collapse,
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).collapse,
+            ),
         ]
     } else {
-        &[(Icon::Sliders, "操作"), (Icon::Collapse, "收起")]
+        &[
+            (
+                Icon::Sliders,
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).operations,
+            ),
+            (
+                Icon::Collapse,
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).collapse,
+            ),
+        ]
     };
     let count = if view.chrome { tools.len() } else { 0 };
     let height = state.sheet.map_or(0.0, |sheet| sheet_height(sheet, &view));
@@ -1696,9 +1799,9 @@ pub fn picture(
         let message = if !view.status.is_empty() {
             view.status
         } else if view.connecting {
-            "正在连接…"
+            crate::i18n::viewer::viewer_t(crate::i18n::lang()).connecting_dots
         } else {
-            "等待远端画面…"
+            crate::i18n::viewer::viewer_t(crate::i18n::lang()).waiting_remote_picture
         };
         let galley = ui.painter().layout(
             message.to_owned(),
@@ -1761,7 +1864,14 @@ pub fn picture(
     } else {
         if let Some(handle) = hud.handle {
             edge(ui, handle);
-            if tool(ui, handle, Icon::Expand, "展开工具", false, false) {
+            if tool(
+                ui,
+                handle,
+                Icon::Expand,
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).expand_tools,
+                false,
+                false,
+            ) {
                 *tapped = true;
             }
         }
@@ -1888,8 +1998,13 @@ pub fn picture(
     if state.viewport.is_zoomed() && texture.is_some() && gesture.is_some() {
         let pill = pill_rect.unwrap_or_else(|| zoom_pill_rect(hud_safe));
         let response = ui.interact(pill, ui.id().with("viewer-zoom-reset"), Sense::click());
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "还原缩放"));
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).reset_zoom,
+            )
+        });
         ui.painter().rect(
             pill,
             18,
@@ -1900,7 +2015,7 @@ pub fn picture(
         ui.painter().text(
             pill.center(),
             Align2::CENTER_CENTER,
-            format!("{:.1}× 还原", state.viewport.zoom),
+            crate::i18n::viewer::fmt_reset_zoom_ratio(crate::i18n::lang(), state.viewport.zoom),
             FontId::proportional(SMALL),
             pal().accent_light,
         );
@@ -1925,9 +2040,9 @@ pub fn picture(
             let now = std::time::Instant::now();
             if now < until && state.sheet.is_none() {
                 let text = if is_trackpad {
-                    "以光标为中心捏合缩放 · 双指轻点右键 · 点胶囊还原"
+                    crate::i18n::viewer::viewer_t(crate::i18n::lang()).zoom_hint_trackpad
                 } else {
-                    "单指平移画面 · 双击按住拖远端 · 长按右键"
+                    crate::i18n::viewer::viewer_t(crate::i18n::lang()).zoom_hint_direct
                 };
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     text.to_owned(),
@@ -2046,7 +2161,13 @@ fn bar_tools(
     );
     if let Some(rect) = back {
         let response = ui.interact(rect, ui.id().with("viewer-back"), Sense::click());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "返回"));
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                crate::i18n::viewer::viewer_t(crate::i18n::lang()).back,
+            )
+        });
         let tint = if response.hovered() {
             pal().accent_light
         } else {
@@ -2096,7 +2217,7 @@ fn bar_tools(
         right = note.left() - layout::GAP;
     }
     let title = if view.alias.is_empty() {
-        "远端画面"
+        crate::i18n::viewer::viewer_t(crate::i18n::lang()).remote_picture
     } else {
         &view.alias
     };
@@ -2334,7 +2455,7 @@ fn operations_sheet(ui: &mut egui::Ui, rect: Rect, view: &Picture<'_>, action: &
             ui.id().with("viewer-leave-session"),
             Sense::click(),
         );
-        let label = "断开连接";
+        let label = crate::i18n::viewer::viewer_t(crate::i18n::lang()).leave_session;
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
         });
@@ -2364,10 +2485,15 @@ fn shortcuts(ui: &mut egui::Ui, rect: Rect, view: &Picture<'_>, action: &mut Vie
 }
 
 fn shortcut_rows(ui: &mut egui::Ui, view: &Picture<'_>, action: &mut ViewerAction) {
-    caption(ui, "快捷键", "点亮修饰键以组合", pal().muted);
+    caption(
+        ui,
+        crate::i18n::viewer::viewer_t(crate::i18n::lang()).shortcuts,
+        crate::i18n::viewer::viewer_t(crate::i18n::lang()).shortcut_modifiers_hint,
+        pal().muted,
+    );
     let mut keys = keys::MODIFIERS
         .iter()
-        .chain(keys::BAR)
+        .chain(keys::bar_chips())
         .enumerate()
         .peekable();
     while keys.peek().is_some() {

@@ -35,10 +35,10 @@ impl Category {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Quality => "画质",
-            Self::Codec => "编码",
-            Self::Sound => "声音",
-            Self::Extra => "扩展",
+            Self::Quality => crate::i18n::settings::settings_t(crate::i18n::lang()).cat_quality,
+            Self::Codec => crate::i18n::settings::settings_t(crate::i18n::lang()).cat_codec,
+            Self::Sound => crate::i18n::settings::settings_t(crate::i18n::lang()).cat_sound,
+            Self::Extra => crate::i18n::settings::settings_t(crate::i18n::lang()).cat_extra,
         }
     }
 }
@@ -53,8 +53,10 @@ pub enum Subpage {
 impl Subpage {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Codec => "优先编码格式",
-            Self::WeakNetwork => "弱网时优先降低",
+            Self::Codec => crate::i18n::settings::settings_t(crate::i18n::lang()).subpage_codec,
+            Self::WeakNetwork => {
+                crate::i18n::settings::settings_t(crate::i18n::lang()).subpage_weak_network
+            }
         }
     }
 }
@@ -88,7 +90,12 @@ pub fn header(ui: &mut egui::Ui, title: &str) -> SettingsAction {
         egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT + 8.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            if controls::back_button(ui, "返回").clicked() {
+            if controls::back_button(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).back,
+            )
+            .clicked()
+            {
                 action.back = true;
             }
             ui.add_space(10.0);
@@ -586,7 +593,9 @@ pub(crate) fn rate_editor(
                 |label: &'static str| egui::Button::new(label).min_size(egui::Vec2::splat(side));
             let less = ui.add_enabled(*value > min, step("−")).clicked();
             let label = if min == 0 && *value == 0 {
-                "跟随屏幕".to_owned()
+                crate::i18n::settings::settings_t(crate::i18n::lang())
+                    .follow_screen
+                    .to_owned()
             } else {
                 format!("{value}{unit}")
             };
@@ -736,7 +745,9 @@ fn rate_presets(ui: &mut egui::Ui, value: &mut u32, choices: &[u32], max: u32) {
             .max(48.0);
         for &preset in &items {
             let label = if preset == 0 {
-                "自动".to_owned()
+                crate::i18n::settings::settings_t(crate::i18n::lang())
+                    .auto
+                    .to_owned()
             } else {
                 preset.to_string()
             };
@@ -838,80 +849,93 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
     }
 
     let quality_note = match (view.lossless_active, model.tier, effective) {
-        (true, _, _) => "无损 4:4:4 已选".to_owned(),
-        (false, Tier::Auto, Some(effective)) => format!("被控端在做「{}」", effective.label()),
+        (true, _, _) => crate::i18n::settings::settings_t(crate::i18n::lang())
+            .lossless_selected
+            .to_owned(),
+        (false, Tier::Auto, Some(effective)) => {
+            crate::i18n::settings::fmt_host_encoding_tier(crate::i18n::lang(), &(effective.label()))
+        }
         _ => String::new(),
     };
-    settings_group(ui, "画质档位", &quality_note, |ui| {
-        for (index, tier) in Tier::ALL.into_iter().enumerate() {
-            if index > 0 {
-                row_separator(ui);
+    settings_group(
+        ui,
+        crate::i18n::settings::settings_t(crate::i18n::lang()).quality_tiers,
+        &quality_note,
+        |ui| {
+            for (index, tier) in Tier::ALL.into_iter().enumerate() {
+                if index > 0 {
+                    row_separator(ui);
+                }
+                let detail = if tier == Tier::Custom {
+                    format!("{} Mbps", model.mbps.max(1).min(max_mbps))
+                } else if tier == Tier::Auto {
+                    crate::i18n::settings::settings_t(crate::i18n::lang())
+                        .auto_negotiate
+                        .to_owned()
+                } else {
+                    String::new()
+                };
+                let selected = !view.lossless_active && model.tier == tier;
+                if menu_row(
+                    ui,
+                    tier.label(),
+                    &detail,
+                    Some(selected),
+                    true,
+                    tier == Tier::Custom,
+                )
+                .clicked()
+                {
+                    if view.lossless_active {
+                        action.clear_lossless = true;
+                    }
+                    if model.tier != tier {
+                        model.tier = tier;
+                        model.mbps = if tier == Tier::Custom {
+                            model.mbps.max(20).min(max_mbps)
+                        } else {
+                            0
+                        };
+                    }
+                }
             }
-            let detail = if tier == Tier::Custom {
-                format!("{} Mbps", model.mbps.max(1).min(max_mbps))
-            } else if tier == Tier::Auto {
-                "自动协商".to_owned()
+            row_separator(ui);
+            let lossless_detail = if view.lossless_available {
+                crate::i18n::settings::settings_t(crate::i18n::lang()).chroma_444_truecolor
             } else {
-                String::new()
+                crate::i18n::settings::settings_t(crate::i18n::lang()).lossless_needs_codec_page
             };
-            let selected = !view.lossless_active && model.tier == tier;
             if menu_row(
                 ui,
-                tier.label(),
-                &detail,
-                Some(selected),
-                true,
-                tier == Tier::Custom,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).lossless,
+                lossless_detail,
+                Some(view.lossless_active),
+                view.lossless_available,
+                false,
             )
             .clicked()
+                && !view.lossless_active
             {
-                if view.lossless_active {
-                    action.clear_lossless = true;
-                }
-                if model.tier != tier {
-                    model.tier = tier;
-                    model.mbps = if tier == Tier::Custom {
-                        model.mbps.max(20).min(max_mbps)
-                    } else {
-                        0
-                    };
-                }
+                action.pick_lossless = true;
             }
-        }
-        row_separator(ui);
-        let lossless_detail = if view.lossless_available {
-            "4:4:4 真彩"
-        } else {
-            "需在编码页开启"
-        };
-        if menu_row(
-            ui,
-            "无损",
-            lossless_detail,
-            Some(view.lossless_active),
-            view.lossless_available,
-            false,
-        )
-        .clicked()
-            && !view.lossless_active
-        {
-            action.pick_lossless = true;
-        }
-        if !view.lossless_available {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("开启「编码」页的 4:4:4 软解后可选无损")
+            if !view.lossless_available {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        crate::i18n::settings::settings_t(crate::i18n::lang()).lossless_codec_hint,
+                    )
                     .size(theme::TINY)
                     .color(pal().muted),
-            );
-        }
-    });
+                );
+            }
+        },
+    );
 
     if model.tier == Tier::Custom {
         settings_group(
             ui,
-            &format!("码率上限 · {} Mbps", model.mbps),
-            &format!("最高 {max_mbps} Mbps"),
+            &crate::i18n::settings::fmt_bitrate_limit_title(crate::i18n::lang(), model.mbps),
+            &crate::i18n::settings::fmt_bitrate_max_note(crate::i18n::lang(), max_mbps),
             |ui| {
                 ui.add_space(4.0);
                 rate_editor(ui, &mut model.mbps, 1..=max_mbps, " Mbps");
@@ -923,12 +947,14 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
     }
 
     let fps_note = effective_fps
-        .map(|fps| format!("被控端在发 {fps} FPS"))
+        .map(|fps| crate::i18n::settings::fmt_host_sending_fps(crate::i18n::lang(), fps))
         .unwrap_or_default();
     let fps_title = if model.fps == 0 {
-        "帧率 · 自动".to_owned()
+        crate::i18n::settings::settings_t(crate::i18n::lang())
+            .frame_rate_auto
+            .to_owned()
     } else {
-        format!("帧率 · {} FPS", model.fps)
+        crate::i18n::settings::fmt_frame_rate_fps(crate::i18n::lang(), model.fps)
     };
     settings_group(ui, &fps_title, &fps_note, |ui| {
         ui.add_space(4.0);
@@ -938,49 +964,64 @@ pub fn body(ui: &mut egui::Ui, model: &mut Model, view: &Context<'_>) -> Setting
         ui.add_space(4.0);
     });
 
-    settings_group(ui, "弱网策略", "", |ui| {
-        if menu_row(
-            ui,
-            "网络不佳时优先降低",
-            model.weak.label(),
-            None,
-            true,
-            true,
-        )
-        .clicked()
-        {
-            action.open_weak = true;
-        }
-    });
-
-    settings_group(ui, "分享当前设置", view.device, |ui| {
-        ui.add_space(6.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(&view.link)
-                    .size(SMALL)
-                    .monospace()
-                    .color(pal().text),
+    settings_group(
+        ui,
+        crate::i18n::settings::settings_t(crate::i18n::lang()).weak_network_policy,
+        "",
+        |ui| {
+            if menu_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).weak_network_reduce,
+                model.weak.label(),
+                None,
+                true,
+                true,
             )
-            .wrap(),
-        );
-        ui.add_space(6.0);
-        if controls::secondary_row(ui, "复制链接").clicked() {
-            action.copy_link = true;
-        }
-        if !view.copy_note.is_empty() {
-            ui.add_space(4.0);
+            .clicked()
+            {
+                action.open_weak = true;
+            }
+        },
+    );
+
+    settings_group(
+        ui,
+        crate::i18n::settings::settings_t(crate::i18n::lang()).share_settings,
+        view.device,
+        |ui| {
+            ui.add_space(6.0);
             ui.add(
                 egui::Label::new(
-                    RichText::new(view.copy_note.as_str())
+                    RichText::new(&view.link)
                         .size(SMALL)
-                        .color(pal().muted),
+                        .monospace()
+                        .color(pal().text),
                 )
                 .wrap(),
             );
-        }
-        ui.add_space(6.0);
-    });
+            ui.add_space(6.0);
+            if controls::secondary_row(
+                ui,
+                crate::i18n::settings::settings_t(crate::i18n::lang()).copy_link,
+            )
+            .clicked()
+            {
+                action.copy_link = true;
+            }
+            if !view.copy_note.is_empty() {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(view.copy_note.as_str())
+                            .size(SMALL)
+                            .color(pal().muted),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(6.0);
+        },
+    );
 
     action
 }

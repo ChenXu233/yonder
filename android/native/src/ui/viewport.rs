@@ -6,7 +6,7 @@
 //! `area`: touches map through it in one direction, cursors and annotations
 //! map back through it in the other.
 
-use egui::{pos2, Pos2, Rect, Vec2};
+use egui::{Pos2, Rect, Vec2, pos2};
 
 use super::layout;
 
@@ -28,7 +28,7 @@ pub enum ZoomPreset {
 impl ZoomPreset {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Fit => "全图",
+            Self::Fit => crate::i18n::viewer::viewer_t(crate::i18n::lang()).zoom_fit,
             Self::Detail => "2.5×",
             Self::Fine => "4×",
         }

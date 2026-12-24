@@ -292,12 +292,18 @@ fn muted_label(ui: &mut egui::Ui, text: &str) {
 
 fn kind_label(kind: DisplayKind) -> &'static str {
     match kind {
-        DisplayKind::Physical => "物理屏",
-        DisplayKind::Virtual => "虚拟屏",
-        DisplayKind::Exclusive => "超级屏",
-        DisplayKind::Fallback => "兼容屏",
-        DisplayKind::Foreign => "外部虚拟屏",
-        DisplayKind::Camera => "摄像头",
+        DisplayKind::Physical => {
+            crate::i18n::settings::display_t(crate::i18n::lang()).kind_physical
+        }
+        DisplayKind::Virtual => crate::i18n::settings::display_t(crate::i18n::lang()).kind_virtual,
+        DisplayKind::Exclusive => {
+            crate::i18n::settings::display_t(crate::i18n::lang()).kind_exclusive
+        }
+        DisplayKind::Fallback => {
+            crate::i18n::settings::display_t(crate::i18n::lang()).kind_fallback
+        }
+        DisplayKind::Foreign => crate::i18n::settings::display_t(crate::i18n::lang()).kind_foreign,
+        DisplayKind::Camera => crate::i18n::settings::display_t(crate::i18n::lang()).kind_camera,
     }
 }
 
@@ -311,7 +317,7 @@ fn non_camera_screens(snapshot: &StreamControlSnapshot) -> Vec<&RemoteScreen> {
 
 fn camera_name(info: &CameraInfo) -> String {
     if info.name.trim().is_empty() {
-        format!("摄像头 {}", info.id)
+        crate::i18n::settings::fmt_default_camera_name(crate::i18n::lang(), info.id)
     } else {
         info.name.clone()
     }
@@ -324,7 +330,7 @@ fn short_screen_label(screen: &RemoteScreen) -> String {
         screen.name.trim().to_owned()
     };
     if screen.primary {
-        format!("{base}·主")
+        crate::i18n::settings::fmt_primary_short_label(crate::i18n::lang(), &(base))
     } else {
         base
     }
@@ -372,15 +378,18 @@ pub fn show_screen_picker(
     let screens = non_camera_screens(&snapshot);
     controls::section(
         ui,
-        "屏幕",
+        crate::i18n::settings::display_t(crate::i18n::lang()).screens_section,
         if snapshot.topology.pending && !snapshot.topology.dismissed {
-            "切换中"
+            crate::i18n::settings::display_t(crate::i18n::lang()).switching
         } else {
             ""
         },
         |ui| {
             if screens.is_empty() {
-                muted_label(ui, "被控端未报告可用屏幕");
+                muted_label(
+                    ui,
+                    crate::i18n::settings::display_t(crate::i18n::lang()).no_screens_reported,
+                );
             }
             for screen in &screens {
                 let is_current = current == Some(screen.id);
@@ -422,10 +431,20 @@ pub fn show_screen_picker(
                                 .truncate(),
                             );
                             if screen.primary {
-                                controls::chip(ui, "主屏", pal().accent_light);
+                                controls::chip(
+                                    ui,
+                                    crate::i18n::settings::display_t(crate::i18n::lang())
+                                        .primary_chip,
+                                    pal().accent_light,
+                                );
                             }
                             if is_current {
-                                controls::chip(ui, "当前", pal().green);
+                                controls::chip(
+                                    ui,
+                                    crate::i18n::settings::display_t(crate::i18n::lang())
+                                        .current_chip,
+                                    pal().green,
+                                );
                             }
                         });
                         let detail = if screen.refresh_hz > 0 {
@@ -448,20 +467,45 @@ pub fn show_screen_picker(
                                 ui.spacing_mut().interact_size.y = 0.0;
                                 ui.add(egui::Spinner::new().size(16.0));
                                 ui.label(
-                                    RichText::new("切换中…")
-                                        .size(theme::SMALL)
-                                        .color(pal().amber),
+                                    RichText::new(
+                                        crate::i18n::settings::display_t(crate::i18n::lang())
+                                            .switching_ellipsis,
+                                    )
+                                    .size(theme::SMALL)
+                                    .color(pal().amber),
                                 );
                             });
                         }
                         let pip_item = if is_pip {
-                            ("关小窗".to_owned(), enabled, false)
+                            (
+                                crate::i18n::settings::display_t(crate::i18n::lang())
+                                    .pip_close_short
+                                    .to_owned(),
+                                enabled,
+                                false,
+                            )
                         } else {
-                            ("小窗".to_owned(), enabled, false)
+                            (
+                                crate::i18n::settings::display_t(crate::i18n::lang())
+                                    .pip_short
+                                    .to_owned(),
+                                enabled,
+                                false,
+                            )
                         };
-                        if let Some(hit) =
-                            button_strip(ui, &[("观看".to_owned(), enabled, true), pip_item])
-                        {
+                        if let Some(hit) = button_strip(
+                            ui,
+                            &[
+                                (
+                                    crate::i18n::settings::display_t(crate::i18n::lang())
+                                        .watch
+                                        .to_owned(),
+                                    enabled,
+                                    true,
+                                ),
+                                pip_item,
+                            ],
+                        ) {
                             action = Some(if hit == 0 {
                                 ScreenPickerAction::WatchScreen {
                                     screen_id: screen.id,
@@ -483,75 +527,99 @@ pub fn show_screen_picker(
     );
 
     let cameras = handle.cameras();
-    controls::section(ui, "摄像头", "", |ui| {
-        if !cameras.is_empty() {
-            for (idx, cam) in cameras.iter().enumerate() {
-                if idx > 0 {
-                    ui.separator();
+    controls::section(
+        ui,
+        crate::i18n::settings::display_t(crate::i18n::lang()).kind_camera,
+        "",
+        |ui| {
+            if !cameras.is_empty() {
+                for (idx, cam) in cameras.iter().enumerate() {
+                    if idx > 0 {
+                        ui.separator();
+                    }
+                    ui.label(
+                        RichText::new(camera_name(cam))
+                            .size(theme::BODY)
+                            .color(pal().text),
+                    );
+                    let mut detail = format!("ID {}", cam.id);
+                    if let Some(s) = snapshot
+                        .screens
+                        .iter()
+                        .find(|s| s.id == cam.id && s.display.is_camera())
+                    {
+                        let (w, h) = if s.width > 0 {
+                            (s.width, s.height)
+                        } else {
+                            (s.display.current.width, s.display.current.height)
+                        };
+                        detail = format!("{w} × {h} · {detail}");
+                    }
+                    muted_label(ui, &detail);
+                    if !cam.unavailable.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&cam.unavailable)
+                                    .size(theme::SMALL)
+                                    .color(pal().amber),
+                            )
+                            .wrap(),
+                        );
+                    } else if !cam.chosen_by.is_empty() {
+                        muted_label(ui, &(t().camera.chosen_by)(&cam.chosen_by));
+                    }
+                    let can_open = cam.unavailable.is_empty() && !snapshot.topology.blocks(cam.id);
+                    if let Some(0) = button_strip(
+                        ui,
+                        &[(
+                            crate::i18n::settings::display_t(crate::i18n::lang())
+                                .watch_camera
+                                .to_owned(),
+                            can_open,
+                            true,
+                        )],
+                    ) {
+                        action = Some(ScreenPickerAction::OpenCamera { camera_id: cam.id });
+                    }
                 }
-                ui.label(
-                    RichText::new(camera_name(cam))
-                        .size(theme::BODY)
-                        .color(pal().text),
-                );
-                let mut detail = format!("ID {}", cam.id);
-                if let Some(s) = snapshot
+            } else {
+                let fallback: Vec<&RemoteScreen> = snapshot
                     .screens
                     .iter()
-                    .find(|s| s.id == cam.id && s.display.is_camera())
-                {
-                    let (w, h) = if s.width > 0 {
-                        (s.width, s.height)
-                    } else {
-                        (s.display.current.width, s.display.current.height)
-                    };
-                    detail = format!("{w} × {h} · {detail}");
-                }
-                muted_label(ui, &detail);
-                if !cam.unavailable.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&cam.unavailable)
-                                .size(theme::SMALL)
-                                .color(pal().amber),
-                        )
-                        .wrap(),
+                    .filter(|s| s.display.is_camera())
+                    .collect();
+                if fallback.is_empty() {
+                    muted_label(
+                        ui,
+                        crate::i18n::settings::display_t(crate::i18n::lang()).no_cameras_reported,
                     );
-                } else if !cam.chosen_by.is_empty() {
-                    muted_label(ui, &(t().camera.chosen_by)(&cam.chosen_by));
                 }
-                let can_open = cam.unavailable.is_empty() && !snapshot.topology.blocks(cam.id);
-                if let Some(0) = button_strip(ui, &[("观看摄像头".to_owned(), can_open, true)])
-                {
-                    action = Some(ScreenPickerAction::OpenCamera { camera_id: cam.id });
-                }
-            }
-        } else {
-            let fallback: Vec<&RemoteScreen> = snapshot
-                .screens
-                .iter()
-                .filter(|s| s.display.is_camera())
-                .collect();
-            if fallback.is_empty() {
-                muted_label(ui, "被控端未报告摄像头");
-            }
-            for (idx, s) in fallback.iter().enumerate() {
-                if idx > 0 {
-                    ui.separator();
-                }
-                ui.label(
-                    RichText::new(screen_title(s))
-                        .size(theme::BODY)
-                        .color(pal().text),
-                );
-                let can_open = !snapshot.topology.blocks(s.id);
-                if let Some(0) = button_strip(ui, &[("观看摄像头".to_owned(), can_open, true)])
-                {
-                    action = Some(ScreenPickerAction::OpenCamera { camera_id: s.id });
+                for (idx, s) in fallback.iter().enumerate() {
+                    if idx > 0 {
+                        ui.separator();
+                    }
+                    ui.label(
+                        RichText::new(screen_title(s))
+                            .size(theme::BODY)
+                            .color(pal().text),
+                    );
+                    let can_open = !snapshot.topology.blocks(s.id);
+                    if let Some(0) = button_strip(
+                        ui,
+                        &[(
+                            crate::i18n::settings::display_t(crate::i18n::lang())
+                                .watch_camera
+                                .to_owned(),
+                            can_open,
+                            true,
+                        )],
+                    ) {
+                        action = Some(ScreenPickerAction::OpenCamera { camera_id: s.id });
+                    }
                 }
             }
-        }
-    });
+        },
+    );
 
     action
 }
@@ -591,7 +659,9 @@ fn draw_topology_banner(
                     ui.add(egui::Spinner::new().size(18.0));
                 }
                 let text = if status.message.is_empty() {
-                    "正在切换显示拓扑…".to_owned()
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .topology_switching_default
+                        .to_owned()
                 } else {
                     status.message.clone()
                 };
@@ -599,7 +669,16 @@ fn draw_topology_banner(
                     egui::Label::new(RichText::new(text).size(theme::SMALL).color(color)).wrap(),
                 );
             });
-            if let Some(0) = button_strip(ui, &[("关闭提示".to_owned(), true, false)]) {
+            if let Some(0) = button_strip(
+                ui,
+                &[(
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .close_notice
+                        .to_owned(),
+                    true,
+                    false,
+                )],
+            ) {
                 action = Some(DisplaySettingsAction::DismissTopology);
             }
         });
@@ -623,225 +702,300 @@ fn draw_topology_controls(
         .find(|s| s.id == state.selected_screen);
 
     // Virtual screens (create & remove).
-    controls::section(ui, "虚拟屏幕", "", |ui| {
-        ui.label(
-            RichText::new("新建虚拟屏幕")
+    controls::section(
+        ui,
+        crate::i18n::settings::display_t(crate::i18n::lang()).virtual_screens_section,
+        "",
+        |ui| {
+            ui.label(
+                RichText::new(
+                    crate::i18n::settings::display_t(crate::i18n::lang()).new_virtual_screen,
+                )
                 .size(theme::BODY)
                 .color(pal().text),
-        );
-        let presets = [(1920u32, 1080u32), (2560, 1440), (1280, 720)];
-        let preset_opts: Vec<(u32, String, bool)> = presets
-            .iter()
-            .enumerate()
-            .map(|(i, (w, h))| (i as u32, format!("{w} × {h}"), base_enabled))
-            .collect();
-        let picked_preset = presets
-            .iter()
-            .position(|(w, h)| *w == state.custom_width && *h == state.custom_height)
-            .map(|i| i as u32);
-        if let Some(idx) = choice_grid(ui, &preset_opts, picked_preset) {
-            let (w, h) = presets[idx];
-            state.custom_width = w;
-            state.custom_height = h;
-        }
-        muted_label(
-            ui,
-            &format!(
-                "自定义尺寸：{} × {}（用于新建 / 进入超级屏）",
-                state.custom_width, state.custom_height
-            ),
-        );
-        let size_edit_enabled = base_enabled;
-        let width_row = [
-            (
-                "宽 −".to_owned(),
-                size_edit_enabled && state.custom_width > 320,
-                false,
-            ),
-            (
-                "宽 +".to_owned(),
-                size_edit_enabled && state.custom_width < 7680,
-                false,
-            ),
-        ];
-        if let Some(hit) = button_strip(ui, &width_row) {
-            if hit == 0 {
-                state.custom_width = state.custom_width.saturating_sub(160).max(320);
-            } else {
-                state.custom_width = (state.custom_width + 160).min(7680);
+            );
+            let presets = [(1920u32, 1080u32), (2560, 1440), (1280, 720)];
+            let preset_opts: Vec<(u32, String, bool)> = presets
+                .iter()
+                .enumerate()
+                .map(|(i, (w, h))| (i as u32, format!("{w} × {h}"), base_enabled))
+                .collect();
+            let picked_preset = presets
+                .iter()
+                .position(|(w, h)| *w == state.custom_width && *h == state.custom_height)
+                .map(|i| i as u32);
+            if let Some(idx) = choice_grid(ui, &preset_opts, picked_preset) {
+                let (w, h) = presets[idx];
+                state.custom_width = w;
+                state.custom_height = h;
             }
-        }
-        let height_row = [
-            (
-                "高 −".to_owned(),
-                size_edit_enabled && state.custom_height > 200,
-                false,
-            ),
-            (
-                "高 +".to_owned(),
-                size_edit_enabled && state.custom_height < 4320,
-                false,
-            ),
-        ];
-        if let Some(hit) = button_strip(ui, &height_row) {
-            if hit == 0 {
-                state.custom_height = state.custom_height.saturating_sub(90).max(200);
-            } else {
-                state.custom_height = (state.custom_height + 90).min(4320);
+            muted_label(
+                ui,
+                &crate::i18n::settings::fmt_custom_size_note(
+                    crate::i18n::lang(),
+                    state.custom_width,
+                    state.custom_height,
+                ),
+            );
+            let size_edit_enabled = base_enabled;
+            let width_row = [
+                (
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .width_minus
+                        .to_owned(),
+                    size_edit_enabled && state.custom_width > 320,
+                    false,
+                ),
+                (
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .width_plus
+                        .to_owned(),
+                    size_edit_enabled && state.custom_width < 7680,
+                    false,
+                ),
+            ];
+            if let Some(hit) = button_strip(ui, &width_row) {
+                if hit == 0 {
+                    state.custom_width = state.custom_width.saturating_sub(160).max(320);
+                } else {
+                    state.custom_width = (state.custom_width + 160).min(7680);
+                }
             }
-        }
-        if !snapshot.topology_support.create
-            && let Some(reason) = snapshot.topology_support.create_unavailable
-        {
-            muted_label(ui, reason);
-        }
-        let create_enabled = base_enabled
-            && snapshot.topology_support.create
-            && state.custom_width > 0
-            && state.custom_height > 0;
-        if let (Some(origin_id), Some(0)) = (
-            origin,
-            button_strip(ui, &[("创建虚拟屏幕".to_owned(), create_enabled, true)]),
-        ) {
-            out = Some(DisplaySettingsAction::ApplyTopology {
-                origin: origin_id,
-                action: DisplayTopologyAction::Create {
-                    width: state.custom_width,
-                    height: state.custom_height,
-                },
-            });
-        }
+            let height_row = [
+                (
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .height_minus
+                        .to_owned(),
+                    size_edit_enabled && state.custom_height > 200,
+                    false,
+                ),
+                (
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .height_plus
+                        .to_owned(),
+                    size_edit_enabled && state.custom_height < 4320,
+                    false,
+                ),
+            ];
+            if let Some(hit) = button_strip(ui, &height_row) {
+                if hit == 0 {
+                    state.custom_height = state.custom_height.saturating_sub(90).max(200);
+                } else {
+                    state.custom_height = (state.custom_height + 90).min(4320);
+                }
+            }
+            if !snapshot.topology_support.create
+                && let Some(reason) = snapshot.topology_support.create_unavailable
+            {
+                muted_label(ui, reason);
+            }
+            let create_enabled = base_enabled
+                && snapshot.topology_support.create
+                && state.custom_width > 0
+                && state.custom_height > 0;
+            if let (Some(origin_id), Some(0)) = (
+                origin,
+                button_strip(
+                    ui,
+                    &[(
+                        crate::i18n::settings::display_t(crate::i18n::lang())
+                            .create_virtual_screen
+                            .to_owned(),
+                        create_enabled,
+                        true,
+                    )],
+                ),
+            ) {
+                out = Some(DisplaySettingsAction::ApplyTopology {
+                    origin: origin_id,
+                    action: DisplayTopologyAction::Create {
+                        width: state.custom_width,
+                        height: state.custom_height,
+                    },
+                });
+            }
 
-        let virtuals: Vec<&RemoteScreen> = snapshot
-            .screens
-            .iter()
-            .filter(|s| s.display.kind == DisplayKind::Virtual)
-            .collect();
-        if virtuals.is_empty() {
-            muted_label(ui, "当前没有可移除的虚拟屏幕");
-        } else {
-            ui.label(
-                RichText::new("移除虚拟屏幕")
+            let virtuals: Vec<&RemoteScreen> = snapshot
+                .screens
+                .iter()
+                .filter(|s| s.display.kind == DisplayKind::Virtual)
+                .collect();
+            if virtuals.is_empty() {
+                muted_label(
+                    ui,
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .no_removable_virtual_screens,
+                );
+            } else {
+                ui.label(
+                    RichText::new(
+                        crate::i18n::settings::display_t(crate::i18n::lang())
+                            .remove_virtual_screen_title,
+                    )
                     .size(theme::BODY)
                     .color(pal().text),
-            );
-            let removable = base_enabled
-                && snapshot.topology_support.resolution_conversion
-                && snapshot.screens.len() > 1;
-            for v in &virtuals {
-                let confirming = state.confirm_remove_screen == Some(v.id);
-                let enabled = removable && !snapshot.topology.blocks(v.id);
-                let label = if confirming {
-                    format!("确认移除 {}？", screen_title(v))
-                } else {
-                    format!("移除 {}", screen_title(v))
-                };
-                let mut items = vec![(label, enabled, confirming)];
-                if confirming {
-                    items.push(("取消".to_owned(), true, false));
-                }
-                if let (Some(origin_id), Some(hit)) = (origin, button_strip(ui, &items)) {
-                    if confirming && hit == 1 {
-                        state.confirm_remove_screen = None;
-                    } else if confirming {
-                        state.confirm_remove_screen = None;
-                        out = Some(DisplaySettingsAction::ApplyTopology {
-                            origin: origin_id,
-                            action: DisplayTopologyAction::Remove { screen_id: v.id },
-                        });
-                    } else if enabled {
-                        state.confirm_remove_screen = Some(v.id);
+                );
+                let removable = base_enabled
+                    && snapshot.topology_support.resolution_conversion
+                    && snapshot.screens.len() > 1;
+                for v in &virtuals {
+                    let confirming = state.confirm_remove_screen == Some(v.id);
+                    let enabled = removable && !snapshot.topology.blocks(v.id);
+                    let label = if confirming {
+                        crate::i18n::settings::fmt_confirm_remove(
+                            crate::i18n::lang(),
+                            &(screen_title(v)),
+                        )
+                    } else {
+                        crate::i18n::settings::fmt_remove_named(
+                            crate::i18n::lang(),
+                            &(screen_title(v)),
+                        )
+                    };
+                    let mut items = vec![(label, enabled, confirming)];
+                    if confirming {
+                        items.push((
+                            crate::i18n::settings::display_t(crate::i18n::lang())
+                                .cancel
+                                .to_owned(),
+                            true,
+                            false,
+                        ));
+                    }
+                    if let (Some(origin_id), Some(hit)) = (origin, button_strip(ui, &items)) {
+                        if confirming && hit == 1 {
+                            state.confirm_remove_screen = None;
+                        } else if confirming {
+                            state.confirm_remove_screen = None;
+                            out = Some(DisplaySettingsAction::ApplyTopology {
+                                origin: origin_id,
+                                action: DisplayTopologyAction::Remove { screen_id: v.id },
+                            });
+                        } else if enabled {
+                            state.confirm_remove_screen = Some(v.id);
+                        }
                     }
                 }
             }
-        }
-        if let Some(id) = state.confirm_remove_screen
-            && !snapshot.screens.iter().any(|s| s.id == id)
-        {
-            state.confirm_remove_screen = None;
-        }
-    });
+            if let Some(id) = state.confirm_remove_screen
+                && !snapshot.screens.iter().any(|s| s.id == id)
+            {
+                state.confirm_remove_screen = None;
+            }
+        },
+    );
 
     // Super screen (exclusive display).
-    controls::section(ui, "超级屏", "", |ui| {
-        muted_label(
-            ui,
-            "超级屏用一块大尺寸虚拟屏替换桌面，切换期间画面会短暂中断并影响所有观看者。",
-        );
-        let mut kinds: Vec<bool> = Vec::new(); // true = Enter, false = Exit
-        let mut items: Vec<(String, bool, bool)> = Vec::new();
-        let w = if state.custom_width > 0 {
-            state.custom_width
-        } else {
-            snapshot.local_display.width.max(1)
-        };
-        let h = if state.custom_height > 0 {
-            state.custom_height
-        } else {
-            snapshot.local_display.height.max(1)
-        };
-        if snapshot.topology_support.enter {
-            kinds.push(true);
-            items.push((
-                format!("进入超级屏（{w}×{h}）"),
-                base_enabled && snapshot.topology_support.resolution_conversion,
-                true,
-            ));
-        }
-        if snapshot.topology_support.exit {
-            kinds.push(false);
-            items.push((
-                "退出超级屏".to_owned(),
-                base_enabled && snapshot.topology_support.resolution_conversion,
-                false,
-            ));
-        }
-        if kinds.is_empty() {
-            muted_label(ui, "当前状态不支持进入或退出超级屏");
-        } else if let (Some(origin_id), Some(hit)) = (origin, button_strip(ui, &items)) {
-            if kinds[hit] && snapshot.topology_support.resolution_conversion {
-                let dpi = if state.custom_dpi > 0 {
-                    state.custom_dpi
-                } else {
-                    selected
-                        .map(|s| s.display.current_dpi)
-                        .filter(|d| *d > 0)
-                        .unwrap_or(100)
-                };
-                out = Some(DisplaySettingsAction::ApplyTopology {
-                    origin: origin_id,
-                    action: DisplayTopologyAction::Enter {
-                        width: w,
-                        height: h,
-                        dpi,
-                    },
-                });
-            } else if !kinds[hit] && snapshot.topology_support.resolution_conversion {
-                out = Some(DisplaySettingsAction::ApplyTopology {
-                    origin: origin_id,
-                    action: DisplayTopologyAction::Exit,
-                });
+    controls::section(
+        ui,
+        crate::i18n::settings::display_t(crate::i18n::lang()).kind_exclusive,
+        "",
+        |ui| {
+            muted_label(
+                ui,
+                crate::i18n::settings::display_t(crate::i18n::lang()).super_screen_note,
+            );
+            let mut kinds: Vec<bool> = Vec::new(); // true = Enter, false = Exit
+            let mut items: Vec<(String, bool, bool)> = Vec::new();
+            let w = if state.custom_width > 0 {
+                state.custom_width
+            } else {
+                snapshot.local_display.width.max(1)
+            };
+            let h = if state.custom_height > 0 {
+                state.custom_height
+            } else {
+                snapshot.local_display.height.max(1)
+            };
+            if snapshot.topology_support.enter {
+                kinds.push(true);
+                items.push((
+                    crate::i18n::settings::fmt_enter_super_screen(crate::i18n::lang(), w, h),
+                    base_enabled && snapshot.topology_support.resolution_conversion,
+                    true,
+                ));
             }
-        }
-        ui.label(
-            RichText::new("超级屏缩放（DPI）")
+            if snapshot.topology_support.exit {
+                kinds.push(false);
+                items.push((
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .exit_super_screen
+                        .to_owned(),
+                    base_enabled && snapshot.topology_support.resolution_conversion,
+                    false,
+                ));
+            }
+            if kinds.is_empty() {
+                muted_label(
+                    ui,
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .super_screen_unsupported_state,
+                );
+            } else if let (Some(origin_id), Some(hit)) = (origin, button_strip(ui, &items)) {
+                if kinds[hit] && snapshot.topology_support.resolution_conversion {
+                    let dpi = if state.custom_dpi > 0 {
+                        state.custom_dpi
+                    } else {
+                        selected
+                            .map(|s| s.display.current_dpi)
+                            .filter(|d| *d > 0)
+                            .unwrap_or(100)
+                    };
+                    out = Some(DisplaySettingsAction::ApplyTopology {
+                        origin: origin_id,
+                        action: DisplayTopologyAction::Enter {
+                            width: w,
+                            height: h,
+                            dpi,
+                        },
+                    });
+                } else if !kinds[hit] && snapshot.topology_support.resolution_conversion {
+                    out = Some(DisplaySettingsAction::ApplyTopology {
+                        origin: origin_id,
+                        action: DisplayTopologyAction::Exit,
+                    });
+                }
+            }
+            ui.label(
+                RichText::new(
+                    crate::i18n::settings::display_t(crate::i18n::lang()).super_screen_dpi,
+                )
                 .size(theme::SMALL)
                 .color(pal().muted),
-        );
-        let cur_dpi = state.custom_dpi;
-        let row = [
-            ("缩放 −".to_owned(), cur_dpi > 50, false),
-            ("缩放 +".to_owned(), cur_dpi < 300, false),
-        ];
-        if let Some(hit) = button_strip(ui, &row) {
-            state.custom_dpi = if hit == 0 {
-                cur_dpi.saturating_sub(25).max(50)
-            } else {
-                (cur_dpi + 25).min(300)
-            };
-        }
-        muted_label(ui, &format!("进入超级屏缩放：{}%", state.custom_dpi));
-    });
+            );
+            let cur_dpi = state.custom_dpi;
+            let row = [
+                (
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .scale_minus
+                        .to_owned(),
+                    cur_dpi > 50,
+                    false,
+                ),
+                (
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .scale_plus
+                        .to_owned(),
+                    cur_dpi < 300,
+                    false,
+                ),
+            ];
+            if let Some(hit) = button_strip(ui, &row) {
+                state.custom_dpi = if hit == 0 {
+                    cur_dpi.saturating_sub(25).max(50)
+                } else {
+                    (cur_dpi + 25).min(300)
+                };
+            }
+            muted_label(
+                ui,
+                &crate::i18n::settings::fmt_super_screen_dpi_value(
+                    crate::i18n::lang(),
+                    state.custom_dpi,
+                ),
+            );
+        },
+    );
 
     if snapshot.topology.pending && !snapshot.topology.dismissed {
         ui.ctx()
@@ -890,30 +1044,35 @@ pub fn show_display_settings(
         }
     }
 
-    controls::section(ui, "显示设置", "", |ui| {
-        if screens.is_empty() {
-            muted_label(
-                ui,
-                "被控端未报告可设置的显示器（摄像头画面请使用摄像头控制）",
-            );
-        } else {
-            let chip_opts: Vec<(i32, String, bool)> = screens
-                .iter()
-                .map(|s| (s.id, short_screen_label(s), true))
-                .collect();
-            if let Some(idx) = choice_grid(ui, &chip_opts, Some(state.selected_screen)) {
-                let id = chip_opts[idx].0;
-                if id != state.selected_screen {
-                    state.selected_screen = id;
-                    state.resolution_choice = None;
-                    state.dpi_choice = None;
-                    state.resolution_index = 0;
-                    state.dpi_index = 0;
-                    state.confirm_remove_screen = None;
+    controls::section(
+        ui,
+        crate::i18n::settings::display_t(crate::i18n::lang()).display_settings_section,
+        "",
+        |ui| {
+            if screens.is_empty() {
+                muted_label(
+                    ui,
+                    crate::i18n::settings::display_t(crate::i18n::lang()).no_configurable_displays,
+                );
+            } else {
+                let chip_opts: Vec<(i32, String, bool)> = screens
+                    .iter()
+                    .map(|s| (s.id, short_screen_label(s), true))
+                    .collect();
+                if let Some(idx) = choice_grid(ui, &chip_opts, Some(state.selected_screen)) {
+                    let id = chip_opts[idx].0;
+                    if id != state.selected_screen {
+                        state.selected_screen = id;
+                        state.resolution_choice = None;
+                        state.dpi_choice = None;
+                        state.resolution_index = 0;
+                        state.dpi_index = 0;
+                        state.confirm_remove_screen = None;
+                    }
                 }
             }
-        }
-    });
+        },
+    );
 
     if !state.notice.is_empty() {
         controls::banner(ui, Icon::Alert, &state.notice, pal().red);
@@ -927,46 +1086,69 @@ pub fn show_display_settings(
     if let Some(screen) = selected {
         let d = &screen.display;
         let cur_mode = d.current;
-        let mut info_line = format!(
-            "{} · 当前 {} × {} · DPI {}",
+        let mut info_line = crate::i18n::settings::fmt_screen_current_mode_dpi(
+            crate::i18n::lang(),
             kind_label(d.kind),
             cur_mode.width,
             cur_mode.height,
-            dpi_label(d.current_dpi)
+            dpi_label(d.current_dpi),
         );
         if d.recommended_dpi > 0 {
-            info_line.push_str(&format!("（推荐 {}）", dpi_label(d.recommended_dpi)));
+            info_line.push_str(&crate::i18n::settings::fmt_recommended_suffix(
+                crate::i18n::lang(),
+                dpi_label(d.recommended_dpi),
+            ));
         }
         if d.hdr {
-            info_line.push_str(" · HDR 开启");
+            info_line
+                .push_str(crate::i18n::settings::display_t(crate::i18n::lang()).hdr_enabled_suffix);
         } else if d.hdr_available {
-            info_line.push_str(" · 支持 HDR");
+            info_line.push_str(
+                crate::i18n::settings::display_t(crate::i18n::lang()).hdr_supported_suffix,
+            );
         }
 
-        controls::section(ui, "当前屏幕", "", |ui| {
-            ui.label(
-                RichText::new(&info_line)
-                    .size(theme::SMALL)
-                    .color(pal().text),
-            );
-            if !snapshot.display_settings_supported {
-                controls::banner(
-                    ui,
-                    Icon::Alert,
-                    "被控端显示设置能力或权限不可用：无法直接修改分辨率或 DPI，请检查被控端权限与平台支持（下方允许的拓扑操作仍可用）。",
-                    pal().amber,
+        controls::section(
+            ui,
+            crate::i18n::settings::display_t(crate::i18n::lang()).current_screen_section,
+            "",
+            |ui| {
+                ui.label(
+                    RichText::new(&info_line)
+                        .size(theme::SMALL)
+                        .color(pal().text),
                 );
-            }
-        });
+                if !snapshot.display_settings_supported {
+                    controls::banner(
+                        ui,
+                        Icon::Alert,
+                        crate::i18n::settings::display_t(crate::i18n::lang())
+                            .display_capability_unavailable_banner,
+                        pal().amber,
+                    );
+                }
+            },
+        );
 
         // Resolution.
         controls::section(
             ui,
-            "分辨率",
-            &state.resolution_choice.map_or("保持当前".to_owned(), |c| {
-                d.mode_of(c)
-                    .map_or_else(|| "已选择".to_owned(), |m| m.label())
-            }),
+            crate::i18n::settings::display_t(crate::i18n::lang()).resolution_section,
+            &state.resolution_choice.map_or(
+                crate::i18n::settings::display_t(crate::i18n::lang())
+                    .keep_current
+                    .to_owned(),
+                |c| {
+                    d.mode_of(c).map_or_else(
+                        || {
+                            crate::i18n::settings::display_t(crate::i18n::lang())
+                                .selected_label
+                                .to_owned()
+                        },
+                        |m| m.label(),
+                    )
+                },
+            ),
             |ui| {
                 let local = (snapshot.local_display.width, snapshot.local_display.height);
                 let allow_conv = snapshot.topology_support.resolution_conversion;
@@ -974,7 +1156,13 @@ pub fn show_display_settings(
                 // `None` (keep current) is represented by index 0 in the grid.
                 let raw = resolution_choices(screen, local, allow_conv);
                 let mut values: Vec<Option<DisplayResolution>> = vec![None];
-                opts.push((0usize, "保持当前".to_owned(), true));
+                opts.push((
+                    0usize,
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .keep_current
+                        .to_owned(),
+                    true,
+                ));
                 for (i, (choice, label)) in raw.iter().enumerate() {
                     let can_show = d.shows(*choice);
                     let enabled = can_show || allow_conv;
@@ -990,7 +1178,11 @@ pub fn show_display_settings(
                 }
                 state.resolution_index = state.resolution_index.min(opts.len().saturating_sub(1));
                 if !allow_conv && raw.iter().any(|(c, _)| !d.shows(*c)) {
-                    muted_label(ui, "灰色分辨率需超级屏转换，当前转换能力不可用。");
+                    muted_label(
+                        ui,
+                        crate::i18n::settings::display_t(crate::i18n::lang())
+                            .gray_resolution_needs_super,
+                    );
                 }
 
                 let plan = plan_display_request(
@@ -1005,13 +1197,23 @@ pub fn show_display_settings(
                         let ok = snapshot.ready
                             && snapshot.display_settings_supported
                             && req.resolution.is_some();
-                        (ok, "应用分辨率".to_owned())
+                        (
+                            ok,
+                            crate::i18n::settings::display_t(crate::i18n::lang())
+                                .apply_resolution
+                                .to_owned(),
+                        )
                     }
                     DisplayRequestPlan::Topology(_) => {
                         let ok = snapshot.ready
                             && allow_conv
                             && (!snapshot.topology.pending || snapshot.topology.dismissed);
-                        (ok, "应用分辨率（超级屏）".to_owned())
+                        (
+                            ok,
+                            crate::i18n::settings::display_t(crate::i18n::lang())
+                                .apply_resolution_super
+                                .to_owned(),
+                        )
                     }
                 };
                 if let Some(0) = button_strip(ui, &[(label, apply_enabled, true)]) {
@@ -1036,7 +1238,7 @@ pub fn show_display_settings(
         // DPI (always sent with resolution: None).
         controls::section(
             ui,
-            "DPI 缩放",
+            crate::i18n::settings::display_t(crate::i18n::lang()).dpi_section,
             &state.dpi_choice.map_or_else(String::new, dpi_label),
             |ui| {
                 if state.dpi_choice.is_none() {
@@ -1049,7 +1251,10 @@ pub fn show_display_settings(
                 }
                 let dpis = dpi_choices(screen);
                 if dpis.is_empty() {
-                    muted_label(ui, "被控端未报告可用缩放比例");
+                    muted_label(
+                        ui,
+                        crate::i18n::settings::display_t(crate::i18n::lang()).dpi_not_reported,
+                    );
                 } else {
                     let opts: Vec<(u32, String, bool)> = dpis
                         .iter()
@@ -1066,7 +1271,8 @@ pub fn show_display_settings(
                 if !snapshot.dpi_settings_supported {
                     muted_label(
                         ui,
-                        "被控端未开放 DPI 缩放能力（需要 display.config 支持与显示权限）。",
+                        crate::i18n::settings::display_t(crate::i18n::lang())
+                            .dpi_capability_unavailable,
                     );
                 }
                 let dpi_ok = state
@@ -1077,7 +1283,11 @@ pub fn show_display_settings(
                     && snapshot.dpi_settings_supported
                     && dpi_ok;
                 if !enabled && state.dpi_choice.is_some_and(|dpi| !d.dpis.contains(&dpi)) {
-                    muted_label(ui, "所选比例不在被控端支持列表内，请选择列表中的百分比。");
+                    muted_label(
+                        ui,
+                        crate::i18n::settings::display_t(crate::i18n::lang())
+                            .dpi_not_in_supported_list,
+                    );
                 }
                 let req = match plan_display_request(
                     state.selected_screen,
@@ -1092,7 +1302,16 @@ pub fn show_display_settings(
                         dpi: state.dpi_choice,
                     },
                 };
-                if let Some(0) = button_strip(ui, &[("应用 DPI".to_owned(), enabled, true)]) {
+                if let Some(0) = button_strip(
+                    ui,
+                    &[(
+                        crate::i18n::settings::display_t(crate::i18n::lang())
+                            .apply_dpi
+                            .to_owned(),
+                        enabled,
+                        true,
+                    )],
+                ) {
                     out = Some(DisplaySettingsAction::Apply {
                         screen_id: state.selected_screen,
                         request: req,
@@ -1106,37 +1325,54 @@ pub fn show_display_settings(
         if let Some(status) = snapshot.display_changes.get(&id) {
             let pending = status.pending || handle.display_change_pending(id);
             if pending || !status.message.is_empty() {
-                controls::section(ui, "应用状态", "", |ui| {
-                    let color = if status.error {
-                        pal().red
-                    } else if pending {
-                        pal().text
-                    } else {
-                        pal().muted
-                    };
-                    ui.horizontal(|ui| {
-                        if pending {
-                            ui.add(egui::Spinner::new().size(18.0));
-                        }
-                        let msg = if status.message.is_empty() {
-                            "正在等待被控端确认…".to_owned()
+                controls::section(
+                    ui,
+                    crate::i18n::settings::display_t(crate::i18n::lang()).apply_status_section,
+                    "",
+                    |ui| {
+                        let color = if status.error {
+                            pal().red
+                        } else if pending {
+                            pal().text
                         } else {
-                            status.message.clone()
+                            pal().muted
                         };
-                        ui.add(
-                            egui::Label::new(RichText::new(msg).size(theme::SMALL).color(color))
+                        ui.horizontal(|ui| {
+                            if pending {
+                                ui.add(egui::Spinner::new().size(18.0));
+                            }
+                            let msg = if status.message.is_empty() {
+                                crate::i18n::settings::display_t(crate::i18n::lang())
+                                    .waiting_host_confirm
+                                    .to_owned()
+                            } else {
+                                status.message.clone()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(msg).size(theme::SMALL).color(color),
+                                )
                                 .wrap(),
-                        );
-                    });
-                    if pending {
-                        if let Some(0) = button_strip(ui, &[("停止等待".to_owned(), true, false)])
-                        {
-                            out = Some(DisplaySettingsAction::CancelChange { screen_id: id });
+                            );
+                        });
+                        if pending {
+                            if let Some(0) = button_strip(
+                                ui,
+                                &[(
+                                    crate::i18n::settings::display_t(crate::i18n::lang())
+                                        .stop_waiting
+                                        .to_owned(),
+                                    true,
+                                    false,
+                                )],
+                            ) {
+                                out = Some(DisplaySettingsAction::CancelChange { screen_id: id });
+                            }
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(200));
                         }
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_millis(200));
-                    }
-                });
+                    },
+                );
             }
         }
     }
@@ -1159,7 +1395,12 @@ fn current_camera_params(info: &CameraInfo) -> Params {
 }
 
 fn mode_label(mode: &Mode) -> String {
-    format!("{}×{} · {} 帧", mode.width, mode.height, mode.fps())
+    crate::i18n::settings::fmt_camera_mode_label(
+        crate::i18n::lang(),
+        mode.width,
+        mode.height,
+        mode.fps(),
+    )
 }
 
 /// Camera selector, parameters (mode / mirror / rotation) and picture
@@ -1183,23 +1424,44 @@ pub fn show_camera_controls(
             .into_iter()
             .filter(|s| s.display.is_camera())
             .collect::<Vec<_>>();
-        controls::section(ui, "摄像头控制", "", |ui| {
-            if fallback.is_empty() {
-                muted_label(ui, "被控端未报告摄像头");
-            } else {
-                muted_label(ui, "被控端仅报告了摄像头画面源，详细参数不可用。");
-                for s in &fallback {
-                    ui.label(
-                        RichText::new(screen_title(s))
-                            .size(theme::BODY)
-                            .color(pal().text),
+        controls::section(
+            ui,
+            crate::i18n::settings::display_t(crate::i18n::lang()).camera_controls_section,
+            "",
+            |ui| {
+                if fallback.is_empty() {
+                    muted_label(
+                        ui,
+                        crate::i18n::settings::display_t(crate::i18n::lang()).no_cameras_reported,
                     );
-                    if let Some(0) = button_strip(ui, &[("打开画面".to_owned(), true, true)]) {
-                        out = Some(CameraAction::Open(s.id));
+                } else {
+                    muted_label(
+                        ui,
+                        crate::i18n::settings::display_t(crate::i18n::lang())
+                            .camera_video_source_only,
+                    );
+                    for s in &fallback {
+                        ui.label(
+                            RichText::new(screen_title(s))
+                                .size(theme::BODY)
+                                .color(pal().text),
+                        );
+                        if let Some(0) = button_strip(
+                            ui,
+                            &[(
+                                crate::i18n::settings::display_t(crate::i18n::lang())
+                                    .open_video
+                                    .to_owned(),
+                                true,
+                                true,
+                            )],
+                        ) {
+                            out = Some(CameraAction::Open(s.id));
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
         return out;
     }
 
@@ -1207,15 +1469,20 @@ pub fn show_camera_controls(
         state.camera_id = cameras[0].id;
     }
 
-    controls::section(ui, "摄像头", "", |ui| {
-        let opts: Vec<(i32, String, bool)> = cameras
-            .iter()
-            .map(|c| (c.id, camera_name(c), true))
-            .collect();
-        if let Some(idx) = choice_grid(ui, &opts, Some(state.camera_id)) {
-            state.camera_id = opts[idx].0;
-        }
-    });
+    controls::section(
+        ui,
+        crate::i18n::settings::display_t(crate::i18n::lang()).kind_camera,
+        "",
+        |ui| {
+            let opts: Vec<(i32, String, bool)> = cameras
+                .iter()
+                .map(|c| (c.id, camera_name(c), true))
+                .collect();
+            if let Some(idx) = choice_grid(ui, &opts, Some(state.camera_id)) {
+                state.camera_id = opts[idx].0;
+            }
+        },
+    );
 
     let Some(info) = cameras.iter().find(|c| c.id == state.camera_id) else {
         return out;
@@ -1232,134 +1499,157 @@ pub fn show_camera_controls(
         muted_label(ui, &(t().camera.chosen_by)(&info.chosen_by));
     }
 
-    controls::section(ui, "画面与参数", "", |ui| {
-        let mode_text = effective
-            .mode
-            .map_or_else(|| t().camera.automatic.to_owned(), |m| mode_label(&m));
-        ui.label(
-            RichText::new(format!("当前模式：{mode_text}"))
+    controls::section(
+        ui,
+        crate::i18n::settings::display_t(crate::i18n::lang()).picture_and_params_section,
+        "",
+        |ui| {
+            let mode_text = effective
+                .mode
+                .map_or_else(|| t().camera.automatic.to_owned(), |m| mode_label(&m));
+            ui.label(
+                RichText::new(crate::i18n::settings::fmt_camera_current_mode(
+                    crate::i18n::lang(),
+                    &(mode_text),
+                ))
                 .size(theme::BODY)
                 .color(pal().text),
-        );
-        muted_label(
-            ui,
-            if chosen.is_some() {
-                "已为本设备保存自定义参数（观看时自动使用）。"
-            } else if info.custom.is_some() {
-                "正在使用本会话自定义参数。"
-            } else {
-                "正在使用主人的默认参数。"
-            },
-        );
-        let open_enabled = info.unavailable.is_empty();
-        let buttons = [
-            ("打开画面".to_owned(), open_enabled, true),
-            ("恢复默认".to_owned(), true, false),
-        ];
-        if let Some(hit) = button_strip(ui, &buttons) {
-            if hit == 0 && open_enabled {
-                out = Some(CameraAction::Open(id));
-            } else if hit == 1 {
-                out = Some(CameraAction::SetParams { id, params: None });
+            );
+            muted_label(
+                ui,
+                if chosen.is_some() {
+                    crate::i18n::settings::display_t(crate::i18n::lang()).params_saved_local
+                } else if info.custom.is_some() {
+                    crate::i18n::settings::display_t(crate::i18n::lang()).params_session_custom
+                } else {
+                    crate::i18n::settings::display_t(crate::i18n::lang()).params_owner_default
+                },
+            );
+            let open_enabled = info.unavailable.is_empty();
+            let buttons = [
+                (
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .open_video
+                        .to_owned(),
+                    open_enabled,
+                    true,
+                ),
+                (
+                    crate::i18n::settings::display_t(crate::i18n::lang())
+                        .restore_default
+                        .to_owned(),
+                    true,
+                    false,
+                ),
+            ];
+            if let Some(hit) = button_strip(ui, &buttons) {
+                if hit == 0 && open_enabled {
+                    out = Some(CameraAction::Open(id));
+                } else if hit == 1 {
+                    out = Some(CameraAction::SetParams { id, params: None });
+                }
             }
-        }
 
-        // Build params base the same way desktop does (`camera_menu.rs` apply).
-        let base = |change: &dyn Fn(&mut Params)| -> Params {
-            let mut p = chosen
-                .or_else(|| info.custom.or(info.owner).map(|c| c.params()))
-                .unwrap_or_default();
-            if p.mode.is_none() {
-                p.mode = current.mode;
-            }
-            change(&mut p);
-            p
-        };
+            // Build params base the same way desktop does (`camera_menu.rs` apply).
+            let base = |change: &dyn Fn(&mut Params)| -> Params {
+                let mut p = chosen
+                    .or_else(|| info.custom.or(info.owner).map(|c| c.params()))
+                    .unwrap_or_default();
+                if p.mode.is_none() {
+                    p.mode = current.mode;
+                }
+                change(&mut p);
+                p
+            };
 
-        // Mirror.
-        let mut mirror = effective.orientation.mirror;
-        if ui
-            .checkbox(
-                &mut mirror,
-                RichText::new(t().camera.mirror)
-                    .size(theme::BODY)
-                    .color(pal().text),
-            )
-            .changed()
-        {
-            let p = base(&|p| p.orientation.mirror = mirror);
-            out = Some(CameraAction::SetParams {
-                id,
-                params: Some(p),
-            });
-        }
-
-        // Rotation.
-        ui.label(
-            RichText::new(t().camera.rotation)
-                .size(theme::SMALL)
-                .color(pal().muted),
-        );
-        let turns_opts: Vec<(u8, String, bool)> = (0..4u8)
-            .map(|t| (t, format!("{}°", u32::from(t) * 90), true))
-            .collect();
-        if let Some(idx) = choice_grid(
-            ui,
-            &turns_opts,
-            Some(effective.orientation.quarter_turns % 4),
-        ) {
-            let turns = turns_opts[idx].0;
-            if turns != effective.orientation.quarter_turns % 4 {
-                let p = base(&|p| p.orientation.quarter_turns = turns);
+            // Mirror.
+            let mut mirror = effective.orientation.mirror;
+            if ui
+                .checkbox(
+                    &mut mirror,
+                    RichText::new(t().camera.mirror)
+                        .size(theme::BODY)
+                        .color(pal().text),
+                )
+                .changed()
+            {
+                let p = base(&|p| p.orientation.mirror = mirror);
                 out = Some(CameraAction::SetParams {
                     id,
                     params: Some(p),
                 });
             }
-        }
 
-        // Resolution / frame-rate modes (deduplicated by size + fps).
-        if !info.modes.is_empty() {
+            // Rotation.
             ui.label(
-                RichText::new(t().camera.mode)
+                RichText::new(t().camera.rotation)
                     .size(theme::SMALL)
                     .color(pal().muted),
             );
-            let mut unique: Vec<Mode> = Vec::new();
-            for m in info.modes.iter().filter_map(|m| m.mode()) {
-                if unique
-                    .iter()
-                    .any(|u| u.width == m.width && u.height == m.height && u.fps() == m.fps())
-                {
-                    continue;
-                }
-                unique.push(m);
-            }
-            unique.truncate(8);
-            let mode_opts: Vec<(usize, String, bool)> = unique
-                .iter()
-                .enumerate()
-                .map(|(i, m)| (i, mode_label(m), true))
+            let turns_opts: Vec<(u8, String, bool)> = (0..4u8)
+                .map(|t| (t, format!("{}°", u32::from(t) * 90), true))
                 .collect();
-            let selected_idx = effective.mode.and_then(|em| {
-                unique.iter().position(|u| {
-                    u.width == em.width && u.height == em.height && u.fps() == em.fps()
-                })
-            });
-            if let Some(idx) = choice_grid(ui, &mode_opts, selected_idx) {
-                let m = unique[idx];
-                let p = base(&|p| p.mode = Some(m));
-                out = Some(CameraAction::SetParams {
-                    id,
-                    params: Some(p),
-                });
+            if let Some(idx) = choice_grid(
+                ui,
+                &turns_opts,
+                Some(effective.orientation.quarter_turns % 4),
+            ) {
+                let turns = turns_opts[idx].0;
+                if turns != effective.orientation.quarter_turns % 4 {
+                    let p = base(&|p| p.orientation.quarter_turns = turns);
+                    out = Some(CameraAction::SetParams {
+                        id,
+                        params: Some(p),
+                    });
+                }
             }
-        }
-    });
+
+            // Resolution / frame-rate modes (deduplicated by size + fps).
+            if !info.modes.is_empty() {
+                ui.label(
+                    RichText::new(t().camera.mode)
+                        .size(theme::SMALL)
+                        .color(pal().muted),
+                );
+                let mut unique: Vec<Mode> = Vec::new();
+                for m in info.modes.iter().filter_map(|m| m.mode()) {
+                    if unique
+                        .iter()
+                        .any(|u| u.width == m.width && u.height == m.height && u.fps() == m.fps())
+                    {
+                        continue;
+                    }
+                    unique.push(m);
+                }
+                unique.truncate(8);
+                let mode_opts: Vec<(usize, String, bool)> = unique
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| (i, mode_label(m), true))
+                    .collect();
+                let selected_idx = effective.mode.and_then(|em| {
+                    unique.iter().position(|u| {
+                        u.width == em.width && u.height == em.height && u.fps() == em.fps()
+                    })
+                });
+                if let Some(idx) = choice_grid(ui, &mode_opts, selected_idx) {
+                    let m = unique[idx];
+                    let p = base(&|p| p.mode = Some(m));
+                    out = Some(CameraAction::SetParams {
+                        id,
+                        params: Some(p),
+                    });
+                }
+            }
+        },
+    );
 
     controls::section(ui, t().camera.adjustments, "", |ui| {
         if info.controls.is_empty() {
-            muted_label(ui, "该摄像头未报告画面调节项");
+            muted_label(
+                ui,
+                crate::i18n::settings::display_t(crate::i18n::lang()).no_camera_adjustments,
+            );
         }
         for (idx, ctl) in info.controls.iter().enumerate() {
             let Ok(kind) = CameraControlKind::try_from(ctl.control) else {

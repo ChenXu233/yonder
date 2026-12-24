@@ -138,9 +138,10 @@ pub fn resolve_local_dir(
     allow_all_storage: bool,
 ) -> Result<PathBuf> {
     if local_root.as_os_str().is_empty() || !local_root.is_absolute() {
-        bail!("本地根目录未设置");
+        bail!(crate::i18n::files::t(crate::i18n::lang()).err_local_root_unset);
     }
-    let canon_root = canonical_clean(local_root).context("本地根目录不可用")?;
+    let canon_root = canonical_clean(local_root)
+        .context(crate::i18n::files::t(crate::i18n::lang()).err_local_root_unavailable)?;
     let target = if path.as_os_str().is_empty() {
         canon_root.clone()
     } else if path.is_absolute() {
@@ -148,11 +149,15 @@ pub fn resolve_local_dir(
     } else {
         canon_root.join(path)
     };
-    ensure!(not_link(&target)?.is_dir(), "目标不是目录");
-    let canon_target = canonical_clean(&target).context("无法解析目标目录")?;
+    ensure!(
+        not_link(&target)?.is_dir(),
+        crate::i18n::files::t(crate::i18n::lang()).err_not_directory
+    );
+    let canon_target = canonical_clean(&target)
+        .context(crate::i18n::files::t(crate::i18n::lang()).err_resolve_dir)?;
     ensure!(
         allow_all_storage || is_path_under(&canon_target, &canon_root),
-        "路径超出允许浏览的目录范围"
+        crate::i18n::files::t(crate::i18n::lang()).err_outside_browse_scope
     );
     Ok(canon_target)
 }
@@ -212,21 +217,30 @@ fn not_link(p: &Path) -> Result<std::fs::Metadata> {
     let m = std::fs::symlink_metadata(p)?;
     ensure!(
         !is_link_meta(&m),
-        "不允许通过链接或重解析点访问：{}",
-        p.display()
+        "{}",
+        crate::i18n::files::fmt_link_or_reparse_denied(crate::i18n::lang(), p.display())
     );
     Ok(m)
 }
 
 fn canonical_dir(p: &Path) -> Result<PathBuf> {
-    ensure!(p.is_absolute(), "目录不是绝对路径");
-    ensure!(not_link(p)?.is_dir(), "路径不是目录");
+    ensure!(
+        p.is_absolute(),
+        crate::i18n::files::t(crate::i18n::lang()).dir_not_absolute
+    );
+    ensure!(
+        not_link(p)?.is_dir(),
+        crate::i18n::files::t(crate::i18n::lang()).err_path_not_dir
+    );
     canonical_clean(p)
 }
 
 /// Cross-platform relative manifest path validator.
 fn safe_relative(name: &str) -> Result<PathBuf> {
-    ensure!(!name.is_empty() && name.len() < 65_536, "路径为空或过长");
+    ensure!(
+        !name.is_empty() && name.len() < 65_536,
+        crate::i18n::files::t(crate::i18n::lang()).err_path_empty_or_too_long
+    );
     let mut result = PathBuf::new();
     for part in name.split('/') {
         ensure!(
@@ -236,13 +250,13 @@ fn safe_relative(name: &str) -> Result<PathBuf> {
                 && !part
                     .chars()
                     .any(|c| (c as u32) < 32 || c == char::from(127) || c == backslash()),
-            "路径包含非法名称：{part}"
+            crate::i18n::files::fmt_path_invalid_name(crate::i18n::lang(), part)
         );
         #[cfg(windows)]
         {
             ensure!(
                 !part.contains(':') && !part.ends_with('.') && !part.ends_with(' '),
-                "路径名称在 Windows 上不可用：{part}"
+                crate::i18n::files::fmt_windows_reserved_name(crate::i18n::lang(), part)
             );
         }
         result.push(part);
@@ -295,7 +309,10 @@ fn list_local_dir(dir: &Path) -> Result<Vec<FileEntry>> {
             icon_type,
             hidden,
         });
-        ensure!(entries.len() <= plan::MAX_FILES, "目录项目过多");
+        ensure!(
+            entries.len() <= plan::MAX_FILES,
+            crate::i18n::files::t(crate::i18n::lang()).err_too_many_entries
+        );
     }
     entries.sort_by(|a, b| {
         (a.entry_type >= entry::FILE, a.name.to_lowercase())
@@ -306,27 +323,48 @@ fn list_local_dir(dir: &Path) -> Result<Vec<FileEntry>> {
 
 fn change_local(path: &str, action: Change, stop: &CancellationToken) -> Result<()> {
     let p = Path::new(path);
-    ensure!(p.is_absolute(), "路径必须是绝对路径");
+    ensure!(
+        p.is_absolute(),
+        crate::i18n::files::t(crate::i18n::lang()).err_not_absolute
+    );
     match action {
         Change::Create(name) => {
-            ensure!(is_safe_name(&name), "名称不合法");
+            ensure!(
+                is_safe_name(&name),
+                crate::i18n::files::t(crate::i18n::lang()).err_invalid_name
+            );
             let parent = canonical_dir(p)?;
             let target = parent.join(&name);
             std::fs::create_dir(&target)?;
         }
         Change::Rename(name) => {
-            ensure!(is_safe_name(&name), "名称不合法");
-            let parent = canonical_dir(p.parent().context("无法获取上级目录")?)?;
+            ensure!(
+                is_safe_name(&name),
+                crate::i18n::files::t(crate::i18n::lang()).err_invalid_name
+            );
+            let parent = canonical_dir(
+                p.parent()
+                    .context(crate::i18n::files::t(crate::i18n::lang()).err_no_parent_dir)?,
+            )?;
             not_link(p)?;
             let target = parent.join(&name);
-            ensure!(!target.exists(), "同名文件已存在");
+            ensure!(
+                !target.exists(),
+                crate::i18n::files::t(crate::i18n::lang()).same_name_exists
+            );
             std::fs::rename(p, target)?;
         }
         Change::Delete { recursive } => {
             let m = not_link(p)?;
             if m.is_dir() {
-                ensure!(recursive, "目录需要递归删除");
-                ensure!(!stop.is_cancelled(), "操作已取消");
+                ensure!(
+                    recursive,
+                    crate::i18n::files::t(crate::i18n::lang()).err_recursive_delete_required
+                );
+                ensure!(
+                    !stop.is_cancelled(),
+                    crate::i18n::files::t(crate::i18n::lang()).err_operation_cancelled
+                );
                 std::fs::remove_dir_all(p)?;
             } else {
                 std::fs::remove_file(p)?;
@@ -349,7 +387,10 @@ fn temp_path(root: &Path, relative: &Path, key: &str) -> PathBuf {
 /// Ensure every ancestor directory under `root` is a normal directory (no links).
 fn ensure_parents(root: &Path, relative: &Path, create: bool) -> Result<()> {
     let mut cur = root.to_path_buf();
-    ensure!(not_link(&cur)?.is_dir(), "目标根目录不是目录");
+    ensure!(
+        not_link(&cur)?.is_dir(),
+        crate::i18n::files::t(crate::i18n::lang()).err_target_root_not_dir
+    );
     if let Some(parent) = relative.parent() {
         for comp in parent.components() {
             cur.push(comp.as_os_str());
@@ -360,7 +401,10 @@ fn ensure_parents(root: &Path, relative: &Path, create: bool) -> Result<()> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            ensure!(not_link(&cur)?.is_dir(), "目标上级目录不是普通目录");
+            ensure!(
+                not_link(&cur)?.is_dir(),
+                crate::i18n::files::t(crate::i18n::lang()).err_target_parent_not_dir
+            );
         }
     }
     Ok(())
@@ -376,7 +420,7 @@ fn inspect_partial(root: &Path, key: &str, name: &str, size: u64) -> Result<Exis
             let offset = file.metadata()?.len();
             Existing::partial(&mut file, offset, size)
         }
-        Ok(_) => bail!("断点临时文件已被替换"),
+        Ok(_) => bail!(crate::i18n::files::t(crate::i18n::lang()).err_partial_replaced),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::symlink_metadata(root.join(&target)) {
                 Ok(m) if m.is_file() && !is_link_meta(&m) => Ok(Existing::Saved {
@@ -396,7 +440,7 @@ fn scan_local(source: &Path, stop: &CancellationToken) -> Result<(PathBuf, Strin
     let folder = if meta.is_dir() {
         source
             .file_name()
-            .context("无法上传存储或磁盘根目录")?
+            .context(crate::i18n::files::t(crate::i18n::lang()).err_cannot_upload_root)?
             .to_string_lossy()
             .into_owned()
     } else {
@@ -407,23 +451,29 @@ fn scan_local(source: &Path, stop: &CancellationToken) -> Result<(PathBuf, Strin
     } else {
         source
             .parent()
-            .context("无法获取文件所在目录")?
+            .context(crate::i18n::files::t(crate::i18n::lang()).err_no_file_parent)?
             .to_path_buf()
     };
     let relative = |path: &Path| -> Result<String> {
         Ok(path
             .strip_prefix(&root)?
             .to_str()
-            .context("路径包含无效字符")?
+            .context(crate::i18n::files::t(crate::i18n::lang()).err_path_invalid_chars)?
             .replace(backslash(), "/"))
     };
     let mut files = Vec::new();
     let mut pending = vec![source];
     let mut visited = 0usize;
     while let Some(path) = pending.pop() {
-        ensure!(!stop.is_cancelled(), "扫描已取消");
+        ensure!(
+            !stop.is_cancelled(),
+            crate::i18n::files::t(crate::i18n::lang()).scan_cancelled_label
+        );
         visited += 1;
-        ensure!(visited <= plan::MAX_FILES * 2, "目录包含过多项目");
+        ensure!(
+            visited <= plan::MAX_FILES * 2,
+            crate::i18n::files::t(crate::i18n::lang()).err_folder_too_many_items
+        );
         let m = not_link(&path)?;
         if m.is_dir() {
             let before = pending.len();
@@ -436,7 +486,10 @@ fn scan_local(source: &Path, stop: &CancellationToken) -> Result<(PathBuf, Strin
         } else if m.is_file() {
             files.push(FileInfo::file(relative(&path)?, m.len(), modified_ns(&m)));
         }
-        ensure!(files.len() <= plan::MAX_FILES, "文件数量超过上限");
+        ensure!(
+            files.len() <= plan::MAX_FILES,
+            crate::i18n::files::t(crate::i18n::lang()).err_file_count_limit
+        );
     }
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     validate_manifest_local(&files)?;
@@ -485,16 +538,25 @@ impl LocalFiles for LocalBackend {
     }
 
     fn open_source(root: &Path, item: &FileInfo) -> Result<File> {
-        ensure!(!item.directory, "目录没有文件内容");
+        ensure!(
+            !item.directory,
+            crate::i18n::files::t(crate::i18n::lang()).err_dir_no_content
+        );
         let path = root.join(safe_relative(&item.rel_path)?);
         not_link(&path)?;
         let f = OpenOptions::new().read(true).open(&path)?;
         let real = canonical_clean(&path)?;
-        ensure!(is_path_under(&real, root), "源文件路径超出根目录");
+        ensure!(
+            is_path_under(&real, root),
+            crate::i18n::files::t(crate::i18n::lang()).err_source_outside_root
+        );
         let m = f.metadata()?;
         ensure!(
             m.is_file() && m.len() == item.size && item.same_time(modified_ns(&m)),
-            wire::Failure::new(code::CHANGED, "源文件在传输过程中已修改")
+            wire::Failure::new(
+                code::CHANGED,
+                crate::i18n::files::t(crate::i18n::lang()).err_source_changed
+            )
         );
         Ok(f)
     }
@@ -508,7 +570,10 @@ impl LocalFiles for LocalBackend {
             return Ok(root);
         }
         let relative = safe_relative(folder)?;
-        ensure!(relative.components().count() == 1, "远端顶层文件夹名称非法");
+        ensure!(
+            relative.components().count() == 1,
+            crate::i18n::files::t(crate::i18n::lang()).err_remote_folder_invalid
+        );
         let mut target = root.join(&relative);
         if target.exists() && policy == conflict::RENAME {
             for i in 1..10000 {
@@ -517,13 +582,19 @@ impl LocalFiles for LocalBackend {
                     break;
                 }
             }
-            ensure!(!target.exists(), "无法创建可用的目标文件夹");
+            ensure!(
+                !target.exists(),
+                crate::i18n::files::t(crate::i18n::lang()).err_no_unique_folder
+            );
         }
         if !target.exists() {
             std::fs::create_dir(&target)?;
         }
         let canon = canonical_dir(&target)?;
-        ensure!(is_path_under(&canon, &root), "目标文件夹超出下载目录");
+        ensure!(
+            is_path_under(&canon, &root),
+            crate::i18n::files::t(crate::i18n::lang()).err_folder_outside_download
+        );
         Ok(canon)
     }
 
@@ -534,7 +605,10 @@ impl LocalFiles for LocalBackend {
         policy: i32,
         old: Option<&PartialFile>,
     ) -> Result<Holding> {
-        ensure!(uuid::Uuid::parse_str(key).is_ok(), "任务标识无效");
+        ensure!(
+            uuid::Uuid::parse_str(key).is_ok(),
+            crate::i18n::files::t(crate::i18n::lang()).err_invalid_task_key
+        );
         let relative = safe_relative(&item.rel_path)?;
         plan::plan(
             item,
@@ -554,20 +628,29 @@ impl LocalFiles for LocalBackend {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
-        ensure!(not_link(&path)?.is_dir(), "目标路径不是目录");
+        ensure!(
+            not_link(&path)?.is_dir(),
+            crate::i18n::files::t(crate::i18n::lang()).err_target_not_dir
+        );
         Ok(())
     }
 
     fn open(root: &Path, key: &str, partial: &PartialFile, offset: u64) -> Result<Self::Receiving> {
-        ensure!(uuid::Uuid::parse_str(key).is_ok(), "任务标识无效");
-        ensure!(!partial.info.directory, "目录没有文件内容");
+        ensure!(
+            uuid::Uuid::parse_str(key).is_ok(),
+            crate::i18n::files::t(crate::i18n::lang()).err_invalid_task_key
+        );
+        ensure!(
+            !partial.info.directory,
+            crate::i18n::files::t(crate::i18n::lang()).err_dir_no_content
+        );
         let target = safe_relative(&partial.target)?;
         ensure_parents(root, &target, true)?;
         let temp = temp_path(root, &target, key);
         if let Ok(meta) = std::fs::symlink_metadata(&temp) {
             ensure!(
                 meta.is_file() && !is_link_meta(&meta),
-                "断点临时文件已被替换"
+                crate::i18n::files::t(crate::i18n::lang()).err_partial_replaced
             );
         }
         let mut file = OpenOptions::new()
@@ -578,7 +661,10 @@ impl LocalFiles for LocalBackend {
         let length = file.metadata()?.len();
         ensure!(
             offset <= length && offset <= partial.info.size,
-            wire::Failure::new(code::CHANGED, "断点位置超出已接收数据")
+            wire::Failure::new(
+                code::CHANGED,
+                crate::i18n::files::t(crate::i18n::lang()).err_resume_offset_invalid_local
+            )
         );
         if length != offset {
             file.set_len(offset)?;
@@ -603,7 +689,7 @@ impl LocalFiles for LocalBackend {
     ) -> Result<PartialFile> {
         ensure!(
             receiving.position == receiving.partial.info.size,
-            "接收数据大小与清单不一致"
+            crate::i18n::files::t(crate::i18n::lang()).err_size_mismatch
         );
         let LocalReceiving {
             file, mut partial, ..
@@ -625,7 +711,7 @@ impl LocalFiles for LocalBackend {
             if std::fs::symlink_metadata(root.join(&target)).is_ok() {
                 ensure!(
                     not_link(&root.join(&target))?.is_file(),
-                    "目标位置已存在同名目录"
+                    crate::i18n::files::t(crate::i18n::lang()).err_target_is_dir
                 );
                 match plan::on_conflict(&relative, policy, |name| {
                     std::fs::symlink_metadata(root.join(name)).is_ok()
@@ -648,7 +734,8 @@ impl LocalFiles for LocalBackend {
                         std::fs::remove_file(&dst)?;
                         std::fs::rename(&src, &dst)?;
                     } else {
-                        return Err(first).context("保存目标文件失败");
+                        return Err(first)
+                            .context(crate::i18n::files::t(crate::i18n::lang()).err_save_failed);
                     }
                 }
             }
@@ -660,7 +747,10 @@ impl LocalFiles for LocalBackend {
     }
 
     fn cleanup(root: &Path, key: &str, items: &[PartialFile]) -> Result<()> {
-        ensure!(uuid::Uuid::parse_str(key).is_ok(), "任务标识无效");
+        ensure!(
+            uuid::Uuid::parse_str(key).is_ok(),
+            crate::i18n::files::t(crate::i18n::lang()).err_invalid_task_key
+        );
         for item in items
             .iter()
             .filter(|i| !i.done && !i.skipped && !i.info.directory)
@@ -701,22 +791,28 @@ fn is_finished_state(state: TaskState) -> bool {
     )
 }
 
-fn state_label(state: TaskState, uploading: bool) -> String {
-    match state {
-        TaskState::Queued => "排队中".to_owned(),
+pub fn task_status_label(
+    state: TaskState,
+    uploading: bool,
+    lang: crate::i18n::Lang,
+) -> &'static str {
+    use crate::i18n::files::TaskStatus;
+    let ts = match state {
+        TaskState::Queued => TaskStatus::Queued,
         TaskState::Running => {
             if uploading {
-                "正在上传".to_owned()
+                TaskStatus::Uploading
             } else {
-                "正在下载".to_owned()
+                TaskStatus::Downloading
             }
         }
-        TaskState::Paused => "已暂停".to_owned(),
-        TaskState::Failed => "失败".to_owned(),
-        TaskState::Done => "已完成".to_owned(),
-        TaskState::Cancelled => "已取消".to_owned(),
-        TaskState::Skipped => "已跳过".to_owned(),
-    }
+        TaskState::Paused => TaskStatus::Paused,
+        TaskState::Failed => TaskStatus::Failed,
+        TaskState::Done => TaskStatus::Done,
+        TaskState::Cancelled => TaskStatus::Cancelled,
+        TaskState::Skipped => TaskStatus::Skipped,
+    };
+    crate::i18n::files::task_status_text(lang, ts)
 }
 
 fn slot_row(slot: &TaskSlot) -> FileTaskRow {
@@ -732,7 +828,7 @@ fn slot_row(slot: &TaskSlot) -> FileTaskRow {
         uploading,
         name: slot.display_name.clone(),
         state: slot.record.state,
-        state_text: state_label(slot.record.state, uploading),
+        state_text: task_status_label(slot.record.state, uploading, crate::i18n::lang()).to_owned(),
         running: slot.running,
         paused: slot.record.state == TaskState::Paused,
         finished: is_finished_state(slot.record.state),
@@ -822,9 +918,10 @@ fn item_failure(done: &wire::ItemDone, items: &[FileInfo]) -> anyhow::Error {
         .failure()
         .unwrap_or_else(|| wire::Failure::new(code::PROTOCOL, ""));
     match items.get(done.entry as usize) {
-        Some(item) => {
-            anyhow::Error::new(failure).context(format!("项目传输失败：{}", item.rel_path))
-        }
+        Some(item) => anyhow::Error::new(failure).context(crate::i18n::files::fmt_item_failure(
+            crate::i18n::lang(),
+            &(item.rel_path),
+        )),
         None => failure.into(),
     }
 }
@@ -833,7 +930,10 @@ fn item_failure(done: &wire::ItemDone, items: &[FileInfo]) -> anyhow::Error {
 
 fn convert_listing(listing: wire::Listing, requested: &str) -> Result<(String, Vec<FileEntry>)> {
     let roots = requested.is_empty() || requested == ROOTS;
-    ensure!(listing.entries.len() <= plan::MAX_FILES, "远端目录项目过多");
+    ensure!(
+        listing.entries.len() <= plan::MAX_FILES,
+        crate::i18n::files::t(crate::i18n::lang()).err_remote_too_many_items
+    );
     let base = if listing.path.is_empty() {
         requested.to_owned()
     } else {
@@ -849,15 +949,18 @@ fn convert_listing(listing: wire::Listing, requested: &str) -> Result<(String, V
                 && e.name != ".."
                 && !e.name.contains(char::from(0))
                 && !e.path.contains(char::from(0)),
-            "远端返回了非法的文件名"
+            crate::i18n::files::t(crate::i18n::lang()).err_remote_bad_name
         );
         let full_path = if roots {
-            ensure!(!e.path.is_empty(), "远端根目录项缺少路径");
+            ensure!(
+                !e.path.is_empty(),
+                crate::i18n::files::t(crate::i18n::lang()).err_remote_root_no_path
+            );
             e.path
         } else {
             ensure!(
                 !e.name.contains(['/', backslash()]),
-                "远端文件名包含路径分隔符"
+                crate::i18n::files::t(crate::i18n::lang()).err_remote_name_separator
             );
             join_remote(&base, &e.name)
         };
@@ -911,7 +1014,7 @@ async fn remote_listing(
     };
     let body = wire.request(Body::List(request), stop).await?;
     let Body::Listing(listing) = body else {
-        bail!("被控端未返回目录列表");
+        bail!(crate::i18n::files::t(crate::i18n::lang()).err_no_remote_listing);
     };
     convert_listing(listing, &path)
 }
@@ -927,7 +1030,7 @@ async fn make_dir_req(
         .await?
     {
         Body::Done(done) => Ok(done.path),
-        _ => bail!("新建文件夹操作返回了意外的响应"),
+        _ => bail!(crate::i18n::files::t(crate::i18n::lang()).err_mkdir_bad_response),
     }
 }
 
@@ -942,7 +1045,7 @@ async fn rename_req(
         .await?
     {
         Body::Done(done) => Ok(done.path),
-        _ => bail!("重命名操作返回了意外的响应"),
+        _ => bail!(crate::i18n::files::t(crate::i18n::lang()).err_rename_bad_response),
     }
 }
 
@@ -957,7 +1060,7 @@ async fn remove_req(
         .await?
     {
         Body::Done(_) => Ok(()),
-        _ => bail!("删除操作返回了意外的响应"),
+        _ => bail!(crate::i18n::files::t(crate::i18n::lang()).err_delete_bad_response),
     }
 }
 
@@ -973,7 +1076,7 @@ async fn remote_exists(
     };
     match wire.request(Body::Exists(request), stop).await? {
         Body::Existing(v) => Ok((v.present.contains(&name), v.writing.contains(&name))),
-        _ => bail!("被控端未返回重名检查结果"),
+        _ => bail!(crate::i18n::files::t(crate::i18n::lang()).err_no_exists_result),
     }
 }
 
@@ -1003,8 +1106,11 @@ async fn discard_remote(wire: &Arc<Transport>, key: String) -> Result<()> {
         wire.request(Body::Cancel(cancel), &CancellationToken::new()),
     )
     .await
-    .context("清理被控端临时文件超时")??;
-    ensure!(matches!(reply, Body::Done(_)), "被控端拒绝清理临时文件");
+    .context(crate::i18n::files::t(crate::i18n::lang()).err_remote_cleanup_timeout)??;
+    ensure!(
+        matches!(reply, Body::Done(_)),
+        crate::i18n::files::t(crate::i18n::lang()).err_remote_cleanup_refused
+    );
     Ok(())
 }
 
@@ -1098,19 +1204,25 @@ async fn upload_task(
         r.total = total;
         sync_record(state, key, attempt, r);
     }
-    let root = r.local_root.clone().context("本地源路径无效")?;
+    let root = r
+        .local_root
+        .clone()
+        .context(crate::i18n::files::t(crate::i18n::lang()).err_local_source_invalid)?;
     if !r.started {
         let name = if r.folder.is_empty() {
             r.files
                 .first()
-                .context("没有可上传的文件")?
+                .context(crate::i18n::files::t(crate::i18n::lang()).err_nothing_to_upload)?
                 .rel_path
                 .clone()
         } else {
             r.folder.clone()
         };
         let (present, writing) = remote_exists(wire, r.destination.clone(), name, stop).await?;
-        ensure!(!writing, "远端同名文件正在被其他任务写入");
+        ensure!(
+            !writing,
+            crate::i18n::files::t(crate::i18n::lang()).err_remote_name_writing
+        );
         if present && r.policy == conflict::SKIP {
             r.state = TaskState::Skipped;
             return Ok(());
@@ -1136,7 +1248,7 @@ async fn upload_task(
     };
     let body = wire.request(Body::Upload(request), stop).await?;
     let Body::Plan(plan) = body else {
-        bail!("被控端未返回上传计划");
+        bail!(crate::i18n::files::t(crate::i18n::lang()).err_no_upload_plan);
     };
     r.started = true;
     sync_record(state, key, attempt, r);
@@ -1174,7 +1286,7 @@ async fn send_items(
 ) -> Result<()> {
     ensure!(
         plan.transfer == transfer.id && plan.items.len() == pending.len(),
-        "上传计划与任务不匹配"
+        crate::i18n::files::t(crate::i18n::lang()).err_upload_plan_mismatch
     );
     let offsets = {
         let (root_c, items, plans) = (root.to_path_buf(), pending.to_vec(), plan.items.clone());
@@ -1208,20 +1320,23 @@ async fn send_items(
         offsets: offsets.clone(),
     };
     let reply = wire.request(Body::UploadStart(start), stop).await?;
-    ensure!(matches!(reply, Body::Done(_)), "被控端拒绝开始上传");
+    ensure!(
+        matches!(reply, Body::Done(_)),
+        crate::i18n::files::t(crate::i18n::lang()).err_upload_start_refused
+    );
     let mut saver = Saver::new();
     let mut sent = r.completed_bytes();
     let mut unconfirmed = 0usize;
     let confirm = |message: Inbound, r: &mut Record, unconfirmed: &mut usize| -> Result<()> {
         let Inbound::ItemDone(done) = message else {
-            bail!("上传过程中收到了意外数据");
+            bail!(crate::i18n::files::t(crate::i18n::lang()).err_unexpected_upload_data);
         };
         if !done.error.is_empty() {
             return Err(item_failure(&done, pending));
         }
         let item = pending
             .get(done.entry as usize)
-            .context("被控端确认了未知项目")?;
+            .context(crate::i18n::files::t(crate::i18n::lang()).err_unknown_item_acked)?;
         upsert(
             r,
             PartialFile {
@@ -1233,7 +1348,7 @@ async fn send_items(
         );
         *unconfirmed = unconfirmed
             .checked_sub(1)
-            .context("被控端重复确认同一项目")?;
+            .context(crate::i18n::files::t(crate::i18n::lang()).err_duplicate_item_acked)?;
         Ok(())
     };
     for (index, item) in pending.iter().enumerate() {
@@ -1274,7 +1389,7 @@ async fn send_items(
                 tokio::select! {
                     biased;
                     _ = transfer.cancelled() => bail!("{}", transfer.failure()),
-                    read = f.read_exact(&mut data) => { read.context("读取源文件失败")?; }
+                    read = f.read_exact(&mut data) => { read.context(crate::i18n::files::t(crate::i18n::lang()).err_read_source_failed)?; }
                 }
             }
             let last = position + len as u64 == item.size;
@@ -1297,7 +1412,10 @@ async fn send_items(
         unconfirmed += 1;
     }
     while unconfirmed > 0 {
-        let message = transfer.next().await.context("等待被控端确认保存失败")?;
+        let message = transfer
+            .next()
+            .await
+            .context(crate::i18n::files::t(crate::i18n::lang()).err_wait_ack_failed)?;
         confirm(message, r, &mut unconfirmed)?;
         saver.save(state, key, attempt, r);
     }
@@ -1323,7 +1441,7 @@ async fn download_task(
             .rsplit(['/', bs])
             .next()
             .filter(|n| !n.is_empty())
-            .context("远端源路径无效")?;
+            .context(crate::i18n::files::t(crate::i18n::lang()).err_remote_source_invalid)?;
         let relative = LocalBackend::safe_relative(name)?;
         if r.policy == conflict::SKIP && PathBuf::from(&r.destination).join(relative).exists() {
             r.state = TaskState::Skipped;
@@ -1338,7 +1456,7 @@ async fn download_task(
     };
     let body = wire.request(Body::Download(request), stop).await?;
     let Body::Manifest(manifest) = body else {
-        bail!("被控端未返回下载清单");
+        bail!(crate::i18n::files::t(crate::i18n::lang()).err_no_download_manifest);
     };
     let result = receive_items(wire, state, key, attempt, stop, &mut transfer, r, manifest).await;
     if result.is_err() {
@@ -1357,7 +1475,10 @@ async fn receive_items(
     r: &mut Record,
     manifest: wire::Manifest,
 ) -> Result<()> {
-    ensure!(manifest.transfer == transfer.id, "下载清单与任务不匹配");
+    ensure!(
+        manifest.transfer == transfer.id,
+        crate::i18n::files::t(crate::i18n::lang()).err_manifest_mismatch
+    );
     let files = manifest
         .items
         .iter()
@@ -1369,7 +1490,10 @@ async fn receive_items(
             r.folder == manifest.folder
                 && r.files.len() == files.len()
                 && r.files.iter().zip(&files).all(|(a, b)| a.same(b)),
-            wire::Failure::new(code::CHANGED, "远端源文件已修改")
+            wire::Failure::new(
+                code::CHANGED,
+                crate::i18n::files::t(crate::i18n::lang()).err_remote_source_changed
+            )
         );
     } else {
         r.files = files;
@@ -1388,7 +1512,10 @@ async fn receive_items(
             .await??,
         );
     }
-    let root = r.local_root.clone().context("下载目录无效")?;
+    let root = r
+        .local_root
+        .clone()
+        .context(crate::i18n::files::t(crate::i18n::lang()).err_download_dir_invalid)?;
     r.started = true;
     sync_record(state, key, attempt, r);
     let holdings = {
@@ -1415,7 +1542,7 @@ async fn receive_items(
     };
     let body = wire.request(Body::DownloadStart(start), stop).await?;
     let Body::Accepted(accepted) = body else {
-        bail!("被控端拒绝开始下载");
+        bail!(crate::i18n::files::t(crate::i18n::lang()).err_download_start_refused);
     };
     ensure!(
         accepted.offsets.len() == holdings.len()
@@ -1423,7 +1550,7 @@ async fn receive_items(
                 .iter()
                 .zip(&accepted.offsets)
                 .all(|(h, &offset)| h.plan.skip || offset == 0 || offset == h.plan.offset),
-        "被控端返回的续传位置无效"
+        crate::i18n::files::t(crate::i18n::lang()).err_remote_resume_invalid
     );
     let expected = (0..holdings.len())
         .filter(|&i| !holdings[i].plan.skip)
@@ -1435,21 +1562,30 @@ async fn receive_items(
     let mut open: Option<LocalReceiving> = None;
     let mut next_item = 0usize;
     while next_item < expected.len() {
-        let message = transfer.next().await.context("接收文件数据中断")?;
+        let message = transfer
+            .next()
+            .await
+            .context(crate::i18n::files::t(crate::i18n::lang()).err_receive_interrupted)?;
         let chunk = match message {
             Inbound::Chunk(chunk) => chunk,
             Inbound::ItemDone(done) => {
-                ensure!(!done.error.is_empty(), "下载收到意外的确认消息");
+                ensure!(
+                    !done.error.is_empty(),
+                    crate::i18n::files::t(crate::i18n::lang()).err_unexpected_download_ack
+                );
                 return Err(item_failure(&done, &r.files));
             }
         };
         let index = expected[next_item];
-        ensure!(chunk.entry as usize == index, "被控端发送了乱序的文件项");
+        ensure!(
+            chunk.entry as usize == index,
+            crate::i18n::files::t(crate::i18n::lang()).err_out_of_order_item
+        );
         let item = r.files[index].clone();
         if item.directory {
             ensure!(
                 chunk.data.is_empty() && chunk.last,
-                "被控端向目录项发送了文件数据"
+                crate::i18n::files::t(crate::i18n::lang()).err_data_for_dir
             );
             let (root_c, directory) = (root.clone(), item.clone());
             tokio::task::spawn_blocking(move || LocalBackend::make_directory(&root_c, &directory))
@@ -1478,15 +1614,18 @@ async fn receive_items(
             );
         }
         let (file, position) = LocalBackend::output(open.as_mut().expect("opened above"));
-        ensure!(chunk.offset == *position, "被控端发送的数据不连续");
+        ensure!(
+            chunk.offset == *position,
+            crate::i18n::files::t(crate::i18n::lang()).err_noncontiguous_data
+        );
         let len = chunk.data.len();
         let end = (*position)
             .checked_add(len as u64)
             .filter(|end| *end <= item.size)
-            .context("数据块超出文件大小")?;
+            .context(crate::i18n::files::t(crate::i18n::lang()).err_chunk_too_large)?;
         file.write_all(&chunk.data)
             .await
-            .context("写入本地文件失败")?;
+            .context(crate::i18n::files::t(crate::i18n::lang()).err_write_local_failed)?;
         *position = end;
         wire.delivered(transfer, len).await?;
         received += len as u64;
@@ -1562,7 +1701,9 @@ async fn run_task(
     let mut should_refresh_remote = false;
     let final_state = if cancelled_by_user {
         let clean = cleanup_partials(&wire, &record).await;
-        record.error = clean.err().map(|e| format!("清理临时文件失败：{e:#}"));
+        record.error = clean
+            .err()
+            .map(|e| crate::i18n::files::fmt_cleanup_temp_failed_detail(crate::i18n::lang(), e));
         TaskState::Cancelled
     } else if paused {
         record.error = None;
@@ -2117,11 +2258,18 @@ impl FileManager {
                     guard.local_entries = entries;
                 }
                 Err(e) => {
-                    lock(&self.inner.state).notice = format!("读取本地目录失败：{e:#}");
+                    lock(&self.inner.state).notice =
+                        crate::i18n::files::fmt_read_local_dir_failed_detail(
+                            crate::i18n::lang(),
+                            e,
+                        );
                 }
             },
             Err(e) => {
-                self.set_notice(format!("无法打开本地目录：{e:#}"));
+                self.set_notice(crate::i18n::files::fmt_open_local_dir_failed_detail(
+                    crate::i18n::lang(),
+                    e,
+                ));
             }
         }
     }
@@ -2154,7 +2302,9 @@ impl FileManager {
                     && !is_finished_state(s.record.state)
             });
             if duplicate {
-                guard.notice = "相同任务已在传输列表中".to_owned();
+                guard.notice = crate::i18n::files::t(crate::i18n::lang())
+                    .notice_duplicate_task
+                    .to_owned();
                 return false;
             }
             guard.tasks.insert(
@@ -2180,7 +2330,11 @@ impl FileManager {
     /// refused (remote root, outside local scope, or duplicate active task).
     pub fn upload(&self, local_path: PathBuf, remote_dir: String) -> Option<String> {
         if remote_dir.trim().is_empty() || remote_dir == ROOTS {
-            self.set_notice("请先进入远端具体目录再上传".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .notice_upload_needs_subdir
+                    .to_owned(),
+            );
             return None;
         }
         if !is_local_path_allowed(
@@ -2188,12 +2342,20 @@ impl FileManager {
             &self.inner.local_root,
             self.allow_all_storage(),
         ) {
-            self.set_notice("本地文件不在允许访问的目录内".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .notice_local_outside_scope
+                    .to_owned(),
+            );
             return None;
         }
         let canonical = canonical_clean(&local_path).unwrap_or(local_path);
         if canonical.is_dir() {
-            self.set_notice("请选择具体文件上传".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .select_specific_file_upload
+                    .to_owned(),
+            );
             return None;
         }
         let name = canonical
@@ -2208,7 +2370,11 @@ impl FileManager {
         );
         let key = record.key.clone();
         if self.enqueue(record, name) {
-            self.set_notice("已加入上传队列".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .notice_upload_queued
+                    .to_owned(),
+            );
             Some(key)
         } else {
             None
@@ -2221,7 +2387,11 @@ impl FileManager {
             return Vec::new();
         }
         if remote_dir.trim().is_empty() || remote_dir == ROOTS {
-            self.set_notice("请先进入远端具体目录再上传".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .notice_upload_needs_subdir
+                    .to_owned(),
+            );
             return Vec::new();
         }
         local_paths
@@ -2245,22 +2415,38 @@ impl FileManager {
             return (keys, rejected);
         }
         if remote_dir.trim().is_empty() || remote_dir == ROOTS {
-            self.set_notice("请先进入远端具体目录再上传".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .notice_upload_needs_subdir
+                    .to_owned(),
+            );
             for _ in files {
-                rejected.push("请先进入远端具体目录再上传".to_owned());
+                rejected.push(
+                    crate::i18n::files::t(crate::i18n::lang())
+                        .notice_upload_needs_subdir
+                        .to_owned(),
+                );
             }
             return (keys, rejected);
         }
         let staging_root = self.staging_root();
         let Ok(canon_batch) = canonical_clean(batch_dir) else {
             for _ in files {
-                rejected.push("暂存批次目录不存在或不可读".to_owned());
+                rejected.push(
+                    crate::i18n::files::t(crate::i18n::lang())
+                        .staging_dir_missing
+                        .to_owned(),
+                );
             }
             return (keys, rejected);
         };
         if !is_safe_batch_cleanup_dir(&staging_root, &canon_batch) {
             for _ in files {
-                rejected.push("暂存批次目录不在允许的暂存范围内".to_owned());
+                rejected.push(
+                    crate::i18n::files::t(crate::i18n::lang())
+                        .staging_dir_outside_scope
+                        .to_owned(),
+                );
             }
             return (keys, rejected);
         }
@@ -2272,7 +2458,10 @@ impl FileManager {
             let canon_f = match canonical_clean(file) {
                 Ok(p) => p,
                 Err(_) => {
-                    rejected.push(format!("{}：暂存文件不存在", file.display()));
+                    rejected.push(crate::i18n::files::fmt_staging_file_missing(
+                        crate::i18n::lang(),
+                        file.display(),
+                    ));
                     continue;
                 }
             };
@@ -2285,14 +2474,20 @@ impl FileManager {
                 .map(|n| n.to_string_lossy())
                 .is_some_and(|n| is_safe_name(&n) && !n.chars().any(|c| (c as u32) < 32));
             if !safe_file_meta || !file_name_ok {
-                rejected.push(format!("{}：不是安全的普通文件", canon_f.display()));
+                rejected.push(crate::i18n::files::fmt_staging_not_regular_file(
+                    crate::i18n::lang(),
+                    canon_f.display(),
+                ));
                 continue;
             }
             if !is_path_under(&canon_f, &canon_batch)
                 || canon_f == canon_batch
                 || !is_local_path_allowed(&canon_f, &self.inner.local_root, false)
             {
-                rejected.push(format!("{}：文件不在本批次暂存目录内", file.display()));
+                rejected.push(crate::i18n::files::fmt_staging_outside_batch(
+                    crate::i18n::lang(),
+                    file.display(),
+                ));
                 continue;
             }
             match self.upload(canon_f.clone(), remote_dir.to_owned()) {
@@ -2303,7 +2498,10 @@ impl FileManager {
                     keys.push(key);
                 }
                 None => {
-                    rejected.push(format!("{}：入队失败或重复任务", canon_f.display()));
+                    rejected.push(crate::i18n::files::fmt_staging_enqueue_failed(
+                        crate::i18n::lang(),
+                        canon_f.display(),
+                    ));
                 }
             }
         }
@@ -2315,7 +2513,11 @@ impl FileManager {
         let Ok(dest) =
             resolve_local_dir(&dest_dir, &self.inner.local_root, self.allow_all_storage())
         else {
-            self.set_notice("本地下载目录不在允许访问的范围内".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .notice_download_outside_scope
+                    .to_owned(),
+            );
             return;
         };
         let dest_str = dest.to_string_lossy().into_owned();
@@ -2329,7 +2531,7 @@ impl FileManager {
                     .trim_end_matches(['/', backslash()])
                     .rsplit(['/', backslash()])
                     .next()
-                    .unwrap_or("下载项")
+                    .unwrap_or(crate::i18n::files::t(crate::i18n::lang()).default_download_item)
                     .to_owned()
             } else {
                 e.name.clone()
@@ -2345,36 +2547,58 @@ impl FileManager {
             }
         }
         if added > 0 {
-            self.set_notice(format!("已加入 {added} 个下载任务"));
+            self.set_notice(crate::i18n::files::fmt_download_tasks_added(
+                crate::i18n::lang(),
+                added,
+            ));
         } else {
-            self.set_notice("没有可下载的项目（已跳过链接项）".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .notice_nothing_to_download
+                    .to_owned(),
+            );
         }
     }
 
     pub fn mkdir_remote(&self, parent: String, name: String) {
         if !is_safe_name(&name) || name.chars().any(|c| (c as u32) < 32) {
-            self.set_notice("文件夹名称不合法".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .notice_invalid_folder_name
+                    .to_owned(),
+            );
             return;
         }
         if parent.is_empty() || parent == ROOTS {
-            self.set_notice("请先进入远端具体目录再新建文件夹".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .mkdir_needs_subdir
+                    .to_owned(),
+            );
             return;
         }
         let state = self.inner.state.clone();
         let wire = self.inner.wire.clone();
         let qstop = self.inner.remote_query_stop.clone();
         let stop = self.inner.shutdown_token.child_token();
-        self.set_notice("正在新建文件夹…".to_owned());
+        self.set_notice(
+            crate::i18n::files::t(crate::i18n::lang())
+                .notice_mkdir_working
+                .to_owned(),
+        );
         crate::runtime().spawn(async move {
             match make_dir_req(&wire, parent, name, &stop).await {
                 Ok(_) => {
-                    lock(&state).notice = "已新建文件夹".to_owned();
+                    lock(&state).notice = crate::i18n::files::t(crate::i18n::lang())
+                        .notice_mkdir_done
+                        .to_owned();
                     let cur = lock(&state).remote_path.clone();
                     start_remote_listing(&state, &wire, cur, &qstop);
                 }
                 Err(e) => {
                     if !stop.is_cancelled() {
-                        lock(&state).notice = format!("新建文件夹失败：{e:#}");
+                        lock(&state).notice =
+                            crate::i18n::files::fmt_mkdir_failed_detail(crate::i18n::lang(), e);
                     }
                 }
             }
@@ -2387,7 +2611,11 @@ impl FileManager {
             .filter(|p| is_deletable_remote(p))
             .collect();
         if valid.is_empty() {
-            self.set_notice("请选择要删除的远端文件或文件夹（根目录不可删除）".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .notice_delete_select_valid
+                    .to_owned(),
+            );
             return;
         }
         let count = valid.len();
@@ -2395,7 +2623,11 @@ impl FileManager {
         let wire = self.inner.wire.clone();
         let qstop = self.inner.remote_query_stop.clone();
         let stop = self.inner.shutdown_token.child_token();
-        self.set_notice("正在删除…".to_owned());
+        self.set_notice(
+            crate::i18n::files::t(crate::i18n::lang())
+                .notice_deleting
+                .to_owned(),
+        );
         crate::runtime().spawn(async move {
             let mut first_err: Option<String> = None;
             for path in valid {
@@ -2409,8 +2641,10 @@ impl FileManager {
             {
                 let mut guard = lock(&state);
                 guard.notice = match &first_err {
-                    Some(e) => format!("部分删除失败：{e}"),
-                    None => format!("已删除 {count} 个项目"),
+                    Some(e) => {
+                        crate::i18n::files::fmt_partial_delete_failed_detail(crate::i18n::lang(), e)
+                    }
+                    None => crate::i18n::files::fmt_deleted_count(crate::i18n::lang(), count),
                 };
             }
             let cur = lock(&state).remote_path.clone();
@@ -2420,28 +2654,43 @@ impl FileManager {
 
     pub fn rename_remote(&self, full_path: String, new_name: String) {
         if !is_safe_name(&new_name) || new_name.chars().any(|c| (c as u32) < 32) {
-            self.set_notice("新名称不合法".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .notice_invalid_new_name
+                    .to_owned(),
+            );
             return;
         }
         if !is_deletable_remote(&full_path) {
-            self.set_notice("根目录不能重命名".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .notice_cannot_rename_root
+                    .to_owned(),
+            );
             return;
         }
         let state = self.inner.state.clone();
         let wire = self.inner.wire.clone();
         let qstop = self.inner.remote_query_stop.clone();
         let stop = self.inner.shutdown_token.child_token();
-        self.set_notice("正在重命名…".to_owned());
+        self.set_notice(
+            crate::i18n::files::t(crate::i18n::lang())
+                .notice_renaming
+                .to_owned(),
+        );
         crate::runtime().spawn(async move {
             match rename_req(&wire, full_path, new_name, &stop).await {
                 Ok(_) => {
-                    lock(&state).notice = "已重命名".to_owned();
+                    lock(&state).notice = crate::i18n::files::t(crate::i18n::lang())
+                        .notice_renamed
+                        .to_owned();
                     let cur = lock(&state).remote_path.clone();
                     start_remote_listing(&state, &wire, cur, &qstop);
                 }
                 Err(e) => {
                     if !stop.is_cancelled() {
-                        lock(&state).notice = format!("重命名失败：{e:#}");
+                        lock(&state).notice =
+                            crate::i18n::files::fmt_rename_failed_detail(crate::i18n::lang(), e);
                     }
                 }
             }
@@ -2725,20 +2974,35 @@ impl FileManager {
 
     pub fn export_local_to_downloads(&self, path: PathBuf) {
         if !path.is_file() {
-            self.set_notice("请选择要导出的本地文件".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .notice_select_export_file
+                    .to_owned(),
+            );
             return;
         }
-        self.set_notice("正在导出到系统下载目录…".to_owned());
+        self.set_notice(
+            crate::i18n::files::t(crate::i18n::lang())
+                .notice_exporting
+                .to_owned(),
+        );
         let manager = self.clone();
         if std::thread::Builder::new()
             .name("yonder-export".to_owned())
             .spawn(move || match crate::file_saf::export_to_downloads(&path) {
-                Ok(dest) => manager.set_notice(format!("已导出到系统下载目录：{dest}")),
+                Ok(dest) => manager.set_notice(crate::i18n::files::fmt_exported_to_downloads(
+                    crate::i18n::lang(),
+                    dest,
+                )),
                 Err(e) => manager.set_notice(e),
             })
             .is_err()
         {
-            self.set_notice("无法启动导出任务线程".to_owned());
+            self.set_notice(
+                crate::i18n::files::t(crate::i18n::lang())
+                    .notice_export_thread_failed
+                    .to_owned(),
+            );
         }
     }
 

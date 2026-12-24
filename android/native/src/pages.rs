@@ -29,9 +29,16 @@ impl crate::ControllerApp {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(14.0));
                     ui.label(
-                        egui::RichText::new("正在恢复上次的登录…")
-                            .size(ui::theme::SMALL)
-                            .color(pal().muted),
+                        egui::RichText::new(
+                            crate::login_strings::text_for(
+                                crate::login_strings::UiLang::from_en_flag(
+                                    !crate::i18n::lang().is_zh(),
+                                ),
+                            )
+                            .stage_restoring,
+                        )
+                        .size(ui::theme::SMALL)
+                        .color(pal().muted),
                     );
                 });
             }
@@ -142,7 +149,8 @@ impl crate::ControllerApp {
                             ui.label(if language_en {
                                 "Session kept for background transfers"
                             } else {
-                                "后台传输/会话仍在继续"
+                                crate::i18n::settings::settings_t(crate::i18n::lang())
+                                    .bg_transfer_continues
                             });
                             ui.horizontal(|ui| {
                                 if ui
@@ -150,7 +158,8 @@ impl crate::ControllerApp {
                                         egui::Button::new(if language_en {
                                             "Back to session"
                                         } else {
-                                            "返回会话"
+                                            crate::i18n::files::t(crate::i18n::lang())
+                                                .back_to_session
                                         })
                                         .min_size(egui::vec2(120.0, 48.0)),
                                     )
@@ -163,7 +172,8 @@ impl crate::ControllerApp {
                                         egui::Button::new(if language_en {
                                             "Disconnect session"
                                         } else {
-                                            "断开会话"
+                                            crate::i18n::settings::settings_t(crate::i18n::lang())
+                                                .disconnect_session
                                         })
                                         .min_size(egui::vec2(120.0, 48.0)),
                                     )
@@ -237,7 +247,10 @@ impl crate::ControllerApp {
                     .as_ref()
                     .and_then(|state| state.limits.as_ref())
                     .map(|limits| {
-                        format!("上限 {}", tier_view(limits.max_quality().session()).label())
+                        crate::i18n::settings::fmt_limit_short(
+                            crate::i18n::lang(),
+                            tier_view(limits.max_quality().session()).label(),
+                        )
                     })
                     .unwrap_or_default();
                 let held = state
@@ -552,9 +565,14 @@ impl crate::ControllerApp {
                                             .put(
                                                 btn_rect,
                                                 egui::Button::new(
-                                                    egui::RichText::new("重试")
-                                                        .size(ui::theme::SMALL)
-                                                        .color(pal().text),
+                                                    egui::RichText::new(
+                                                        crate::i18n::settings::controls_t(
+                                                            crate::i18n::lang(),
+                                                        )
+                                                        .retry,
+                                                    )
+                                                    .size(ui::theme::SMALL)
+                                                    .color(pal().text),
                                                 ),
                                             )
                                             .clicked();
@@ -721,25 +739,27 @@ impl crate::ControllerApp {
                                 );
                             });
                         let bottom_margin = self.overlay_bridge.insets.bottom_chrome_margin(false);
-                        let _ = egui::Window::new("协作画笔")
-                            .id(egui::Id::new("yonder-annotation-toolbar"))
-                            .order(egui::Order::Foreground)
-                            .anchor(
-                                egui::Align2::CENTER_BOTTOM,
-                                egui::vec2(0.0, -bottom_margin.max(8.0)),
-                            )
-                            .movable(false)
-                            .resizable(false)
-                            .collapsible(false)
-                            .title_bar(false)
-                            .frame(
-                                egui::Frame::window(ui.style())
-                                    .fill(pal().surface)
-                                    .inner_margin(egui::Margin::symmetric(10, 8)),
-                            )
-                            .show(ui.ctx(), |ui| {
-                                exit_draw = crate::annotation_ui::paint_draw_toolbar(ui, &tool);
-                            });
+                        let _ = egui::Window::new(
+                            crate::i18n::viewer::annotation_t(crate::i18n::lang()).title,
+                        )
+                        .id(egui::Id::new("yonder-annotation-toolbar"))
+                        .order(egui::Order::Foreground)
+                        .anchor(
+                            egui::Align2::CENTER_BOTTOM,
+                            egui::vec2(0.0, -bottom_margin.max(8.0)),
+                        )
+                        .movable(false)
+                        .resizable(false)
+                        .collapsible(false)
+                        .title_bar(false)
+                        .frame(
+                            egui::Frame::window(ui.style())
+                                .fill(pal().surface)
+                                .inner_margin(egui::Margin::symmetric(10, 8)),
+                        )
+                        .show(ui.ctx(), |ui| {
+                            exit_draw = crate::annotation_ui::paint_draw_toolbar(ui, &tool);
+                        });
                         self.chrome.hold();
                     }
                 }
@@ -1150,40 +1170,66 @@ impl crate::ControllerApp {
         let mut parts: Vec<String> = Vec::new();
         if !compact_for_java {
             if direct {
-                parts.push(if en { "Direct" } else { "直输模式" }.to_owned());
+                parts.push(
+                    if en {
+                        "Direct"
+                    } else {
+                        crate::i18n::settings::settings_t(crate::i18n::lang()).direct_mode_label
+                    }
+                    .to_owned(),
+                );
             } else if self.remote_password_mode {
                 parts.push(
                     if en {
                         "Segment · Password"
                     } else {
-                        "整段 · 密码模式"
+                        crate::i18n::settings::settings_t(crate::i18n::lang())
+                            .segment_password_mode_label
                     }
                     .to_owned(),
                 );
             } else {
-                parts.push(if en { "Segment" } else { "整段模式" }.to_owned());
+                parts.push(
+                    if en {
+                        "Segment"
+                    } else {
+                        crate::i18n::settings::settings_t(crate::i18n::lang()).segment_mode_label
+                    }
+                    .to_owned(),
+                );
             }
             parts.push(if control.can_paste() {
                 if en {
                     "Clipboard sync on"
                 } else {
-                    "剪贴板权限可用"
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).clipboard_perm_available
                 }
                 .to_owned()
             } else {
                 if en {
                     "No clipboard perm: ASCII keys only".to_owned()
                 } else {
-                    "无剪贴板权限：ASCII 走按键".to_owned()
+                    crate::i18n::settings::settings_t(crate::i18n::lang())
+                        .no_clipboard_perm_ascii
+                        .to_owned()
                 }
             });
         } else if !direct && self.remote_password_mode {
-            parts.push(if en { "Password mode" } else { "密码模式" }.to_owned());
+            parts.push(
+                if en {
+                    "Password mode"
+                } else {
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).password_mode_short
+                }
+                .to_owned(),
+            );
         }
         parts.push(if en {
             "Pasting overwrites remote clipboard".to_owned()
         } else {
-            "粘贴将覆盖远端剪贴板".to_owned()
+            crate::i18n::settings::settings_t(crate::i18n::lang())
+                .paste_overwrites_clipboard
+                .to_owned()
         });
         let ks = control.keyboard_status_text();
         if !ks.is_empty() {
@@ -1263,7 +1309,11 @@ impl crate::ControllerApp {
         let device = self
             .open_device()
             .map(|device| device.alias)
-            .unwrap_or_else(|| "这台设备".to_owned());
+            .unwrap_or_else(|| {
+                crate::i18n::settings::settings_t(crate::i18n::lang())
+                    .this_device_fallback
+                    .to_owned()
+            });
         let Some(device_id) = self.open.clone() else {
             self.screen = crate::Screen::Devices;
             return;
@@ -1303,7 +1353,7 @@ impl crate::ControllerApp {
                 }
 
                 let subpage = self.settings_subpage;
-                let title = subpage.map(|s| s.title()).unwrap_or("观看设置");
+                let title = subpage.map(|s| s.title()).unwrap_or(crate::i18n::devices::devices_t(crate::i18n::lang()).watch_settings);
                 let header_action = ui::settings::header(ui, title);
                 let mut copy_link = false;
                 let mut open_weak = false;
@@ -1321,10 +1371,10 @@ impl crate::ControllerApp {
                         match sub {
                             crate::ui::settings::Subpage::Codec => {
                                 let options: [(Option<farwing_protocol::session::Codec>, &str, &str); 4] = [
-                                    (None, "自动", "被控端自选"),
-                                    (Some(farwing_protocol::session::Codec::H264), "优先 H.264", "兼容优先"),
-                                    (Some(farwing_protocol::session::Codec::Hevc), "优先 H.265", "码率更低"),
-                                    (Some(farwing_protocol::session::Codec::Av1), "优先 AV1", "高效压缩"),
+                                    (None, crate::i18n::settings::settings_t(crate::i18n::lang()).auto, crate::i18n::settings::settings_t(crate::i18n::lang()).codec_host_picks),
+                                    (Some(farwing_protocol::session::Codec::H264), crate::i18n::settings::settings_t(crate::i18n::lang()).codec_h264, crate::i18n::settings::settings_t(crate::i18n::lang()).codec_h264_note),
+                                    (Some(farwing_protocol::session::Codec::Hevc), crate::i18n::settings::settings_t(crate::i18n::lang()).codec_h265, crate::i18n::settings::settings_t(crate::i18n::lang()).codec_h265_note),
+                                    (Some(farwing_protocol::session::Codec::Av1), crate::i18n::settings::settings_t(crate::i18n::lang()).codec_av1, crate::i18n::settings::settings_t(crate::i18n::lang()).codec_av1_note),
                                 ];
                                 ui::controls::card().show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -1347,15 +1397,15 @@ impl crate::ControllerApp {
                                 });
                                 ui.add_space(10.0);
                                 ui.label(
-                                    egui::RichText::new("默认「自动」由被控端在双方都能解码的格式里挑选；指定编码会在重连后优先协商该格式。")
+                                    egui::RichText::new(crate::i18n::settings::settings_t(crate::i18n::lang()).codec_auto_note_long)
                                         .size(ui::theme::SMALL)
                                         .color(pal().muted),
                                 );
                             }
                             crate::ui::settings::Subpage::WeakNetwork => {
                                 let options = [
-                                    (ui::transport::Weak::Bitrate, "帧率优先"),
-                                    (ui::transport::Weak::FrameRate, "画质优先"),
+                                    (ui::transport::Weak::Bitrate, crate::i18n::settings::settings_t(crate::i18n::lang()).weak_fps_first),
+                                    (ui::transport::Weak::FrameRate, crate::i18n::settings::settings_t(crate::i18n::lang()).weak_quality_first),
                                 ];
                                 ui::controls::card().show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -1378,7 +1428,7 @@ impl crate::ControllerApp {
                                 });
                                 ui.add_space(10.0);
                                 ui.label(
-                                    egui::RichText::new("网络变差时：优先降低码率能保住流畅帧率，画面细节会波动；优先降低帧率能保住清晰度，动作流畅度会下降。")
+                                    egui::RichText::new(crate::i18n::settings::settings_t(crate::i18n::lang()).weak_strategy_note_long)
                                         .size(ui::theme::SMALL)
                                         .color(pal().muted),
                                 );
@@ -1433,24 +1483,24 @@ impl crate::ControllerApp {
                                     &mut extra,
                                     &extra_ctx,
                                 );
-                                ui::controls::section(ui, "音画同步", "", |ui| {
+                                ui::controls::section(ui, crate::i18n::settings::settings_t(crate::i18n::lang()).av_sync_label, "", |ui| {
                                     ui::settings::switch_row(
                                         ui,
-                                        "影院模式",
-                                        "音画同步平滑优先，端到端延迟略高；实时作用于当前播放",
+                                        crate::i18n::settings::settings_t(crate::i18n::lang()).cinema_mode_label,
+                                        crate::i18n::settings::settings_t(crate::i18n::lang()).cinema_mode_note,
                                         &mut cinema_draft,
                                         true,
                                     );
                                 });
-                                ui::controls::section(ui, "后台声音", "", |ui| {
+                                ui::controls::section(ui, crate::i18n::settings::settings_t(crate::i18n::lang()).background_audio_label, "", |ui| {
                                     let en = crate::native_fields::lang_en(ui.ctx());
                                     ui::settings::switch_row(
                                         ui,
-                                        if en { "Background audio" } else { "后台继续播放声音" },
+                                        if en { "Background audio" } else { crate::i18n::settings::settings_t(crate::i18n::lang()).background_audio_keep },
                                         if en {
                                             "Off pauses remote sound and releases audio focus in background; resumes on return"
                                         } else {
-                                            "关闭时切到后台自动暂停远端声音并释放音频焦点，回前台恢复；开启时后台继续播放"
+                                            crate::i18n::settings::settings_t(crate::i18n::lang()).background_audio_note_long
                                         },
                                         &mut background_audio_draft,
                                         true,
@@ -1539,6 +1589,9 @@ impl crate::ControllerApp {
                     if let Some(choice) = ex_act.theme {
                         next_prefs.set_theme_choice(choice);
                     }
+                    if let Some(lang_val) = ex_act.language {
+                        next_prefs.set_language_choice(lang_val);
+                    }
                     merged.cinema = cinema_draft;
                     next_prefs.background_audio = background_audio_draft;
                     merged = next_prefs.clean_stream(merged);
@@ -1575,7 +1628,8 @@ impl crate::ControllerApp {
                             != self.preferences.secure_keyboard_compat
                         || next_prefs.background_audio != self.preferences.background_audio
                         || next_prefs.gesture_haptics != self.preferences.gesture_haptics
-                        || next_prefs.theme != self.preferences.theme;
+                        || next_prefs.theme != self.preferences.theme
+                        || next_prefs.language != self.preferences.language;
 
                     if audio_changed {
                         self.audio.set_volume(next_prefs.audio_volume);
@@ -1633,12 +1687,12 @@ impl crate::ControllerApp {
                     match crate::intent::copy_link_feedback(&link) {
                         crate::intent::CopyLinkFeedback::CopiedToSystem => {
                             self.selectable_link_fallback = None;
-                            self.copy_note = "链接已复制。".to_owned();
+                            self.copy_note = crate::i18n::sysmsg::sys_t(crate::i18n::lang()).link_copied.to_owned();
                         }
                         crate::intent::CopyLinkFeedback::ShowSelectableFallback(full) => {
                             self.selectable_link_fallback = Some(full);
                             self.copy_note =
-                                "系统剪贴板暂不可写，已在弹窗中提供完整链接供选择复制。".to_owned();
+                                crate::i18n::settings::settings_t(crate::i18n::lang()).link_copied_fallback_note.to_owned();
                         }
                     }
                     self.last_copied_link = link;
@@ -1657,7 +1711,11 @@ impl crate::ControllerApp {
         egui::CentralPanel::default()
             .frame(ui::controls::page_frame(ui.available_width()))
             .show(ui, |ui| {
-                let back = ui::settings::header(ui, "声音与麦克风").back;
+                let back = ui::settings::header(
+                    ui,
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).audio_and_mic_title,
+                )
+                .back;
                 ui::controls::page_scroll("audio-controls").show(ui, |ui| {
                     crate::ui::controls::card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1674,9 +1732,15 @@ impl crate::ControllerApp {
         egui::CentralPanel::default()
             .frame(ui::controls::page_frame(ui.available_width()))
             .show(ui, |ui| {
-                let back = ui::settings::header(ui, "屏幕与摄像头").back;
+                let back = ui::settings::header(
+                    ui,
+                    crate::i18n::settings::settings_t(crate::i18n::lang()).screens_and_camera_title,
+                )
+                .back;
                 let Some(handle) = self.stream_handle() else {
-                    ui.label("当前未连接会话。");
+                    ui.label(
+                        crate::i18n::settings::settings_t(crate::i18n::lang()).no_active_session,
+                    );
                     if back {
                         self.sub_page_back(ui.ctx());
                     }
@@ -1785,9 +1849,16 @@ impl crate::ControllerApp {
         egui::CentralPanel::default()
             .frame(ui::controls::page_frame(ui.available_width()))
             .show(ui, |ui| {
-                let back = ui::settings::header(ui, "显示与拓扑").back;
+                let back = ui::settings::header(
+                    ui,
+                    crate::i18n::settings::settings_t(crate::i18n::lang())
+                        .display_and_topology_title,
+                )
+                .back;
                 let Some(handle) = self.stream_handle() else {
-                    ui.label("当前未连接会话。");
+                    ui.label(
+                        crate::i18n::settings::settings_t(crate::i18n::lang()).no_active_session,
+                    );
                     if back {
                         self.sub_page_back(ui.ctx());
                     }
@@ -1817,10 +1888,18 @@ impl crate::ControllerApp {
                 egui::CentralPanel::default()
                     .frame(ui::controls::page_frame_wide(ui.available_width()))
                     .show(ui, |ui| {
-                        if ui::settings::header(ui, "文件传输").back {
+                        if ui::settings::header(
+                            ui,
+                            crate::i18n::files::t(crate::i18n::lang()).page_title,
+                        )
+                        .back
+                        {
                             self.handle_files_back(&ctx);
                         }
-                        ui.label("当前未连接会话，请先在设备页进入文件传输。");
+                        ui.label(
+                            crate::i18n::settings::settings_t(crate::i18n::lang())
+                                .files_need_session_note,
+                        );
                     });
                 return;
             };
@@ -1957,12 +2036,14 @@ pub(crate) fn tier_of(tier: Tier) -> Quality {
 /// The transport summary a viewer's control strip shows.
 pub(crate) fn transport_summary(state: Option<&crate::session::StreamState>) -> String {
     let Some(state) = state else {
-        return "正在协商".to_owned();
+        return crate::i18n::viewer::viewer_t(crate::i18n::lang())
+            .negotiating
+            .to_owned();
     };
     let quality = state
         .effective_quality()
         .map(|quality| tier_view(quality).label())
-        .unwrap_or("自动");
+        .unwrap_or(crate::i18n::settings::settings_t(crate::i18n::lang()).auto);
     match state.effective_fps() {
         Some(fps) => format!("{quality} · {fps} FPS"),
         None => quality.to_owned(),

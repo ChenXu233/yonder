@@ -38,12 +38,12 @@ impl Tier {
     /// The tier's name, in the words the desktop's menu uses.
     pub fn label(self) -> &'static str {
         match self {
-            Tier::Auto => "自动",
-            Tier::Low => "流畅",
-            Tier::Standard => "高清",
-            Tier::High => "超清",
-            Tier::Ultra => "原画",
-            Tier::Custom => "自定义",
+            Tier::Auto => crate::i18n::settings::settings_t(crate::i18n::lang()).auto,
+            Tier::Low => crate::i18n::viewer::panels_t(crate::i18n::lang()).tier_low,
+            Tier::Standard => crate::i18n::viewer::panels_t(crate::i18n::lang()).tier_standard,
+            Tier::High => crate::i18n::viewer::panels_t(crate::i18n::lang()).tier_high,
+            Tier::Ultra => crate::i18n::viewer::panels_t(crate::i18n::lang()).tier_ultra,
+            Tier::Custom => crate::i18n::viewer::panels_t(crate::i18n::lang()).tier_custom,
         }
     }
     pub fn code(self) -> i32 {
@@ -78,8 +78,12 @@ pub enum Weak {
 impl Weak {
     pub fn label(self) -> &'static str {
         match self {
-            Weak::FrameRate => "优先降低帧率",
-            Weak::Bitrate => "优先降低码率",
+            Weak::FrameRate => {
+                crate::i18n::settings::settings_t(crate::i18n::lang()).prefer_reduce_fps
+            }
+            Weak::Bitrate => {
+                crate::i18n::settings::settings_t(crate::i18n::lang()).prefer_reduce_bitrate
+            }
         }
     }
     pub fn code(self) -> i32 {

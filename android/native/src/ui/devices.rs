@@ -103,13 +103,17 @@ pub fn classify_device_list_state(
 
 /// A disconnected presence link leaves the last report intact.
 fn status_label(status: &str, server_online: bool) -> &'static str {
-    match (status, server_online) {
-        ("online", true) => "在线",
-        ("offline", true) => "离线",
-        ("online", false) => "上次在线",
-        ("offline", false) => "上次离线",
-        _ => "状态未知",
-    }
+    crate::i18n::devices::status_label(crate::i18n::lang(), status, server_online)
+}
+
+/// Explicit-language status label for pure tests and callers passing `Lang`.
+#[allow(dead_code)]
+pub fn status_label_for(
+    lang: crate::i18n::Lang,
+    status: &str,
+    server_online: bool,
+) -> &'static str {
+    crate::i18n::devices::status_label(lang, status, server_online)
 }
 
 fn device_status_dot(ui: &mut egui::Ui, device: &DeviceRow, server_online: bool) {
@@ -225,7 +229,11 @@ pub fn row(ui: &mut egui::Ui, row: &DeviceRow, stale: bool) -> bool {
         let badges = |ui: &mut egui::Ui| {
             device_status_dot(ui, row, !stale);
             if row.current {
-                chip(ui, "本机", pal().accent_light);
+                chip(
+                    ui,
+                    crate::i18n::devices::devices_t(crate::i18n::lang()).current_badge,
+                    pal().accent_light,
+                );
             }
         };
         // Measure the same widgets with the installed font. A short name
@@ -377,7 +385,7 @@ pub fn header(
             }
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                 ui.label(
-                    RichText::new("设备")
+                    RichText::new(crate::i18n::devices::devices_t(crate::i18n::lang()).page_title)
                         .size(theme::TITLE)
                         .strong()
                         .family(theme::bold_family_for(ui.ctx())),
@@ -399,9 +407,9 @@ pub fn header(
         status_dot(
             ui,
             if online {
-                "已连接服务器"
+                crate::i18n::devices::devices_t(crate::i18n::lang()).connected_server
             } else {
-                "未连接 · 上次同步的状态"
+                crate::i18n::devices::devices_t(crate::i18n::lang()).disconnected_stale
             },
             if online { pal().green } else { pal().muted },
         );
@@ -449,7 +457,10 @@ pub fn list_with_options(
                         .wrap(),
                 );
                 let count_line = if ui_lang().is_zh() {
-                    format!("缓存 {} 台设备", devices.len())
+                    crate::i18n::devices::fmt_cached_device_count(
+                        crate::i18n::lang(),
+                        devices.len(),
+                    )
                 } else {
                     format!("{} cached devices", devices.len())
                 };
@@ -675,16 +686,16 @@ pub fn connection_blocked(
     connecting: bool,
 ) -> Option<&'static str> {
     if device.current {
-        Some("本机不能观看或控制自己。")
+        Some(crate::i18n::devices::devices_t(crate::i18n::lang()).blocked_self)
     } else if !server_online {
-        Some("服务器未连接，暂时无法观看或控制。")
+        Some(crate::i18n::devices::devices_t(crate::i18n::lang()).blocked_server_offline)
     } else if connecting {
-        Some("正在连接…")
+        Some(crate::i18n::devices::devices_t(crate::i18n::lang()).connecting)
     } else {
         match device.status.as_str() {
             "online" => None,
-            "offline" => Some("设备离线，暂时无法观看或控制。"),
-            _ => Some("设备状态未知，请刷新后重试。"),
+            "offline" => Some(crate::i18n::devices::devices_t(crate::i18n::lang()).blocked_offline),
+            _ => Some(crate::i18n::devices::devices_t(crate::i18n::lang()).blocked_status_unknown),
         }
     }
 }
@@ -717,17 +728,37 @@ pub fn detail_body(
         // Both modes need a live host. Viewing settings are local.
         ui.add_enabled_ui(blocked.is_none(), |ui| {
             ui.columns_const(|[control, watch]| {
-                page.control = controls::submit_row(control, "控制", false, true).clicked();
-                page.watch = controls::secondary_row(watch, "观看").clicked();
+                page.control = controls::submit_row(
+                    control,
+                    crate::i18n::devices::devices_t(crate::i18n::lang()).control,
+                    false,
+                    true,
+                )
+                .clicked();
+                page.watch = controls::secondary_row(
+                    watch,
+                    crate::i18n::devices::devices_t(crate::i18n::lang()).watch,
+                )
+                .clicked();
             });
         });
         ui.add_space(8.0);
-        if controls::secondary_row(ui, "观看设置").clicked() {
+        if controls::secondary_row(
+            ui,
+            crate::i18n::devices::devices_t(crate::i18n::lang()).watch_settings,
+        )
+        .clicked()
+        {
             page.settings = true;
         }
         ui.add_space(8.0);
         ui.add_enabled_ui(blocked.is_none(), |ui| {
-            if controls::secondary_row(ui, "文件传输").clicked() {
+            if controls::secondary_row(
+                ui,
+                crate::i18n::devices::devices_t(crate::i18n::lang()).file_transfer,
+            )
+            .clicked()
+            {
                 page.files = true;
             }
         });
@@ -774,7 +805,11 @@ fn hero(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     device_status_dot(ui, device, online);
                     if device.current {
-                        chip(ui, "本机", pal().accent_light);
+                        chip(
+                            ui,
+                            crate::i18n::devices::devices_t(crate::i18n::lang()).current_badge,
+                            pal().accent_light,
+                        );
                     }
                     if device.shared && !device.owner.is_empty() {
                         chip(ui, &device.owner, pal().amber);
@@ -803,21 +838,37 @@ fn facts(ui: &mut egui::Ui, device: &DeviceRow, online: bool) {
         ui.spacing_mut().item_spacing.y = 0.0;
         controls::detail_row(
             ui,
-            "系统",
+            crate::i18n::devices::devices_t(crate::i18n::lang()).system_label,
             if device.platform.is_empty() {
-                "未知"
+                crate::i18n::devices::devices_t(crate::i18n::lang()).unknown
             } else {
                 &device.platform
             },
         );
-        controls::detail_row(ui, "状态", status_label(&device.status, online));
+        controls::detail_row(
+            ui,
+            crate::i18n::devices::devices_t(crate::i18n::lang()).status_label,
+            status_label(&device.status, online),
+        );
         if !device.version.is_empty() {
-            controls::detail_row(ui, "版本", &device.version);
+            controls::detail_row(
+                ui,
+                crate::i18n::devices::devices_t(crate::i18n::lang()).version,
+                &device.version,
+            );
         }
         if device.shared && !device.owner.is_empty() {
-            controls::detail_row(ui, "所属账号", &device.owner);
+            controls::detail_row(
+                ui,
+                crate::i18n::devices::devices_t(crate::i18n::lang()).owner_account,
+                &device.owner,
+            );
         }
-        controls::id_row(ui, "设备 ID", &device.device_id);
+        controls::id_row(
+            ui,
+            crate::i18n::devices::devices_t(crate::i18n::lang()).device_id,
+            &device.device_id,
+        );
     });
 }
 

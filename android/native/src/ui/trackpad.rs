@@ -39,9 +39,11 @@ impl AccelCurve {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Linear => "线性",
-            Self::Standard => "标准",
-            Self::High => "高速",
+            Self::Linear => crate::i18n::settings::settings_t(crate::i18n::lang()).curve_linear,
+            Self::Standard => {
+                crate::i18n::settings::settings_t(crate::i18n::lang()).filter_standard
+            }
+            Self::High => crate::i18n::settings::settings_t(crate::i18n::lang()).curve_high,
         }
     }
 }

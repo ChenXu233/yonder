@@ -14,6 +14,131 @@ use jni::{
     refs::{Global, Reference as _},
 };
 
+#[cfg(target_os = "android")]
+static REMOTE_CLASS: std::sync::OnceLock<Global<JClass<'static>>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+static UI_STRINGS_CLASS: std::sync::OnceLock<Global<JClass<'static>>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+static PENDING_LANG_TAG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Return the single process-wide `RemoteEditor` class loaded from embedded
+/// `classes.dex` by one `InMemoryDexClassLoader` (so static fields and linked
+/// `UiStrings` are never split across classloaders).
+#[cfg(target_os = "android")]
+fn ensure_remote_class(
+    env: &mut jni::Env<'_>,
+    activity: &JObject<'_>,
+) -> jni::errors::Result<&'static Global<JClass<'static>>> {
+    if REMOTE_CLASS.get().is_none() {
+        let dex =
+            env.byte_array_from_slice(include_bytes!(concat!(env!("OUT_DIR"), "/classes.dex")))?;
+        let bytes = env
+            .call_static_method(
+                jni_str!("java/nio/ByteBuffer"),
+                jni_str!("wrap"),
+                jni_sig!("([B)Ljava/nio/ByteBuffer;"),
+                &[JValue::Object(&dex)],
+            )?
+            .l()?;
+        let parent = env
+            .call_method(
+                activity,
+                jni_str!("getClassLoader"),
+                jni_sig!("()Ljava/lang/ClassLoader;"),
+                &[],
+            )?
+            .l()?;
+        let loader = env.new_object(
+            jni_str!("dalvik/system/InMemoryDexClassLoader"),
+            jni_sig!("(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
+            &[JValue::Object(&bytes), JValue::Object(&parent)],
+        )?;
+        let name = env.new_string(concat!(env!("ANDROID_PACKAGE"), ".RemoteEditor"))?;
+        let class_obj = env
+            .call_method(
+                &loader,
+                jni_str!("loadClass"),
+                jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                &[JValue::Object(&name)],
+            )?
+            .l()?;
+        let class = env.cast_local::<JClass>(class_obj)?;
+        let class_g = env.new_global_ref(class)?;
+        let _ = REMOTE_CLASS.set(class_g);
+    }
+    Ok(REMOTE_CLASS.get().expect("remote class cached"))
+}
+
+/// Apply `tag` to `UiStrings` loaded by `REMOTE_CLASS`'s own `ClassLoader`, then
+/// call `RemoteEditor.refreshOpenDialogs()`. Order is strict: `setLanguageTag`
+/// first, `refreshOpenDialogs` second.
+#[cfg(target_os = "android")]
+fn apply_lang_tag_on_env(
+    env: &mut jni::Env<'_>,
+    activity: &JObject<'_>,
+    tag: &str,
+) -> jni::errors::Result<()> {
+    let remote = ensure_remote_class(env, activity)?;
+    // `Class.getClassLoader()` on the loaded `java.lang.Class` object yields the
+    // exact `InMemoryDexClassLoader` that loaded `RemoteEditor`.
+    let loader = env
+        .call_method(
+            remote.as_obj(),
+            jni_str!("getClassLoader"),
+            jni_sig!("()Ljava/lang/ClassLoader;"),
+            &[],
+        )?
+        .l()?;
+    let ui_global: &Global<JClass<'static>> = match UI_STRINGS_CLASS.get() {
+        Some(g) => g,
+        None => {
+            let name = env.new_string(concat!(env!("ANDROID_PACKAGE"), ".UiStrings"))?;
+            let cls_obj = env
+                .call_method(
+                    &loader,
+                    jni_str!("loadClass"),
+                    jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                    &[JValue::Object(&name)],
+                )?
+                .l()?;
+            let cls_local = env.cast_local::<JClass>(cls_obj)?;
+            let g = env.new_global_ref(cls_local)?;
+            let _ = UI_STRINGS_CLASS.set(g);
+            UI_STRINGS_CLASS.get().expect("ui strings class cached")
+        }
+    };
+    let tag_j = env.new_string(tag)?;
+    env.call_static_method(
+        ui_global,
+        jni_str!("setLanguageTag"),
+        jni_sig!("(Ljava/lang/String;)V"),
+        &[JValue::Object(&tag_j)],
+    )?;
+    env.call_static_method(remote, jni_str!("refreshOpenDialogs"), jni_sig!("()V"), &[])?;
+    Ok(())
+}
+
+/// Push language tag to Java `UiStrings.overrideTag` on the shared loader and
+/// refresh open keyboard strings. Safe before keyboard is ever opened (pending
+/// tag is also cached and reapplied in `Editor::start`). Returns true on apply.
+pub(crate) fn apply_java_language(vm_ptr: *mut std::ffi::c_void, lang_tag: &str) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        *PENDING_LANG_TAG.lock().unwrap_or_else(|e| e.into_inner()) = Some(lang_tag.to_owned());
+        crate::intent::with_activity(vm_ptr, |env, activity| {
+            apply_lang_tag_on_env(env, activity, lang_tag)
+        })
+        .is_some()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (vm_ptr, lang_tag);
+        true
+    }
+}
+
 pub struct Editor {
     #[cfg(target_os = "android")]
     vm: JavaVM,
@@ -39,50 +164,7 @@ impl Editor {
                 // builds have no root classes.dex). Static fields such as
                 // `savedSegmentDraft` and `openInstance` therefore survive
                 // close/reopen cycles, and every instance shares one loader.
-                static REMOTE_CLASS: std::sync::OnceLock<
-                    jni::objects::Global<jni::objects::JClass<'static>>,
-                > = std::sync::OnceLock::new();
-                if REMOTE_CLASS.get().is_none() {
-                    let dex = env.byte_array_from_slice(include_bytes!(concat!(
-                        env!("OUT_DIR"),
-                        "/classes.dex"
-                    )))?;
-                    let bytes = env
-                        .call_static_method(
-                            jni_str!("java/nio/ByteBuffer"),
-                            jni_str!("wrap"),
-                            jni_sig!("([B)Ljava/nio/ByteBuffer;"),
-                            &[JValue::Object(&dex)],
-                        )?
-                        .l()?;
-                    let parent = env
-                        .call_method(
-                            &activity,
-                            jni_str!("getClassLoader"),
-                            jni_sig!("()Ljava/lang/ClassLoader;"),
-                            &[],
-                        )?
-                        .l()?;
-                    let loader = env.new_object(
-                        jni_str!("dalvik/system/InMemoryDexClassLoader"),
-                        jni_sig!("(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
-                        &[JValue::Object(&bytes), JValue::Object(&parent)],
-                    )?;
-                    let name = env.new_string(concat!(env!("ANDROID_PACKAGE"), ".RemoteEditor"))?;
-                    let class_obj = env
-                        .call_method(
-                            &loader,
-                            jni_str!("loadClass"),
-                            jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
-                            &[JValue::Object(&name)],
-                        )?
-                        .l()?;
-                    let class = env.cast_local::<JClass>(class_obj)?;
-                    let class_g: jni::objects::Global<jni::objects::JClass<'static>> =
-                        env.new_global_ref(class)?;
-                    let _ = REMOTE_CLASS.set(class_g);
-                }
-                let class_g = REMOTE_CLASS.get().expect("remote class cached");
+                let class_g = ensure_remote_class(env, &activity)?;
                 let editor = env.new_object(
                     class_g,
                     jni_sig!("(Landroid/app/Activity;ZZ)V"),
@@ -92,7 +174,15 @@ impl Editor {
                         JValue::Bool(direct.into()),
                     ],
                 )?;
-                env.new_global_ref(editor)
+                let editor_global = env.new_global_ref(editor)?;
+                let pending = PENDING_LANG_TAG
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(tag) = pending {
+                    apply_lang_tag_on_env(env, &activity, &tag)?;
+                }
+                Ok(editor_global)
             })
             .map_err(|e| log::warn!("open Android editor: {e}"))
             .ok()?;
@@ -188,6 +278,35 @@ impl Editor {
         #[cfg(not(target_os = "android"))]
         let _ = text;
     }
+
+    /// Force-push status text to `updateStatus` bypassing `status_cache` equality
+    /// (used when language changes but underlying status text template applies).
+    pub fn refresh_status_now(&self, text: &str) {
+        #[cfg(target_os = "android")]
+        {
+            let result = self
+                .vm
+                .attach_current_thread(|env| -> jni::errors::Result<()> {
+                    let value = env.new_string(text)?;
+                    env.call_method(
+                        self.object.as_obj(),
+                        jni_str!("updateStatus"),
+                        jni_sig!("(Ljava/lang/String;)V"),
+                        &[JValue::Object(&value)],
+                    )?;
+                    Ok(())
+                });
+            match result {
+                Ok(()) => {
+                    let mut cache = self.status_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    *cache = text.to_owned();
+                }
+                Err(e) => log::warn!("refresh editor status failed: {e}"),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = text;
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -216,6 +335,7 @@ impl Editor {
         None
     }
     pub fn update_status(&self, _text: &str) {}
+    pub fn refresh_status_now(&self, _text: &str) {}
     pub fn bar_bounds_px(&self) -> Option<[i32; 4]> {
         None
     }

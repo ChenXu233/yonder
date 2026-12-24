@@ -58,19 +58,43 @@ const fn plain(label: &'static str, usage: u32) -> Chip {
 
 /// The bar, in reading order. Esc first: it is the one key a phone user reaches
 /// for most, to leave a full-screen window on the host.
-pub const BAR: &[Chip] = &[
-    plain("Esc", usage::ESCAPE),
-    plain("Tab", usage::TAB),
-    plain("←", usage::ARROW_LEFT),
-    plain("↑", usage::ARROW_UP),
-    plain("↓", usage::ARROW_DOWN),
-    plain("→", usage::ARROW_RIGHT),
-    plain("回车", usage::ENTER),
-    plain("退格", usage::BACKSPACE),
-    plain("Del", usage::DELETE),
-    plain("PrtSc", usage::PRINT_SCREEN),
-    plain("右键", usage::CONTEXT_MENU),
-];
+fn build_bar(_lang: crate::i18n::Lang) -> Vec<Chip> {
+    vec![
+        plain("Esc", usage::ESCAPE),
+        plain("Tab", usage::TAB),
+        plain("←", usage::ARROW_LEFT),
+        plain("↑", usage::ARROW_UP),
+        plain("↓", usage::ARROW_DOWN),
+        plain("→", usage::ARROW_RIGHT),
+        plain(
+            crate::i18n::viewer::viewer_t(crate::i18n::lang()).key_enter,
+            usage::ENTER,
+        ),
+        plain(
+            crate::i18n::viewer::viewer_t(crate::i18n::lang()).key_backspace,
+            usage::BACKSPACE,
+        ),
+        plain("Del", usage::DELETE),
+        plain("PrtSc", usage::PRINT_SCREEN),
+        plain(
+            crate::i18n::viewer::viewer_t(crate::i18n::lang()).key_context_menu,
+            usage::CONTEXT_MENU,
+        ),
+    ]
+}
+
+/// Reading-order key chips (cached per language; labels come from `i18n` tables).
+pub fn bar_chips() -> &'static [Chip] {
+    static ZH: std::sync::OnceLock<Vec<Chip>> = std::sync::OnceLock::new();
+    static EN: std::sync::OnceLock<Vec<Chip>> = std::sync::OnceLock::new();
+    let cell = if crate::i18n::lang().is_zh() {
+        &ZH
+    } else {
+        &EN
+    };
+    cell.get_or_init(|| build_bar(crate::i18n::lang()))
+        .as_slice()
+}
 
 /// The modifier chips: they latch, so a chord is built out of taps. The order
 /// is the shape of the row, left to right, as a keyboard has it.
@@ -88,7 +112,7 @@ mod tests {
     /// Every chip says something and sends a key of the keyboard page.
     #[test]
     fn every_chip_has_a_word_and_a_key() {
-        for chip in BAR.iter().chain(MODIFIERS) {
+        for chip in bar_chips().iter().chain(MODIFIERS) {
             assert!(!chip.label.is_empty());
             assert_eq!(chip.usage >> 16, KEYBOARD_PAGE, "{}", chip.label);
         }
@@ -97,7 +121,7 @@ mod tests {
     /// Two chips never send the same key: the bar is a keypad, not a menu.
     #[test]
     fn no_two_chips_send_the_same_key() {
-        let mut usages: Vec<_> = BAR
+        let mut usages: Vec<_> = bar_chips()
             .iter()
             .chain(MODIFIERS)
             .map(|chip| chip.usage)

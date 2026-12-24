@@ -41,15 +41,15 @@ pub enum Mode {
 impl Mode {
     pub fn label(self) -> &'static str {
         match self {
-            Mode::Direct => "直接触控",
-            Mode::Trackpad => "触控板",
+            Mode::Direct => crate::i18n::viewer::panels_t(crate::i18n::lang()).mode_direct,
+            Mode::Trackpad => crate::i18n::viewer::panels_t(crate::i18n::lang()).mode_trackpad,
         }
     }
     #[allow(dead_code)]
     pub fn hint(self) -> &'static str {
         match self {
-            Mode::Direct => "切换到触控板",
-            Mode::Trackpad => "切换到直接触控",
+            Mode::Direct => crate::i18n::viewer::panels_t(crate::i18n::lang()).mode_direct_hint,
+            Mode::Trackpad => crate::i18n::viewer::panels_t(crate::i18n::lang()).mode_trackpad_hint,
         }
     }
     pub fn other(self) -> Mode {

@@ -302,6 +302,13 @@ pub struct FilesText {
     pub storage_all_files_enabled: &'static str,
     pub storage_settings_open_failed: &'static str,
     pub storage_permission_granted: &'static str,
+    pub invalid_or_unwritable_name: &'static str,
+    pub dir_not_absolute: &'static str,
+    pub same_name_exists: &'static str,
+    pub scan_cancelled_label: &'static str,
+    pub select_specific_file_upload: &'static str,
+    pub staging_dir_missing: &'static str,
+    pub staging_dir_outside_scope: &'static str,
 }
 
 pub const ZH_CN: FilesText = FilesText {
@@ -556,6 +563,13 @@ pub const ZH_CN: FilesText = FilesText {
     storage_all_files_enabled: "已开启全部文件访问权限",
     storage_settings_open_failed: "无法打开系统设置页面",
     storage_permission_granted: "已授予存储权限，可浏览公共目录",
+    invalid_or_unwritable_name: "名称无效或当前目录不可写入",
+    dir_not_absolute: "目录不是绝对路径",
+    same_name_exists: "同名文件已存在",
+    scan_cancelled_label: "扫描已取消",
+    select_specific_file_upload: "请选择具体文件上传",
+    staging_dir_missing: "暂存批次目录不存在或不可读",
+    staging_dir_outside_scope: "暂存批次目录不在允许的暂存范围内",
 };
 
 pub const EN: FilesText = FilesText {
@@ -816,6 +830,13 @@ pub const EN: FilesText = FilesText {
     storage_all_files_enabled: "All files access permission is enabled",
     storage_settings_open_failed: "Cannot open the system settings page",
     storage_permission_granted: "Storage permission granted; you can now browse public folders",
+    invalid_or_unwritable_name: "Invalid name or directory is not writable",
+    dir_not_absolute: "Directory is not an absolute path",
+    same_name_exists: "A file with the same name already exists",
+    scan_cancelled_label: "Scan cancelled",
+    select_specific_file_upload: "Select specific files to upload",
+    staging_dir_missing: "Staging batch directory does not exist or is unreadable",
+    staging_dir_outside_scope: "Staging batch directory is outside allowed staging scope",
 };
 
 pub fn t(lang: Lang) -> &'static FilesText {
@@ -1320,11 +1341,18 @@ mod tests {
                 storage_all_files_enabled,
                 storage_settings_open_failed,
                 storage_permission_granted,
+                invalid_or_unwritable_name,
+                dir_not_absolute,
+                same_name_exists,
+                scan_cancelled_label,
+                select_specific_file_upload,
+                staging_dir_missing,
+                staging_dir_outside_scope,
             ]
         );
         let zf: Vec<&'static str> = rows.iter().map(|r| r.1).collect();
         let ef: Vec<&'static str> = rows.iter().map(|r| r.2).collect();
-        assert_eq!(rows.len(), 241);
+        assert_eq!(rows.len(), 248);
         assert_eq!(zf.len(), ef.len());
         for (i, (name, zh, en_s)) in rows.iter().enumerate() {
             assert!(!zh.trim().is_empty(), "ZH field {name} is empty");
@@ -1612,5 +1640,106 @@ mod tests {
             ZH_CN.storage_permission_granted,
             "已授予存储权限，可浏览公共目录"
         );
+    }
+}
+
+pub fn fmt_cleanup_temp_failed_detail(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("清理临时文件失败：{:#}", p0),
+        Lang::En => format!("Failed to clean up temp files: {:#}", p0),
+    }
+}
+
+pub fn fmt_read_local_dir_failed_detail(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("读取本地目录失败：{:#}", p0),
+        Lang::En => format!("Failed to read local directory: {:#}", p0),
+    }
+}
+
+pub fn fmt_open_local_dir_failed_detail(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("无法打开本地目录：{:#}", p0),
+        Lang::En => format!("Failed to open local directory: {:#}", p0),
+    }
+}
+
+pub fn fmt_staging_file_missing(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("{}：暂存文件不存在", p0),
+        Lang::En => format!("{}: staged file does not exist", p0),
+    }
+}
+
+pub fn fmt_staging_not_regular_file(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("{}：不是安全的普通文件", p0),
+        Lang::En => format!("{}: not a safe regular file", p0),
+    }
+}
+
+pub fn fmt_staging_outside_batch(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("{}：文件不在本批次暂存目录内", p0),
+        Lang::En => format!("{}: file is outside this batch staging directory", p0),
+    }
+}
+
+pub fn fmt_staging_enqueue_failed(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("{}：入队失败或重复任务", p0),
+        Lang::En => format!("{}: enqueue failed or duplicate task", p0),
+    }
+}
+
+pub fn fmt_mkdir_failed_detail(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("新建文件夹失败：{:#}", p0),
+        Lang::En => format!("Failed to create folder: {:#}", p0),
+    }
+}
+
+pub fn fmt_partial_delete_failed_detail(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("部分删除失败：{}", p0),
+        Lang::En => format!("Some items failed to delete: {}", p0),
+    }
+}
+
+pub fn fmt_rename_failed_detail(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("重命名失败：{:#}", p0),
+        Lang::En => format!("Failed to rename: {:#}", p0),
+    }
+}
+
+pub fn fmt_exported_to_downloads(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("已导出到系统下载目录：{}", p0),
+        Lang::En => format!("Exported to system Downloads: {}", p0),
+    }
+}
+
+pub fn fmt_link_or_reparse_denied(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("不允许通过链接或重解析点访问：{}", p0),
+        Lang::En => format!(
+            "Access through links or reparse points is not allowed: {}",
+            p0
+        ),
+    }
+}
+
+pub fn fmt_path_invalid_name(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("路径包含非法名称：{}", p0),
+        Lang::En => format!("Path contains an invalid name: {}", p0),
+    }
+}
+
+pub fn fmt_windows_reserved_name(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("路径名称在 Windows 上不可用：{}", p0),
+        Lang::En => format!("Path name is not usable on Windows: {}", p0),
     }
 }

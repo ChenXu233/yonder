@@ -90,6 +90,8 @@ mod w13_metrics_tests;
 mod w14_p1_tests;
 #[cfg(test)]
 mod w14_p2_tests;
+#[cfg(test)]
+mod w14_p3_tests;
 mod yuv;
 
 use crate::auth_flow::{AuthStage, FieldTarget, PresenceStatus, strings_for};
@@ -150,6 +152,11 @@ struct ControllerApp {
     store: Option<prefs::Store>,
     preferences: prefs::Preferences,
     last_appearance: Option<(String, u32, bool)>,
+    last_language_key: Option<(String, String)>,
+    system_locale_tag: String,
+    last_locale_probe: std::time::Instant,
+    #[cfg(test)]
+    language_apply_count_for_test: usize,
     cached_system_night: bool,
     last_system_night_probe: std::time::Instant,
     #[cfg(test)]
@@ -376,6 +383,11 @@ impl ControllerApp {
             store,
             preferences,
             last_appearance: None,
+            last_language_key: None,
+            system_locale_tag: "zh-CN".to_owned(),
+            last_locale_probe: std::time::Instant::now() - std::time::Duration::from_secs(2),
+            #[cfg(test)]
+            language_apply_count_for_test: 0,
             cached_system_night: true,
             last_system_night_probe: std::time::Instant::now() - std::time::Duration::from_secs(2),
             #[cfg(test)]
@@ -602,6 +614,79 @@ impl ControllerApp {
         // On None `with_activity` already cleared any pending JNI exception;
         // keep last cached value (defaults to true = dark).
         self.cached_system_night
+    }
+
+    pub(crate) fn sync_language_with(&mut self, ctx: &egui::Context, system_tag: &str) {
+        let pref = self.preferences.language_pref();
+        let key = crate::i18n::language_key_for(pref, system_tag);
+        if self.last_language_key.as_ref() != Some(&key) {
+            let lang = crate::i18n::resolve_language(pref, system_tag);
+            crate::i18n::set_lang(lang);
+            let core_lang = match lang {
+                crate::i18n::Lang::Zh => farwing_client_core::i18n::Language::ZhCn,
+                crate::i18n::Lang::En => farwing_client_core::i18n::Language::En,
+            };
+            farwing_client_core::i18n::set(core_lang);
+            let java_ok = editor::apply_java_language(self.native.vm, lang.tag());
+            if java_ok {
+                self.last_language_key = Some(key);
+            }
+            if let (Some(ed), Some(control)) = (self.editor.as_ref(), self.control.as_ref()) {
+                let text = self.remote_keyboard_status_text(control, true);
+                ed.refresh_status_now(&text);
+            }
+            #[cfg(test)]
+            {
+                self.language_apply_count_for_test += 1;
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    pub(crate) fn sync_language(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "android")]
+        {
+            let now = std::time::Instant::now();
+            let is_system = self.preferences.language_pref() == "system";
+            if self.last_language_key.is_none()
+                || (is_system
+                    && now.duration_since(self.last_locale_probe)
+                        >= std::time::Duration::from_millis(800))
+            {
+                self.last_locale_probe = now;
+                let tag = crate::intent::with_activity(
+                    self.native.vm,
+                    |env, _activity| -> jni::errors::Result<String> {
+                        let locale = env
+                            .call_static_method(
+                                jni::jni_str!("java/util/Locale"),
+                                jni::jni_str!("getDefault"),
+                                jni::jni_sig!("()Ljava/util/Locale;"),
+                                &[],
+                            )?
+                            .l()?;
+                        let tag_obj = env
+                            .call_method(
+                                &locale,
+                                jni::jni_str!("toLanguageTag"),
+                                jni::jni_sig!("()Ljava/lang/String;"),
+                                &[],
+                            )?
+                            .l()?;
+                        Ok(env
+                            .cast_local::<jni::objects::JString>(tag_obj)?
+                            .try_to_string(env)?)
+                    },
+                );
+                if let Some(t) = tag {
+                    if !t.trim().is_empty() {
+                        self.system_locale_tag = t;
+                    }
+                }
+            }
+        }
+        let tag = self.system_locale_tag.clone();
+        self.sync_language_with(ctx, &tag);
     }
 
     pub(crate) fn sync_appearance(&mut self, ctx: &egui::Context) {
@@ -1188,8 +1273,11 @@ impl ControllerApp {
             return;
         }
         let Some(device) = self.open_device() else {
-            self.connection_notice = Some("设备状态未知，请刷新后重试。");
-            self.session_status = "设备状态未知，请刷新后重试。".to_owned();
+            self.connection_notice =
+                Some(crate::i18n::devices::devices_t(crate::i18n::lang()).blocked_status_unknown);
+            self.session_status = crate::i18n::devices::devices_t(crate::i18n::lang())
+                .blocked_status_unknown
+                .to_owned();
             self.show_chrome();
             return;
         };
@@ -1209,7 +1297,9 @@ impl ControllerApp {
         self.session_mode = mode;
         self.pending_control = mode == SessionMode::Control;
         self.connecting = true;
-        self.session_status = "正在连接…".to_owned();
+        self.session_status = crate::i18n::devices::devices_t(crate::i18n::lang())
+            .connecting
+            .to_owned();
         self.screen = Screen::Viewer;
         // Connecting is something to watch, so the controls start up and a
         // failure has somewhere to be said.
@@ -1394,7 +1484,8 @@ impl ControllerApp {
         self.preferences.last_server = self.server.clone();
         self.save_preferences();
         self.start_presence();
-        self.status = format!("已同步 {} 台设备", self.devices.len());
+        self.status =
+            crate::i18n::devices::synced_count_text(crate::i18n::lang(), self.devices.len());
         self.screen = Screen::Devices;
         // A link that waited for the device list is routed once it is loaded
         // (including an empty device list account).
@@ -1646,7 +1737,10 @@ impl ControllerApp {
                                     if matches!(lang, farwing_client_core::i18n::Language::En) {
                                         format!("Synced {} devices", self.devices.len())
                                     } else {
-                                        format!("已同步 {} 台设备", self.devices.len())
+                                        crate::i18n::devices::synced_count_text(
+                                            crate::i18n::lang(),
+                                            self.devices.len(),
+                                        )
                                     };
                                 self.notices.dismiss_key("list-refresh");
                                 self.mark_devices_loaded();
@@ -1705,7 +1799,9 @@ impl ControllerApp {
                 Ok(result) => Some(result),
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(Err("连接在收到被控端应答前结束".to_owned()))
+                    Some(Err(crate::i18n::settings::settings_t(crate::i18n::lang())
+                        .connect_no_reply_end
+                        .to_owned()))
                 }
             })
         {
@@ -1742,7 +1838,10 @@ impl ControllerApp {
                     self.chrome.show();
                 }
                 Err(error) => {
-                    self.session_status = format!("连接失败：{error}");
+                    self.session_status = crate::i18n::viewer::fmt_connect_failed(
+                        crate::i18n::lang(),
+                        &error.to_string(),
+                    );
                     self.show_chrome();
                 }
             }
@@ -1778,7 +1877,7 @@ impl ControllerApp {
             return;
         };
         let current = self.open_device().map_or(
-            Some("设备状态未知，请刷新后重试。"),
+            Some(crate::i18n::devices::devices_t(crate::i18n::lang()).blocked_status_unknown),
             |device| {
                 ui::devices::connection_blocked(
                     &device,
@@ -1863,7 +1962,7 @@ impl ControllerApp {
                         if strings.is_en {
                             format!("Link unavailable: {detail}")
                         } else {
-                            format!("链接无法使用：{detail}")
+                            crate::i18n::settings::fmt_link_unusable(crate::i18n::lang(), &detail)
                         }
                     }
                     intent::DeepLinkError::DeviceNotFound => {
@@ -2005,7 +2104,7 @@ impl ControllerApp {
             if strings.is_en {
                 "The new session will ask for control permission."
             } else {
-                "切换后的会话将申请远程控制权。"
+                crate::i18n::settings::settings_t(crate::i18n::lang()).switch_applies_control
             }
         } else {
             strings.switch_watch_note
@@ -2241,7 +2340,7 @@ impl ControllerApp {
                     "control-request",
                     notices::NoticeLevel::Warning,
                     notices::NoticeCode::ControlRequestFailed,
-                    "device not shared for control (no control permission / 无控制权限)",
+                    "device not shared for control (no control permission)",
                     None,
                 );
                 self.chrome.hold();
@@ -2840,7 +2939,9 @@ impl ControllerApp {
             let mode = self.session_mode;
             self.close_session();
             self.session_mode = mode;
-            self.session_status = "画面已结束".to_owned();
+            self.session_status = crate::i18n::settings::settings_t(crate::i18n::lang())
+                .viewer_ended_label
+                .to_owned();
             self.show_chrome();
             return;
         };
@@ -2991,6 +3092,7 @@ impl ControllerApp {
     ) {
         let ctx = ui.ctx().clone();
         self.sync_appearance(&ctx);
+        self.sync_language(&ctx);
         crate::native_fields::begin_frame(&ctx);
         crate::haptics::set_app_enabled(self.preferences.gesture_haptics);
         for on in crate::ui::settings::take_switch_toggles(&ctx) {
@@ -3154,7 +3256,7 @@ impl ControllerApp {
         if let Some(link_text) = self.selectable_link_fallback.clone() {
             let mut close_clicked = false;
             let mut recopy = false;
-            egui::Window::new(if language_en { "Copy link" } else { "复制链接" })
+            egui::Window::new(crate::i18n::settings::settings_t(crate::i18n::lang()).copy_link)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -3162,16 +3264,17 @@ impl ControllerApp {
                 .show(&ctx, |ui| {
                     let w = (ctx.viewport_rect().width() - 48.0).clamp(260.0, 380.0);
                     ui.set_width(w);
-                    ui.add(egui::Label::new(
-                        egui::RichText::new(if language_en {
-                            "System clipboard is unavailable. Long-press the full link below to select and copy:"
-                        } else {
-                            "系统剪贴板暂不可写。请长按下方完整链接进行选择复制："
-                        })
-                        .size(ui::theme::SMALL)
-                        .color(pal().text),
-                    )
-                    .wrap());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                crate::i18n::settings::settings_t(crate::i18n::lang())
+                                    .clipboard_unwritable_long_copy,
+                            )
+                            .size(ui::theme::SMALL)
+                            .color(pal().text),
+                        )
+                        .wrap(),
+                    );
                     let mut display_link = link_text.clone();
                     ui.add_sized(
                         [w, 140.0],
@@ -3184,7 +3287,10 @@ impl ControllerApp {
                         if ui
                             .add_sized(
                                 [140.0, 48.0],
-                                egui::Button::new(if language_en { "Retry copy" } else { "重试复制" }),
+                                egui::Button::new(
+                                    crate::i18n::settings::settings_t(crate::i18n::lang())
+                                        .retry_copy_label,
+                                ),
                             )
                             .clicked()
                         {
@@ -3193,7 +3299,9 @@ impl ControllerApp {
                         if ui
                             .add_sized(
                                 [120.0, 48.0],
-                                egui::Button::new(if language_en { "Close" } else { "关闭" }),
+                                egui::Button::new(
+                                    crate::i18n::sysmsg::sys_t(crate::i18n::lang()).close_label,
+                                ),
                             )
                             .clicked()
                         {
@@ -3206,7 +3314,9 @@ impl ControllerApp {
                     crate::intent::copy_link_feedback(&link_text)
                 {
                     self.selectable_link_fallback = None;
-                    self.copy_note = "链接已复制。".to_owned();
+                    self.copy_note = crate::i18n::sysmsg::sys_t(crate::i18n::lang())
+                        .link_copied
+                        .to_owned();
                 }
             }
             if close_clicked {
@@ -3362,21 +3472,21 @@ pub(crate) fn build_notice_items(
             let level_label = match n.level {
                 NoticeLevel::Info => {
                     if lang.is_zh() {
-                        "提示"
+                        crate::i18n::sysmsg::sys_t(crate::i18n::lang()).level_info
                     } else {
                         "Info"
                     }
                 }
                 NoticeLevel::Warning => {
                     if lang.is_zh() {
-                        "警告"
+                        crate::i18n::sysmsg::sys_t(crate::i18n::lang()).level_warning
                     } else {
                         "Warning"
                     }
                 }
                 NoticeLevel::Error => {
                     if lang.is_zh() {
-                        "错误"
+                        crate::i18n::sysmsg::sys_t(crate::i18n::lang()).level_error
                     } else {
                         "Error"
                     }
@@ -3393,9 +3503,21 @@ pub(crate) fn build_notice_items(
                     .action
                     .map(|a| session_actions::notice_action_label(a, lang))
                     .unwrap_or(""),
-                details_label: if lang.is_zh() { "详情" } else { "Details" },
-                collapse_label: if lang.is_zh() { "收起" } else { "Collapse" },
-                close_label: if lang.is_zh() { "关闭" } else { "Close" },
+                details_label: if lang.is_zh() {
+                    crate::i18n::sysmsg::sys_t(crate::i18n::lang()).detail_label
+                } else {
+                    "Details"
+                },
+                collapse_label: if lang.is_zh() {
+                    crate::i18n::sysmsg::sys_t(crate::i18n::lang()).collapse_label
+                } else {
+                    "Collapse"
+                },
+                close_label: if lang.is_zh() {
+                    crate::i18n::sysmsg::sys_t(crate::i18n::lang()).close_label
+                } else {
+                    "Close"
+                },
                 level_label,
             }
         })

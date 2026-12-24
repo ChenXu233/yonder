@@ -71,6 +71,23 @@ pub struct ViewerText {
     pub three_finger_keyboard: &'static str,
     pub double_tap_drag: &'static str,
     pub long_press_no_mouse: &'static str,
+    pub mic_up_active: &'static str,
+    pub mic_starting: &'static str,
+    pub mic_perm_pending: &'static str,
+    pub mic_muted_tap: &'static str,
+    pub control_resuming: &'static str,
+    pub status_not_connected: &'static str,
+    pub control_denied_short: &'static str,
+    pub control_tap_release: &'static str,
+    pub watch_tap_request_control: &'static str,
+    pub stream_recovering: &'static str,
+    pub not_connected_no_control: &'static str,
+    pub control_request_denied: &'static str,
+    pub screen_orientation: &'static str,
+    pub lock_landscape: &'static str,
+    pub lock_portrait: &'static str,
+    pub mouse_buttons_title: &'static str,
+    pub mouse_hold: &'static str,
 }
 
 pub const VIEWER_ZH: ViewerText = ViewerText {
@@ -132,6 +149,23 @@ pub const VIEWER_ZH: ViewerText = ViewerText {
     three_finger_keyboard: "三指轻点呼出/收起键盘",
     double_tap_drag: "双击拖动（无拖移锁定）",
     long_press_no_mouse: "长按不触发鼠标键",
+    mic_up_active: "麦克风上行中·点按关",
+    mic_starting: "麦克风开启中…",
+    mic_perm_pending: "麦克风待授权·取消",
+    mic_muted_tap: "已静音·点按取消",
+    control_resuming: "恢复中…",
+    status_not_connected: "未连接",
+    control_denied_short: "被拒",
+    control_tap_release: "控制中 · 点击交还",
+    watch_tap_request_control: "仅观看 · 申请控制",
+    stream_recovering: "传输恢复中…",
+    not_connected_no_control: "未连接 · 控制不可用",
+    control_request_denied: "控制权被拒",
+    screen_orientation: "屏幕方向",
+    lock_landscape: "锁定横屏",
+    lock_portrait: "锁定竖屏",
+    mouse_buttons_title: "鼠标键",
+    mouse_hold: "按住",
 };
 
 pub const VIEWER_EN: ViewerText = ViewerText {
@@ -193,6 +227,23 @@ pub const VIEWER_EN: ViewerText = ViewerText {
     three_finger_keyboard: "Three-finger tap to show or hide keyboard",
     double_tap_drag: "Double-tap and drag (no drag lock)",
     long_press_no_mouse: "Long press does not trigger mouse buttons",
+    mic_up_active: "Mic on (tap to turn off)",
+    mic_starting: "Starting microphone...",
+    mic_perm_pending: "Mic permission pending (tap to cancel)",
+    mic_muted_tap: "Muted (tap to unmute)",
+    control_resuming: "Resuming...",
+    status_not_connected: "Not connected",
+    control_denied_short: "Denied",
+    control_tap_release: "Controlling - tap to release",
+    watch_tap_request_control: "View only - request control",
+    stream_recovering: "Recovering stream...",
+    not_connected_no_control: "Not connected - control unavailable",
+    control_request_denied: "Control request denied",
+    screen_orientation: "Screen orientation",
+    lock_landscape: "Lock landscape",
+    lock_portrait: "Lock portrait",
+    mouse_buttons_title: "Mouse buttons",
+    mouse_hold: "Hold",
 };
 
 pub const fn viewer_t(lang: Lang) -> &'static ViewerText {
@@ -938,9 +989,26 @@ mod tests {
                 three_finger_keyboard,
                 double_tap_drag,
                 long_press_no_mouse,
+                mic_up_active,
+                mic_starting,
+                mic_perm_pending,
+                mic_muted_tap,
+                control_resuming,
+                status_not_connected,
+                control_denied_short,
+                control_tap_release,
+                watch_tap_request_control,
+                stream_recovering,
+                not_connected_no_control,
+                control_request_denied,
+                screen_orientation,
+                lock_landscape,
+                lock_portrait,
+                mouse_buttons_title,
+                mouse_hold,
             }
         );
-        assert_eq!(zh.len(), 58);
+        assert_eq!(zh.len(), 75);
         check_pair("ViewerText", &zh, &en);
         assert_eq!(VIEWER_ZH.zoom_detail, "2.5×");
         assert_eq!(VIEWER_EN.zoom_detail, "2.5x");
@@ -1331,5 +1399,56 @@ mod tests {
                 "EN a11y label contains button: {label}"
             );
         }
+    }
+}
+
+pub fn fmt_transferring_badge(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("传输中 {}", p0),
+        Lang::En => format!("Transferring {}", p0),
+    }
+}
+
+pub fn fmt_reset_zoom_ratio(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("{:.1}× 还原", p0),
+        Lang::En => format!("{:.1}x reset", p0),
+    }
+}
+
+pub fn fmt_downloading_pct(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("正在下载 {}%", p0),
+        Lang::En => format!("Downloading {}%", p0),
+    }
+}
+
+pub fn fmt_clipboard_files_summary(
+    lang: Lang,
+    p0: impl std::fmt::Display,
+    p1: impl std::fmt::Display,
+) -> String {
+    match lang {
+        Lang::Zh => format!("被控端剪贴板含 {} 项文件（约 {:.1} MB）", p0, p1),
+        Lang::En => format!("Host clipboard has {} files (about {:.1} MB)", p0, p1),
+    }
+}
+
+pub fn fmt_mic_status_line(
+    lang: Lang,
+    p0: impl std::fmt::Display,
+    p1: impl std::fmt::Display,
+    p2: impl std::fmt::Display,
+) -> String {
+    match lang {
+        Lang::Zh => format!("麦克风：{}{}{}", p0, p1, p2),
+        Lang::En => format!("Microphone: {}{}{}", p0, p1, p2),
+    }
+}
+
+pub fn fmt_mic_status_error(lang: Lang, p0: impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("麦克风状态：{}", p0),
+        Lang::En => format!("Microphone status: {}", p0),
     }
 }
