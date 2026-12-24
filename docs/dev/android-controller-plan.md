@@ -5,7 +5,7 @@
 > **读者**：Android 开发与测试人员
 > **上游材料**：[客户端接入边界](client-core-plan.md)、[Android 使用与构建](../../android/README.md)、[控制协议](../protocol/v2-design.md)
 > **相关规则**：[改动归属](../distro/ownership.md)、[界面语言](../i18n.md)、[开发约束](../../AGENT.md)
-> **交互改造状态**：`W-01`、`W-02`、`W-04`、`W-06` 已完成实现且最低验证层（宿主/arm64）全部通过并标 `已完成`；`W-05`、`W-08` 代码与宿主/arm64 验证已完成、因最低验证层含真机暂标 `阻塞`（外部设备条件）；其余工作包进度与提交 SHA 唯一以 [Android 交互改造 WBS](android-wbs.md) 为准。本仓库免 PR 流程：按逻辑类别分批提交，全部完成后 fast-forward 合入本地 `main`，未推送远端，不写“真机已通过”。
+> **交互改造状态**：`W-01`、`W-02`、`W-04`、`W-06` 已实现且最低验证层（宿主测试与 arm64 构建）通过，WBS 标 `已完成`；其余 10 个工作包（`W-03`、`W-05`、`W-07`～`W-14`）代码与宿主/arm64/Python 验证均已完成、因最低验证层含 ARM 真机/读屏等外部设备条件在 WBS 标 `阻塞`。全部实现按逻辑分类免 PR 分批提交并 fast-forward 合入本地 `main`（未推送远端、未执行真机验收不写真机通过）；进度、完整提交 SHA 与未执行真机场景唯一以 [Android 交互改造 WBS](android-wbs.md) 为准。各节“实现现状”描述当前 HEAD，历史问题背景交给 git。
 
 ## 目录
 
@@ -30,15 +30,15 @@ Android 只提供主控。协议与会话策略遵循[公共库边界](client-co
 
 输入归属分两类：**远端键盘输入**（向被控发送键鼠或文本，由 `RemoteEditor` 路径负责）与**本地文本输入**（登录凭据、服务器地址、数值设置、文件重命名等，由本地输入框负责）。系统输入法和外接键盘是两条独立输入来源。只有取得并持有控制权后才向远端发送键鼠与文本；退出、失焦、打开阻断面板或失去控制权时要清除远端按下状态；仅观看时不因打开面板、旋转或重连而取得控制权。具体当前交互见[输入说明](../../android/README.md#键鼠控制)。
 
-下面各节规定人体工程学目标规范。每节按“根因—规则—判据”组织：根因用函数名或模块链接定位以便回读源码，不记录易漂移的行号；规则写成可判条件；实现某一批规则时必须在同一分类提交内把 [Android 使用说明](../../android/README.md) 更新为新的 HEAD 行为，并同步本节开头的交互改造状态。
+下面各节规定人体工程学目标规范。每节按“实现现状—规则—判据”组织：实现现状对齐当前 HEAD 并指向源码模块与 [Android 使用说明](../../android/README.md)，规则写成可判条件；实现某一批规则时必须在同一分类提交内把 [Android 使用说明](../../android/README.md) 更新为 HEAD 行为，并同步本节开头的交互改造状态。
 
 ## 输入通道与释放规则
 
-### 当前根因
+### 实现现状
 
-- 触摸由 [android_input.rs](../../android/native/src/android_input.rs) 在 `NewEvents` 截获后经纯模块 `input_router.rs` 与 `TouchRouter` 转为 `WindowEvent` 送给 egui-winit，再由 [viewer.rs](../../android/native/src/ui/viewer.rs) 的 `drive()` 消费。egui-winit 把第一根手指镜像成主指针事件，`drive()` 用 `next_if` 在局部迭代器跳过镜像；`TouchRouter` 对主指取消补齐位移后的合成主键抬起与 `PointerGone` 清除 egui `pointer.down`，`drive()` 同步跳过该合成镜像以免触发远端移动或误放物理鼠标键。
-- `FLAG_CANCELED`（`0x20`）按目标触点单独取消，`ACTION_CANCEL` 取消全部触点；`ToolType::Palm` 掌心触点由 `TouchRouter` 拦截。仍待接入的输入分流项：`gesture.rs` 仍同时承担 `Trackpad` 与 `Direct`（W-07 拆离），`Source::Touchpad` 裸触点流与 `ToolType::Stylus` 的独立分流尚未落地（规则 1、2）。
-- 阻断门禁已收口到 `ControlChannel::input_blocked`（剪贴板/画笔阻断浮层）与 `android_input` 路由 `input_blocked` / `key_disposition`（外接键盘，工具面板打开时也启用）；浮层开关与工具面板开关经 `InputGateState` 边沿触发统一释放。共享层 `RemoteInput` 的心跳只覆盖键盘键、触摸与笔，不覆盖鼠标按键，因此鼠标按钮必须继续由显式释放路径兜底。
+- 输入在 [android_input.rs](../../android/native/src/android_input.rs) 的 `MotionEvent` 分支按四路物理来源分流（[input_router.rs](../../android/native/src/input_router.rs) `SourceGate`）：外接物理鼠标（`Source::Mouse`/`ToolType::Mouse`）走独立指针分支；`Source::Touchpad` 外接触控板流只发指针位置与滚轮不进手机触控板状态机；`ToolType::Stylus` 手写笔独立分流并抑制掌触（降级鼠标位置，不虚报压感）；屏幕手指按模式进入 `trackpad.rs` 或 `direct_touch.rs` 独立状态机。
+- 非鼠标触摸处理 `FLAG_CANCELED`（0x20）与 `ACTION_CANCEL`，`TouchRouter` 对主指取消补合成主键抬起与 `PointerGone` 清 `pointer.down`，`drive()` 跳过合成镜像；`ToolType::Palm` 掌心不进手势。
+- 远端输入门禁统一由 `ControlChannel::input_blocked` 与 `input_router::key_disposition` 约束触控/画布鼠标/外接物理键盘/软键盘/按键芯片；`held_mouse_buttons` 账本配合唯一 `release_remote_inputs()`（收集本地未发抬起并令 `down:false` 穿透权限/控制权门禁）覆盖失焦、阻断浮层边沿、模式切换、失权、断连与隔离进入。TalkBack 触摸探索隔离时手指触点在 `MotionEvent` 最前被 `motion_should_forward` 拦截且物理鼠标永不隔离。当前行为见 [android/README.md](../../android/README.md#键鼠控制)。
 
 ### 设计规则
 
@@ -62,12 +62,11 @@ Android 只提供主控。协议与会话策略遵循[公共库边界](client-co
 
 ## 软件触控板手势规范
 
-### 当前根因
+### 实现现状
 
-- `TAP_SLOP` 为 12 逻辑点且用起点直线距离，Trackpad `moved` 无 slop 死区即移动光标并发远端 `Move`：小于 slop 的挪动已经改变了光标，松手仍判轻点。
-- `drive()` 每帧只取一次 `Instant::now()` 且先处理完全部触摸事件再调用一次 `tick`，丢弃硬件 `eventTime()`：阈值附近的按压若与 tick 同帧会出现 `up` 判超时不发、`tick` 又发现状态已清空而双双不发的吞点击，或因卡顿把长按压算成零时长轻点。
-- 本地 `cursor` 初值固定 `(0.5,0.5)`，画面画本地箭头而采集画面内也可能有远端光标，出现双光标且本地估算位置未与采集端真实光标同步。
-- 单指双击拖动完全未实现；双指轻点右键因 `SmartZoom`（双指双击本地放大）竞争被延迟 280ms，引入 `PendingTap` 取消竞态。`drive()` 把落在 HUD 上的手指排除在 `down` 外却仍向其派发 `up`/`move`。
+- [trackpad.rs](../../android/native/src/ui/trackpad.rs) 已实现独立显式状态机（`Idle`、`TapPending`、`MoveOnly`、`SecondTapHold`、`Dragging`、`LongPressConsumed` 与 `last_tap`），与 `direct_touch.rs` 分离；推进使用 `MotionEvent.eventTime()` 确定性硬件时间序列，阈值按截止时刻推进。触控 slop、双击与长按超时经 JNI 读系统 `ViewConfiguration`（含用户自定义长按延迟）并按需刷新。
+- 单指轻点抬起即发（不等双击窗口，slop 内不向远端发移动，越 slop 首动补累计残差）、快速双击第二下按住拖（松开即停、无拖移锁定、不续接双击链）、长按仅本地淡出提示圈零鼠标键、双指轻点右键零延迟且与抬指顺序无关、双指平行滚动与捏合按手指数锁定、黑边起始触点不向远端发越界移动或点击。
+- Trackpad 开启采集端光标合成（`ControlChannel::sync_trackpad_cursor_policy`），本地触点圈即时反馈；`trackpad_sensitivity`/`trackpad_accel`/`trackpad_natural_scroll` 持久化于 `Preferences` 并提供设置项；三指轻点切键盘、2.5× 用面板缩放按钮、可选屏幕鼠标键小组件（左键显式按住且触控块在 `drive()` 前排除）。当前手势表见 [android/README.md](../../android/README.md#键鼠控制)。
 
 ### 参考规则来源
 
@@ -102,7 +101,7 @@ Android 只提供主控。协议与会话策略遵循[公共库边界](client-co
    - 三指轻点默认用于呼出/收起远端输入软键盘（与面板“键盘”按钮同一入口）；
    - 双指滚动方向提供“自然滚动方向（Mac 风格）”开关：默认 Windows 触控板方向（手指上滑内容下滚），开启后为 Mac 自然方向（内容朝手指方向移动），设置说明写明方向；
    - 可选可收起的屏幕鼠标键小组件（左/中/右键），左键提供显式“按住”态供特殊框选使用，作为双击拖之外的可选补偿，默认收起。
-8. **文档同步**：实施后同一 PR 更新 [android/README.md](../../android/README.md#键鼠控制) 的手势表与说明，去掉长按左键与 280ms 右键描述，保留旧行为测试同步改写。
+8. **文档同步**：手势实现的分类提交批次内同步更新 [android/README.md](../../android/README.md#键鼠控制) 的手势表与说明，并同步改写对应行为测试。
 
 ### 验收判据
 
@@ -111,9 +110,9 @@ Android 只提供主控。协议与会话策略遵循[公共库边界](client-co
 
 ## 直接触控规范
 
-### 当前根因与规则
+### 实现现状与规则
 
-- 当前 `Mode::Direct` 在 `down` 立即向远端发绝对 `Move`，未放大时超过 12pt 直接发 `LEFT_DOWN` 左键拖；放大时 180ms 内滑超 10pt 本地平移，超过 180ms 滑超 6pt 又转左键拖（靠 `armed_haptic` 分支交叉判断），长按 450ms 在 `tick` 里立即发右键而 `up` 在超时时又补发一次右键。分支交叉使“想平移画面还是拖窗口”难以预测，且共用 `gesture.rs` 的 `spent/dragging` 标志导致改 Trackpad 容易误伤 Direct。
+- **实现现状**：直接触控由独立的 [direct_touch.rs](../../android/native/src/ui/direct_touch.rs) 状态机实现（显式状态含 `PendingTap`/`LeftDrag`/`LocalPan`/`LongPressPending`/`Consumed`），与 Trackpad 状态机不共享内部标志；当前手势映射表见 [android/README.md](../../android/README.md#键鼠控制)。
 - **规则**：直接触控状态机独立实现，状态至少显式区分 `PendingTap`、`LeftDrag`、`LocalPan`、`LongPressPending`、`Consumed`，模式内规则固定并在 README 用一张表说清：
   1. 点在画面内按下即定位；未超 touch slop 且未触发长按就抬起发左键单击；
   2. 放大超过 1× 时，默认单指移动优先平移本地视野还是直接拖动远端，必须二选一并写清（推荐默认：放大时单指滑动平移视野、双击按住拖远端，或显式提供“锁定平移”开关，不在 180ms 前后突然切换语义）；
@@ -123,15 +122,11 @@ Android 只提供主控。协议与会话策略遵循[公共库边界](client-co
 
 ## 本地文本输入规范
 
-### 当前根因
+### 实现现状
 
-- 本地所有输入框共用 [FieldIme.java](../../android/native/java/FieldIme.java)（2×2px `alpha=0` 透明 `EditText`）与 [field_ime.rs](../../android/native/src/field_ime.rs) 桥，由提交 `9ebe6f01` 引入。所有字段被写死 `TYPE_CLASS_TEXT`、单行、`IME_ACTION_DONE`、`NO_EXTRACT_UI | NO_FULLSCREEN`，并设 `IMPORTANT_FOR_AUTOFILL_NO`；每次提交即 `s.clear()` 不同步真实文本与选区。
-- 密码框对输入法表现为普通文本（无密码 variation、无 `NO_PERSONALIZED_LEARNING`，可联想、纠错和学习）；数值框弹全字母键盘；服务器框无 URI 键盘布局且带自动纠错。
-- Enter/`performEditorAction` 不检查组字直接发 `enter`，egui 单行框失焦触发 `blur()` 清空草稿，`controls.rs` 密码行把 `lost_focus && Enter` 判为提交，可能拿截断密码直接登录；`finishComposingText` 把未上屏拼音字母作为正文 `text:` 提交。
-- 服务器和用户名按“完成”只失焦不跳下一框；`Tab` 未映射；用键盘收起键隐藏键盘后 `Box` 不一定失焦，`finish_frame` 只在换控件或光标位置移动时才重新 `showSoftInput`，原位置重点画弹不出键盘且下一次 Back 被吞。
-- 软键盘遮挡兜底函数 `ControllerApp::draw_active_screen` 内部自递归且全仓零调用，`inset_bottom_rect` 只被测试调用；winit 0.30.13 对 `ContentRectChanged`/`InsetsChanged` 只打印未实现告警不通知应用；egui 的 `safe_area` 只实现 iOS。遮挡值还用了 `Math.max` 叠加 `ime` inset，把长按粘贴气泡额外抬高；双 IME 通道（winit 对 `decorView` show/hide 与 `FieldIme` 对 `Box`）并存。
-- 自绘粘贴气泡只有 36dp 高的“粘贴/全选”，无复制/剪切/清空；`egui-winit` 在 Android 无 `arboard`，`ctx.copy_text` 只写进程内字符串（[intent.rs](../../android/native/src/intent.rs) 已有真正 JNI 写系统剪贴板的接口）；硬件 Ctrl+A/C/X、Shift 选择不完整；多行粘贴把换行静默变空格；`closed` 前提交事件在控件消费前先 `surrender_focus`；密码 `show_password` 登出不复位、egui undoer 保留密码明文快照。
-- `EditorInfo.IME_FLAG_NO_EXTRACT_UI` 被官方明确不推荐（语义不清，全屏下露出区域可能收不到触摸），应只用 `IME_FLAG_NO_FULLSCREEN` 并真机测试横屏提取。
+- 本地文本与数值输入由挂在 Activity 主窗口下的可见原生 `FieldOverlay.java` `EditText` 承载：Rust 侧 [native_fields.rs](../../android/native/src/native_fields.rs) 纯注册字段描述与 [overlay_bridge.rs](../../android/native/src/overlay_bridge.rs) 驱动原生框对齐与文本镜像（`textToken` 防用户输入期被旧 Rust 串覆盖）；隐藏透明 `FieldIme` 输入框与自绘粘贴气泡已退役。文本与选区主权归原生 `EditText`，自带手柄、系统浮动剪切/复制/粘贴菜单与放大镜；链接复制用 `intent::set_clipboard_text` 写系统剪贴板，失败弹可选中全文浮层。
+- 按字段类型配置键盘与属性：服务器框 URI 类禁纠错 + Next，用户名普通文本禁纠错 + Next，密码框密码变体 + `NO_PERSONALIZED_LEARNING` + Done 与眼睛切换 TransformationMethod（不改 `inputType`、保选区），数值框数字/小数键盘 + Done 与越界固定槽提示；组字未结束 Enter 只结束组字不提交登录，提交/Next/Done 前先 `pull_java_texts_now` 拉最新 Java 文本；收起键盘后原位置再点字段可重新弹键盘。
+- 单一 IMM 通道（`o.ime=None` 屏蔽 egui/winit 自动 IME，只由 `FieldOverlay` 控制 IMM）；[InsetsBridge.java](../../android/native/java/InsetsBridge.java) 推送 24 槽物理 px 快照（`ime`/`systemBars`/`cutout`/`systemGestures`/density/`fontScale` 等），表单页 `content_safe_rect` 与 `scroll_delta_to_reveal` 避让、Viewer `avoid_ime=false`。本地与远端输入互斥；Autofill 由 `AutofillCoordinator` 在真实密码登录成功且代次匹配后 `commit`（失败/取消 `cancel`、登出/重置 `reset`）；密码 `show_password` 在登出/回登录/登录成功/退后台强制复位并清撤销快照，`allowBackup=false` 由清单后处理强制。当前行为见 [android/README.md](../../android/README.md)。
 
 ### 设计规则
 
@@ -160,13 +155,11 @@ Android 只提供主控。协议与会话策略遵循[公共库边界](client-co
 
 ## 远端键盘与发送队列规范
 
-### 当前根因
+### 实现现状
 
-- [RemoteEditor.java](../../android/native/java/RemoteEditor.java) 的 `Direct` 直输仍是 `TYPE_TEXT_VARIATION_VISIBLE_PASSWORD`（`FieldIme` 修复了它而默认开启的直输没改），且键盘弹窗是模态 `Dialog`：`setCanceledOnTouchOutside` 使点远端画面只是关掉 Dialog，无法点远端下一个输入框。`Wrapper` 丢弃 `setComposingText` 和 `finishComposingText`，`commitText` 不更新底层文本也不提供上下文查询；`deleteSurroundingText` 忽略 `after` 且混淆码元/码点；`sendKeyEvent` 无条件 `return true` 吞掉非 DEL/ENTER 键；漏 `NUMPAD_ENTER`。直输路径未实现 README 声称的 4096 码元上限。
-- 键盘 Dialog 打开时 `editor.is_some()` 使输入路由窗口关闭，物理字母键落进没有 `TextWatcher` 的隐藏 `Editable` 而不发远端，外接键盘只剩退格和回车可用（具体路径待真机复核）。
-- `Segment` 整段工具栏的“退格”“回车”按钮直接向远端发退格/回车而不改本地草稿；空草稿 `send()` 发送 LF（向远端发回车）；`OnEditorActionListener` 双回调第二次进入空 `send()` 可能多发一个 LF；含 NUL/Backspace 字符静默拒发；本地框不掩码却作为输密码推荐模式；`text.length() > 32` 或非 ASCII 强制走剪贴板粘贴，导致 33 位以上纯 ASCII 长密码无剪贴板权限时拒发、有权限时覆盖远端剪贴板。4 个按钮固定 48dp 宽零间距挤压输入框，截断了“覆盖远端剪贴板”警告。
-- 直输非 ASCII 经 `Coalesce` 合并后走剪贴板 offer 约 150ms 后才发 Ctrl+V，而 `pages.rs` 的 Backspace/Enter 分支 `flush_typing` 后立即 `tap_key` 发远端，造成先删原文/先执行回车后粘出中文；`poll_editor` 在 `control.pasting()` 时直接 `return` 停止排空 Java 队列，粘贴后爆发集中处理，遇 `Chunk::Closed` 直接 return 丢掉排在后面的队列项。
-- `Coalesce` 草稿语义与文档相反：`Chunk::Closed` 反而 `flush_typing` 发送待发文字（README 写“关闭键盘时不发送草稿”），而 `stop_input`、失去控制权、`WindowFocused(false)` 又不清 `self.typing`，导致下次开键盘时把陈旧中文粘到远端。
+- `ControlChannel` 内实现统一有界串行键盘 FIFO：剪贴板文本严格按 offer → 等待窗口 → 一次 Ctrl+V → 沉降后出队，后续按键排在之后不插队；`pasting()` 期间持续排空 Java 消息入本地队列；`Coalesce::clear` 在用户取消/收起/切方式/失权/失焦/阻断时清空待发草稿不发送，释放类输入穿透门禁。
+- [RemoteEditor.java](../../android/native/java/RemoteEditor.java) 改为主窗口 `android.R.id.content` 下的**非模态底部输入条**（非 `Dialog`），`barBounds()` 供触控排除防穿透；键盘打开时可直接点击远端画面移动远端焦点继续打字，外接物理键盘按键经 `input_router::key_disposition` 单一路由发远端不重复；工具条显示模式/剪贴板/队列状态独立说明行，按钮热区 ≥48dp；静止时事件驱动唤醒重绘（`nativeEditorWake`），无固定 25ms 空转。
+- Direct 去掉默认 `VISIBLE_PASSWORD`、维护干净文本镜像按码点处理组字差量与 `deleteSurroundingText` 前后删除、支持 `NUMPAD_ENTER`、未处理键交 `super`、强制 4096 UTF-16 码元上限；Segment 空草稿禁用发送、序号去重防双回调、纯可打印 ASCII（含长密码）分段 HID 不占用剪贴板、密码模式掩码 + 眼睛与关闭复位，含控制字符给可见原因；按钮/提示文案由 `UiStrings` 双语渲染并可随 `prefs.language` 实时刷新（`setLanguageTag` → `refreshOpenDialogs` → `refresh_status_now`）。当前行为见 [android/README.md](../../android/README.md)。
 
 ### 设计规则
 
@@ -197,14 +190,13 @@ Android 只提供主控。协议与会话策略遵循[公共库边界](client-co
 
 ## 登录与凭据规范
 
-### 当前根因
+### 实现现状
 
-- 自签名证书正式版阻断：[net.rs](../../android/native/src/net.rs) 的 `server_config()` 在正式构建固定 `pinned_sha256=None`，仅信 Mozilla PEM 与系统根；只有编译特性 `local-test-tls` 且回环地址才临时探测 pin。默认自签名服务端在正式 APK 上 TLS 失败，界面没有指纹核对、探测信任或 CA 入口，也不持久化 pin（桌面端已有探测与“信任并继续”流程）。TLS 不受信失败经 `ApiFailure::network` 被笼统翻成“无法连接服务器”。
-- Keystore 身份死锁：Manifest 未关 `allowBackup`（默认 true）且无排除规则，换机备份会恢复 `identity.json` 但恢复不了 Keystore 私钥；`SavedIdentity` 在 `keyring=true` 时不校验私钥是否存在，`identity.key()` 报 `Android Keystore has no device key` 直接失败且永不重新生成，只能清应用数据。
-- 离线恢复死胡同与脏状态：设备列表不落盘，`start_restore` 网络不可达时 `Restored::Unreachable` 保留 token 却停在 `SignIn` 要求输密码，无免密“重试恢复”按钮也不自动重试，违背 `android/README.md` 的离线保留承诺。Keystore 读 token 失败时 `clear_token` 只改内存不落盘、静默无提示；若空 token 后续落盘，恢复报 `bearer token must not be empty` 又被归 `Unreachable` 保留坏 session，每次启动必报错。
-- 登录任务无出口与卡死：`start_login`/`start_restore` 丢弃 `JoinHandle`，超时串行最坏约 90s（注册 30s + 登录 30s + 列表 30s），界面无取消按钮且 SignIn 的 Back 不处理；`controls.rs` 的 busy 按钮画固定角度不含时间参数的静止圆弧且抹去“登录”文字；`poll()` 对 `restore_result`/`result`/`refresh_result` 用 `rx.try_recv().ok()` 吞掉 `Disconnected`，后台任务一旦 panic，`busy`/`restoring` 永久为 true（对比 `session_result` 已专门处理 `Disconnected`）。
-- 校验与错误：客户端只判非空，不复用共享 `Credentials::new` 与 `ServerConfig::new` 预校验；错误横幅条件插入在密码框与按钮之间，出现时报错块把登录按钮向下推，内容修改不清旧错误，错误统一拼 `{error:#}` 英文链；设备预注册非 2xx 丢弃服务端标准错误体只报 HTTP 状态码；深链解析错误写入 `login_error` 且登出不清，残留冒充登录错误。
-- 登出与 token：退出图标与刷新图标间距仅 4dp、纯图标无可见文字（触屏无 hover tooltip），无确认一点就登出；`sign_out` 只删本地 token 不调用现成的 `ServerApi::logout()` 吊销服务端会话；`session=None` 落盘后重启连服务器和用户名都无法预填（`prefill_sign_in` 只读 `session`）。运行期 `presence_loop` 对 401/403 也无限重试，界面只显示“上次同步的状态”并禁用连接，从不提示重新登录。`save_preferences` 注释承诺失败提示到 UI，实际只打 logcat；Keystore 不可用时 token/私钥明文降级存私有文件且允许备份，用户不知情。
+- 自签名证书信任：登录页「服务器证书与指纹」面板用共享 `probe_certificate` 探测规范化 origin 的完整 SHA-256、subject、issuer、UTC 有效期与根信任状态（握手验签照常、不发应用数据）；用户确认后才把 `规范化 origin -> sha256` 持久化进 `Preferences.certificate_pins`，`server_config` 传给 `ServerConfig::new`；登录前 pin 预检区分 `TlsUntrusted` 与 `PinChanged`，支持核对后更新或移除 pin，正式构建不启用 `local-test-tls`（详见 [android/README.md](../../android/README.md#自签名证书与指纹固定)）。
+- 登录/恢复任务持有句柄、`CancellationToken` 与代次：≥48dp 取消按钮与 SignIn Back 取消在途请求并递增代次丢弃迟到结果，`try_recv` 显式处理 `Disconnected` 复位 `busy`/`restoring` 并提示；busy 行真 `Spinner` + 阶段文案占固定高度。
+- Keystore 与 token 生命周期：device-key 缺失或读取失败自动重建写 Keystore、清旧 `device_id`/服务器绑定重新 `DEVICE_INIT` 并原子作废旧 token（后台 presence 并发不删共享新 token），Keystore 不可用回退私有文件并显式降级警告与「重置本机登录身份」；空/坏 token 立即清整个 `session` 并落盘（`SavedIdentity::load_for_account` 只读加载）；`allowBackup=false` 由打包后处理强制并 CI 断言。
+- 离线、预填与登出：独立持久化 `last_server`/`last_username`，设备列表非敏感缓存与同步时间落盘，`Unreachable` 提供免密重试（带一次退避）与密码登录入口、离线缓存列表；登出有确认并尽力调 `ServerApi::logout()` 吊销服务端会话、保留服务器/用户名；`presence_loop` 401/403 停止重试回登录页，深链错误独立提示字段不污染 `login_error`。
+- 字段预校验复用 `ServerConfig`/`Credentials` 规则，字段修改即清字段错，原生 `FieldOverlay` 用固定 supporting/error 槽替换显示而不推挤登录按钮；`save_preferences` 写盘失败推 `prefs-save` 持久警告并在成功保存后自动清除。
 - 说明：服务端 `totp_required` 仅在 `AdminAuth`（`/api/v2/admin/*` 管理控制台）检查管理员 MFA，普通登录、用户中心与设备列表（`AccountAuth`/`AnyAuth`）不要求 TOTP。Android 登录链路因此不增加普通登录 TOTP 框。
 
 ### 设计规则
@@ -234,12 +226,11 @@ Android 只提供主控。协议与会话策略遵循[公共库边界](client-co
 
 ## 系统返回与导航规范
 
-### 当前根因
+### 实现现状
 
-- `lib.rs` 的 `handle_back` 在 `SignIn` 和 `Devices` 分支是空操作；Android ≤12 下 winit 对 `KEYCODE_BACK` 返回 `InputStatus::Handled`（`Back` 映射 `BrowserBack`），平台默认退出被阻断，根页面按返回退不出去。注释误以为空处理就会交给平台。
-- Android 13+（targetSdk 35）默认走 `OnBackInvokedCallback`：AOSP `ViewRootImpl` 在把事件送入 `AInputQueue` 之前直接分发 Back 回调，App 未注册回调导致落到 `Activity` 默认回调直接 finish 整个 Activity。结果观看会话任意层（开面板、放大、连接中）一按返回就绕过 `handle_back` 所有分层直接杀会话。
-- 即使走到 `handle_back`，`ViewerState::back` 在 HUD 可见时只藏工具栏，在 HUD 已隐藏时返回 false 直接 `close_session()` 并关闭文件管理器——返回结果取决于看不见的 4 秒隐藏计时器。控制态下点画面不唤出工具栏（点击发给远端），唯一找回把手宽 26dp 紧贴右屏边系统返回手势热区，拉把手极易触发系统返回进而断开会话。
-- 其他不一致：先 `take()` 清零 `viewer_input.back` 再判断 `editor.is_some()`，极端同帧丢 Back；非观看页 `memory.focused()` 被滑块等非文本控件持有时第一次返回只失焦不导航；底部工具列返回图标在面板开着时连会话一起断开而顶栏/系统 Back 逐层关；子设置页 header 返回箭头直接退出整个设置而系统 Back 只关子页，且箭头返回不先提交草稿。
+- 统一返回决策为 [back.rs](../../android/native/src/back.rs) 纯函数 `compute_back`（覆盖 IME 收起标记、模态/弹层/深链确认、标注/局部手势、缩放还原、HUD 隐藏唤出、登录/数值草稿处理、Viewer 离开确认、根页退后台等 24 个优先级分支）与 `BackPreview` 预测性返回状态。
+- [BackBridge.java](../../android/native/java/BackBridge.java) 在高版本 API 内部隔离类中以 `OnBackInvokedCallback` 注册返回（不拦截 `KEYCODE_BACK`），回调把请求/完成/取消事件入线程安全队列并唤醒 Rust UI；Android 12 及以下未处理返回在输入队列显式退到后台。
+- 根页（登录/设备列表）无子层时执行 `moveTaskToBack`；Viewer 返回不直接断开会话（关局部覆盖层、唤出 HUD、还原缩放，最后才离开到设备详情），有活动文件传输时弹“继续后台 / 取消传输并退出”三按钮确认；设置子页 header 返回箭头与系统 Back 同走 `compute_back` 并按 `Id` 调 `force_commit_draft_id` 先提交数值草稿；非文本焦点不再吞返回，`poll_input` 与 `handle_back` 有同帧 IME 消费标记防穿透。当前行为见 [android/README.md](../../android/README.md)。
 
 ### 设计规则
 
@@ -264,15 +255,14 @@ Android 只提供主控。协议与会话策略遵循[公共库边界](client-co
 
 ## 窗口生命周期与深链规范
 
-### 当前根因
+### 实现现状
 
-- winit 0.30.13 对 `ContentRectChanged`、`InsetsChanged`、`SaveState`、`Destroy` 只打印未实现告警不通知应用，`set_fullscreen` 是空操作；egui `safe_area` 只实现 iOS，Android `safe_area_insets` 恒为 0。Manifest 无 `android:theme` 和 `styles.xml`，AOSP 对 targetSdk 35 默认主题落到带 ActionBar 的 `Theme_DeviceDefault_Light_DarkActionBar`（OEM 覆盖情况需真机核）。App 未调用 `WindowInsetsController` 隐藏系统栏，只有 `KEEP_SCREEN_ON`。
-- targetSdk 35 在 Android 15+ 默认强制 edge-to-edge（官方明确点名登录页为易遮挡页面），状态栏透明、三键导航栏默认 80% 不透明背景，`Configuration.screenWidthDp/HeightDp` 不再排除系统栏；而页面 margin 写死（顶 20 底 0）、工具列贴右边缘、缩放胶囊底边距底仅 11dp，横屏读数落在状态栏区域，`display_pixels` 用未扣系统栏安全区的 `content_rect()` 请求远端尺寸。
-- 旋转：`orientation="fullSensor"` 官方定义无视系统旋转锁（注释声称尊重锁定，实际尊重锁定的是 `fullUser`）；横竖屏宽高翻转触发 `start_connect` 内部先 `close_session()`：关文件管理器、释放控制权（空窗可能被他人抢）、重置缩放/面板/键盘再全量重连；长宽比小幅变化还重置本地缩放。
-- `config_changes` 漏 `uiMode`、`density`、`fontScale`、`locale`、`layoutDirection`、`colorMode`：改系统深色模式或字体大小会销毁重建 Activity 断会话，而 `ControllerApp` 没有 `Drop`，静态 runtime 上永不退出的 `presence_loop` 不被取消，Activity 每次重建就累积一个僵尸循环（旧会话/WebRTC/音频也缺析构兜底）。
-- 控制权恢复漏接：共享层传输恢复时把鼠标置为 `View` 并依赖 viewer 调 `StreamControlHandle::restore_input_control()`（桌面端已在播放流程调用），而 Android 全仓零调用，网络瞬断后控制权静默退成“观看中”且界面没有重新获取控制按钮；`session_mode` 只是本地标记却把 Watch/Control 锁死整场，拒绝原因被折叠为“观看中”且读数 4 秒随 HUD 消失。同时需核查会话内取权调用 `set_mouse_mode` 对共享 `device_preferences` 持久化的副作用。
-- 深链：默认 `launchMode="standard"`，只在启动读一次 `getIntent()` 无 `onNewIntent`；后台点 `yonder://` 叠开第二个 `NativeActivity`（两套会话/音频，争用同一偏好和 Keystore），`intent.rs` 用全局静态变量保存 Activity 裸指针被新实例覆盖，旧实例或上层销毁后剪贴板/SAF/音频经全局指针调 JNI 有异常或崩溃风险。`watch/<id>` 在设备未加载时不存 `pending_link` 导致观看意图丢失，设备不存在静默退回列表，空 `device_id` 静默改写全局画质落盘。
-- 后台与隐私：`KEEP_SCREEN_ON` 启动全局设置一次永不收回（登录/设置页也永不熄屏）；退后台只释放音频焦点不暂停远端播放；麦克风上行与静音在 Viewer 无常驻徽标（静音时状态文字仍可能显示“正在播放”）；无前台服务与通知，README 的“后台传输”在 Doze 下无保障且无进度通知。
+- 窗口外壳与 Insets：安装包主 Activity 为 `cool.cnb.yonder.YonderActivity`（继承 `NativeActivity`），`styles.xml` 的 `YonderTheme`（深色 `NoActionBar`）经 `Cargo.toml` `theme` 元数据与清单后处理写入，`allowBackup=false`、`hasCode=true`；`InsetsBridge` 在 decorView 安装 `OnApplyWindowInsetsListener` 与 API 30+ 动画回调推送 24 槽边距快照，`Layout` 安全区、HUD/胶囊位置与 `display_pixels` 均按 `content_safe_rect` 计算；`YonderActivity` 提供 `setWindowImmersive`/`setWindowKeepScreenOn`，Viewer 活跃沉浸与常亮由 `window_mode_plan` 边沿驱动（退出 Viewer 或非视频页收回）。
+- 旋转与配置连续性：`orientation` 为 `fullUser`(13) 尊重系统旋转锁，Viewer 面板提供内存态临时横/竖锁（`session_orientation_lock`/`orientation_choice`，离开会话恢复 13 不写持久偏好）；13 项 `config_changes`（含 `uiMode`/`density`/`fontScale`/`locale`/`layoutDirection`/`colorMode`）配合 `ADJUST_NOTHING` 使尺寸/字号/深色变化不重建 Activity；尺寸变化只做本地 letterbox/`constrain` 与 `sync_display_size`（`start_connect` 不挂载在尺寸变化路径上）。
+- 析构与任务属主：`Drop for ControllerApp` 取消并 abort `presence`/会话/认证任务、`release_remote_inputs`、关闭 `videos`（`hud_task` 用 `AbortTaskOnDrop` 跟随取消）、`file_manager.shutdown` 与视频/音频/传输 FGS 释放、原生覆盖层 `cleanup` 与无障碍桥 `detach`，清理窗口沉浸/常亮/方向锁与弱 Activity 引用；不写偏好盘也不 `block_on` 运行时。
+- 控制权状态与恢复：会话内经 `RestoreEpochGate`/`RestoreGate` 在满足焦点、首帧、非菜单/标注/sheet/IME 过渡与连接 epoch 门禁时调用 `restore_input_control_once`；会话内「申请控制」与「交还控制」走 `ControlChannel`/`suspend_control_session`（不覆盖 `device_preferences` 持久配置）并先释放远端按住键；Viewer 四态常驻控制胶囊（控制中/仅观看可申请/取权中/不可用原因+重试）配 `RefusalLatch` 不随 HUD 4 秒隐藏消失，并注册进 `Layout.capsules` 防穿透。
+- 深链与单实例：`launchMode=singleTask`，`YonderActivity.onNewIntent` 把非空深链入队，Rust 经 `intent::poll_deep_links` 消费、`decide_deep_link`/`route_deep_link` 决策；`devices_loaded_once` 与 `pending_link` 保证冷启动设备列表未就绪时延后补执行，`pending_link_switch`/`BackAction::CloseDeepLinkConfirm` 处理跨设备确认切换，深链解析错误写专属提示不污染 `login_error`；全局 Activity 引用改为弱 `GlobalRef` 加 `with_activity` 存活校验。
+- 后台与隐私：`KEEP_SCREEN_ON` 只在 Viewer 有活动视频且无覆盖遮挡时开启；退后台远端声音默认暂停（`background_audio` 默认 false 可开保留）并释放音频焦点，回前台恢复；Viewer 常驻可点击麦克风上行与静音徽标并复用权限机入口，`AudioUiStatus` 区分静音/暂停/异常/播放/空闲；活动文件传输由 `TransferFgController` 驱动 `TransferService` `dataSync` 前台服务（前台才新起、节流刷新、5.5h 预算主动停并提示、失败不阻塞传输）与完成/失败通知。当前行为见 [android/README.md](../../android/README.md)。
 
 ### 设计规则
 
@@ -291,34 +281,35 @@ Android 只提供主控。协议与会话策略遵循[公共库边界](client-co
 
 ## 文件剪贴板与权限反馈规范
 
-### 当前根因与规则
+### 实现现状与规则
 
-1. **文件页会话归属与删除确认**：文件页的选择、表单草稿与确认状态必须严格属于当前会话，不能跨设备或跨代次复用。
+1. **文件页会话归属与删除确认**：文件页的选择、表单草稿与确认状态严格属于当前会话，不跨设备或跨代次复用（`FilesPageState` 绑定 `device_id` 与代次，在 `close_session`/切设备/新 `FileManager` 时重置）。
    - **规则**：`FilesPageState` 绑定所属 `device_id` 与会话代次，在 `close_session`、切换目标设备、创建新 `FileManager` 时重置；删除确认使用固定位置的模态确认框（显示目标数量和代表文件名、固定宽度“取消”和“确认删除”按钮、位置不随文案改变），确认记录完整路径快照并在选择集任一变化或超时（如 5 秒）后立即解除；文件页返回先关闭新建/重命名表单，草稿不跨设备残留。
-2. **文件页布局、虚拟化与 SAF**：README 写“双栏”但实现为 640dp 窄列竖排远端/本机/任务，无行虚拟化导致几千文件卡顿；点文件夹名不进目录；取消任务紧挨暂停无确认；有活动任务回到 Viewer 无进度；本地文件上传主要依赖 `MANAGE_EXTERNAL_STORAGE` 全文件权限跳转。
+2. **文件页布局、虚拟化与 SAF**：当前文件页已实现宽屏真双栏（宽度 ≥840 或宽度 ≥720 且横屏）、窄屏“远端/本机/任务”三 Tab 与跨 Tab 常驻已选数/目标路径、行虚拟化（`show_rows`）、上传主入口 SAF 系统选择器（全文件权限移入进阶可选）与 Viewer 活动传输角标（详见 [android/README.md](../../android/README.md#文件传输)）。
    - **规则**：宽屏/横屏做真左右双栏（各自路径栏+滚动区+底部固定任务栏），窄竖屏用“远端/本机/任务”Tab + 常驻已选数与目标路径；列表行虚拟化；整行点名称进目录/预览，勾选热区 ≥48dp；取消任务二次确认或给撤销提示；Viewer 显示活动传输角标与完成/失败通知；上传手机文件默认走系统文件选择器（SAF `ACTION_OPEN_DOCUMENT` / 照片选择器，只授权选中 Uri），全目录浏览与 `MANAGE_EXTERNAL_STORAGE` 作为进阶可选项；修正 README 对当前实际布局的描述。
-3. **剪贴板卡片结构缺陷**：触发条件包含任意 `clipboard_note`；无右上角 X、`collapsible(false)`、无 `max_height` 和滚动，向上 pivot 生长，横屏多段信息非空时顶部按钮会被推出屏幕上沿；关闭按钮不清 `files_offer` 导致下次旧 offer 重弹；“拉取/关闭”是约 24dp 小按钮；Back 只隐藏卡片不取消下载，下载完成后不再显示导致进度与结果失联（释放与门禁问题见输入通道节）。
+3. **剪贴板卡片结构**：剪贴板浮层当前由 `ClipboardCardMode`（Expanded/Capsule）与卡片容器驱动（安全区约束、48dp 关闭与动作热区、Back Expanded 折 Capsule 而 Capsule 穿透且不打断远端输入，详见 [android/README.md](../../android/README.md#剪贴板)）。
    - **规则**：剪贴板卡片使用标准窗口或底部面板容器：右上角 48dp X、安全区内 `max_height`、内部 `ScrollArea`；offer、下载进度、错误、通知分独立条目；下载进行中默认折叠为不阻断远端触控的吸底进度胶囊（点击展开详情/取消），完成/失败发通知；明确区分“忽略本次文件 offer”和“最小化面板”；关闭同步清理对应状态；卡片最小化时下载结果可找回。
-4. **权限流程与结果回写**：麦克风在查被控能力前先弹录音权限；没有 `onRequestPermissionsResult` 结果处理，授权后提示“再点一次”并用红色错误样式显示；永久拒绝后仍重复同一提示且无去设置按钮。存储权限结果写进当前页不渲染的 `input_error`；Screens 页小窗/切屏失败也写 `input_error` 或只打 log，用户零反馈。
+4. **权限流程与结果回写**：权限请求当前统一经 `PermissionMachine`/`perm_bridge.rs` 先查被控能力与必要性再请求系统权限，挂起意图在授权或系统设置返回时自动完成一次；异步结果写入全局 `NoticeQueue`（详见 [android/README.md](../../android/README.md)「统一通知、权限反馈与设备列表状态」节）。
    - **规则**：请求权限前先检查被控端能力与必要性；记录挂起的用户意图（如 `pending_mic_enable`），在权限结果回调或权限状态轮询确认授权后自动完成原操作；等待授权用中性/琥珀提示；永久拒绝分支给“前往系统设置”按钮并处理返回后状态恢复；权限和异步操作结果统一写入**当前页面确实渲染的通知状态**（或全局通知队列）。
-5. **统一错误与通知机制**：当前 `input_error`、`settings_notice`、`clipboard_note` 等散落且部分永不过期，Viewer 错误塞进 10.5px 单行截断读数且 4 秒随 HUD 消失，原始英文 anyhow 链直接上屏。
-   - **规则**：建统一分级通知队列（info/warning/error + TTL + 动作按钮如“重试/去设置/查看详情”），权限、证书、控制权受阻等持续性原因做成常驻状态胶囊直至消除；原始技术错误链收进可展开“详情”，主文案用中文分类短句；设备列表空态区分加载中/离线无缓存/请求失败/真无设备，刷新成功同步更新设备数量与 `last_synced_at`，刷新加载指示不挤走刷新按钮位置，重试开始时清旧列表错误；纯图标按钮提供触屏可见的说明入口，被截断的详情值提供点击查看全文而非仅 hover tooltip。
+5. **统一错误与通知机制**：通知当前统一由 `NoticeQueue` 与 `ui/notices_ui.rs` 渲染（分级 `NoticeLevel`、TTL/持久条件项、动作分发、原始技术细节折叠进可展开“详情”；旧的 `input_error`/`clipboard_note`/`settings_notice` 散落字段已移除，`stop_input` 不清通知）。
+   - **规则**：建统一分级通知队列（info/warning/error + TTL + 动作按钮如“重试/去设置/查看详情”），权限、证书、控制权受阻等持续性原因做成常驻状态胶囊直至消除；原始技术错误链收进可展开“详情”，主文案用本地化分类短句（简中/英文）；设备列表空态区分加载中/离线无缓存/请求失败/真无设备，刷新成功同步更新设备数量与 `last_synced_at`，刷新加载指示不挤走刷新按钮位置，重试开始时清旧列表错误；纯图标按钮提供触屏可见的说明入口，被截断的详情值提供点击查看全文而非仅 hover tooltip。
 
 ## 视觉尺寸无障碍与国际化规范
 
-### 当前根因
+### 实现现状
 
-- 触控热区实测（`theme.rs`、[`layout.rs`](../../android/native/src/ui/layout.rs)、`annotation_ui.rs`、`field_ime.rs`）：全局 `CONTROL_HEIGHT=46`、观看顶栏返回 38×38、面板与快捷键行高 39（5 列约 45×39 且文字不裁剪）、收起把手宽 26、缩放胶囊高 38、粘贴气泡高 36、画笔工具多为 34dp 高、剪贴板小按钮约 24dp。违反官方触摸目标 ≥48×48dp 建议（[Android 无障碍](https://developer.android.com/guide/topics/ui/accessibility/views/apps-views)、[M3 Structure](https://m3.material.io/foundations/designing/structure)）。
-- 对比度按 WCAG 公式计算：禁用原因文字 `DISABLED`（`#5A5A5A`）在 `SURFACE` 上仅 **2.23:1**（最该读的原因最看不清）；白字配 `ACCENT`（`#009993`）仅 **3.51:1**（非粗体小字不达 4.5:1）；`menu_row` 选中底 `SELECTION` 与卡片底对比仅 1.64:1、`ACCENT` 对勾在选中底上仅 2.68:1（选中行文字不变色，单选状态难辨）。画笔色块和开关按钮状态弱、色名只靠 hover tooltip。
-- TalkBack 无障碍零节点：`Cargo.toml` 关 eframe 默认 features 未开 `accesskit`，且 eframe 0.36 在 `android-native-activity` 下开 `accesskit` 触发 `compile_error!`（要求 `android-game-activity`）；`widget_info` 无适配器消费。手势功能没有非手势替代动作，图标按钮描述缺失。
-- 系统字体缩放无效：winit `scale_factor` 只用 `density/160` 不含 `fontScale`，字号写死且出现 10.5/11/11.5 等小字，而 `fontScale` 变化不在 `config_changes` 导致改字体只断会话不改字号。强制 Dark 无浅色/跟随系统；文案全硬编码简体中文违反 `AGENT.md` 中英双语规则；CJK 只读 `/system/fonts/NotoSansCJK-Regular.ttc` 的 `index=0`（常为 JP 字形，插入首位连西文也受影响），失败全变豆腐块且缺 Bold 字重。
-- 触控震动：需核对自定义 `gesture_haptics` 开关与系统 `HAPTIC_FEEDBACK_ENABLED` 一并遵守，且 `HapticFeedbackConstants` 各常量有 API 级别下限（如 `VIRTUAL_KEY_RELEASE` 为 27、`CONFIRM`/`REJECT` 为 30、`TOGGLE_ON/OFF` 为 34）。
+- 触控热区：`theme::CONTROL_HEIGHT` 与关键行/返回/缩放胶囊均为 ≥48dp、把手 48×64、画笔色块 48×48 且按钮间距 ≥8dp（快捷键 `KEY_COLUMNS=3` 文字限宽裁剪），有四种分辨率几何断言 `all_touch_targets_48_and_gap_8`。
+- 对比度与色彩：`ThemePalette`（19 色 token，由 `contrast::DARK`/`LIGHT` 构造）与 `pal()` 全量替换硬编码颜色；主按钮用高对比 `primary_fill`（白字 ≥4.5:1）品牌 `accent` 仅装饰，禁用原因恒用 `MUTED`（≥4.5:1），选中对勾/边框与选中底门禁保证可辨，画笔色块带色名与高对比对勾（不依赖 hover tooltip）。
+- 无障碍（不依赖 `accesskit`）：自研 `A11yOverlayView` + [a11y.rs](../../android/native/src/a11y.rs) + `a11y_core.rs` 虚拟节点树：稳定虚拟 id、屏幕物理 px bounds、密码脱敏、原生 `FieldOverlay` 可见 `EditText` 不重复暴露、label 不含“按钮”；`ACTION_CLICK` 经 `ClickLatch` → egui `FAKE_PRIMARY_CLICKED` 触发原控件同一 `.clicked()` handler 不注假 `PointerButton`；Custom 13 项与 Viewer「无障碍动作」面板（3 列 48dp 高/8dp 间距，无控制权禁用输入项并显示原因）共用 `run_a11y_custom_action`；`ACTION_CLICK` 与面板双击释放清理完备；TalkBack 触摸探索默认隔离远端触点（`prefs.allow_remote_touch_with_a11y` 默认 false）且进入沿单次释放全部远端输入、物理鼠标永不隔离（详见 [android/README.md](../../android/README.md)「无障碍」节）。
+- 字体缩放与主题：`fontScale` 从 `InsetsBridge` 槽 21 读取并按 `metrics::scaled_font_size` 缩放 TextStyle 字号（基准 13/16/26pt，最小 ≥12pt，`zoom_factor` 恒 1.0），弹性行高与上下堆叠在 `fontScale > 1.25` 或窄屏启用；`prefs.theme` 提供跟随系统/深色/浅色三选一（默认跟随系统，入 `anything` 保存不重连），`sync_appearance` 按 `fontScale` 与 500ms 节流 `uiMode` 实时应用 `DARK`/`LIGHT` 调色板。
+- 字体与国际化：编译内嵌 `android/native/fonts/` 的 `NotoSansSC-Regular.ttf`/`Bold.ttf` 子集（`src/fonts.rs` `include_bytes!`，不依赖系统 TTC index 0；`Proportional` 西文在前 `noto-sc` 末尾、`Monospace` Hack 首位后接 `noto-sc`、`Strong` 族用 Bold 子集，9 处 `.strong()` 配套 Bold family）；文案抽至纯 `std` `src/i18n/` 六模块与 `login_strings` 及 Java `UiStrings`，`prefs.language`（`system`/`zh-CN`/`en`）入 `anything` 保存链且只保存不重连，`sync_language` 按顺序同步本地、core 与 Java（同 `REMOTE_CLASS` loader 的 `UiStrings`）语言；19 个核心文件非测试非日志代码中文硬编码字符串字面量为 0，业务比较只认协议码或枚举（`online`/`offline`、`TaskState`、`PadMouseKind`）。
+- 触控震动：`haptics.rs` 按 API 常量下限逐级回退、`flags=0`，同时受 App `gesture_haptics`、View 震动开关与系统 `HAPTIC_FEEDBACK_ENABLED` 三层门禁，连续移动/滚动零震动、开关切换给 `ToggleOn`/`ToggleOff`。
 
 ### 设计规则（阈值与验收值）
 
 1. **触控目标**：所有触摸交互元素可点热区 ≥**48×48dp**（可视图标可 24dp，用容器和 padding 补足），相邻目标净间距通常 ≥**8dp**；精确鼠标/触控笔指针目标 ≥**44×44dp**。快捷键与画质选项改 3–4 列多行不挤 5 列，chip 文字按矩形裁剪；把手、胶囊、画笔工具条、气泡按钮、小窗按钮全部达标；设置类 `menu_row`/`switch_row` 现有达标尺寸保留。
 2. **对比度与状态线索**：普通文字与背景对比 ≥**4.5:1**、大字/粗体 ≥3:1、图标与状态指示 ≥**3:1**；禁用行只弱化标题/图标，右侧“为什么不能用”的原因文字保持 ≥4.5:1（如用 `MUTED`）；`ACCENT` 主按钮加深填充或改深字使白字 ≥4.5:1，选中行文字与对勾用高对比浅色；状态不只靠颜色区分（同时用文字/图标/对勾），画笔给当前颜色名和选中标记，开关用标准开关样式；浮层文字放在不透明底衬上防止远端白底画面拉低对比。
-3. **字体与主题**：通过 JNI 读取 `Configuration.fontScale` 应用到 egui 字号/缩放与行高（同时纳入配置变更处理或在线响应），消除 10–11px 微小正文，容器高度允许随大字号换行伸缩、热区仍 ≥48dp；提供浅色/跟随系统（本地页面至少支持）与深色选项；打包简体中文 SC 子集 Regular 与 Bold 字体放 `assets` 保证任何 ROM 简中字形正确且有真粗体，西文与中文回退顺序合理（西文优先用清晰西文字形），不依赖单一系统 TTC 路径和 index 0。
+3. **字体与主题**：通过 JNI 读取 `Configuration.fontScale` 应用到 egui 字号/缩放与行高（同时纳入配置变更处理或在线响应），消除 10–11px 微小正文，容器高度允许随大字号换行伸缩、热区仍 ≥48dp；提供浅色/跟随系统（本地页面至少支持）与深色选项；随包内嵌简体中文 SC 子集 Regular 与 Bold 字体（存放于 `android/native/fonts/` 并由 `src/fonts.rs` 编译期 `include_bytes!` 内嵌，附 OFL 许可）保证任何 ROM 简中字形正确且有真粗体，西文与中文回退顺序合理（西文优先用清晰西文字形），不依赖单一系统 TTC 路径和 index 0。
 4. **国际化**：遵循 `AGENT.md` 与 [界面语言](../i18n.md) 约定，用户可见新文案同步提供简体中文与英文；业务判断用枚举/错误码/协议 reason，不解析翻译后的字符串（逐步把存量硬编码中文与 Java 原生按钮文案抽入资源表，支持跟随系统语言）。
 5. **无障碍**：本地控件对用户辅助服务可见、可操作、有唯一且表达动作的 `contentDescription`（不含“按钮”二字，如“显示密码/隐藏密码”动态切换，“连接 客厅电脑”而非重复“连接”）。在 egui 壳下短期挂自定义 `AccessibilityNodeProvider` 或语义覆盖 View 暴露节点，中期评估原生 UI 壳或 `android-game-activity` + AccessKit；为拖放/多指/长按手势提供 `addAccessibilityAction` 或无障碍菜单替代动作（放大、缩小、复位、左/右键、双击、呼出键盘、Esc/Tab 等），与手势调用同一内部函数；TalkBack 触摸探索开启时隔离“浏览本地控件”与“远控直通触控”，避免盲人滑屏浏览时远端鼠标乱飞。自定义 View/控件把 `DPAD_CENTER` 与点击/`ImeAction` 一致处理（不单独映射成远端 Enter）。
 6. **触觉反馈**：使用 `View.performHapticFeedback` + `HapticFeedbackConstants`（无需 `VIBRATE` 权限），同时检查系统 `HAPTIC_FEEDBACK_ENABLED` 与 App 内“震动反馈”开关；绝不使用忽略系统设置的标志；按 API 级别判断常量可用性（低版本跳过或退到已有低版本语义常量）；遵守“少即是多”，连续移动/滚动不震，单击极轻反馈，长按/拖拽阈值确认一次反馈，开关切换在 API 34+ 用 `TOGGLE_ON/OFF`，不用长波形嗡嗡震动模拟按键。
@@ -335,7 +326,7 @@ Android 只提供主控。协议与会话策略遵循[公共库边界](client-co
 | ARM 手机或平板真机（模拟器限制见下） | 下列场景在具体系统版本、导航模式、ROM 与输入法下的实测记录 | 未测设备与未测输入法的兼容性；仅观看测试不能证明控制释放 |
 
 - **模拟器构建限制**：x86_64 AV1 解码内核的非 PIC 汇编限制见 [Android 构建说明](../../android/README.md#构建)，不能把“Windows 模拟器未跑”写成通过，也不能绕过 NDK 环境裸跑交叉 `cargo build`。真机回归优先使用 ARM 真机；无连接设备时结果只记到“宿主机测试 + arm64 构建通过”，真机项明确标未执行。
-- **设备结果记录**：按 [Android 主控说明](../../android/README.md#主机测试) 与 `ownership.md` 要求，把真机测试执行的设备型号、Android 版本、导航方式、输入法、对端版本和结果记入对应 CNB Issue 或 PR 描述，未执行的测试不记为通过。
+- **设备结果记录**：按 [Android 主控说明](../../android/README.md#主机测试) 与 `ownership.md` 要求，把真机测试执行的设备型号、Android 版本、导航方式、输入法、对端版本和结果记入对应提交说明或 CNB Issue/PR（免 PR 本地流程记入对应提交说明与 WBS 备注），未执行的测试不记为通过。
 
 ## 设备回归
 

@@ -339,10 +339,10 @@ paths = [
   "android/native/tools/ui-preview/src/main.rs",
   "docs/dev/android-controller-plan.md",
 ]
-include = "Android 被控声音播放与手机麦克风上行/被控麦克风监听、多屏与画中画/摄像头查看与参数/显示与虚拟屏及超级屏拓扑、FILE v2 双栏文件传输与 SAF/MediaStore 存储适配、图片与文件列表剪贴板、共享状态机驱动的协作画笔、内置锐化/滤镜/准星/网格模块、10-bit HEVC 与 4:4:4 无损解码声明和色彩映射、扩展设置与相关测试；观看页本地画面缩放平移（ui/viewport.rs）、双指智能识别/短按拖拽/双击缩放与轻震动反馈（ui/gesture.rs、haptics.rs）及「操作」面板缩放与手势开关；触控板长按不触发左键也不补单击、未移动轻点不强发位置移动、黑边起始触点整段不发送远端移动或点击（off_picture 与长按消费分离）、第 1 指移动取消双指轻点资格、直接触控拖拽目标 Move 先于 LEFT_DOWN；统一远端输入释放与鼠标按键账本（held_mouse_buttons），阻断浮层进出、缩放还原/档位变更、模式切换、切屏、失焦/失权/断开统一释放且 down:false 穿透控制权与权限门禁；文件页状态绑定会话设备 ID 与代次（关闭/切设备/重连/新 FileManager 全量重置），删除改固定位置路径快照模态确认（选择变化或 5 秒超时解除、双语新文案），文件页返回统一先关确认/表单草稿再导航。"
-exclude = "手机摄像头推流给被控桌面（协议 SessionBody 无此上行消息类型）、Windows DLL 与子进程插件宿主及私有插件 ABI、共享 crates/ 与 src/ 通用逻辑修改、其他平台代码。"
+include = "Android 主控完整会话能力与内置画面工具（早期主体与输入释放收口）：被控声音播放与麦克风上行/监听、多屏/画中画/摄像头/显示与超级屏拓扑、FILE v2 文件传输与 SAF/MediaStore 适配、图片与文件剪贴板、协作画笔、锐化/滤镜/准星/网格、10-bit HEVC 与 4:4:4 解码声明和色彩映射、扩展设置；本地视口缩放平移与手势开关、触控板/Direct 早期合并手势中的文件会话绑定与删除确认；W-01 释放与文件会话加固（b9e8bc12）统一释放与 held_mouse_buttons 账本、阻断浮层/模式切换/缩放还原/失焦/失权/断开统一释放且 down:false 穿透门禁、文件页绑定会话设备 ID 与代次并在变更时全量重置、删除固定位置路径快照确认（选择变化或 5 秒超时解除）与文件页返回顺序；测试稳定化（f4d5a28a）使文件页模态测试等布局稳定再点。"
+exclude = "手机摄像头推流给被控桌面（协议无此上行消息类型）、Windows DLL 与子进程插件宿主及私有插件 ABI、共享 crates/ 与 src/ 通用逻辑修改（本批次共享层零改动）、独立触控板/Direct 状态机重写（归 YD-011）与统一触控取消细化（归 YD-007）。"
 reason = "依赖 Android 生命周期、NDK MediaCodec 与 JNI/DEX 类加载、farwing-audio 原生播放与采集后端、MediaStore/SAF 及运行时权限等平台接口；上游 Farwing 不维护本仓库的 android/ 主控工程，按 ownership.md §1 第 2 类与 §3 归核心代码 fork-core（延续 YD-004）。"
-verify = "host-preview 全量 cargo test（286 项通过，含触控板长按无按键与首点无中心 Move、黑边滑隔离、副指取消不丢拖拽释放、真实 RemoteInput/StreamControlHandle 释放穿透与打断 fuzz 后线端掩码归零并恢复成对轻点、文件页跨设备/代次零残留、同数量换选与 5 秒超时解除删除确认、固定按钮位置与统一返回顺序测试）与 cargo apk build --lib --target aarch64-linux-android（arm64 交叉编译、javac/D8、链接、打包对齐与签名）通过；当前无连接 ARM 真机，触控手感、外接键鼠与取消分发、文件删除弹窗实机触控、音频与多屏交互未在真机执行。"
+verify = "最终 HEAD 宿主 host-preview 全量 cargo test --locked 连续多轮 797 passed, 0 failed（零 flaky），默认 cargo check --locked --lib 0 farwing-android warning，独立 tools/ui-preview cargo check --locked 保持 32 个既有 warning（0 新增），arm64 debug cargo apk（local-test-tls 关闭）与默认 scripts/ci/android_manifest.py --profile dev（不传 --classes-dex）后处理通过且根 classes.dex 与 .so 内嵌 DEX 逐字节一致，Python 四模块 unittest 31 项 OK（0 skipped），rustfmt 1.96 --check 与 git diff --check 干净。YD-006 范围内测试覆盖触控板长按无按键、首点无中心 Move、黑边隔离、副指取消、真实 RemoteInput/StreamControlHandle 释放穿透与随机打断 fuzz 后线端掩码归零恢复成对轻点、文件页跨设备/代次零残留、删除确认同数量换选与 5 秒超时解除；真机验收矩阵未执行（未在真机执行对应场景）：触控手感、外接键鼠与文件弹窗实机触控、音频与多屏交互未在真机执行。"
 
 [[patch]]
 id = "YD-007"
@@ -360,14 +360,14 @@ paths = [
   "android/native/src/pages.rs",
   "android/native/src/ui/viewer.rs",
 ]
-include = "非鼠标触摸分支读取 flags 的 FLAG_CANCELED（0x20）：ACTION_CANCEL 取消全部触点，单指 POINTER_UP 带 0x20 仅取消目标指；主指取消补齐位移超过 max_click_dist 的合成主键抬起与 PointerGone 以清除 egui pointer.down 残留，drive() 同步跳过该合成镜像从而不移动远端光标、不误放同时按住的外接鼠标左键、不产生本地或远端点击；ToolType::Palm 触点不进入手势；ControlChannel::input_blocked 与输入路由 key_disposition 统一门禁覆盖触控、画布鼠标、外接物理键盘、软键盘与按键芯片，剪贴板/画笔硬阻断与工具面板分别收口，释放全部穿透；README 行为同步。"
-exclude = "Trackpad/Direct 完整状态机重写与硬件 eventTime 推进（归 W-07/YD-011）、返回栈重构（W-03/YD-008）、远端键盘队列（W-08/YD-012）、Source::Touchpad 裸触点流与 Stylus 独立分流。"
+include = "统一触控取消与浮层输入门禁（W-02）：非鼠标触摸分支读取 FLAG_CANCELED（0x20）与 ACTION_CANCEL（单指 POINTER_UP 带 0x20 只取消目标指），主指取消补齐合成主键抬起与 PointerGone 清 egui pointer.down 且 drive() 同步跳过该合成镜像（不误移光标、不误放外接鼠标左键、不产生本地/远端点击）；ToolType::Palm 触点不进手势；ControlChannel::input_blocked 与 input_router key_disposition 统一门禁覆盖触控/画布鼠标/外接物理键盘/软键盘/按键芯片，剪贴板/画笔硬阻断与工具面板分路收口，释放全部穿透。"
+exclude = "软件触控板与直接触控完整独立状态机（归 YD-011）、统一返回状态机（归 YD-008）、远端键盘队列语义（归 YD-012）与非模态底部输入条 UI 收口（归 YD-013）。"
 reason = "触摸取消标志、egui-winit 镜像补齐与 Android 输入路由门禁均绑定 NativeActivity 输入队列与 Android 主控 egui 视图，上游不维护本仓库 android/ 主控工程，按 ownership.md 归 fork-core。"
-verify = "host-preview 全量 cargo test 298 项通过（含真实 Session/ControlChannel 门禁释放穿透、0x20 与 ACTION_CANCEL 单指/多指序列、1.0/2.75 像素比镜像下 pointer.any_down 复位、HUD 按钮取消不点击、取消不误放物理鼠标左键、24 轮随机多指/取消/浮层打断后 any_down 与远端键鼠零残留并恢复成对轻点）；默认特性 cargo check 与 arm64 cargo apk build --lib --target aarch64-linux-android 退出码 0；当前无连接 ARM 真机，掌触拒绝与实体外接键盘实机未执行。"
+verify = "最终 HEAD 宿主 host-preview 全量 cargo test --locked 连续多轮 797 passed, 0 failed（零 flaky），默认 cargo check --locked --lib 0 farwing-android warning，独立 tools/ui-preview cargo check --locked 保持 32 个既有 warning（0 新增），arm64 debug cargo apk（local-test-tls 关闭）与默认 scripts/ci/android_manifest.py --profile dev（不传 --classes-dex）后处理通过且根 classes.dex 与 .so 内嵌 DEX 逐字节一致，Python 四模块 unittest 31 项 OK（0 skipped），rustfmt 1.96 --check 与 git diff --check 干净。包含 0x20 与 ACTION_CANCEL 单/多指序列、主指取消后 pointer.any_down 复位、HUD 取消不点击、取消不误放物理鼠标左键及 24 轮随机多指/取消/浮层打断后 any_down 与远端键鼠零残留恢复成对轻点等测试；真机验收矩阵未执行（未在真机执行对应场景）：掌触拒绝与实体外接键盘实机未执行。"
 
 [[patch]]
 id = "YD-018"
-title = "Android 内置简中 SC 子集字体资产与生成校验"
+title = "Android 文件 IA/SAF、简中字体/主题/fontScale、国际化与 TalkBack 无障碍（W-14）"
 layer = "fork-core"
 status = "downstream-only"
 source_commits = [
@@ -437,10 +437,10 @@ paths = [
   "android/native/src/w14_p4_tests.rs",
   "android/native/tools/ui-preview/src/main.rs",
 ]
-include = "内置 Noto Sans SC 静态 Regular（usWeightClass 400）与 Bold（700）TrueType 子集字体及 OFL 许可证，覆盖全部 6763 个 GB2312 汉字、符号行、常用西文/箭头/符号/假名与当前源码全部 BMP 非 ASCII 字符；附固定源 SHA-256 与固定 head.modified 的可复现子集脚本与覆盖/字重/许可证/体积测试，THIRD_PARTY_NOTICES 追加完整 OFL 文本。；Java UiStrings 双语资源类（49 组中英成对、语言标签覆盖与系统 Locale 回退、英文分支零非 ASCII）与 RemoteEditor 界面文案抽离（localErrorKind 枚举键、refreshStrings/refreshOpenDialogs 保正文选区掩码，JNI 签名与协议码不变）。"
-exclude = "lib.rs 运行时字体加载与西文优先回退顺序、fontScale 字体缩放与浅色主题接入、Rust 侧全量 i18n 资源表与 language 偏好、A11y 无障碍桥、SAF 默认上传与文件双栏（归 W-14 后续集成提交后追加来源）。"
-reason = "字体内嵌进 Android 核心原生库以保证任意 ROM 简中字形（非 JP index 0）与真粗体，属 Android 主控核心 UI 资产；上游不维护本仓库 Android 主控包，故 downstream-only。"
-verify = "python -B -m unittest scripts.ci.test_subset_android_fonts 4 项通过（GB2312 6763 汉字完整、源码 BMP 非 ASCII 全覆盖、TrueType glyf 非 TTC/CFF、400/700 字重与粗体位正确、版权/OFL 字段保留、每字体 <2.5MiB）；连续两次生成 SHA-256 完全一致；CI 字体检查步骤已配置；UiStrings/RemoteEditor 通过 javac --release 8 与 D8 --min-api 28 及 javap 签名核对，arm64 cargo apk 构建产出含 UiStrings/RemoteEditor/YonderActivity 的 classes.dex；运行时字体加载与真机语言切换待后续验证。"
+include = "W-14 全量及前置纯核心/资产：① 文件与 SAF：NotoSansSC Regular/Bold 子集字体与 OFL/可复现生成脚本（GB2312 6763 字覆盖），BridgeActivity SAF 选择器（PathClassLoader）与 saf_plan 决策/saf_upload 编排、.saf-staging 暂存与受限清理（>24h 启动扫描、任务引用释放清理）、FileManager 终态事件/TaskState 枚举与取消二次确认、files_layout_mode 宽屏双栏+底部任务栏与窄屏三 Tab 跨 Tab 常驻已选/目标路径、show_rows 虚拟化、独立 48dp 勾选与点名称分离、上传主入口 SAF 与 MANAGE_EXTERNAL_STORAGE 进阶可选、完成/失败通知跳任务 Tab；② 字体/主题/缩放：src/fonts.rs 内嵌 SC Regular/Bold 子集（Proportional 西文在前 noto-sc 末尾、Monospace Hack 后接、Strong 真 Bold 族绑定 9 处 .strong()），prefs.theme 三选一与 settings_t 外观组、theme::apply/resolve_dark/同步缓存键（zoom_factor 恒 1.0、scaled_font_size 最小 ≥12pt、uiMode 500ms 节流）与 menu/switch/nav/submit 弹性堆叠行高；③ i18n：src/i18n/ 六模块词条与 viewer/panels/session/annotation/capsule/a11y 表（扩充后 EN 纯 ASCII、ZH/EN 对齐测试）、prefs.language 三选一保存不重连、sync_language 顺序同步本地/core/Java（ensure_remote_class 同 loader 加载 UiStrings 先 setLanguageTag 再 refreshOpenDialogs + PENDING_LANG_TAG + refresh_status_now）、19 个核心文件非测试非日志代码 CJK 字面量为 0（扫描白名单 0），中文业务比较清零（online/offline 码、TaskState、PadMouseKind 枚举）；④ 无障碍：a11y_core.rs（14 测核心）与 a11y.rs/A11yOverlayView.java/A11ySnapshotCodec.java 集成，稳定虚拟 id/屏幕 px bounds/密码脱敏/原生 EditText 跳过重复节点，ClickLatch → egui FAKE_PRIMARY_CLICKED 单次消费零假指针，Custom 13 项与 Viewer「无障碍动作」面板共用 run_a11y_custom_action，双击 80ms PendingTimedActions 与释放清 pending，prefs.allow_remote_touch_with_a11y 触摸探索隔离单次 release 且 android_input MotionEvent 最前 motion_should_forward 拦截触点、物理鼠标不隔离，UiStrings/RemoteEditor 双语抽取与 prefs/全 UI 文案表同步。"
+exclude = "Manifest 清单后处理与 DEX 解析打包脚本（归 YD-019）、返回栈 compute_back/BackBridge（归 YD-008）、键盘 FIFO 队列本身（归 YD-012）、权限状态机基础（归 YD-016）、对比度与 FGS 基础核心（归 YD-017）。"
+reason = "Android 主控平台字体/SAF/Insets/IME/无障碍节点与多语言 UI 策略均绑定 Android 平台与本仓库 Android 主控工程，上游 Farwing 不维护该 Android 主控工程，按 ownership.md §1 第 2 类归 fork-core downstream-only。"
+verify = "最终 HEAD 宿主 host-preview 全量 cargo test --locked 连续多轮 797 passed, 0 failed（零 flaky），默认 cargo check --locked --lib 0 farwing-android warning，独立 tools/ui-preview cargo check --locked 保持 32 个既有 warning（0 新增），arm64 debug cargo apk（local-test-tls 关闭）与默认 scripts/ci/android_manifest.py --profile dev（不传 --classes-dex）后处理通过且根 classes.dex 与 .so 内嵌 DEX 逐字节一致，Python 四模块 unittest 31 项 OK（0 skipped），rustfmt 1.96 --check 与 git diff --check 干净。w14_p1/p2/p3/p4_tests（合计覆盖 SAF 计划与清理、双栏布局与虚拟化、字体 charmap 与 Bold 族、主题/fontScale WCAG 与弹性矩形、语言解析/保存不重连/同 loader 源码顺序、无假指针 egui 帧点击同源与隔离单次释放、双击释放清理与 Custom/面板同源）及 i18n/fonts 表测试全过；字体子集 4 项与跨语言 A11ySnapshotCodec fuzz 通过。正式 release 端到端（build_android_apks.py 默认构建+postprocess_release_manifest 重签+aapt2 断言）arm64 与 arm32 双包全部通过：zipalign -c 通过、apksigner verify --print-certs 自签验证通过（本地验证使用临时 PKCS12 验证 keystore，正式证书指纹以用户正式 keystore 环境变量重跑为准）、单 ABI 校验通过、根 classes.dex 逐字节嵌于各自 ABI libfarwing_android.so 且含全部 11 个桥类描述符与两个 SC Regular/Bold 字体子集，未启用 local-test-tls；真机与 TalkBack 验收矩阵未执行（未执行以下场景）：TalkBack 聚焦/滑屏/动作朗读、触摸探索隔离实机、fontScale 2× 与浅色模式观感、SAF 系统选择器与数千文件滚动、多输入法/系统语言切换跟随与切语言不断会话实机均未执行。"
 
 [[patch]]
 id = "YD-019"
@@ -466,9 +466,9 @@ paths = [
   "scripts/ci/test_android_apks.py",
   "scripts/ci/test_android_manifest.py",
 ]
-include = "cargo-apk/ndk-build 不支持清单字段的确定性后处理：沿用未改动的纯文本 AndroidManifest.xml 注入 allowBackup=false、launchMode=singleTask、YonderTheme/fullUser/扩展 configChanges/YonderActivity/hasCode、权限/service/透明 extra_activities，按 APK 内 ABI 自动匹配 build.rs 产出的 classes.dex（校验 DEX magic 与主 Activity 类描述符）打入 zip 根，同参数 aapt 重编译并断言 resources.arsc 与 res/* 逐字节一致后替换二进制清单，剔除旧 v1 签名并重跑 zipalign 与 apksigner sign/verify，内置 aapt2 dump xmltree --file、resources 主题 ID 精确比对与 extra_files/permissions/services/activities 断言；接入正式双 ABI 打包脚本、GitHub Actions android-arm64 debug APK 构建断言与字体子集检查。"
-exclude = "Cargo.toml theme/has_code/activity.name 元数据与 lib.rs 窗口外壳集成（随 W-10 核心提交登记）。"
-verify = "python -B -m unittest scripts.ci.test_android_manifest scripts.ci.test_android_apks 14 项通过（含 classes.dex 入包与 YonderTheme 资源 ID 精确比对、extra_activities/extra_permissions 断言、find_built_classes_dex）（含真实 SDK aapt 编译、zipalign、apksigner 临时密钥库签名与 verify --print-certs、二次幂等、resources.arsc 不一致拒绝替换、负例断言）；CLI 在真实 debug Yonder.apk 副本上验证 allowBackup=false、launchMode=2 通过。"
+include = "Android 打包 Manifest 后处理、classes.dex 注入解析与 CI aapt2/字体/补丁登记检查：确定性后处理沿用 cargo-apk 文本 Manifest 注入 allowBackup=false、singleTask、YonderTheme/fullUser/13 项 configChanges/YonderActivity/hasCode、权限/service/extra_activities，find_built_classes_dex 同时搜索 Cargo OUT_DIR 两种布局（farwing-android-*/out 与 farwing-android/<hash>/out）且 resolve_classes_dex 优先选原样嵌入在 APK 对应 ABI .so 内的 DEX（无嵌入匹配回退 mtime 最新）避免打入陈旧 DEX 导致 NoSuchMethodError，同参数 aapt 重编译断言 resources.arsc 与 res/* 逐字节一致后替换二进制清单，剔除旧 v1 签名并重跑 zipalign 与 apksigner sign/verify；内置 aapt2 dump xmltree --file、resources 主题 ID 精确比对与 extra_activities/extra_permissions/services/configChanges/FGS/SAF 断言；接入正式双 ABI 打包脚本 build_android_apks.py（profile=release 重签）、GitHub Actions android-arm64 debug 构建与字体子集检查、scripts/ci/patches.py 登记表校验（source_commits 祖先/paths 子集/无环/trailer unknown 检查）。"
+exclude = "Cargo.toml 应用元数据与 lib.rs 窗口外壳业务集成（归 YD-014）、具体权限/字体/无障碍业务逻辑（分别归 YD-016/YD-018）。"
+verify = "python -B -m unittest scripts.ci.test_android_manifest scripts.ci.test_android_apks scripts.ci.test_subset_android_fonts scripts.ci.test_patches 共 31 项全部 OK（0 skipped，含真实 SDK aapt/aapt2 编译、zipalign、临时密钥库 apksigner sign/verify --print-certs、幂等、resources.arsc 不一致拒绝替换、两种 Cargo OUT_DIR 布局与 .so 内嵌优先 DEX 回归、Manifest/字体/patches 断言）；patches.py --check 全量 29 项通过且 --head HEAD --json 的 trailers[].unknown 为空。正式 release 端到端（build_android_apks.py 默认构建+postprocess_release_manifest 重签+aapt2 断言）arm64 与 arm32 双包全部通过：zipalign -c 通过、apksigner verify --print-certs 自签验证通过（本地验证使用临时 PKCS12 验证 keystore，正式证书指纹以用户正式 keystore 环境变量重跑为准）、单 ABI 校验通过、根 classes.dex 逐字节嵌于各自 ABI libfarwing_android.so 且含全部 11 个桥类描述符与两个 SC Regular/Bold 字体子集，未启用 local-test-tls；安装包在真机上的安装启动/自签服务端/后台权限等验收矩阵未执行。"
 
 [[patch]]
 id = "YD-014"
@@ -479,6 +479,7 @@ depends_on = ["YD-006"]
 source_commits = [
   "d28cfc10e833edfe3196874c8d8d364a2fdcb5b4",
   "e82f3ebbd34e33d0a0a8b5cc8925102aaa00fec6",
+  "26a9122a6eb8e7c570b6d38dd6a1bcf95c88cc11",
 ]
 paths = [
   "android/native/java/YonderActivity.java",
@@ -492,10 +493,10 @@ paths = [
   "android/native/src/ui/layout.rs",
   "android/native/src/ui/viewer.rs",
 ]
-include = "YonderActivity extends NativeActivity：onNewIntent 调 setIntent 并把非空深链 URL 入 ConcurrentLinkedQueue 供 Rust pollDeepLink 消费（冷启动由 getIntent 读一次不入队防双消费）、softInputMode=ADJUST_NOTHING、静态 setWindowImmersive/setWindowKeepScreenOn；YonderTheme 深色 NoActionBar 主题（背景/强调色对齐 Android ui/theme.rs）；intent.rs 弱全局 Activity 引用与 with_activity 存活校验（isDestroyed/isFinishing、锁外调用、不回退裸指针）及 poll_deep_links，纯函数 decide_deep_link（空 id/未加载延后/同会话不升级控制/跨设备确认/OpenDevice/短链）、window_mode_plan 与 requested_orientation（fullUser=13），保留全部原有公开签名。"
-exclude = "Cargo.toml theme/has_code/activity.name 元数据接入、lib.rs 深链路由/确认弹窗/沉浸常亮沿触发接线与 HUD 安全区布局（随后续 W-09/W-10 集成提交补充来源）、BackBridge 返回回调（归 YD-008）。"
+include = "窗口外壳 YonderActivity、主题、Manifest 元数据、窗口模式与深链（W-10）：YonderActivity extends NativeActivity（onNewIntent 入队非空深链、冷启动 getIntent 只读一次、softInputMode=ADJUST_NOTHING、setWindowImmersive/setWindowKeepScreenOn）与 styles.xml YonderTheme；Cargo.toml theme/has_code/activity.name/singleTask/fullUser/13 项 config_changes 元数据与清单后处理一致；intent.rs 弱全局 Activity 引用与 with_activity 存活校验、poll_deep_links 与 decide_deep_link（空 id/未加载延后/同会话不升级控制/跨设备确认/OpenDevice/短链）、window_mode_plan 与 requested_orientation；lib.rs 接入 route_deep_link、devices_loaded_once/pending_link 补执行、pending_link_switch 与 CloseDeepLinkConfirm 弹窗、modal_blocks_remote_input；窗口模式边沿同步（删启动永久 KEEP_SCREEN_ON）与 Layout.safe/Layout::new_in_safe_area/display_pixels 走 content_safe_rect(avoid_ime=false)。"
+exclude = "统一返回决策 compute_back 与 BackBridge 回调（归 YD-008）、OnApplyWindowInsets 快照采集桥本身（归 YD-013）、打包后处理与 DEX 脚本实现（归 YD-019，manifest 断言在该条）。"
 reason = "NativeActivity 子类、Android 窗口 flag/InsetsController 与 JNI 弱引用生命周期均绑定 Android 平台，上游 Farwing 不维护本仓库 android/ 主控工程，按 ownership.md §1 第 2 类归 fork-core。"
-verify = "intent:: 宿主单测 17 项通过（隔离 intent+deeplink 32 项通过）；arm64 cargo apk build --lib --target aarch64-linux-android 退出码 0（javac/D8、链接、zipalign、apksigner 通过）；对真实新构建 debug APK 副本执行 postprocess_apk_manifest 通过 resources.arsc 逐字节一致、classes.dex 入包、YonderTheme 资源 ID、hasCode、YonderActivity、launchMode、screenOrientation=13、configChanges 断言；rustfmt 1.96 --check 通过；无连接 ARM 真机，单实例热启动/沉浸/系统栏实机未执行。"
+verify = "最终 HEAD 宿主 host-preview 全量 cargo test --locked 连续多轮 797 passed, 0 failed（零 flaky），默认 cargo check --locked --lib 0 farwing-android warning，独立 tools/ui-preview cargo check --locked 保持 32 个既有 warning（0 新增），arm64 debug cargo apk（local-test-tls 关闭）与默认 scripts/ci/android_manifest.py --profile dev（不传 --classes-dex）后处理通过且根 classes.dex 与 .so 内嵌 DEX 逐字节一致，Python 四模块 unittest 31 项 OK（0 skipped），rustfmt 1.96 --check 与 git diff --check 干净。intent 纯函数、窗口模式边沿（含非视频页收回 KEEP_SCREEN_ON）、深链冷/热启动补执行与跨设备确认/取消及 modal_blocks_remote_input 穿透测试通过；Cargo.toml 元数据与后处理 aapt2 属性一致断言通过；真机验收矩阵未执行（未在真机执行对应场景）：Android 15 edge-to-edge 系统栏/挖孔实机与单实例深链热启动未执行。"
 
 [[patch]]
 id = "YD-012"
@@ -514,10 +515,10 @@ paths = [
   "android/native/src/keyboard.rs",
   "android/native/src/pages.rs",
 ]
-include = "ControlChannel 统一有界串行键盘 FIFO（256 项/256KiB，TextKeys/PasteText/KeyTap/RemoteKey）：剪贴板 PasteText 严格 offer→150ms→一次 Ctrl+V→80ms 沉降→出队，后接退格/回车不插队，粘贴中持续排空 Java 消息入队，3s 粘贴超时与无剪贴板权限原因上屏；Coalesce::clear 关闭/取消/切方式/失权/失焦/阻断浮层清空不发，阻断期拒新入队并释放穿透，按队列截止时间驱动重绘去掉固定 25ms；Segment 本地草稿空发禁用/序号去重/组字与控制字符可见拒因/远端键独立警示行/密码掩码眼睛保选区与关闭复位/非密码草稿回填，纯可打印 ASCII 32..=126 至 4096 UTF-16 全走分段 HID 不占剪贴板；Direct 去 VISIBLE_PASSWORD 与全屏提取标志、Editable 组字差量提交只发一次、deleteSurroundingText 处理 after 按码点含 Forward Delete、NUMPAD_ENTER、未处理 sendKeyEvent 交 super、4096 码元上限；README 键盘段同步。"
-exclude = "主 Activity 内非模态底部输入条替代 Dialog 及画布触控路由同步放开（归后续 W-09/远端键盘规则 5 收口）、本地登录/文件框 FieldOverlay（W-09/YD-013）、Back 返回状态机（YD-008）。"
+include = "远端键盘语义与统一串行发送队列（W-08）：ControlChannel 有界串行键盘 FIFO（256 项/256KiB，TextKeys/PasteText/KeyTap/RemoteKey），剪贴板 PasteText 严格 offer→150ms→一次 Ctrl+V→80ms 沉降后出队且后续按键不插队、粘贴期间持续排空 Java 队列、3s 粘贴超时与无权限原因上屏；Coalesce::clear 在取消/关闭/切方式/失权/失焦/阻断时清空不发，阻断期拒新入队且释放穿透，按队列截止时间驱动重绘；Segment 空发禁用/序号去重/控制字符可见拒因/独立状态行/密码掩码眼睛保选区与关闭复位/纯可打印 ASCII（至 4096 UTF-16）分段 HID 不占剪贴板；Direct 去 VISIBLE_PASSWORD 与全屏提取标志、组字差量提交只发一次、deleteSurroundingText 处理 after 按码点含 Forward Delete、NUMPAD_ENTER、未处理 sendKeyEvent 交 super、4096 码元上限。"
+exclude = "远端键盘底部非模态输入条容器与主画布非模态路由收口（归 YD-013 承载同一队列）、本地 FieldOverlay 原生字段（归 YD-013）、Back 返回状态机（归 YD-008）。"
 reason = "InputConnection、Android IMM 桥与 JNI Dialog/编辑框行为及剪贴板粘贴窗口时序均绑定 Android 平台与主控 ControlChannel，上游不维护本仓库 android/ 工程，归 fork-core。"
-verify = "默认 cargo check --locked --lib 退出码 0；arm64 cargo apk build --lib --target aarch64-linux-android 退出码 0（javac/D8、链接、zipalign、签名通过）；工作区全量 host-preview cargo test 365 项中 363 通过（唯一 2 个失败位于并行 A1 未提交的 login_tls_tests.rs，不在本提交树内；本包新增 14 项队列/密码 HID/4096 上限测试及改写测试全部通过，无禁改文件回归）；rustfmt 1.96 --check 与 git diff --check 通过；无连接 ARM 真机，多输入法与物理键盘实机组合未执行。"
+verify = "最终 HEAD 宿主 host-preview 全量 cargo test --locked 连续多轮 797 passed, 0 failed（零 flaky），默认 cargo check --locked --lib 0 farwing-android warning，独立 tools/ui-preview cargo check --locked 保持 32 个既有 warning（0 新增），arm64 debug cargo apk（local-test-tls 关闭）与默认 scripts/ci/android_manifest.py --profile dev（不传 --classes-dex）后处理通过且根 classes.dex 与 .so 内嵌 DEX 逐字节一致，Python 四模块 unittest 31 项 OK（0 skipped），rustfmt 1.96 --check 与 git diff --check 干净。本包 14 项队列/密码 HID/4096 上限及串行顺序测试全部通过（覆盖粘贴后紧接 Backspace/Enter 不插队、关闭清空不发、Segment 长 ASCII 密码 HID 直发与 Direct 组字差量）；真机验收矩阵未执行（未在真机执行对应场景）：多输入法与物理键盘实机组合未执行。"
 
 [[patch]]
 id = "YD-009"
@@ -546,10 +547,10 @@ paths = [
   "android/native/src/ui/login.rs",
   "android/native/tools/ui-preview/src/main.rs",
 ]
-include = "登录/恢复任务句柄+CancellationToken+代次：cancel_auth() 中止任务递增代次清通道复位 busy/restoring（SignIn Back 与固定 48dp 取消按钮接入，提供 auth_busy()），所有 try_recv 显式处理 Disconnected 防任务 panic 卡死忙碌，busy 行真 Spinner+阶段文字固定高度；Keystore device-key 缺失/读取解密失败自动重建写 Keystore、清旧 device_id/服务器绑定重新 DEVICE_INIT、作废旧 token，Keystore 整体不可用回退私有文件并显示降级告警，提供「重置本机登录身份」确认兜底，空/坏 token 立即清整个 session 落盘；last_server/last_username 独立持久化，登出/失焦/登录成功复位 show_password 并清密码 undoer（Ctrl+Z 不可恢复），字段按 https-only/用户名<=128B/密码<=1024B 预校验、修改即清字段错且错误占固定 supporting 槽不推按钮；Unreachable 恢复免密「重试恢复登录」（单次退避自动重试）/「使用密码登录」与离线缓存设备列表（缓存落盘、上次同步时间与重试入口、空缓存文案），登出确认+logout_best_effort 调 ServerApi::logout 并保留服务器/用户名，presence_loop 401/403/会话退役停止重试清会话回登录页；深链错误独立 link_error 浮层不污染 login_error；新增文案中英双语；allowBackup=false 经清单后处理强制。"
-exclude = "自签名证书 pin 持久化与指纹卡片（归 YD-010）、save_preferences 写失败 UI 通知（归 W-12/YD-016）、OnBackInvokedCallback 与全页返回状态机（归 W-03/YD-008）、原生 FieldOverlay EditText（归 W-09/YD-013）。"
+include = "登录任务取消/生命周期与 Keystore 自愈（W-04 及 W-05 共用的登录生命周期加固）：登录/恢复任务句柄 + CancellationToken + 代次（固定 ≥48dp 取消按钮与 SignIn Back 取消，显式处理 Disconnected 复位 busy/restoring 防卡死，busy 行真 Spinner + 阶段文案固定高度）；Keystore device-key 缺失/读取失败自动重建写 Keystore、清旧绑定重注册并原子作废旧 token（d4d962a4 修后台 presence_loop 并发删共享 token 竞态、SavedIdentity::load_for_account 只读加载身份），Keystore 整体不可用回退私有文件并显式降级警告与「重置本机登录身份」，坏 token 立即清 session 落盘；last_server/last_username 独立持久化、密码登出/失焦/成功复位掩码并清 undoer、字段预校验与原生字段固定 supporting/error 槽；Unreachable 免密重试与离线缓存设备列表、登出确认与 ServerApi::logout 尽力吊销并保留服务器/用户名、presence 401/403 停重试回登录、深链错误独立字段；allowBackup=false 经清单后处理强制。"
+exclude = "自签名证书 pin 持久化与指纹卡片主体（归 YD-010，登录任务生命周期共用部分见本条的 f15ef8fa 来源）、系统权限与统一通知队列（归 YD-016）、原生 FieldOverlay 输入承载（归 YD-013）。"
 reason = "Android Keystore、JNI 生命周期、NativeActivity 输入取消与 Android 主控登录/设备页 UI 均绑定平台，上游 Farwing 不维护本仓库 android/ 主控工程，按 ownership.md 归 fork-core。"
-verify = "host-preview 全量 cargo test --locked 365 项全部通过（含 Disconnected/panic 恢复 busy、取消与迟到结果丢弃、Keystore 丢 key 自愈重注册与重置身份、坏 token 落盘清除、TextEdit+Ctrl+Z 密码不可恢复、离线缓存与免密恢复、登出确认与服务端 revoke/未确认提示、presence 401 停重试与 503 退避可取消，401/503 测试另连续压测 12 次全过）；默认 cargo check --locked 与独立 ui-preview cargo check --locked 均退出码 0；arm64 cargo apk build --lib --target aarch64-linux-android（local-test-tls 关闭）退出码 0；rustfmt 1.96 --check 通过。无连接 ARM 真机，Android Keystore 真机 JNI/解密异常路径未执行。"
+verify = "最终 HEAD 宿主 host-preview 全量 cargo test --locked 连续多轮 797 passed, 0 failed（零 flaky），默认 cargo check --locked --lib 0 farwing-android warning，独立 tools/ui-preview cargo check --locked 保持 32 个既有 warning（0 新增），arm64 debug cargo apk（local-test-tls 关闭）与默认 scripts/ci/android_manifest.py --profile dev（不传 --classes-dex）后处理通过且根 classes.dex 与 .so 内嵌 DEX 逐字节一致，Python 四模块 unittest 31 项 OK（0 skipped），rustfmt 1.96 --check 与 git diff --check 干净。覆盖 Disconnected/panic 恢复 busy、取消与迟到结果丢弃、Keystore 丢 key 自愈重注册与重置身份、Ctrl+Z 密码不可恢复、离线缓存与免密恢复、登出确认与服务端 revoke、presence 401 停重试/503 退避可取消，以及密钥重建并发竞态 60 轮全量并行测试零失败；真机验收矩阵未执行（未在真机执行对应场景）：Android Keystore 真机 JNI 与真实弱网取消未执行。"
 
 [[patch]]
 id = "YD-010"
@@ -571,14 +572,14 @@ paths = [
   "android/native/src/prefs.rs",
   "android/native/src/ui/login.rs",
 ]
-include = "登录页「服务器证书与指纹」面板：纯类型与 TLS 探测展示规范化 https origin、冒号分隔完整 SHA-256、subject、issuer、UTC 有效期与是否过期、与 ServerConfig 一致的 Mozilla 根信任状态（握手签名照常验签，探测不发应用数据）；用户点「信任此服务器证书」后才把规范化 origin->64 位小写 sha256 存入 Preferences.certificate_pins 并落盘，支持移除；server_config 按 canonical_origin 传 pin 给 ServerConfig::new，登录/恢复前加 probe_server_cert pin 预检使证书不匹配在 TLS 握手阶段失败、密码/token HTTP 请求零发送；按结构化 ApiFailure/reqwest/rustls 错误链与探测结果区分 TlsUntrusted 与 PinChanged（非解析翻译文案），卡片展示当前与期望指纹、支持核对后「更新信任的证书」；证书过期提示、超时与网络不可达分开；正式构建 local-test-tls 保持关闭（测试断言回环不自动 pin）；文案中英双语。"
-exclude = "安卓原生用户 CA 证书导入界面、Keystore 身份自愈与登录任务取消（归 YD-009）、清单 allowBackup 后处理实现（归 YD-019）。"
+include = "自签名证书指纹核对与 pin 持久化（W-05）：登录页证书与指纹面板展示规范化 origin、完整 SHA-256、subject/issuer/UTC 有效期与 Mozilla 根信任状态（probe_certificate 探测不发应用数据）；用户点「信任此服务器证书」后才写入 Preferences.certificate_pins（规范化 origin->64 位小写 sha256）并落盘、支持移除与核对后更新；server_config 按 canonical_origin 传 pin 给 ServerConfig::new，登录/恢复前 probe 预检使指纹不匹配在 TLS 握手阶段失败（密码/HTTP 零发送）；按结构化 ApiFailure/reqwest/rustls 错误链区分 TlsUntrusted 与 PinChanged，过期/超时/网络不可达分开提示；正式构建 local-test-tls 关闭（测试断言回环不自动 pin）；文案双语。"
+exclude = "Android 原生用户 CA 导入界面、共享 crates 层改动（未改共享层）、登录取消与 Keystore 自愈（归 YD-009）。"
 reason = "证书 pin 复用上游公开 ServerConfig/probe 接口但 UI 入口、Preferences 持久化、TLS 预检拦截与 reqwest/rustls 错误分类均在 Android 主控侧实现，上游不维护本仓库 android/ 主控，归 fork-core。"
-verify = "host-preview 全量 365 项通过（含本地自签 HTTPS 服务端全链路：首次不受信->探测指纹->确认保存 pin->重登免确认->服务端换证书后拦截且断言零登录 HTTP 请求/密码零发送->显式更新 pin 后恢复；非法 pin/非规范 origin 拒存、非 https 地址拒绝、local-test-tls 未开启时回环不自动 pin、英文/中文词条成对）；arm64 cargo apk 正式默认特性（无 local-test-tls）交叉构建通过；无连接 ARM 真机，真机自签服务端与不同系统根环境未执行。"
+verify = "最终 HEAD 宿主 host-preview 全量 cargo test --locked 连续多轮 797 passed, 0 failed（零 flaky），默认 cargo check --locked --lib 0 farwing-android warning，独立 tools/ui-preview cargo check --locked 保持 32 个既有 warning（0 新增），arm64 debug cargo apk（local-test-tls 关闭）与默认 scripts/ci/android_manifest.py --profile dev（不传 --classes-dex）后处理通过且根 classes.dex 与 .so 内嵌 DEX 逐字节一致，Python 四模块 unittest 31 项 OK（0 skipped），rustfmt 1.96 --check 与 git diff --check 干净。含本地自签 HTTPS 服务端全链路测试（首次不受信→探测→确认保存 pin→重登免确认→服务端换证书拦截且断言零登录 HTTP/密码发送→显式更新 pin 恢复）及 pin 校验/非规范 origin 拒绝/local-test-tls 未开启断言；真机验收矩阵未执行（未在真机执行对应场景）：正式 release APK 连真实自签服务端与系统不同 CA 环境未执行。"
 
 [[patch]]
 id = "YD-016"
-title = "Android 麦克风权限状态机与统一分级通知队列核心"
+title = "Android 权限状态机、统一通知队列、剪贴板卡片与设备列表状态（W-12）"
 layer = "fork-core"
 status = "downstream-only"
 depends_on = ["YD-009"]
@@ -607,10 +608,10 @@ paths = [
   "android/native/src/w12_integration_tests.rs",
   "android/native/tools/ui-preview/src/main.rs",
 ]
-include = "纯 std 无 JNI 状态机核心：NoticeQueue（TTL 5/8/12s 与 persistent、upsert 同 key 同 code/level 不刷新 created 防续命、sync_condition 条件消失即删、手动 dismiss 压制同 key+code 至条件解除、容量 8 淘汰非持久项、dismiss_session 不误删 session_gen=0 全局 prefs 项、展开详情、32 个中英成对 NoticeCode 主文案+原始错误进 detail，及剪贴板 Expanded/Capsule 阻断与 Back 纯函数）；PermissionMachine 与 classify_mic_capability（被控 SDP 麦克风编码/caps 权限/会话就绪门先于系统 RECORD_AUDIO 权限、未就绪挂起意图 10s 协商超时、允许自动 EnableMic 无需再点、普通拒绝清 pending 不自动重弹、永久拒绝去设置不循环弹窗、弹框失焦不判拒绝、设置页返回已授权自动开未授权不循环、通知级别永不映射红色 Error）。"
-exclude = "lib.rs mod 声明与 JNI checkSelfPermission/requestPermissions/设置页跳转封装、StreamControlHandle 取值适配、UI 通知栈/常驻胶囊/剪贴板卡片容器与设备列表空态接线（后续 W-12 集成提交追加来源）。"
+include = "权限与通知/剪贴板/列表集成（W-12）：挂载 notices.rs/permission.rs（NoticeQueue 5/8/12s TTL 与 persistent、upsert 防续命、sync_condition 条件清除、dismiss 压制、容量淘汰、dismiss_session 保留全局 prefs 项、展开详情与动作分发；PermissionMachine 先查被控能力/会话门再请求 RECORD_AUDIO、pending 意图授权或设置返回自动开一次、普通拒绝不自动重弹、永久拒绝去设置返回处理、10s 协商超时）与 perm_bridge.rs；三旧散字段 input_error/clipboard_note/settings_notice 全删，stop_input 不清通知；save_preferences 失败推持久 prefs-save 警告成功自清；ui/notices_ui.rs 分级通知卡片/胶囊渲染与防穿透；剪贴板卡 ClipboardCardMode Expanded/Capsule 双模式（Capsule 不阻断输入不阻止 restore_input_control、Back Expanded 折 Capsule 而 Capsule 穿透、关闭清 offer/结果可找回）；设备列表 4 空态 classify_device_list_state（加载/离线无缓存/请求失败/真无设备）、固定 104×48 刷新与 88×48 退出按钮零位移、refresh_result Disconnected 处理、detail_row 点击原地展开全文；NoticeCode 在 HEAD 含后续 SAF 4 码共 37 码（本补丁建立基础集与双语渲染机制）。"
+exclude = "文件 SAF 上传与双栏 IA（归 YD-018）、后台 FGS 传输通知与声音徽标（归 YD-017）、触摸/返回决策细节（归 YD-007/YD-008）。"
 reason = "Android 运行时权限交互语义与主控通知生命周期绑定 Android 平台与主控会话代次，上游不维护本仓库 android/ 主控工程，归 fork-core。"
-verify = "rustc 1.96 --edition 2024 --test -D warnings 独立编译运行零警告：notices.rs 16 项、permission.rs 21 项全部通过（主代理独立复跑一致）；rustfmt 1.96 --check 通过；本提交尚未挂入 lib.rs，不改变既有编译行为；无连接 ARM 真机，权限弹窗与系统设置返回实机未执行。"
+verify = "最终 HEAD 宿主 host-preview 全量 cargo test --locked 连续多轮 797 passed, 0 failed（零 flaky），默认 cargo check --locked --lib 0 farwing-android warning，独立 tools/ui-preview cargo check --locked 保持 32 个既有 warning（0 新增），arm64 debug cargo apk（local-test-tls 关闭）与默认 scripts/ci/android_manifest.py --profile dev（不传 --classes-dex）后处理通过且根 classes.dex 与 .so 内嵌 DEX 逐字节一致，Python 四模块 unittest 31 项 OK（0 skipped），rustfmt 1.96 --check 与 git diff --check 干净。w12_integration_tests（23 项）与 notices/permission 模块测试覆盖权限能力门先于系统权限、各拒绝/超时/设置返回分支、15 种通知动作往返与双语标签、跨分辨率通知零重叠与 8dp 间距、剪贴板 Capsule 不阻断恢复门禁与最小化后结果可达、设备列表四空态与固定刷新/退出行 48dp 零位移、prefs 警告成功自清；真机验收矩阵未执行（未在真机执行对应场景）：系统权限弹窗/通知权限拒绝与设置页返回实机未执行。"
 
 [[patch]]
 id = "YD-017"
@@ -661,10 +662,10 @@ paths = [
   "android/native/src/w13_metrics_tests.rs",
   "android/native/tools/ui-preview/src/main.rs",
 ]
-include = "src/contrast.rs WCAG 纯函数与深/浅主题 19 色令牌（禁改桌面主题）。"
-exclude = "ui/theme.rs 及面板/ Viewer 控件替换、退后台音频与 TransferService Java 集成（随 W-13 后续提交补充来源）。"
+include = "48dp 触控目标、对比度与后台电源/声音/前台服务/震动（W-13）：contrast.rs/metrics.rs/fgs.rs 挂载与 ThemePalette（19 色 token 来自 contrast::DARK/LIGHT）+ pal() 全量替换（ThemeChoice/theme::apply 运行时切换在 YD-018 扩展），primary_fill 白字 ≥4.5:1、MUTED 原因 ≥4.5:1、menu_row_paints_selection 门禁、对勾/焦点对比与不透明白底 wash；全量 ≥48×48dp 与 ≥8dp 间距（快捷键 KEY_COLUMNS=3 文字限宽、把手 48×64、返回/缩放胶囊 48、画笔色块 48×48 带色名对勾、nav_row 右值限宽等，all_touch_targets_48_and_gap_8 通过）及 chip 同文案撞 Id/paint_control_capsule rect 修正；AudioBridge 单例 Class/loader 缓存真调 abandonAudioFocus、background_audio（默认 false 退后台暂停远端声音回前台恢复）、AudioUiStatus 与 Viewer 常驻可点麦克风/静音徽标（复用权限机入口并进 Layout.capsules）；transfer_fg.rs TransferFgController + TransferService（setChannelName/ensureChannel）前台才新起 FGS、1s 节流与计数变化强刷、任务清空/关会话/Drop 幂等停止、5.5h FgBudget 主动停并推 TransferTimeoutWarning、失败不阻塞传输推条件警告、POST_NOTIFICATIONS 拒绝不阻塞；haptics.rs API 下限常量回退、flags=0 与 App/View/系统三层门禁、移动滚动零震动。"
+exclude = "运行时主题三选一/fontScale 弹性行高切换（归 YD-018，palette 运行时切换机制在 YD-018 扩展本条的 pal()/apply_palette_index 基线）、TalkBack 虚拟节点桥（归 YD-018）、通知队列基础状态机（归 YD-016）。"
 reason = "WCAG 令牌、触控热区阈值、后台音频策略与 Android 前台服务/Haptics API 均绑定 Android 平台与 Yonder 移动端体验，上游 Farwing 不维护本仓库 Android 主控，按 ownership.md §1 第 2 类归 fork-core。"
-verify = "src/contrast.rs 独立 rustc 1.96 -D warnings --test 8 项全过（主按钮白字、禁用原因 MUTED 多底色、选中字/对勾/描边、6 画笔色对勾均达阈值）。"
+verify = "最终 HEAD 宿主 host-preview 全量 cargo test --locked 连续多轮 797 passed, 0 failed（零 flaky），默认 cargo check --locked --lib 0 farwing-android warning，独立 tools/ui-preview cargo check --locked 保持 32 个既有 warning（0 新增），arm64 debug cargo apk（local-test-tls 关闭）与默认 scripts/ci/android_manifest.py --profile dev（不传 --classes-dex）后处理通过且根 classes.dex 与 .so 内嵌 DEX 逐字节一致，Python 四模块 unittest 31 项 OK（0 skipped），rustfmt 1.96 --check 与 git diff --check 干净。w13_metrics_tests 覆盖 WCAG 对比阈值（含深浅色 token 校验）、四分辨率 48dp/8dp 几何预算、画笔色块/色名、音频后台策略与焦点释放、FGS 状态映射到通知码/动作及超时/拒绝分支、haptics API 回退与三层门禁源码断言；真机验收矩阵未执行（未在真机执行对应场景）：FGS 后台/Doze/锁屏与 5.5h 预算、通知权限拒绝下服务表现、蓝牙/来电焦点抢占听感与实机震感未执行。"
 
 [[patch]]
 id = "YD-013"
@@ -704,10 +705,10 @@ paths = [
   "android/native/src/ui/viewer.rs",
   "android/native/tools/ui-preview/src/main.rs",
 ]
-include = "FieldOverlay.java、InsetsBridge.java、纯 std field_overlay.rs 与 insets.rs 预构建核心。"
-exclude = "lib.rs/pages.rs/ui/login.rs/ui/controls.rs/field_ime.rs 接入、远端键盘非模态输入条与单 IMM 通道收口（随 W-09 后续提交补充来源）。"
+include = "原生可见本地输入覆盖层、Insets 桥与远端键盘非模态收口（W-09）：FieldOverlay.java 与 InsetsBridge.java（19 参字段 upsert、getText 镜像、AutofillCoordinator gen 门控、24 槽 Insets 快照含 fontScale 槽 21 与 API 30+ 隔离动画回调），纯 std field_overlay.rs/insets.rs 及 native_fields.rs 字段注册表与 overlay_bridge.rs（OverlayBridge 挂接 ui_body）；登录三框（URI/普通文本/密码）、设置数值草稿与文件新建/重命名全部改走原生可见 EditText（local 字段与远端输入互斥、IME Next/Done/Tab 与 Back 提交前 pull_java_texts_now、密码组字 Enter 不提交登录、密码错误槽不推按钮、Autofill 登录成功才 commit/失败 cancel/登出 reset），隐藏 FieldIme 生产路径退役、o.ime=None 单 IMM 通道；远端键盘改挂 android.R.id.content 的非模态底部输入条 RemoteEditor（非 Dialog，barBounds() 防穿透、键盘开着点远端直达、外接键盘经 input_router 单一路由）；Insets 驱动表单 content_safe_rect 与 scroll_delta_to_reveal、Viewer avoid_ime=false 与 bottom_chrome_margin；去固定 25ms 重绘改 nativeWake/nativeInsetsWake/nativeEditorWake 事件唤醒；链接复制写系统剪贴板失败弹可选全文。"
+exclude = "键盘串行发送队列语义本身（归 YD-012）、返回栈 compute_back 决策（归 YD-008）、fontScale 字号与调色板切换策略（归 YD-018 在槽 21 上消费）。"
 reason = "原生 EditText 覆盖层、IMM 通道、WindowInsets 动画监听与非模态远端输入条均绑定 Android 平台与 winit/egui 窗口行为，上游 Farwing 不维护本仓库 Android 主控，按 ownership.md §1 第 2 类归 fork-core。"
-verify = "field_overlay+insets 独立 rustc 1.96 -D warnings --test 49 项全过；javap 验证 InsetsBridge 外层无高 API 类引用；全量 java/*.java javac --release 8 与 D8 --min-api 28 退出码 0。"
+verify = "最终 HEAD 宿主 host-preview 全量 cargo test --locked 连续多轮 797 passed, 0 failed（零 flaky），默认 cargo check --locked --lib 0 farwing-android warning，独立 tools/ui-preview cargo check --locked 保持 32 个既有 warning（0 新增），arm64 debug cargo apk（local-test-tls 关闭）与默认 scripts/ci/android_manifest.py --profile dev（不传 --classes-dex）后处理通过且根 classes.dex 与 .so 内嵌 DEX 逐字节一致，Python 四模块 unittest 31 项 OK（0 skipped），rustfmt 1.96 --check 与 git diff --check 干净。field_overlay+insets 核心测试与 w09 集成测试（单一 IME、安全区与固定登录按钮槽、密码隐私 undo 清理、overlay_bridge 拉取与互斥）通过；javap/D8 验证 InsetsBridge 外层隔离；真机验收矩阵未执行（未在真机执行对应场景）：多 ROM 输入法（含国产安全键盘）、Autofill 密码管理器与手写/硬件 IME 实机组合未执行。"
 
 [[patch]]
 id = "YD-015"
@@ -731,10 +732,10 @@ paths = [
   "android/native/src/ui/viewer.rs",
   "android/native/tools/ui-preview/src/main.rs",
 ]
-include = "纯 std lifecycle_core.rs（恢复 epoch 门禁、交还顺序、四态胶囊与 RefusalLatch）。"
-exclude = "lib.rs Drop/ui()/pages.rs/control.rs/viewer.rs/layout.rs 集成与尺寸变化不重连（随 W-11 后续提交补充来源）。"
+include = "生命周期、旋转连续性与控制权恢复/四态胶囊（W-11）：lifecycle_core.rs 挂载（RestoreEpochGate/RestoreGate、release_control_steps、四态胶囊模型与 RefusalLatch）；纯内存 orientation_choice/session_orientation_lock（非 Viewer 恢复 13 不写持久偏好）；尺寸变化仅本地 letterbox/constrain 不触发 start_connect（移除 needs_display_update 重连）；Drop for ControllerApp（不写 prefs、不 block_on，cancel token + abort 全部任务、release_remote_inputs、关闭 videos/file_manager、audio/overlay 释放、Android 清沉浸/常亮/方向 13 与 clear_weak_activity）；net/rtc.rs AbortTaskOnDrop 防 hud_task 僵尸循环；suspend_control_session 与 release_control_steps 会话内取还不改持久偏好；挂起后 trackpad 光标策略不被改回 Local（sync_trackpad_cursor_policy 修正）；恢复输入控制按连接 epoch 恰好一次满足焦点/首帧/非菜单标注 sheet/IME 门禁；四态常驻控制胶囊（set_capsule_overlay/Layout.capsules + add_capsule 防穿透）与 RefusalLatch 不随 HUD 4s 或通知 TTL 消失。"
+exclude = "输入法覆盖层与 Insets 采集（归 YD-013）、触控板手势状态机本体（归 YD-011）、文件后台 FGS 通知细节（归 YD-017）。"
 reason = "NativeActivity 生命周期、requestedOrientation 会话锁、StreamControlHandle 控制权契约与 Android HUD 胶囊均绑定 Android 主控，上游 Farwing 不维护本仓库 Android 工程，按 ownership.md §1 第 2 类归 fork-core。"
-verify = "lifecycle_core.rs 独立 rustc 1.96 -D warnings --test 7 项全过。"
+verify = "最终 HEAD 宿主 host-preview 全量 cargo test --locked 连续多轮 797 passed, 0 failed（零 flaky），默认 cargo check --locked --lib 0 farwing-android warning，独立 tools/ui-preview cargo check --locked 保持 32 个既有 warning（0 新增），arm64 debug cargo apk（local-test-tls 关闭）与默认 scripts/ci/android_manifest.py --profile dev（不传 --classes-dex）后处理通过且根 classes.dex 与 .so 内嵌 DEX 逐字节一致，Python 四模块 unittest 31 项 OK（0 skipped），rustfmt 1.96 --check 与 git diff --check 干净。w11 生命周期测试（十次 Activity 重建无僵尸任务累积、Drop 不写偏好、旋转保持会话/文件管理器/缩放/草稿、恢复 epoch 每连接一次、交还不改持久偏好、胶囊四态与 RefusalLatch 抗 TTL）全过；真机验收矩阵未执行（未在真机执行对应场景）：真实旋转/分屏/折叠与弱网瞬断恢复控制权未执行。"
 
 [[patch]]
 id = "YD-008"
@@ -763,10 +764,10 @@ paths = [
   "android/native/src/ui/settings.rs",
   "android/native/src/ui/viewer.rs",
 ]
-include = "src/back.rs 纯函数 compute_back 24 分支优先级、预测性返回 BackPreview 与 BackBridge（API 33/34 隔离回调）联动、Viewer 返回不直接断开会话、活动文件传输三按钮离开确认、Devices/SignIn 根页 moveTaskToBack、设置草稿按 Id 强制提交"
-exclude = "真机 Android 12/13/14 手势与按键返回回归、上游桌面端键盘 Esc 行为"
+include = "统一返回状态机与预测性返回（W-03）：src/back.rs 纯函数 compute_back 24 分支优先级与 BackPreview 预测性返回、java/BackBridge.java（API 33/34+ 隔离内部类注册 OnBackInvokedCallback、nativeWake 导出符号唤醒）、Viewer 返回不直接断开会话（关局部覆盖层/唤出 HUD/还原缩放优先），活动文件传输三按钮离开确认、登录/设备根页 moveTaskToBack、设置数值草稿按 Id 经 force_commit_draft_id 提交、同帧 IME 与 Back 消费标记防穿透。"
+exclude = "真机 Android 12 与 13+ 返回手势回归（外部设备条件，未执行）、上游桌面端键盘 Esc 行为、远端键盘队列实现（归 YD-012）。"
 reason = "Android NativeActivity 的返回优先级、预测性返回桥与后台文件传输离开保护属于本发行分支的触屏外壳策略"
-verify = "cargo test --locked --manifest-path android/native/Cargo.toml --features host-preview --lib（含 back 模块测试）；默认 cargo check --locked；ui-preview cargo check --locked；arm64 debug cargo apk 与 android_manifest.py dev 后处理（javac/D8 含 BackBridge 描述符）；真机 Android 12 与 Android 13+ 返回手势回归"
+verify = "最终 HEAD 宿主 host-preview 全量 cargo test --locked 连续多轮 797 passed, 0 failed（零 flaky），默认 cargo check --locked --lib 0 farwing-android warning，独立 tools/ui-preview cargo check --locked 保持 32 个既有 warning（0 新增），arm64 debug cargo apk（local-test-tls 关闭）与默认 scripts/ci/android_manifest.py --profile dev（不传 --classes-dex）后处理通过且根 classes.dex 与 .so 内嵌 DEX 逐字节一致，Python 四模块 unittest 31 项 OK（0 skipped），rustfmt 1.96 --check 与 git diff --check 干净。back.rs 24 分支矩阵、预测性返回取消不改状态、Viewer 离开确认与根页退后台及草稿提交测试全部通过；真机验收矩阵未执行（未在真机执行对应场景）：Android 12 与 Android 13/14/15 侧滑返回手势与预测动画实机未执行。"
 
 [[patch]]
 id = "YD-011"
@@ -799,7 +800,7 @@ paths = [
   "android/native/src/ui/viewer.rs",
   "android/native/tools/ui-preview/src/main.rs",
 ]
-include = "trackpad.rs/direct_touch.rs 显式状态机与 eventTime 确定性推进、ViewConfiguration slop/超时参数、单指零延迟轻点与 slop 残差、双击无锁拖拽、长按零点击与 Direct 长按单次右键、双指末抬零延迟右键与点积+2slop 锁滚/捏、三指呼出键盘、Trackpad 采集端光标合成去重与触点圈、屏幕鼠标键小组件（左键显式按住）、鼠标/外接触控板/手写笔/裸触点四分流、trackpad_sensitivity/trackpad_accel/trackpad_natural_scroll 持久化"
-exclude = "远端 PEN 压感原生注入协议扩展、真机触控手感/掌触/外接触控板 source 回归、上游桌面输入路径"
+include = "软件触控板与直接触控独立状态机、输入源四分流与光标合成（W-07）：trackpad.rs/direct_touch.rs 显式状态机与 eventTime 确定性推进、ViewConfiguration slop/双击/长按超时参数、单指零延迟轻点与 slop 残差、双击按住拖无锁、长按零点击与 Direct 长按单次右键、双指零延迟右键与点积+2slop 锁滚/捏、三指键盘、黑边隔离与多指取消、Trackpad 采集端光标合成（sync_trackpad_cursor_policy）与触点圈、屏幕鼠标键小组件（左键显式按住且热区在 drive() 前排除）、鼠标/外接触控板/手写笔/屏幕手指四分流、trackpad_sensitivity/trackpad_accel/trackpad_natural_scroll 持久化。"
+exclude = "远端 PEN 压感原生注入协议扩展（共享协议未改）、真机触控手感/掌触/外接触控板回归（外部设备条件，未执行）、上游桌面输入路径（未改 src/）。"
 reason = "手机软件触控板手势语义、Direct 放大平移/双击拖与输入源分流是本发行分支 Android 触控体验策略，上游桌面/网页输入模型不同"
-verify = "cargo test --locked --manifest-path android/native/Cargo.toml --features host-preview --lib（含 trackpad/direct_touch/input_router/viewer 测试矩阵）；默认与 ui-preview cargo check --locked；arm64 cargo apk 与 android_manifest.py dev 后处理；真机 Android 触控板手感、外接触控板与手写笔回归"
+verify = "最终 HEAD 宿主 host-preview 全量 cargo test --locked 连续多轮 797 passed, 0 failed（零 flaky），默认 cargo check --locked --lib 0 farwing-android warning，独立 tools/ui-preview cargo check --locked 保持 32 个既有 warning（0 新增），arm64 debug cargo apk（local-test-tls 关闭）与默认 scripts/ci/android_manifest.py --profile dev（不传 --classes-dex）后处理通过且根 classes.dex 与 .so 内嵌 DEX 逐字节一致，Python 四模块 unittest 31 项 OK（0 skipped），rustfmt 1.96 --check 与 git diff --check 干净。含逐事件与乱序同帧推进字节级一致、slop/双击/长按/双指/黑边边界矩阵、四分流与随机打断后零残留测试；真机验收矩阵未执行（未在真机执行对应场景）：触控手感、外接触控板与手写笔实机未执行。"

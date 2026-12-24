@@ -1,7 +1,7 @@
 # AGENTS.md
 
 > **状态**：现行
-> **日期**：2026-12-03
+> **日期**：2026-12-23
 > **读者**：在本仓库工作的 AI agent 与贡献者
 > **上游材料**：FORK.md、docs/distro/ownership.md、README.md、AGENT.md
 
@@ -13,6 +13,7 @@
 - 改动归属与代码归属：docs/distro/ownership.md（唯一归属）
 - 身份、许可与品牌：FORK.md
 - 构建、运行与测试命令：README.md 与 server/README.md（命令只在这两处维护）
+- 改 Android 交互/触控/键盘/登录前先看任务拆解与进度：docs/dev/android-wbs.md（WBS 唯一状态表）
 
 ## 2. 改动去向
 
