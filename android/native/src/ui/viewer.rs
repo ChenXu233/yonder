@@ -380,6 +380,13 @@ pub fn paint_transfer_badge(ui: &mut egui::Ui, rect: Rect, label: &str) -> bool 
         galley,
         theme_pal.text,
     );
+    let response = crate::ui::controls::annotate(
+        response,
+        label,
+        crate::a11y_core::A11yRole::Button,
+        None,
+        false,
+    );
     response.clicked()
 }
 
@@ -819,6 +826,7 @@ pub struct ViewerState {
     touch_owners: BTreeMap<u64, TouchOwner>,
     holding_prev: bool,
     pub mouse_pad_open: bool,
+    pub a11y_panel_open: bool,
     pad_left_held: bool,
     pub viewport: Viewport,
     screen_key: Option<i32>,
@@ -1089,6 +1097,373 @@ pub fn last_capsule_rect(ctx: &egui::Context) -> Option<Rect> {
     ctx.data(|d| d.get_temp::<Rect>(capsule_rect_id()))
 }
 
+// ---------------- W-14 P4 accessibility actions panel ----------------
+
+/// Input state supplied by the app before `picture()` runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct A11yPanelInput {
+    pub can_remote_input: bool,
+    pub keyboard_open: bool,
+}
+
+fn a11y_panel_input_id() -> egui::Id {
+    egui::Id::new("yonder-a11y-panel-input")
+}
+
+fn a11y_panel_actions_id() -> egui::Id {
+    egui::Id::new("yonder-a11y-panel-actions")
+}
+
+#[allow(dead_code)]
+pub fn set_a11y_panel_input(ctx: &egui::Context, input: A11yPanelInput) {
+    ctx.data_mut(|d| d.insert_temp(a11y_panel_input_id(), input));
+}
+
+fn a11y_panel_input(ctx: &egui::Context) -> A11yPanelInput {
+    ctx.data(|d| {
+        d.get_temp::<A11yPanelInput>(a11y_panel_input_id())
+            .unwrap_or_default()
+    })
+}
+
+fn push_a11y_panel_action(ctx: &egui::Context, action: crate::a11y_core::CustomAction) {
+    ctx.data_mut(|d| {
+        let mut q = d
+            .get_temp::<Vec<crate::a11y_core::CustomAction>>(a11y_panel_actions_id())
+            .unwrap_or_default();
+        q.push(action);
+        d.insert_temp(a11y_panel_actions_id(), q);
+    });
+}
+
+#[allow(dead_code)]
+pub fn take_a11y_panel_actions(ctx: &egui::Context) -> Vec<crate::a11y_core::CustomAction> {
+    ctx.data_mut(|d| {
+        let q = d
+            .get_temp::<Vec<crate::a11y_core::CustomAction>>(a11y_panel_actions_id())
+            .unwrap_or_default();
+        if !q.is_empty() {
+            d.insert_temp(
+                a11y_panel_actions_id(),
+                Vec::<crate::a11y_core::CustomAction>::new(),
+            );
+        }
+        q
+    })
+}
+
+/// Single source of truth for CustomAction labels (panel + static Java labels).
+pub fn a11y_custom_action_label(
+    lang: crate::i18n::Lang,
+    action: crate::a11y_core::CustomAction,
+    keyboard_open: bool,
+) -> &'static str {
+    let t = crate::i18n::viewer::a11y_t(lang);
+    match action {
+        crate::a11y_core::CustomAction::ZoomIn => t.zoom_in,
+        crate::a11y_core::CustomAction::ZoomOut => t.zoom_out,
+        crate::a11y_core::CustomAction::ZoomReset => t.reset_zoom,
+        crate::a11y_core::CustomAction::LeftClick => t.remote_left_click,
+        crate::a11y_core::CustomAction::RightClick => t.remote_right_click,
+        crate::a11y_core::CustomAction::DoubleClick => t.remote_left_double_click,
+        crate::a11y_core::CustomAction::Keyboard => {
+            if keyboard_open {
+                t.hide_keyboard
+            } else {
+                t.show_keyboard
+            }
+        }
+        crate::a11y_core::CustomAction::Escape => t.press_esc,
+        crate::a11y_core::CustomAction::Tab => t.press_tab,
+        crate::a11y_core::CustomAction::PanLeft => t.pan_left,
+        crate::a11y_core::CustomAction::PanRight => t.pan_right,
+        crate::a11y_core::CustomAction::PanUp => t.pan_up,
+        crate::a11y_core::CustomAction::PanDown => t.pan_down,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct A11yPanelRects {
+    pub panel: Rect,
+    pub close: Rect,
+    pub buttons: Vec<Rect>,
+    pub hint: Rect,
+}
+
+/// Compute non-overlapping 48dp+ button rectangles inside an anchored panel.
+pub fn a11y_panel_geometry(safe: Rect, anchor_toggle: Rect, count: usize) -> A11yPanelRects {
+    let pad = 10.0;
+    let gap = 8.0;
+    let header_h = 48.0;
+    let btn_h = 48.0;
+    let hint_h = 40.0;
+    let cols = 3usize;
+    let rows = count.div_ceil(cols).max(1);
+    let width = (safe.width() - 16.0)
+        .clamp(240.0, 376.0)
+        .min(safe.width().max(240.0));
+    let panel_h = pad + header_h + gap + rows as f32 * (btn_h + gap) + hint_h + pad;
+
+    let below_y = anchor_toggle.bottom() + gap;
+    let above_y = anchor_toggle.top() - gap - panel_h;
+    let x_prefer = anchor_toggle.center().x - width / 2.0;
+    let y0 = if below_y + panel_h <= safe.bottom() {
+        below_y
+    } else if above_y >= safe.top() {
+        above_y
+    } else {
+        (safe.center().y - panel_h / 2.0).max(safe.top() + 4.0)
+    };
+    let max_x = (safe.right() - width - 4.0).max(safe.left());
+    let min_x = safe.left().min(max_x);
+    let px = x_prefer.clamp(min_x, max_x.max(min_x));
+    let py = y0.clamp(safe.top(), (safe.bottom() - panel_h).max(safe.top()));
+    let panel = Rect::from_min_size(pos2(px, py), vec2(width, panel_h));
+
+    let close = Rect::from_min_size(
+        pos2(panel.right() - pad - 64.0, panel.top() + pad),
+        vec2(64.0, header_h),
+    );
+    let inner_w = panel.width() - 2.0 * pad;
+    let bw = (inner_w - (cols as f32 - 1.0) * gap) / cols as f32;
+    let by0 = panel.top() + pad + header_h + gap;
+    let mut buttons = Vec::with_capacity(count);
+    for i in 0..count {
+        let col = (i % cols) as f32;
+        let row = (i / cols) as f32;
+        buttons.push(Rect::from_min_size(
+            pos2(
+                panel.left() + pad + col * (bw + gap),
+                by0 + row * (btn_h + gap),
+            ),
+            vec2(bw, btn_h),
+        ));
+    }
+    let hint = Rect::from_min_size(
+        pos2(panel.left() + pad, by0 + rows as f32 * (btn_h + gap)),
+        vec2(inner_w.max(0.0), hint_h),
+    );
+    A11yPanelRects {
+        panel,
+        close,
+        buttons,
+        hint,
+    }
+}
+
+/// Find a 48dp-tall toggle pill position inside `safe` avoiding existing HUD rects.
+pub fn a11y_toggle_rect(safe: Rect, avoid: &[Rect]) -> Rect {
+    let w = 128.0_f32.min(safe.width().max(48.0));
+    let h = 48.0;
+    let mut candidates = Vec::new();
+    for step in 0..8 {
+        let off = 10.0 + step as f32 * 56.0;
+        candidates.push(pos2(safe.right() - w - 10.0, safe.bottom() - h - off));
+        candidates.push(pos2(safe.left() + 10.0, safe.bottom() - h - off));
+    }
+    candidates.push(pos2(safe.right() - w - 10.0, safe.top() + 10.0));
+    candidates.push(pos2(safe.left() + 10.0, safe.top() + 10.0));
+    for p in candidates {
+        let r = Rect::from_min_size(
+            pos2(
+                p.x.clamp(safe.left(), (safe.right() - w).max(safe.left())),
+                p.y.clamp(safe.top(), (safe.bottom() - h).max(safe.top())),
+            ),
+            vec2(w, h),
+        );
+        let clash = avoid.iter().any(|av| r.intersects(av.expand(4.0)));
+        if !clash {
+            return r;
+        }
+    }
+    Rect::from_min_size(
+        pos2(safe.left() + 10.0, safe.bottom() - h - 10.0),
+        vec2(w, h),
+    )
+}
+
+fn paint_a11y_controls(
+    ui: &mut egui::Ui,
+    open: &mut bool,
+    toggle_r: Rect,
+    geom: &A11yPanelRects,
+    input: &A11yPanelInput,
+    zoomed: bool,
+) {
+    use crate::a11y_core::CustomAction;
+    let lang = crate::i18n::lang();
+    let at = crate::i18n::viewer::a11y_t(lang);
+    if !*open {
+        let resp = ui.interact(
+            toggle_r,
+            egui::Id::new("viewer-a11y-panel-toggle"),
+            Sense::click(),
+        );
+        let resp = crate::ui::controls::annotate(
+            resp,
+            at.panel_title,
+            crate::a11y_core::A11yRole::Button,
+            None,
+            false,
+        );
+        let pal = pal();
+        ui.painter().rect_filled(toggle_r, 10.0, pal.wash);
+        ui.painter().rect_stroke(
+            toggle_r,
+            10.0,
+            Stroke::new(1.5, pal.accent_light),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            toggle_r.center(),
+            Align2::CENTER_CENTER,
+            at.panel_title,
+            FontId::proportional(13.0),
+            pal.text,
+        );
+        if resp.clicked() {
+            *open = true;
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+
+    let pal = pal();
+    ui.painter().rect_filled(geom.panel, 12.0, pal.surface);
+    ui.painter().rect_stroke(
+        geom.panel,
+        12.0,
+        Stroke::new(1.5, pal.border_focus),
+        StrokeKind::Inside,
+    );
+    let title_w = (geom.close.left() - geom.panel.left() - 28.0).max(24.0);
+    let mut tjob = egui::text::LayoutJob::simple_singleline(
+        at.panel_title.to_owned(),
+        FontId::proportional(SMALL),
+        pal.text,
+    );
+    tjob.wrap = egui::text::TextWrapping::truncate_at_width(title_w);
+    let tgal = ui.painter().layout_job(tjob);
+    ui.painter().with_clip_rect(geom.panel.shrink(6.0)).galley(
+        pos2(
+            geom.panel.left() + 12.0,
+            geom.panel.top() + 10.0 + (geom.close.height() - tgal.size().y) / 2.0,
+        ),
+        tgal,
+        pal.text,
+    );
+
+    let close_label = crate::i18n::sysmsg::sys_t(lang).close_label;
+    let close_resp = ui.interact(
+        geom.close,
+        egui::Id::new("viewer-a11y-panel-close"),
+        Sense::click(),
+    );
+    let close_resp = crate::ui::controls::annotate(
+        close_resp,
+        close_label,
+        crate::a11y_core::A11yRole::Button,
+        None,
+        false,
+    );
+    ui.painter().rect_filled(geom.close, 8.0, pal.wash);
+    ui.painter().text(
+        geom.close.center(),
+        Align2::CENTER_CENTER,
+        close_label,
+        FontId::proportional(SMALL),
+        pal.text,
+    );
+    if close_resp.clicked() {
+        *open = false;
+        ui.ctx().request_repaint();
+        return;
+    }
+
+    let actions = CustomAction::ALL;
+    for (i, action) in actions.iter().copied().enumerate() {
+        let Some(&r) = geom.buttons.get(i) else { break };
+        let label = a11y_custom_action_label(lang, action, input.keyboard_open);
+        let enabled = a11y_panel_button_enabled(action, input.can_remote_input, zoomed);
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let id = egui::Id::new(("viewer-a11y-panel-btn", action as u8));
+        let resp = ui.interact(r, id, sense);
+        let resp = crate::ui::controls::annotate(
+            resp,
+            label,
+            crate::a11y_core::A11yRole::Button,
+            None,
+            false,
+        );
+        let bg = if !enabled {
+            pal.wash
+        } else if resp.hovered() {
+            pal.hover
+        } else {
+            pal.wash
+        };
+        ui.painter().rect_filled(r, 8.0, bg);
+        ui.painter()
+            .rect_stroke(r, 8.0, Stroke::new(1.0, pal.line), StrokeKind::Inside);
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            label.to_owned(),
+            FontId::proportional(SMALL),
+            if enabled { pal.text } else { pal.disabled },
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width((r.width() - 10.0).max(8.0));
+        let gal = ui.painter().layout_job(job);
+        ui.painter().with_clip_rect(r.shrink(2.0)).galley(
+            pos2(
+                r.center().x - gal.size().x / 2.0,
+                r.center().y - gal.size().y / 2.0,
+            ),
+            gal,
+            if enabled { pal.text } else { pal.disabled },
+        );
+        if enabled && resp.clicked() {
+            push_a11y_panel_action(ui.ctx(), action);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    let hint_text = if input.can_remote_input {
+        at.view_only_local_zoom_hint
+    } else {
+        at.control_required_hint
+    };
+    let mut hjob = egui::text::LayoutJob::simple_singleline(
+        hint_text.to_owned(),
+        FontId::proportional(12.0),
+        pal.muted,
+    );
+    hjob.wrap.max_width = geom.hint.width().max(16.0);
+    hjob.wrap.max_rows = 2;
+    let hgal = ui.painter().layout_job(hjob);
+    ui.painter().with_clip_rect(geom.hint).galley(
+        pos2(geom.hint.left(), geom.hint.top() + 4.0),
+        hgal,
+        pal.muted,
+    );
+}
+
+/// Availability gate for panel buttons (mirrors `custom_action_availability` in `src/a11y.rs`).
+pub fn a11y_panel_button_enabled(
+    action: crate::a11y_core::CustomAction,
+    can_remote_input: bool,
+    zoomed: bool,
+) -> bool {
+    use crate::a11y_core::CustomAction as A;
+    match action {
+        A::ZoomIn | A::ZoomOut | A::ZoomReset | A::Keyboard => true,
+        A::PanLeft | A::PanRight | A::PanUp | A::PanDown => zoomed,
+        A::LeftClick | A::RightClick | A::DoubleClick | A::Escape | A::Tab => can_remote_input,
+    }
+}
+
 fn paint_control_capsule(ui: &mut egui::Ui, rect: Rect, view: &CapsuleView, lang_en: bool) -> bool {
     #[cfg(test)]
     ui.ctx()
@@ -1134,6 +1509,13 @@ fn paint_control_capsule(ui: &mut egui::Ui, rect: Rect, view: &CapsuleView, lang
             pal().text,
         );
     }
+    let response = crate::ui::controls::annotate(
+        response,
+        &a11y_label,
+        crate::a11y_core::A11yRole::Button,
+        None,
+        view.kind == CapsuleKind::Controlling,
+    );
     response.clicked()
 }
 
@@ -1235,6 +1617,13 @@ fn pad_button(
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, picked, label)
     });
+    let response = crate::ui::controls::annotate(
+        response,
+        label,
+        crate::a11y_core::A11yRole::Button,
+        None,
+        picked,
+    );
     let fill = if picked {
         pal().selection
     } else if response.hovered() && enabled {
@@ -1625,6 +2014,26 @@ pub fn picture(
     if let Some(r) = w14_transfer_rect {
         hud.add_capsule(r);
     }
+    let a11y_p_input = a11y_panel_input(ui.ctx());
+    let mut a11y_avoid: Vec<Rect> = hud.regions().collect();
+    a11y_avoid.extend(pill_rect);
+    a11y_avoid.extend(pad_rect);
+    a11y_avoid.extend(w12_block_extra.iter().copied());
+    a11y_avoid.extend(w13_audio_rects.iter().copied());
+    a11y_avoid.extend(w12_clip_rect);
+    a11y_avoid.extend(w12_notice_rects.iter().copied());
+    a11y_avoid.extend(w14_transfer_rect);
+    a11y_avoid.extend(control_capsule_draw_rect);
+    let a11y_toggle_r = a11y_toggle_rect(hud.safe, &a11y_avoid);
+    let a11y_geom = a11y_panel_geometry(
+        hud.safe,
+        a11y_toggle_r,
+        crate::a11y_core::CustomAction::ALL.len(),
+    );
+    hud.add_capsule(a11y_toggle_r);
+    if state.a11y_panel_open {
+        hud.add_capsule(a11y_geom.panel);
+    }
     #[cfg(test)]
     ui.ctx().data_mut(|d| {
         let mut avoid = d
@@ -1904,6 +2313,18 @@ pub fn picture(
         action.interacting = true;
     }
 
+    paint_a11y_controls(
+        ui,
+        &mut state.a11y_panel_open,
+        a11y_toggle_r,
+        &a11y_geom,
+        &a11y_p_input,
+        state.viewport.is_zoomed(),
+    );
+    if state.a11y_panel_open {
+        action.interacting = true;
+    }
+
     if let Some(preset) = action.zoom_preset.take() {
         let anchor = if is_trackpad {
             trackpad
@@ -2092,6 +2513,13 @@ fn tool(ui: &egui::Ui, rect: Rect, icon: Icon, label: &str, selected: bool, mark
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
     });
+    let response = crate::ui::controls::annotate(
+        response,
+        label,
+        crate::a11y_core::A11yRole::Button,
+        None,
+        selected,
+    );
     let p = ui.painter();
     if selected || response.hovered() || response.is_pointer_button_down_on() {
         p.rect_filled(

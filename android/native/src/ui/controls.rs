@@ -13,6 +13,135 @@ use crate::native_fields::{self, NativeFieldKind, NativeFieldSpec};
 /// Draws only the field frame (plus hint when native overlay is inactive) and
 /// registers the descriptor for `OverlayBridge`; text/caret belong to Java.
 #[allow(clippy::too_many_arguments)]
+// ---------------- W-14 P4 local accessibility bridge (pure egui + std) ----------------
+use std::cell::RefCell;
+
+/// One virtual accessibility node collected during a frame from widget responses.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct CollectedNode {
+    pub key_hash: u64,
+    pub rect: [f32; 4],
+    pub label: String,
+    pub text: String,
+    pub role: crate::a11y_core::A11yRole,
+    pub enabled: bool,
+    pub checked: Option<bool>,
+    pub selected: bool,
+    pub password: bool,
+    pub clickable: bool,
+    pub native_key: Option<String>,
+    pub custom_actions: Vec<i32>,
+}
+
+thread_local! {
+    static A11Y_CLICK_LATCH: RefCell<crate::a11y_core::ClickLatch> =
+        RefCell::new(crate::a11y_core::ClickLatch::new());
+    static A11Y_COLLECTED: RefCell<Vec<CollectedNode>> = RefCell::new(Vec::new());
+}
+
+/// Start a new UI frame's accessibility collection. Stale un-consumed latch
+/// entries from the previous frame are cleared so a missed target never fires
+/// late; callers drain `pollActions` AFTER calling this in the same frame.
+#[allow(dead_code)]
+pub fn begin_a11y_frame() {
+    A11Y_CLICK_LATCH.with(|l| l.borrow_mut().clear());
+    A11Y_COLLECTED.with(|n| n.borrow_mut().clear());
+}
+
+/// Drop all thread-local latch and collected node state (logout / app drop / tests).
+#[allow(dead_code)]
+pub fn clear_a11y_state() {
+    begin_a11y_frame();
+}
+
+/// Queue a virtual `ACTION_CLICK` by stable `egui::Id` key hash for this frame.
+#[allow(dead_code)]
+pub fn queue_a11y_click_key(key_hash: u64) {
+    A11Y_CLICK_LATCH.with(|l| l.borrow_mut().queue(key_hash));
+}
+
+/// Drain the current frame's collected virtual node candidates.
+#[allow(dead_code)]
+pub fn take_a11y_nodes() -> Vec<CollectedNode> {
+    A11Y_COLLECTED.with(|n| std::mem::take(&mut *n.borrow_mut()))
+}
+
+fn record_collected(
+    response: &egui::Response,
+    label: &str,
+    text: &str,
+    role: crate::a11y_core::A11yRole,
+    checked: Option<bool>,
+    selected: bool,
+    password: bool,
+) {
+    let r = response.interact_rect;
+    let clip = response.ctx.viewport_rect();
+    let vis = r.intersect(clip);
+    if !(vis.width() >= 1.0 && vis.height() >= 1.0) {
+        return;
+    }
+    A11Y_COLLECTED.with(|n| {
+        n.borrow_mut().push(CollectedNode {
+            key_hash: response.id.value(),
+            rect: [vis.min.x, vis.min.y, vis.max.x, vis.max.y],
+            label: label.to_owned(),
+            text: if password {
+                String::new()
+            } else {
+                text.to_owned()
+            },
+            role,
+            enabled: response.enabled(),
+            checked,
+            selected,
+            password,
+            clickable: response.sense.contains(egui::Sense::click()),
+            native_key: None,
+            custom_actions: Vec::new(),
+        });
+    });
+}
+
+fn apply_latch_to_response(response: &mut egui::Response) {
+    if !response.enabled() || !response.sense.contains(egui::Sense::click()) {
+        return;
+    }
+    let key = response.id.value();
+    let hit = A11Y_CLICK_LATCH.with(|l| l.borrow_mut().take(key));
+    if hit {
+        // Official egui non-pointer activation semantic bit: `.clicked()` turns
+        // true without injecting any PointerButton event into the input queue.
+        response.flags |= egui::response::Flags::FAKE_PRIMARY_CLICKED;
+    }
+}
+
+/// Record a widget as a virtual accessibility node and consume any pending
+/// virtual `ACTION_CLICK` into `FAKE_PRIMARY_CLICKED` (returns same `Response`).
+pub fn annotate(
+    mut response: egui::Response,
+    label: &str,
+    role: crate::a11y_core::A11yRole,
+    checked: Option<bool>,
+    selected: bool,
+) -> egui::Response {
+    record_collected(&response, label, "", role, checked, selected, false);
+    apply_latch_to_response(&mut response);
+    response
+}
+
+/// Uniform click entry for accessibility / widget handlers.
+#[allow(dead_code)]
+pub fn clicked(response: &egui::Response) -> bool {
+    response.clicked()
+}
+
+#[allow(dead_code)]
+pub fn a11y_latch_len() -> usize {
+    A11Y_CLICK_LATCH.with(|l| l.borrow().len())
+}
+
 pub fn native_field_slot(
     ui: &mut egui::Ui,
     key: &str,
@@ -147,6 +276,17 @@ pub fn password_row_sized(
             (true, true) => "Hide password",
             (false, true) => "Show password",
         };
+        let toggle = annotate(
+            toggle,
+            if *reveal {
+                crate::i18n::viewer::a11y_t(crate::i18n::lang()).hide_password
+            } else {
+                crate::i18n::viewer::a11y_t(crate::i18n::lang()).show_password
+            },
+            crate::a11y_core::A11yRole::Toggle,
+            Some(*reveal),
+            false,
+        );
         toggle.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), eye_label)
         });
@@ -201,6 +341,13 @@ pub fn submit_row(ui: &mut egui::Ui, label: &str, busy: bool, enabled: bool) -> 
     let height = crate::metrics::elastic_row_height(label_h, CONTROL_HEIGHT.max(48.0), 10.0);
     if busy {
         let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let response = annotate(
+            response,
+            label,
+            crate::a11y_core::A11yRole::Button,
+            None,
+            false,
+        );
         ui.painter()
             .rect_filled(rect, CONTROL_RADIUS, pal().primary_fill);
         if ui.is_rect_visible(rect) {
@@ -233,24 +380,32 @@ pub fn submit_row(ui: &mut egui::Ui, label: &str, busy: bool, enabled: bool) -> 
         }
         return response;
     }
-    ui.add_enabled_ui(enabled, |ui| {
-        ui.add_sized(
-            [width, height],
-            egui::Button::new((
-                egui::Atom::grow(),
-                RichText::new(label)
-                    .size(label_pt)
-                    .color(pal().primary_button_text())
-                    .strong()
-                    .family(theme::bold_family_for(ui.ctx())),
-                egui::Atom::grow(),
-            ))
-            .gap(0.0)
-            .fill(pal().primary_fill)
-            .stroke(Stroke::NONE),
-        )
-    })
-    .inner
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.add_sized(
+                [width, height],
+                egui::Button::new((
+                    egui::Atom::grow(),
+                    RichText::new(label)
+                        .size(label_pt)
+                        .color(pal().primary_button_text())
+                        .strong()
+                        .family(theme::bold_family_for(ui.ctx())),
+                    egui::Atom::grow(),
+                ))
+                .gap(0.0)
+                .fill(pal().primary_fill)
+                .stroke(Stroke::NONE),
+            )
+        })
+        .inner;
+    annotate(
+        response,
+        label,
+        crate::a11y_core::A11yRole::Button,
+        None,
+        false,
+    )
 }
 
 /// A square icon button; the frame appears on hover and when pressed.
@@ -279,6 +434,18 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> egui::Respon
             color,
         );
     }
+    let tip = if tooltip.is_empty() {
+        crate::i18n::viewer::a11y_t(crate::i18n::lang()).open_menu
+    } else {
+        tooltip
+    };
+    let response = annotate(
+        response,
+        tip,
+        crate::a11y_core::A11yRole::Button,
+        None,
+        false,
+    );
     response.on_hover_text(tooltip)
 }
 
@@ -306,6 +473,13 @@ pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
         .rect_filled(rect, rect.height() / 2.0, color.gamma_multiply(0.16));
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, color);
+    let response = annotate(
+        response,
+        text,
+        crate::a11y_core::A11yRole::Text,
+        None,
+        false,
+    );
     response
 }
 
@@ -454,6 +628,13 @@ pub fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) -> bool {
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, value.to_owned())
     });
+    let resp = annotate(
+        resp,
+        label,
+        crate::a11y_core::A11yRole::Button,
+        None,
+        expanded,
+    );
     if ui.is_rect_visible(val_rect) {
         let p = ui.painter().with_clip_rect(val_rect);
         let mut job = egui::text::LayoutJob::simple_singleline(
@@ -495,6 +676,7 @@ pub fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) -> bool {
         if ui.is_rect_visible(erect) {
             ui.painter().galley(erect.min, galley, pal().text);
         }
+        let eresp = annotate(eresp, value, crate::a11y_core::A11yRole::Button, None, true);
         if eresp.clicked() {
             expanded = false;
             ui.ctx().data_mut(|d| d.insert_temp(flag_id, false));
@@ -554,6 +736,17 @@ pub fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
             color,
         );
     }
+    let response = annotate(
+        response,
+        if label.is_empty() {
+            crate::i18n::viewer::viewer_t(crate::i18n::lang()).back
+        } else {
+            label
+        },
+        crate::a11y_core::A11yRole::Button,
+        None,
+        false,
+    );
     response
 }
 
@@ -855,6 +1048,13 @@ pub fn nav_row(
             ui.painter().galley(vrect.left_top(), vg, value_color);
         }
     }
+    let response = annotate(
+        response,
+        title,
+        crate::a11y_core::A11yRole::Button,
+        None,
+        false,
+    );
     response
 }
 
@@ -881,6 +1081,13 @@ pub fn segmented<T: Copy + PartialEq>(
             let (rect, response) =
                 ui.allocate_exact_size(vec2(segment, CONTROL_HEIGHT.max(48.0)), Sense::click());
             let picked = *value == chosen;
+            let response = annotate(
+                response,
+                label,
+                crate::a11y_core::A11yRole::Tab,
+                None,
+                picked,
+            );
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, picked, label)
             });
@@ -1004,7 +1211,7 @@ pub fn section(ui: &mut egui::Ui, title: &str, note: &str, content: impl FnOnce(
 /// sits under the primary one for the choice that is not the main path.
 pub fn secondary_row(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let width = ui.available_width();
-    ui.add_sized(
+    let response = ui.add_sized(
         [width, CONTROL_HEIGHT],
         egui::Button::new((
             egui::Atom::grow(),
@@ -1014,13 +1221,20 @@ pub fn secondary_row(ui: &mut egui::Ui, label: &str) -> egui::Response {
         .gap(0.0)
         .fill(pal().surface)
         .stroke(Stroke::new(1.0, pal().line)),
+    );
+    annotate(
+        response,
+        label,
+        crate::a11y_core::A11yRole::Button,
+        None,
+        false,
     )
 }
 
 /// A secondary button with an exact allocated size (for fixed-height rows
 /// where >=48dp touch targets and stable positions are required).
 pub fn sized_button(ui: &mut egui::Ui, label: &str, size: egui::Vec2) -> egui::Response {
-    ui.add_sized(
+    let response = ui.add_sized(
         size,
         egui::Button::new((
             egui::Atom::grow(),
@@ -1031,6 +1245,13 @@ pub fn sized_button(ui: &mut egui::Ui, label: &str, size: egui::Vec2) -> egui::R
         .truncate()
         .fill(pal().surface)
         .stroke(Stroke::new(1.0, pal().line)),
+    );
+    annotate(
+        response,
+        label,
+        crate::a11y_core::A11yRole::Button,
+        None,
+        false,
     )
 }
 

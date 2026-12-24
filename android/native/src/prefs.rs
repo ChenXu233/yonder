@@ -184,6 +184,9 @@ pub struct Preferences {
         deserialize_with = "deserialize_language_pref"
     )]
     pub language: String,
+    /// Allow direct remote touch during accessibility touch exploration (default false: isolate first).
+    #[serde(default)]
+    pub allow_remote_touch_with_a11y: bool,
 }
 
 fn default_language_pref_str() -> String {
@@ -256,6 +259,7 @@ impl Default for Preferences {
             cached_devices_server: String::new(),
             theme: default_theme_pref_str(),
             language: default_language_pref_str(),
+            allow_remote_touch_with_a11y: false,
         }
     }
 }

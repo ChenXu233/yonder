@@ -345,6 +345,13 @@ pub fn menu_row(
             draw_chevron(ui.painter(), rect);
         }
     }
+    let response = controls::annotate(
+        response,
+        label,
+        crate::a11y_core::A11yRole::Button,
+        None,
+        selected.unwrap_or(false),
+    );
     response
 }
 
@@ -440,13 +447,20 @@ pub fn switch_row(
     };
     let text_h = label_galley.size().y + hint_galley.as_ref().map_or(0.0, |hg| 4.0 + hg.size().y);
     let row_height = crate::metrics::elastic_row_height(text_h, 50.0, 7.0);
-    let (rect, mut response) = ui.allocate_exact_size(
+    let (rect, response) = ui.allocate_exact_size(
         vec2(width, row_height),
         if enabled {
             egui::Sense::click()
         } else {
             egui::Sense::hover()
         },
+    );
+    let mut response = controls::annotate(
+        response,
+        label,
+        crate::a11y_core::A11yRole::Toggle,
+        Some(*value),
+        false,
     );
     if enabled && response.clicked() {
         *value = !*value;

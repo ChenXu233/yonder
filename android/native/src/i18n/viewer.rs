@@ -697,6 +697,11 @@ pub struct A11yText {
     pub muted_unmute_hint: &'static str,
     pub return_full_picture: &'static str,
     pub current_zoom: &'static str,
+    pub pan_left: &'static str,
+    pub pan_right: &'static str,
+    pub pan_up: &'static str,
+    pub pan_down: &'static str,
+    pub picture_label: &'static str,
 }
 
 pub const A11Y_ZH: A11yText = A11yText {
@@ -724,6 +729,11 @@ pub const A11Y_ZH: A11yText = A11yText {
     muted_unmute_hint: "已静音，点击取消静音",
     return_full_picture: "点击返回全图",
     current_zoom: "当前倍率",
+    pan_left: "查看画面左侧",
+    pan_right: "查看画面右侧",
+    pan_up: "查看画面顶部",
+    pan_down: "查看画面底部",
+    picture_label: "远端画面",
 };
 
 pub const A11Y_EN: A11yText = A11yText {
@@ -751,6 +761,11 @@ pub const A11Y_EN: A11yText = A11yText {
     muted_unmute_hint: "Muted; tap to unmute",
     return_full_picture: "Tap to return to full picture",
     current_zoom: "Current zoom level",
+    pan_left: "Pan view left",
+    pan_right: "Pan view right",
+    pan_up: "Pan view up",
+    pan_down: "Pan view down",
+    picture_label: "Remote picture",
 };
 
 pub const fn a11y_t(lang: Lang) -> &'static A11yText {
@@ -1208,9 +1223,14 @@ mod tests {
                 muted_unmute_hint,
                 return_full_picture,
                 current_zoom,
+                pan_left,
+                pan_right,
+                pan_up,
+                pan_down,
+                picture_label,
             }
         );
-        assert_eq!(azh.len(), 24);
+        assert_eq!(azh.len(), 29);
         check_pair("A11yText", &azh, &aen);
     }
 
@@ -1353,6 +1373,11 @@ mod tests {
                 muted_unmute_hint,
                 return_full_picture,
                 current_zoom,
+                pan_left,
+                pan_right,
+                pan_up,
+                pan_down,
+                picture_label,
             }
         )
         .0
@@ -1390,6 +1415,11 @@ mod tests {
                 muted_unmute_hint,
                 return_full_picture,
                 current_zoom,
+                pan_left,
+                pan_right,
+                pan_up,
+                pan_down,
+                picture_label,
             }
         )
         .1

@@ -448,6 +448,13 @@ impl crate::ControllerApp {
                         },
                     );
                     ui::viewer::set_orientation_choice_for_ui(ui.ctx(), self.orientation_choice);
+                    ui::viewer::set_a11y_panel_input(
+                        ui.ctx(),
+                        ui::viewer::A11yPanelInput {
+                            can_remote_input: self.a11y_remote_input_ok(),
+                            keyboard_open: self.editor.is_some(),
+                        },
+                    );
                     ui::viewer::picture(
                         ui,
                         &mut self.viewer,
@@ -489,6 +496,9 @@ impl crate::ControllerApp {
                         if tp_drive { &raw_batch.events } else { &[] },
                         &mut send,
                     );
+                    for a11y_act in ui::viewer::take_a11y_panel_actions(ui.ctx()) {
+                        self.run_a11y_custom_action(a11y_act, ui.ctx());
+                    }
                     if !action.notice_events.is_empty() {
                         let evs = std::mem::take(&mut action.notice_events);
                         self.handle_notice_ui_events(evs);
@@ -900,42 +910,8 @@ impl crate::ControllerApp {
                         .as_ref()
                         .is_some_and(|c| c.state() == crate::control::State::Holding);
                     match keyboard_toggle_target(self.editor.is_some(), holding) {
-                        KeyboardToggle::Close => {
-                            self.typing.clear();
-                            self.stop_input();
-                            self.chrome.hold();
-                            ui.ctx().request_repaint();
-                        }
-                        KeyboardToggle::Open => {
-                            if let Some(control) = token.as_ref() {
-                                self.clipboard_dismissed = true;
-                                self.stop_input();
-                                // Mutual exclusion: local native EditText loses focus and
-                                // hides its IME before the remote bar opens its own IME.
-                                self.overlay_bridge.hide_local_keyboard(ui.ctx());
-                                self.remote_password_mode = false;
-                                self.last_retry_text = None;
-                                self.typing.clear();
-                                control.clear_keyboard_queue();
-                                let typing = ui::panels::Typing::of(self.preferences.direct_typing);
-                                self.editor = crate::editor::Editor::open(
-                                    self.native,
-                                    control.can_paste(),
-                                    typing == ui::panels::Typing::Direct,
-                                );
-                                if self.editor.is_none() {
-                                    self.push_action_failure(
-                                        "editor-open",
-                                        crate::notices::NoticeLevel::Warning,
-                                        crate::notices::NoticeCode::EditorOpenFailed,
-                                        "remote keyboard open failed",
-                                        None,
-                                    );
-                                }
-                                self.chrome.show();
-                                ui.ctx().request_repaint();
-                            }
-                        }
+                        KeyboardToggle::Close => self.close_remote_keyboard(ui.ctx()),
+                        KeyboardToggle::Open => self.open_remote_keyboard(ui.ctx()),
                         KeyboardToggle::Ignore => {}
                     }
                 }
@@ -1629,7 +1605,9 @@ impl crate::ControllerApp {
                         || next_prefs.background_audio != self.preferences.background_audio
                         || next_prefs.gesture_haptics != self.preferences.gesture_haptics
                         || next_prefs.theme != self.preferences.theme
-                        || next_prefs.language != self.preferences.language;
+                        || next_prefs.language != self.preferences.language
+                        || next_prefs.allow_remote_touch_with_a11y
+                            != self.preferences.allow_remote_touch_with_a11y;
 
                     if audio_changed {
                         self.audio.set_volume(next_prefs.audio_volume);
@@ -2047,6 +2025,47 @@ pub(crate) fn transport_summary(state: Option<&crate::session::StreamState>) -> 
     match state.effective_fps() {
         Some(fps) => format!("{quality} · {fps} FPS"),
         None => quality.to_owned(),
+    }
+}
+
+impl crate::ControllerApp {
+    pub(crate) fn open_remote_keyboard(&mut self, ctx: &egui::Context) {
+        let token = self.control.clone();
+        if let Some(control) = token.as_ref() {
+            self.clipboard_dismissed = true;
+            self.stop_input();
+            // Mutual exclusion: local native EditText loses focus and
+            // hides its IME before the remote bar opens its own IME.
+            self.overlay_bridge.hide_local_keyboard(ctx);
+            self.remote_password_mode = false;
+            self.last_retry_text = None;
+            self.typing.clear();
+            control.clear_keyboard_queue();
+            let typing = ui::panels::Typing::of(self.preferences.direct_typing);
+            self.editor = crate::editor::Editor::open(
+                self.native,
+                control.can_paste(),
+                typing == ui::panels::Typing::Direct,
+            );
+            if self.editor.is_none() {
+                self.push_action_failure(
+                    "editor-open",
+                    crate::notices::NoticeLevel::Warning,
+                    crate::notices::NoticeCode::EditorOpenFailed,
+                    "remote keyboard open failed",
+                    None,
+                );
+            }
+            self.chrome.show();
+            ctx.request_repaint();
+        }
+    }
+
+    pub(crate) fn close_remote_keyboard(&mut self, ctx: &egui::Context) {
+        self.typing.clear();
+        self.stop_input();
+        self.chrome.hold();
+        ctx.request_repaint();
     }
 }
 

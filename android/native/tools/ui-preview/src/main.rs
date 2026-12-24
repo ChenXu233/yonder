@@ -40,6 +40,9 @@ mod login_strings;
 #[path = "../../../src/i18n/mod.rs"]
 mod i18n;
 
+#[path = "../../../src/a11y_core.rs"]
+mod a11y_core;
+
 #[path = "../../../src/contrast.rs"]
 mod contrast;
 

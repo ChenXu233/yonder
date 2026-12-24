@@ -35,6 +35,7 @@ pub struct ExtraSettings {
     pub secure_keyboard_compat: bool,
     pub theme: theme::ThemeChoice,
     pub language: String,
+    pub allow_remote_touch_with_a11y: bool,
 }
 
 impl ExtraSettings {
@@ -63,6 +64,7 @@ impl ExtraSettings {
             secure_keyboard_compat: prefs.secure_keyboard_compat,
             theme: prefs.theme_choice(),
             language: prefs.language.clone(),
+            allow_remote_touch_with_a11y: prefs.allow_remote_touch_with_a11y,
         }
     }
 
@@ -86,6 +88,7 @@ impl ExtraSettings {
         prefs.secure_keyboard_compat = self.secure_keyboard_compat;
         prefs.set_theme_choice(self.theme);
         prefs.set_language_choice(&self.language);
+        prefs.allow_remote_touch_with_a11y = self.allow_remote_touch_with_a11y;
 
         stream.codec = self.codec;
         stream.hdr = self.hdr;
@@ -421,6 +424,17 @@ pub fn show_extra_category(
             }
         }
     });
+
+    ui.add_space(4.0);
+    ui.spacing_mut().item_spacing.y = 8.0;
+    ui::switch_row(
+        ui,
+        st.touch_explore_direct_touch,
+        st.touch_explore_isolation_note,
+        &mut s.allow_remote_touch_with_a11y,
+        true,
+    );
+    ui.add_space(4.0);
 
     crate::ui::settings::settings_group(
         ui,

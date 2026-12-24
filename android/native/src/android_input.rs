@@ -44,6 +44,7 @@ pub struct Viewer {
     pub window: Option<WindowId>,
     pub control: Weak<ControlChannel>,
     pub input_blocked: bool,
+    pub touch_isolated: bool,
     pub pixels_per_point: f32,
     /// Pending Back presses observed from the native input queue.
     pub back: u32,
@@ -60,6 +61,7 @@ impl Default for Viewer {
             window: None,
             control: Weak::new(),
             input_blocked: false,
+            touch_isolated: false,
             pixels_per_point: 0.0,
             back: 0,
             raw_touch: RawQueue::default(),
@@ -520,6 +522,7 @@ impl ApplicationHandler<UserEvent> for Events<'_> {
         };
         let mut back = 0u32;
         let mut raw_local: Vec<RawTouch> = Vec::new();
+        let viewer_for_filter = self.viewer.clone();
         let app = &mut self.app;
         let touches = &mut self.touches;
         let sources = &mut self.sources;
@@ -528,6 +531,16 @@ impl ApplicationHandler<UserEvent> for Events<'_> {
         while input.next(|event| {
             match event {
                 InputEvent::MotionEvent(e) => {
+                    // W-14 P4: isolate touch exploration fingers before remote motion
+                    // handling touches TouchRouter/SourceGate/remote. Physical mouse never isolated.
+                    let isolated = viewer_for_filter.borrow().touch_isolated;
+                    let is_mouse_source = e.source() == Source::Mouse
+                        || e.pointers()
+                            .next()
+                            .is_some_and(|p| p.tool_type() == ToolType::Mouse);
+                    if !crate::a11y_core::motion_should_forward(isolated, is_mouse_source) {
+                        return InputStatus::Handled;
+                    }
                     motion(
                         e,
                         buttons,

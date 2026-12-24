@@ -18,6 +18,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+mod a11y;
+mod a11y_core;
 #[cfg(target_os = "android")]
 mod android_input;
 mod annotation;
@@ -92,6 +94,8 @@ mod w14_p1_tests;
 mod w14_p2_tests;
 #[cfg(test)]
 mod w14_p3_tests;
+#[cfg(test)]
+mod w14_p4_tests;
 mod yuv;
 
 use crate::auth_flow::{AuthStage, FieldTarget, PresenceStatus, strings_for};
@@ -155,6 +159,21 @@ struct ControllerApp {
     last_language_key: Option<(String, String)>,
     system_locale_tag: String,
     last_locale_probe: std::time::Instant,
+    a11y: a11y::A11yBridge,
+    a11y_last_digest: Option<u64>,
+    a11y_pushed_nonempty: bool,
+    a11y_last_labels_lang: Option<crate::i18n::Lang>,
+    a11y_targets: std::collections::HashMap<i32, a11y::A11yTarget>,
+    a11y_vid_alloc: a11y_core::VirtualIdAllocator,
+    isolation_tracker: a11y_core::IsolationTracker,
+    a11y_touch_isolated: bool,
+    pending_a11y_timed: a11y::PendingTimedActions,
+    #[cfg(test)]
+    pub a11y_release_count_for_test: u32,
+    #[cfg(test)]
+    pub a11y_push_count_for_test: usize,
+    #[cfg(test)]
+    pub a11y_last_published_nodes_for_test: Vec<a11y_core::A11yNode>,
     #[cfg(test)]
     language_apply_count_for_test: usize,
     cached_system_night: bool,
@@ -388,6 +407,21 @@ impl ControllerApp {
             last_locale_probe: std::time::Instant::now() - std::time::Duration::from_secs(2),
             #[cfg(test)]
             language_apply_count_for_test: 0,
+            a11y: a11y::A11yBridge::new(),
+            a11y_last_digest: None,
+            a11y_pushed_nonempty: false,
+            a11y_last_labels_lang: None,
+            a11y_targets: std::collections::HashMap::new(),
+            a11y_vid_alloc: a11y_core::VirtualIdAllocator::new(),
+            isolation_tracker: a11y_core::IsolationTracker::new(),
+            a11y_touch_isolated: false,
+            pending_a11y_timed: a11y::PendingTimedActions::new(),
+            #[cfg(test)]
+            a11y_release_count_for_test: 0,
+            #[cfg(test)]
+            a11y_push_count_for_test: 0,
+            #[cfg(test)]
+            a11y_last_published_nodes_for_test: Vec::new(),
             cached_system_night: true,
             last_system_night_probe: std::time::Instant::now() - std::time::Duration::from_secs(2),
             #[cfg(test)]
@@ -687,6 +721,463 @@ impl ControllerApp {
         }
         let tag = self.system_locale_tag.clone();
         self.sync_language_with(ctx, &tag);
+    }
+
+    pub(crate) fn a11y_remote_input_ok(&self) -> bool {
+        let (present, holding, granted, blocked) = match self.control.as_ref() {
+            Some(c) => (
+                true,
+                c.state() == crate::control::State::Holding,
+                c.granted(),
+                c.input_blocked(),
+            ),
+            None => (false, false, false, false),
+        };
+        a11y::remote_input_actions_allowed(
+            present,
+            holding,
+            granted,
+            blocked,
+            self.remote_input_modal_open(),
+        )
+    }
+
+    fn a11y_picture_area(&self, ctx: &egui::Context) -> egui::Rect {
+        let area = ctx.viewport_rect();
+        if area.is_positive() && area.width() > 1.0 && area.height() > 1.0 {
+            area
+        } else {
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1080.0, 1920.0))
+        }
+    }
+
+    fn a11y_picture_size(&self) -> egui::Vec2 {
+        if self.video_size.x.is_finite()
+            && self.video_size.y.is_finite()
+            && self.video_size.x > 1.0
+            && self.video_size.y > 1.0
+        {
+            self.video_size
+        } else {
+            egui::vec2(1920.0, 1080.0)
+        }
+    }
+
+    /// Single entry point shared by the in-Viewer accessibility panel buttons,
+    /// the Java custom-action callback, and accessibility unit tests.
+    pub(crate) fn run_a11y_custom_action(
+        &mut self,
+        action: a11y_core::CustomAction,
+        ctx: &egui::Context,
+    ) {
+        use a11y_core::CustomAction as A;
+        let in_viewer = self.screen == Screen::Viewer;
+        let remote_ok = self.a11y_remote_input_ok();
+        let zoomed = self.viewer.viewport.is_zoomed();
+        match action {
+            A::ZoomIn | A::ZoomOut | A::ZoomReset => {
+                if !in_viewer {
+                    return;
+                }
+                let area = self.a11y_picture_area(ctx);
+                let size = self.a11y_picture_size();
+                match action {
+                    A::ZoomIn => {
+                        let z = self.viewer.viewport.zoom * 1.25;
+                        self.viewer.viewport.set_zoom(z, area.center(), area, size);
+                    }
+                    A::ZoomOut => {
+                        let z = self.viewer.viewport.zoom / 1.25;
+                        self.viewer.viewport.set_zoom(z, area.center(), area, size);
+                    }
+                    A::ZoomReset => self.viewer.viewport.reset(),
+                    _ => {}
+                }
+                ctx.request_repaint();
+            }
+            A::PanLeft | A::PanRight | A::PanUp | A::PanDown => {
+                if !in_viewer || !zoomed {
+                    return;
+                }
+                let area = self.a11y_picture_area(ctx);
+                let size = self.a11y_picture_size();
+                let step = (area.width().min(area.height()) * 0.15).max(8.0);
+                // `pan_by` moves `center` by `-delta/size`, so positive x delta
+                // moves the view window left across the remote picture.
+                let delta = match action {
+                    A::PanLeft => egui::vec2(step, 0.0),
+                    A::PanRight => egui::vec2(-step, 0.0),
+                    A::PanUp => egui::vec2(0.0, step),
+                    A::PanDown => egui::vec2(0.0, -step),
+                    _ => egui::Vec2::ZERO,
+                };
+                self.viewer.viewport.pan_by(delta, area, size);
+                self.viewer.viewport.constrain(area, size);
+                ctx.request_repaint();
+            }
+            A::Keyboard => {
+                if !in_viewer {
+                    return;
+                }
+                let holding = self
+                    .control
+                    .as_ref()
+                    .is_some_and(|c| c.state() == crate::control::State::Holding);
+                match crate::pages::keyboard_toggle_target(self.editor.is_some(), holding) {
+                    crate::pages::KeyboardToggle::Close => self.close_remote_keyboard(ctx),
+                    crate::pages::KeyboardToggle::Open => self.open_remote_keyboard(ctx),
+                    crate::pages::KeyboardToggle::Ignore => {}
+                }
+            }
+            A::LeftClick | A::RightClick | A::DoubleClick | A::Escape | A::Tab => {
+                if !in_viewer || !remote_ok {
+                    if in_viewer {
+                        self.a11y.announce(
+                            crate::i18n::viewer::a11y_t(crate::i18n::lang()).control_required_hint,
+                        );
+                    }
+                    return;
+                }
+                match action {
+                    A::LeftClick => {
+                        if let Some(c) = self.control.as_ref() {
+                            c.send_actions(&a11y::single_click_batch(crate::ui::gesture::LEFT));
+                        }
+                    }
+                    A::RightClick => {
+                        if let Some(c) = self.control.as_ref() {
+                            c.send_actions(&a11y::single_click_batch(crate::ui::gesture::RIGHT));
+                        }
+                    }
+                    A::DoubleClick => {
+                        if let Some(c) = self.control.as_ref() {
+                            c.send_actions(&a11y::single_click_batch(crate::ui::gesture::LEFT));
+                        }
+                        // Only a complete down+up pair is queued: clearing can never hold a button.
+                        self.pending_a11y_timed.schedule(
+                            std::time::Instant::now() + std::time::Duration::from_millis(80),
+                            a11y::single_click_batch(crate::ui::gesture::LEFT),
+                        );
+                        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                    }
+                    A::Escape => {
+                        let mods = self.latched.take();
+                        if let Some(c) = self.control.as_ref() {
+                            c.tap_key(crate::ui::keys::usage::ESCAPE, &mods);
+                        }
+                    }
+                    A::Tab => {
+                        let mods = self.latched.take();
+                        if let Some(c) = self.control.as_ref() {
+                            c.tap_key(crate::ui::keys::usage::TAB, &mods);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(crate) fn tick_pending_a11y(&mut self, ctx: &egui::Context) {
+        if self.pending_a11y_timed.is_empty() {
+            return;
+        }
+        let due = self.pending_a11y_timed.pop_due(std::time::Instant::now());
+        for batch in due {
+            if self.a11y_remote_input_ok() {
+                if let Some(c) = self.control.as_ref() {
+                    c.send_actions(&batch);
+                }
+            }
+        }
+        if let Some(next) = self.pending_a11y_timed.next_due() {
+            let delay = next.saturating_duration_since(std::time::Instant::now());
+            ctx.request_repaint_after(delay);
+        }
+    }
+
+    pub(crate) fn handle_a11y_action(
+        &mut self,
+        action: a11y_core::A11yAction,
+        ctx: &egui::Context,
+    ) {
+        match action {
+            a11y_core::A11yAction::Click(vid) => {
+                if let Some(target) = self.a11y_targets.get(&vid).cloned() {
+                    if target.is_picture {
+                        self.run_a11y_custom_action(a11y_core::CustomAction::LeftClick, ctx);
+                    } else {
+                        ui::controls::queue_a11y_click_key(target.key_hash);
+                    }
+                }
+            }
+            a11y_core::A11yAction::Custom(vid, custom) => {
+                let on_target = self
+                    .a11y_targets
+                    .get(&vid)
+                    .map(|t| t.custom_actions.contains(&custom.action_id()))
+                    .unwrap_or(true);
+                let avail = a11y::custom_action_availability(
+                    custom,
+                    self.screen == Screen::Viewer,
+                    self.a11y_remote_input_ok(),
+                    self.viewer.viewport.is_zoomed(),
+                );
+                if on_target && avail {
+                    self.run_a11y_custom_action(custom, ctx);
+                }
+            }
+            a11y_core::A11yAction::Focus(_vid) => {
+                ctx.request_repaint();
+            }
+            a11y_core::A11yAction::LongClick(vid) => {
+                if let Some(target) = self.a11y_targets.get(&vid).cloned() {
+                    if target.is_picture {
+                        self.run_a11y_custom_action(a11y_core::CustomAction::RightClick, ctx);
+                    } else {
+                        ui::controls::queue_a11y_click_key(target.key_hash);
+                    }
+                }
+            }
+            a11y_core::A11yAction::SetText(vid, text) => {
+                if let Some(key) = self
+                    .a11y_targets
+                    .get(&vid)
+                    .and_then(|t| t.native_key.clone())
+                {
+                    crate::native_fields::simulate_native_change(ctx, &key, &text);
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn sync_a11y(&mut self, ctx: &egui::Context) {
+        self.a11y.ensure_attached(self.native.vm);
+        let a11y_enabled = self.a11y.is_accessibility_enabled();
+        let touch_explore = self.a11y.is_touch_exploration_enabled();
+        let lines = if a11y_enabled {
+            self.a11y.poll_actions()
+        } else {
+            Vec::new()
+        };
+        self.sync_a11y_with(ctx, a11y_enabled, touch_explore, lines);
+    }
+
+    pub(crate) fn sync_a11y_with(
+        &mut self,
+        ctx: &egui::Context,
+        a11y_enabled: bool,
+        touch_explore: bool,
+        action_lines: Vec<String>,
+    ) {
+        ui::controls::begin_a11y_frame();
+
+        let lang = crate::i18n::lang();
+        if self.a11y_last_labels_lang != Some(lang) {
+            self.a11y
+                .set_custom_action_labels(&a11y::custom_action_entries(lang));
+            self.a11y_last_labels_lang = Some(lang);
+        }
+
+        let want_isolate = a11y_core::should_isolate_touch(
+            a11y_enabled,
+            touch_explore,
+            self.preferences.allow_remote_touch_with_a11y,
+        );
+        let transition = self.isolation_tracker.update(want_isolate);
+        match transition {
+            a11y_core::IsolationTransition::Entered => {
+                // Release local gestures and held remote buttons once on entry edge.
+                self.release_remote_inputs();
+                #[cfg(test)]
+                {
+                    self.a11y_release_count_for_test += 1;
+                }
+                ctx.request_repaint();
+            }
+            a11y_core::IsolationTransition::Exited => {
+                ctx.request_repaint();
+            }
+            a11y_core::IsolationTransition::None => {}
+        }
+        let isolated_now = self.isolation_tracker.is_isolated();
+        self.a11y_touch_isolated = isolated_now;
+        #[cfg(target_os = "android")]
+        {
+            self.viewer_input.borrow_mut().touch_isolated = isolated_now;
+        }
+
+        for line in action_lines {
+            if let Some(act) = a11y_core::parse_action_line(&line) {
+                self.handle_a11y_action(act, ctx);
+            }
+        }
+        self.tick_pending_a11y(ctx);
+        if a11y_enabled {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    pub(crate) fn publish_a11y_nodes(&mut self, ctx: &egui::Context) {
+        let en = self.a11y.is_accessibility_enabled();
+        self.publish_a11y_nodes_with(ctx, en);
+    }
+
+    pub(crate) fn publish_a11y_nodes_with(&mut self, ctx: &egui::Context, a11y_enabled: bool) {
+        let collected = ui::controls::take_a11y_nodes();
+        let native_keys: std::collections::HashSet<String> = crate::native_fields::frame_specs(ctx)
+            .into_iter()
+            .map(|s| s.key)
+            .collect();
+        let ppp = ctx.pixels_per_point();
+        let origin_px = if a11y_enabled {
+            self.a11y.screen_origin_px()
+        } else {
+            [0.0, 0.0]
+        };
+        let vp = ctx.viewport_rect();
+
+        let mut nodes: Vec<a11y_core::A11yNode> = Vec::new();
+        let mut targets = std::collections::HashMap::new();
+        let mut live_keys = std::collections::HashSet::new();
+        let mut seen_vids = std::collections::HashSet::new();
+        let fallback_label = crate::i18n::viewer::a11y_t(crate::i18n::lang()).open_menu;
+
+        for item in collected {
+            let vis = egui::Rect::from_min_max(
+                egui::pos2(item.rect[0], item.rect[1]),
+                egui::pos2(item.rect[2], item.rect[3]),
+            );
+            let vis_in_vp = if vp.is_positive() {
+                vis.intersect(vp)
+            } else {
+                vis
+            };
+            let has_area = vis_in_vp.width() > 0.0 && vis_in_vp.height() > 0.0;
+            let is_native = item
+                .native_key
+                .as_ref()
+                .is_some_and(|k| native_keys.contains(k));
+            if a11y::should_skip_virtual_node(is_native, has_area) {
+                continue;
+            }
+            let vid = self.a11y_vid_alloc.virtual_id_for(item.key_hash);
+            if !seen_vids.insert(vid) {
+                continue;
+            }
+            live_keys.insert(item.key_hash);
+            let b = a11y::bounds_to_screen_px(item.rect, ppp, origin_px);
+            let label = a11y::sanitize_a11y_label(&item.label, fallback_label);
+            let text = if item.password {
+                String::new()
+            } else {
+                item.text.clone()
+            };
+            nodes.push(a11y_core::A11yNode {
+                vid,
+                left: b[0],
+                top: b[1],
+                right: b[2],
+                bottom: b[3],
+                label,
+                text,
+                role: item.role,
+                enabled: item.enabled,
+                checked: item.checked,
+                selected: item.selected,
+                password: item.password,
+                clickable: item.clickable,
+                custom_actions: item.custom_actions.clone(),
+            });
+            targets.insert(
+                vid,
+                a11y::A11yTarget {
+                    key_hash: item.key_hash,
+                    native_key: item.native_key.clone(),
+                    custom_actions: item.custom_actions.clone(),
+                    is_picture: false,
+                },
+            );
+        }
+
+        if self.screen == Screen::Viewer {
+            let area = self.a11y_picture_area(ctx);
+            let pic_key = egui::Id::new("a11y-viewer-picture-root").value();
+            let vid = self.a11y_vid_alloc.virtual_id_for(pic_key);
+            if seen_vids.insert(vid) {
+                live_keys.insert(pic_key);
+                let b = a11y::bounds_to_screen_px(
+                    [area.left(), area.top(), area.right(), area.bottom()],
+                    ppp,
+                    origin_px,
+                );
+                let custom_ids = a11y::picture_custom_action_ids(
+                    true,
+                    self.a11y_remote_input_ok(),
+                    self.viewer.viewport.is_zoomed(),
+                );
+                let at = crate::i18n::viewer::a11y_t(crate::i18n::lang());
+                let pic_label = a11y::sanitize_a11y_label(at.picture_label, at.panel_title);
+                nodes.push(a11y_core::A11yNode {
+                    vid,
+                    left: b[0],
+                    top: b[1],
+                    right: b[2],
+                    bottom: b[3],
+                    label: pic_label,
+                    text: String::new(),
+                    role: a11y_core::A11yRole::Image,
+                    enabled: true,
+                    checked: None,
+                    selected: false,
+                    password: false,
+                    clickable: true,
+                    custom_actions: custom_ids.clone(),
+                });
+                targets.insert(
+                    vid,
+                    a11y::A11yTarget {
+                        key_hash: pic_key,
+                        native_key: None,
+                        custom_actions: custom_ids,
+                        is_picture: true,
+                    },
+                );
+            }
+        }
+
+        self.a11y_targets = targets;
+        self.a11y_vid_alloc.retain_live(&live_keys);
+
+        let digest = a11y_core::nodes_digest(&nodes);
+        let push = a11y::should_push_nodes(
+            a11y_enabled,
+            self.a11y_last_digest,
+            digest,
+            self.a11y_pushed_nonempty,
+        );
+        if push {
+            if a11y_enabled {
+                self.a11y
+                    .update_nodes(&a11y_core::encode_nodes_json(&nodes));
+                self.a11y_last_digest = Some(digest);
+                self.a11y_pushed_nonempty = !nodes.is_empty();
+            } else {
+                // TalkBack was turned off: clear Java virtual nodes once, then stay quiet.
+                self.a11y.update_nodes(&a11y_core::encode_nodes_json(&[]));
+                self.a11y_pushed_nonempty = false;
+                self.a11y_last_digest = None;
+            }
+            #[cfg(test)]
+            {
+                self.a11y_push_count_for_test += 1;
+            }
+        }
+        #[cfg(test)]
+        {
+            self.a11y_last_published_nodes_for_test = nodes;
+        }
     }
 
     pub(crate) fn sync_appearance(&mut self, ctx: &egui::Context) {
@@ -1007,6 +1498,7 @@ impl ControllerApp {
         if let Some(control) = self.control.as_ref() {
             control.release_remote_inputs(&local);
         }
+        self.pending_a11y_timed.clear();
     }
 
     /// Abort the session and forget everything it owned.
@@ -2810,6 +3302,14 @@ impl Drop for ControllerApp {
         self.restore_epoch_gate.clear();
         self.refusal_latch.clear();
 
+        self.a11y.detach();
+        ui::controls::clear_a11y_state();
+        self.pending_a11y_timed.clear();
+        self.a11y_touch_isolated = false;
+        #[cfg(target_os = "android")]
+        {
+            self.viewer_input.borrow_mut().touch_isolated = false;
+        }
         // 4) Destroy native FieldOverlay and detach InsetsBridge (idempotent).
         self.overlay_bridge.cleanup();
 
@@ -3093,6 +3593,7 @@ impl ControllerApp {
         let ctx = ui.ctx().clone();
         self.sync_appearance(&ctx);
         self.sync_language(&ctx);
+        self.sync_a11y(&ctx);
         crate::native_fields::begin_frame(&ctx);
         crate::haptics::set_app_enabled(self.preferences.gesture_haptics);
         for on in crate::ui::settings::take_switch_toggles(&ctx) {
@@ -3448,6 +3949,8 @@ impl ControllerApp {
         ) {
             ctx.request_repaint_after(delay);
         }
+
+        self.publish_a11y_nodes(&ctx);
 
         // Single-IME invariant: egui never drives winit's IME (`PlatformOutput::ime`).
         ctx.output_mut(|o| o.ime = None);
