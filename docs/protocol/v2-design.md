@@ -440,6 +440,7 @@ Pull {}                               → Offer { offer, formats }   // 主控 �
 - **文件：** 首个 `ListFiles` 时发送方固定该 offer 的文件清单，之后 `ReadFile` 按清单下标读取（每次最多 1 MiB，由接收方 IStream 读取驱动）；接收方结束粘贴或拖放后发送 `Release`。
 - **失败码：** `not_found`（offer 已被替换、格式未提供、内容为空）、`forbidden`（文件剪贴板关闭、来源标记为不同步、主控收到 `Pull`）、`unavailable`（同步暂停或未登录桌面）、`bad_request`、`internal`。
 - **自动同步与手动获取：**
+  - 多设备转发沿用已有的 `Offer` 和按需取数消息。同一主控进程只在来源和目标均已获 `clipboard` 与 `control` 授权且正在自动同步时，为目标生成独立的 offer 编号。文件额外要求两侧均有 `files` 权限且允许剪贴板文件。图片与虚拟文件可以共存，过滤文件时保留图片。取数仍绑定原始来源及两侧有效的会话。手动 `Pull`、拖放和被控端收到的内容不触发转发。
   - 自动同步：本机复制时向对端发 `Offer`，并应用对端的 `Offer`。被控只对“自动同步”参与者这样做：单人会话中拥有 `clipboard` 的参与者；多人会话中同时拥有 `clipboard` 与 `control` 的参与者（§4.2）。主控只在控制模式（非“仅观看”）且开启“剪贴板同步”时自动同步。
   - 手动获取（`Pull`）：任何拥有 `clipboard` 能力的参与者都可以发，不要求 `control`，也不受主控“剪贴板同步”开关影响；被控本机的剪贴板开关仍是上限（关闭则 `unavailable`），文件仍受“文件复制”开关约束。被控取当时的系统剪贴板，按与自动同步相同的规则过滤（来源标记 `ExcludeClipboardContentFromMonitorProcessing`、`Clipboard Viewer Ignore`、`CanUploadToCloudClipboard=0`、`CanIncludeInClipboardHistory=0` 时回复 `forbidden`），登记为该参与者的新 offer 并在响应中返回；主控把它装入本机剪贴板（按需渲染），之后的 `Fetch`/`ListFiles`/`ReadFile` 与自动同步相同。只有 `view` 没有 `clipboard` 的参与者不能获取，因为剪贴板内容可能包含密码等敏感信息。
   - 主控界面：观看窗口菜单“获取被控剪贴板”，在剪贴板通道就绪时始终可用（自动同步时也可用，等同于重新取一次）。

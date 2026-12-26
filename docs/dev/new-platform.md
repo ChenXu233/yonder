@@ -355,6 +355,9 @@ tokio-util = { version = "0.7", features = ["rt"] }
 2. **接入系统剪贴板。** 在 `activate` 和 `remove` 中管理本机监听。用户复制时通过 `Session::offer` 发布可用格式。对端的 `offer` 回调安装延迟读取对象，实际粘贴时再调用 `Session::data`、`descriptors` 或 `read_file`。收到 `request` 时，用 `respond`、`respond_data` 或 `refuse` 回应。不自动同步时，用户仍可在获准后主动调用 `pull`。这些读取方法和 `pull` 都会阻塞，连续 30 秒没有进展才超时。请从专用线程或 `spawn_blocking` 中调用，让负责接收远端响应的异步任务能继续运行。
 3. **处理线程和权限。** 需要切换到系统线程的命令使用弱引用，执行时用 `Session::valid(epoch)` 核对原会话。同步粘贴等待期间，平台可实现 `pump` 处理系统消息。暂停时共享库取消等待并使旧数据失效，仍允许发送终止和释放消息。Windows 的 [OLE 适配](../../src/features/clipboard/mod.rs) 与[系统线程](../../src/features/clipboard/native.rs)可以作为参考。
 
+4. **保留混合格式。** 截图工具可能同时提供像素和文件。按文件策略过滤清单和文件流，保留独立的图片格式。系统格式中的本机路径和剪贴板来源标记留在本机。
+5. **接入多设备转发。** 同一主控进程内，自动收到的内容成功写入系统剪贴板后，调用共享的 [`Relay::publish`](../../crates/client-core/src/features/clipboard/relay.rs)。用 `RelaySource` 绑定原始内容，按目标会话和 offer 编号将请求交给 `serve`，收到 `Release` 时调用 `release`。来源被替换或会话结束时释放对应的转发对象。手动获取、被控端和拖放不触发转发。参考[三端回环测试](../../crates/client-core/src/features/clipboard/relay/tests.rs)和 [Windows 实测](../../src/features/clipboard/relay_test.rs)。
+
 Windows 的[用户会话代理](../../src/features/host/clipboard/agent.rs) 在普通用户权限下执行剪贴板操作。拖放使用自己的授权和文件交换，关闭普通剪贴板自动同步后仍需单独检查拖放许可。
 
 ### 接入文件拖放
