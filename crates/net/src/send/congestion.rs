@@ -1,7 +1,7 @@
 //! Sender transport feedback -> GoogCC. Times are taken at actual packet egress.
 use super::Bounds;
 use goog_cc::{
-    GoogCcConfig, GoogCcNetworkController,
+    AlrDetectorConfig, GoogCcConfig, GoogCcNetworkController,
     experiments::FieldTrials,
     network_control::{NetworkControllerConfig, NetworkControllerInterface},
     transport::*,
@@ -68,18 +68,11 @@ impl Controller {
         field_trials.rapid_recovery_experiment = true;
         field_trials.no_bitrate_increase_in_alr = false;
         field_trials.add_pacing_to_congestion_window_pushback = true;
-        field_trials.alr_experiment_settings.pacing_factor = 1.6;
-        field_trials.alr_experiment_settings.max_paced_queue_time = 6;
-        field_trials
-            .alr_experiment_settings
-            .alr_bandwidth_usage_percent = 85;
-        field_trials
-            .alr_experiment_settings
-            .alr_start_budget_level_percent = 95;
-        field_trials
-            .alr_experiment_settings
-            .alr_stop_budget_level_percent = -60;
-        field_trials.alr_experiment_settings.group_id = 3;
+        field_trials.alr_detector_parameters = AlrDetectorConfig {
+            bandwidth_usage_ratio: 0.85,
+            start_budget_level_ratio: 0.95,
+            stop_budget_level_ratio: -0.60,
+        };
         field_trials.probing_configuration.probe_max_allocation = true;
         field_trials.min_alloc_as_lower_bound = false;
         field_trials.ignore_probes_lower_than_network_state_estimate = false;
@@ -692,6 +685,51 @@ mod tests {
             initial,
             probe: 50_000_000,
         }
+    }
+
+    #[test]
+    fn all_lost_feedback_counts_loss_and_recovers_on_the_next_report() {
+        use std::time::Duration;
+        use webrtc::rtcp::transport_feedbacks::transport_layer_cc::{RecvDelta, RunLengthChunk};
+
+        let mut c = Controller::new(video(3_000_000), 300_000);
+        c.network(true);
+        c.tick(0);
+        // GoogCC updates loss after at least 20 packets per observation.
+        const COUNT: u16 = 20;
+        let received = SymbolTypeTcc::PacketReceivedSmallDelta;
+        let delta = RecvDelta {
+            type_tcc_packet: received,
+            delta: 250,
+        };
+        for (reference_time, symbol, recv_deltas, loss) in [
+            (0, SymbolTypeTcc::PacketNotReceived, vec![], 1.0),
+            (16, received, vec![delta; COUNT as usize], 0.0),
+        ] {
+            let base = c.sequence;
+            for _ in 0..COUNT {
+                let sequence = c.next_sequence();
+                c.sent(sequence, 1200, PacedPacketInfo::default(), None, false);
+            }
+            c.feedback(&TransportLayerCc {
+                base_sequence_number: base as u16,
+                packet_status_count: COUNT,
+                reference_time,
+                packet_chunks: vec![PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+                    packet_status_symbol: symbol,
+                    run_length: COUNT,
+                    ..Default::default()
+                })],
+                recv_deltas,
+                ..Default::default()
+            });
+            c.tick(0);
+            assert_eq!(c.flight, 0);
+            assert_eq!(c.loss, loss);
+            // Move past the one-second loss interval by 16 TWCC reference ticks.
+            c.origin -= Duration::from_millis(16 * 64);
+        }
+        assert_eq!(c.feedback_count, 2);
     }
 
     #[test]
