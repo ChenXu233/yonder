@@ -78,31 +78,43 @@ impl Hevc {
         for nal in farwing_codec::syntax::h264::nal::AnnexBSplitter::new(data) {
             let header = NalHeader::parse(nal)?;
             ensure!(header.nuh_layer_id == 0, "layered HEVC unsupported");
-            let rbsp = strip_emulation_prevention(&nal[2..]);
             match header.nal_unit_type {
-                32 => {}
                 33 => {
+                    let rbsp = strip_emulation_prevention(&nal[2..]);
                     let s = SeqParameterSet::parse(&rbsp)?;
                     self.sps.insert(s.sps_id, s);
                 }
                 34 => {
+                    let rbsp = strip_emulation_prevention(&nal[2..]);
                     let p = PicParameterSet::parse(&rbsp)?;
                     self.pps.insert(p.pps_id, p);
                 }
                 0..=31 => {
-                    let mut bits = BitReader::new(&rbsp);
-                    let is_first = bits.u1()?;
-                    if (16..=23).contains(&header.nal_unit_type) {
+                    let (sh, s, p, rps_bits) = parse_slice_header(&nal[2..], |rbsp| {
+                        let mut bits = BitReader::new(rbsp);
                         bits.u1()?;
-                    }
-                    let id = bits.ue()?;
-                    ensure!(id <= 63, "invalid HEVC PPS id");
-                    let p = self.pps.get(&(id as u8)).context("missing HEVC PPS")?;
-                    let s = self.sps.get(&p.sps_id).context("missing HEVC SPS")?;
-                    let sh = SliceSegmentHeader::parse(&rbsp, header.nal_unit_type, s, p)?;
+                        if (16..=23).contains(&header.nal_unit_type) {
+                            bits.u1()?;
+                        }
+                        let id = bits.ue()?;
+                        ensure!(id <= 63, "invalid HEVC PPS id");
+                        let p = self.pps.get(&(id as u8)).context("missing HEVC PPS")?;
+                        let s = self.sps.get(&p.sps_id).context("missing HEVC SPS")?;
+                        let sh = SliceSegmentHeader::parse(rbsp, header.nal_unit_type, s, p)?;
+                        let rps_bits = if first.is_none() {
+                            ensure!(
+                                sh.first_slice_segment_in_pic_flag,
+                                "missing first HEVC slice"
+                            );
+                            inline_rps_bits(rbsp, header.nal_unit_type, s, p)?
+                        } else {
+                            0
+                        };
+                        Ok((sh, s, p, rps_bits))
+                    })?;
                     if let Some((old_nal, old, old_sps, old_pps, _)) = &first {
                         ensure!(
-                            is_first == 0
+                            !sh.first_slice_segment_in_pic_flag
                                 && old_sps == s
                                 && old_pps == p
                                 && old_nal.nal_unit_type == header.nal_unit_type
@@ -111,10 +123,7 @@ impl Hevc {
                                     || old.slice_pic_order_cnt_lsb == sh.slice_pic_order_cnt_lsb),
                             "AU contains different HEVC pictures or parameter sets"
                         );
-                    }
-                    if first.is_none() {
-                        ensure!(is_first != 0, "missing first HEVC slice");
-                        let rps_bits = inline_rps_bits(&rbsp, header.nal_unit_type, s, p)?;
+                    } else {
                         first = Some((header, sh, s.clone(), p.clone(), rps_bits));
                     }
                     slices.push(nal);
@@ -133,10 +142,6 @@ impl Hevc {
             !self.fresh || kind.is_idr() || kind.is_bla() || kind.is_cra(),
             "waiting for HEVC random access after start/reset/failure"
         );
-        let no_rasl = kind.is_idr() || kind.is_bla() || (kind.is_cra() && self.fresh);
-        if kind.is_idr() || kind.is_bla() || kind.is_cra() {
-            self.no_rasl_output = no_rasl;
-        }
         if kind.is_idr() || kind.is_bla() {
             self.reset();
         }
@@ -166,13 +171,22 @@ impl Hevc {
             .max_dec_pic_buffering_minus1
             + 1;
         ensure!((1..=16).contains(&capacity), "invalid HEVC DPB size");
-        if self.pool.as_ref().is_none_or(|pool| {
+        let rebuild = self.pool.as_ref().is_none_or(|pool| {
             pool.width != width
                 || pool.height != height
                 || pool.depth != depth
                 || pool.chroma != s.chroma_format_idc as u8
                 || pool.dpb < capacity as usize
-        }) {
+        });
+        let cra_reset = rebuild && kind.is_cra();
+        if cra_reset {
+            self.refs.clear();
+        }
+        let no_rasl = kind.is_idr() || kind.is_bla() || (kind.is_cra() && (self.fresh || rebuild));
+        if kind.is_idr() || kind.is_bla() || kind.is_cra() {
+            self.no_rasl_output = no_rasl;
+        }
+        if rebuild {
             ensure!(self.refs.is_empty(), "HEVC resize requires reference reset");
             self.pool = Some(
                 Pool::new(
@@ -187,8 +201,6 @@ impl Hevc {
                 .map_err(|e| e.context(Failure::HardwareFailure))?,
             );
         }
-        let pool = self.pool.as_ref().unwrap();
-        let current = Arc::new(pool.lease(false)?);
         let max_lsb = 1u32 << (s.log2_max_pic_order_cnt_lsb_minus4 + 4);
         let poc = self.poc.derive(
             kind,
@@ -217,13 +229,15 @@ impl Hevc {
                 .context("invalid SPS RPS index")?
                 .clone()
         };
-        let mut cycle = 0;
+        let mut cycle = 0u32;
         let mut long = vec![];
         for (i, entry) in sh.long_term_ref_pics.iter().enumerate() {
             cycle = if i == 0 || i == sh.num_long_term_sps.unwrap_or(0) as usize {
                 entry.delta_poc_msb_cycle_lt
             } else {
-                cycle + entry.delta_poc_msb_cycle_lt
+                cycle
+                    .checked_add(entry.delta_poc_msb_cycle_lt)
+                    .context("HEVC long-term MSB cycle overflow")?
             };
             let (lsb, used) = match entry.source {
                 SliceLongTermRefPicSource::Sps { lt_idx_sps } => {
@@ -332,6 +346,8 @@ impl Hevc {
             }
         }
         self.refs.retain(|r| keep.iter().any(|p| p.0 == r.poc));
+        // Release expired references before leasing surfaces for this picture.
+        let pool = self.pool.as_ref().unwrap();
         for (poc, long) in missing {
             self.refs.push(Reference {
                 poc,
@@ -342,6 +358,7 @@ impl Hevc {
         for r in &mut self.refs {
             r.long = keep.iter().any(|p| p.0 == r.poc && p.1);
         }
+        let current = Arc::new(pool.lease(false)?);
         self.report = self.report.wrapping_add(1).max(1);
         let mut v = parameters(
             &s,
@@ -404,6 +421,8 @@ impl Hevc {
                 .max_num_reorder_pics,
             sequence_start: if kind.is_idr() || kind.is_bla() {
                 Some(sh.no_output_of_prior_pics_flag.unwrap_or(false))
+            } else if cra_reset {
+                Some(false)
             } else {
                 None
             },
@@ -411,6 +430,19 @@ impl Hevc {
         }))
     }
 }
+
+// DXVA consumes the original NAL. Only unescape the header unless a long
+// extension or reference list actually needs more input.
+fn parse_slice_header<T>(payload: &[u8], parse: impl Fn(&[u8]) -> Result<T>) -> Result<T> {
+    const PREFIX: usize = 1024;
+    if payload.len() > PREFIX
+        && let Ok(header) = parse(&strip_emulation_prevention(&payload[..PREFIX]))
+    {
+        return Ok(header);
+    }
+    parse(&strip_emulation_prevention(payload))
+}
+
 fn inline_rps_bits(rbsp: &[u8], kind: u8, s: &SeqParameterSet, p: &PicParameterSet) -> Result<u16> {
     if kind == 19 || kind == 20 {
         return Ok(0);
@@ -606,6 +638,61 @@ fn matrix(s: &SeqParameterSet, p: &PicParameterSet) -> Vec<u8> {
         out.push(m.lists[3][i].dc_coef as u8);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hevc_prefix_matches_full_slice_headers() -> Result<()> {
+        let samples: [&[u8]; 2] = [
+            include_bytes!("../../../../media/decoder/fixtures/matrix/hevc_3840x2160.annexb"),
+            include_bytes!(
+                "../../../../media/decoder/fixtures/matrix/hevc_444_10_3840x2160.annexb"
+            ),
+        ];
+        for sample in samples {
+            let mut sps = None;
+            let mut pps = None;
+            let mut checked = false;
+            for nal in farwing_codec::syntax::h264::nal::AnnexBSplitter::new(sample) {
+                let kind = NalHeader::parse(nal)?.nal_unit_type;
+                let rbsp = strip_emulation_prevention(&nal[2..]);
+                match kind {
+                    33 => sps = Some(SeqParameterSet::parse(&rbsp)?),
+                    34 => pps = Some(PicParameterSet::parse(&rbsp)?),
+                    0..=31 => {
+                        let s = sps.as_ref().context("missing fixture SPS")?;
+                        let p = pps.as_ref().context("missing fixture PPS")?;
+                        let expected = SliceSegmentHeader::parse(&rbsp, kind, s, p)?;
+                        let actual = parse_slice_header(&nal[2..], |prefix| {
+                            assert!(prefix.len() < rbsp.len());
+                            Ok(SliceSegmentHeader::parse(prefix, kind, s, p)?)
+                        })?;
+                        assert_eq!(actual, expected);
+                        checked = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(checked);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hevc_long_header_retries_across_an_escape_sequence() -> Result<()> {
+        let mut payload = vec![0x55; 1022];
+        payload.extend_from_slice(&[0, 0, 3, 1, 0xa5]);
+        let value = parse_slice_header(&payload, |rbsp| {
+            let mut reader = BitReader::new(rbsp);
+            reader.skip(1024 * 8)?;
+            Ok(reader.u(16)?)
+        })?;
+        assert_eq!(value, 0x01a5);
+        Ok(())
+    }
 }
 
 #[cfg(all(test, feature = "publish"))]

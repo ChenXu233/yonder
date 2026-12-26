@@ -98,6 +98,7 @@ pub(crate) struct Encoder {
     ltr_slots: u8,
     format: Format,
     rate: Rate,
+    max_bitrate: Option<u32>,
     /// The picture size asked for (AV1 may code a padded one).
     size: (u32, u32),
     maximum: (u32, u32),
@@ -210,6 +211,8 @@ impl Encoder {
                 "CreateComponent",
             )?;
             let component = Owned::<a::AMFComponent>::take(component)?;
+            let max_bitrate = Self::query_max_bitrate(&component, format.codec).ok();
+            let rate = clamp_rate(rate, max_bitrate);
             let mut this = Self {
                 component: Some(component),
                 context: Some(context),
@@ -218,15 +221,13 @@ impl Encoder {
                 conversion,
                 format,
                 rate,
+                max_bitrate,
                 size,
                 maximum: size,
                 frame_rate: super::encoder_rate::Controller::new(rate),
                 configured_fps: rate.fps,
                 _library: library,
             };
-            let rate = this.initial_rate(rate);
-            this.rate = rate;
-            this.frame_rate = super::encoder_rate::Controller::new(rate);
             if format.codec == Codec::Av1 {
                 this.configure_av1(size, rate)?;
             } else {
@@ -272,7 +273,7 @@ impl Encoder {
                 this.set_initial(
                     b"VBVBufferSize\0",
                     b"HevcVBVBufferSize\0",
-                    integer(vbv(rate)),
+                    integer(i64::from(rate.peak.max(rate.target))),
                 )?;
                 this.set_initial(b"EnableVBAQ\0", b"HevcEnableVBAQ\0", boolean(true))?;
                 this.set_initial(b"EnforceHRD\0", b"HevcEnforceHRD\0", boolean(false))?;
@@ -386,61 +387,42 @@ impl Encoder {
             Ok(this)
         }
     }
-    fn initial_rate(&self, mut rate: Rate) -> Rate {
-        let maximum = (|| -> Result<u32> {
-            unsafe {
-                let comp = self
-                    .component
-                    .as_ref()
-                    .context(t().system.amf_encoder_closed)?;
-                let mut caps = ptr::null_mut();
-                check(
-                    comp.vt()
-                        .GetCaps
-                        .with_context(|| (t().system.amf_interface_missing)("GetCaps"))?(
-                        comp.raw(),
-                        &mut caps,
-                    ),
-                    "GetCaps",
-                )?;
-                let caps = Owned::<a::AMFCaps>::take(caps)?;
-                let mut value = a::AMFVariantStruct::default();
-                let name = if self.format.codec == Codec::Av1 {
-                    a::AMF_VIDEO_ENCODER_AV1_CAP_MAX_BITRATE
-                } else if self.format.codec == Codec::H265 {
-                    b"HevcMaxBitrate\0".as_slice()
-                } else {
-                    b"MaxBitrate\0".as_slice()
-                };
-                check(
-                    caps.vt()
-                        .GetProperty
-                        .with_context(|| (t().system.amf_interface_missing)("GetProperty"))?(
-                        caps.raw(),
-                        wide(name).as_ptr(),
-                        &mut value,
-                    ),
-                    "MaxBitrate",
-                )?;
-                ensure!(
-                    value.type_ == 2 && value.__bindgen_anon_1.int64Value > 0,
-                    "{}",
-                    t().system.amf_invalid_max_bitrate
-                );
-                Ok(u32::try_from(value.__bindgen_anon_1.int64Value).unwrap_or(u32::MAX))
-            }
-        })();
-        if let Ok(maximum) = maximum {
-            if rate.peak.max(rate.target) > maximum {
-                rate.target = rate.target.min(maximum);
-                rate.peak = maximum;
-                tracing::debug!(
-                    maximum,
-                    "AMF initial bitrate limited by hardware capability"
-                );
-            }
+    fn query_max_bitrate(comp: &Owned<a::AMFComponent>, codec: Codec) -> Result<u32> {
+        unsafe {
+            let mut caps = ptr::null_mut();
+            check(
+                comp.vt()
+                    .GetCaps
+                    .with_context(|| (t().system.amf_interface_missing)("GetCaps"))?(
+                    comp.raw(),
+                    &mut caps,
+                ),
+                "GetCaps",
+            )?;
+            let caps = Owned::<a::AMFCaps>::take(caps)?;
+            let mut value = a::AMFVariantStruct::default();
+            let name = match codec {
+                Codec::Av1 => a::AMF_VIDEO_ENCODER_AV1_CAP_MAX_BITRATE,
+                Codec::H265 => b"HevcMaxBitrate\0".as_slice(),
+                Codec::H264 => b"MaxBitrate\0".as_slice(),
+            };
+            check(
+                caps.vt()
+                    .GetProperty
+                    .with_context(|| (t().system.amf_interface_missing)("GetProperty"))?(
+                    caps.raw(),
+                    wide(name).as_ptr(),
+                    &mut value,
+                ),
+                "MaxBitrate",
+            )?;
+            ensure!(
+                value.type_ == 2 && value.__bindgen_anon_1.int64Value > 0,
+                "{}",
+                t().system.amf_invalid_max_bitrate
+            );
+            Ok(u32::try_from(value.__bindgen_anon_1.int64Value).unwrap_or(u32::MAX))
         }
-        rate
     }
     fn report_parameters(&self, stage: &str) {
         if !tracing::enabled!(tracing::Level::DEBUG) {
@@ -580,7 +562,7 @@ impl Encoder {
             ),
             (
                 a::AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE,
-                i64::from(rate.target / rate.fps.max(1)),
+                vbv(rate, Codec::Av1, rate.fps),
             ),
             (a::AMF_VIDEO_ENCODER_AV1_INITIAL_VBV_BUFFER_FULLNESS, 0),
             (a::AMF_VIDEO_ENCODER_AV1_INTRA_PERIOD, 0),
@@ -602,6 +584,11 @@ impl Encoder {
         ] {
             self.set_initial(name, name, integer(value))?;
         }
+        self.set_initial(
+            a::AMF_VIDEO_ENCODER_AV1_OUTPUT_FULL_RANGE_COLOR,
+            a::AMF_VIDEO_ENCODER_AV1_OUTPUT_FULL_RANGE_COLOR,
+            boolean(color.range == 2),
+        )?;
         for name in [
             a::AMF_VIDEO_ENCODER_AV1_PRE_ANALYSIS_ENABLE,
             a::AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE,
@@ -800,10 +787,10 @@ impl Encoder {
         self.maximum
     }
     pub fn configure(&mut self, rate: Rate) -> Result<bool> {
+        let rate = clamp_rate(rate, self.max_bitrate);
         let Some(update) = self.frame_rate.decide(rate) else {
             return Ok(false);
         };
-        let requested = rate;
         let rate = update.rate;
         let changed_quality = self.rate.tier != rate.tier;
         // Runtime property failures are logged individually; other
@@ -822,17 +809,7 @@ impl Encoder {
             self.set(
                 b"VBVBufferSize\0",
                 b"HevcVBVBufferSize\0",
-                integer(
-                    crate::media::encoding::plan::plan(
-                        rate,
-                        self.format.codec,
-                        update.buffer_fps,
-                        (0, 0),
-                        super::format::Backend::Amd,
-                    )
-                    .buffer
-                    .unwrap_or_default() as i64,
-                ),
+                integer(vbv(rate, self.format.codec, update.buffer_fps)),
             ),
             self.set(
                 b"PeakBitrate\0",
@@ -844,7 +821,7 @@ impl Encoder {
                 tracing::warn!(%error,"AMF runtime property rejected");
             }
         }
-        self.rate = requested;
+        self.rate = rate;
         self.configured_fps = update.rate.fps;
         self.frame_rate.commit(update);
         self.report_parameters("reconfigured");
@@ -966,26 +943,20 @@ impl Encoder {
                 .vt()
                 .SubmitInput
                 .with_context(|| (t().system.amf_interface_missing)("SubmitInput"))?;
-            let mut accepted = false;
+            let mut status = a::AMF_RESULT_AMF_REPEAT;
             for attempt in 0..500 {
                 ensure!(
                     !cancel.load(std::sync::atomic::Ordering::Acquire),
                     "{}",
                     t().system.encode_cancelled
                 );
-                let status = submit(comp.raw(), surface.raw().cast());
-                if status == a::AMF_RESULT_AMF_OK {
-                    accepted = true;
+                status = submit(comp.raw(), surface.raw().cast());
+                if status != a::AMF_RESULT_AMF_INPUT_FULL && status != a::AMF_RESULT_AMF_REPEAT {
                     break;
-                }
-                if (status as u32) <= 44 && (0x100000002042u64 >> status as u32) & 1 != 0 {
-                    check(status, "SubmitInput")?;
                 }
                 super::encoder::retry_pause(attempt);
             }
-            if !accepted {
-                return Ok(Vec::new());
-            }
+            check(status, "SubmitInput")?;
             self.pending = Some((surface, keyframe, control));
         }
         self.output(cancel)
@@ -1025,6 +996,7 @@ impl Encoder {
                 "{}",
                 t().system.amf_output_attempts_exceeded
             );
+            let pending = self.pending.take();
             let data = Owned::<a::AMFData>::take(data)?;
             let iid = a::AMFGuid {
                 data1: 0xb04b7248,
@@ -1092,9 +1064,7 @@ impl Encoder {
                     status,
                     "AMF frame type unavailable; preserving requested type"
                 );
-                self.pending
-                    .as_ref()
-                    .is_some_and(|(_, requested, _)| *requested)
+                pending.as_ref().is_some_and(|(_, requested, _)| *requested)
             };
             // What the encoder actually did with long-term references.
             let mut ltr = crate::media::encoding::LtrOutput::default();
@@ -1113,7 +1083,7 @@ impl Encoder {
                 ))
                 .and_then(|slot| u8::try_from(slot).ok())
                 .filter(|slot| *slot < self.ltr_slots);
-                let requested = self.pending.as_ref().and_then(|(_, _, control)| control.use_ltr);
+                let requested = pending.as_ref().and_then(|(_, _, control)| control.use_ltr);
                 let referenced = property(self.named(
                     b"ReferencedLTRIndexBitfield\0",
                     b"HevcReferencedLTRIndexBitfield\0",
@@ -1149,14 +1119,24 @@ impl Encoder {
                 meta: None,
                 ltr,
             };
-            self.pending = None;
             Ok(vec![frame])
         }
     }
 }
-fn vbv(rate: Rate) -> i64 {
-    i64::from(rate.peak.max(rate.target))
+fn clamp_rate(mut rate: Rate, maximum: Option<u32>) -> Rate {
+    if let Some(maximum) = maximum {
+        rate.target = rate.target.min(maximum);
+        rate.peak = rate.peak.min(maximum);
+    }
+    rate
 }
+
+fn vbv(rate: Rate, codec: Codec, fps: u32) -> i64 {
+    crate::media::encoding::plan::plan(rate, codec, fps, (0, 0), super::format::Backend::Amd)
+        .buffer
+        .unwrap_or_default() as i64
+}
+
 fn color_profile(color: super::format::Color) -> i64 {
     if color.is_hdr() {
         a::AMF_VIDEO_CONVERTER_COLOR_PROFILE_ENUM_AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_2020.into()
@@ -1181,5 +1161,47 @@ impl Drop for Encoder {
             }
             self.context.take();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::format::QualityTarget;
+    use super::*;
+
+    #[test]
+    fn amf_bitrate_limit_applies_before_feedback_and_av1_vbv() {
+        let rate = Rate {
+            target: 12_000_000,
+            peak: 18_000_000,
+            fps: 60,
+            tier: crate::media::geometry::Tier::P1080,
+            quality_target: QualityTarget {
+                bitrate: 18_000_000,
+                fps: 60,
+            },
+            smooth: false,
+        };
+        assert_eq!(clamp_rate(rate, None), rate);
+        let limit = Some(15_000_000);
+        let initial = clamp_rate(rate, limit);
+        assert_eq!(initial.target, 12_000_000);
+        assert_eq!(initial.peak, 15_000_000);
+        assert_eq!(vbv(initial, Codec::Av1, initial.fps), 250_000);
+        let feedback = clamp_rate(
+            Rate {
+                target: 17_000_000,
+                ..rate
+            },
+            limit,
+        );
+        assert_eq!(feedback.target, 15_000_000);
+        assert_eq!(feedback.peak, 15_000_000);
+        assert_eq!(feedback.quality_target, rate.quality_target);
+        let mut control = super::super::encoder_rate::Controller::new(initial);
+        let update = control.decide(feedback).unwrap();
+        assert_eq!(update.rate, feedback);
+        control.commit(update);
+        assert!(control.decide(feedback).is_none());
     }
 }

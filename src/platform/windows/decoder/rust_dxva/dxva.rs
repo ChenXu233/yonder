@@ -257,6 +257,25 @@ impl Drop for Buffer<'_> {
         }
     }
 }
+
+fn write_decoder_buffer(
+    destination: &mut [u8],
+    kind: D3D11_VIDEO_DECODER_BUFFER_TYPE,
+    data: &[u8],
+) -> Result<u32> {
+    let size = if kind == D3D11_VIDEO_DECODER_BUFFER_BITSTREAM {
+        data.len().next_multiple_of(128)
+    } else {
+        data.len()
+    };
+    let output = destination
+        .get_mut(..size)
+        .context("decoder parameter buffer too small")?;
+    output[..data.len()].copy_from_slice(data);
+    output[data.len()..].fill(0);
+    Ok(size as u32)
+}
+
 impl Pool {
     pub fn probe(
         device: &ID3D11Device,
@@ -470,15 +489,11 @@ impl Pool {
         data: &[u8],
     ) -> Result<D3D11_VIDEO_DECODER_BUFFER_DESC> {
         let mut buffer = Buffer::new(self, kind)?;
-        ensure!(
-            buffer.len >= data.len(),
-            "decoder parameter buffer too small"
-        );
-        buffer.bytes()[..data.len()].copy_from_slice(data);
+        let size = write_decoder_buffer(buffer.bytes(), kind, data)?;
         buffer.release()?;
         Ok(D3D11_VIDEO_DECODER_BUFFER_DESC {
             BufferType: kind,
-            DataSize: data.len() as u32,
+            DataSize: size,
             ..Default::default()
         })
     }
@@ -508,12 +523,10 @@ impl Pool {
             "empty AV1 picture"
         );
         self.submit_with(current, cancel, || {
-            let mut padded = bitstream.to_vec();
-            padded.resize(padded.len().div_ceil(128) * 128, 0);
             let desc = [
                 self.commit(D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, picture)?,
                 self.commit(D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, tiles)?,
-                self.commit(D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, &padded)?,
+                self.commit(D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, bitstream)?,
             ];
             unsafe {
                 self.video.SubmitDecoderBuffers(&self.decoder, &desc)?;
@@ -676,4 +689,30 @@ fn create_texture(device: &ID3D11Device, desc: &D3D11_TEXTURE2D_DESC) -> Result<
         device.CreateTexture2D(desc, None, Some(&mut texture))?;
     }
     texture.context("missing texture")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn av1_buffer_padding_is_confined_to_the_bitstream() -> Result<()> {
+        let input = [0x5a; 129];
+        let kind = D3D11_VIDEO_DECODER_BUFFER_BITSTREAM;
+        for (len, padded) in [(127, 128), (128, 128), (129, 256)] {
+            let mut output = [0xff; 257];
+            let written = write_decoder_buffer(&mut output, kind, &input[..len])?;
+            assert_eq!(written as usize, padded);
+            assert_eq!(&output[..len], &input[..len]);
+            assert!(output[len..padded].iter().all(|&b| b == 0));
+            assert_eq!(output[padded], 0xff);
+        }
+        let mut output = [0xff; 129];
+        assert!(write_decoder_buffer(&mut output, kind, &input).is_err());
+        assert_eq!(output, [0xff; 129]);
+        let tiles = D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL;
+        assert_eq!(write_decoder_buffer(&mut output, tiles, &input)?, 129);
+        assert_eq!(output, input);
+        Ok(())
+    }
 }

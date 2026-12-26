@@ -120,7 +120,7 @@ impl Avc {
                 sps,
                 pps,
                 ..
-            }) = self.parser.process(nal)?
+            }) = self.parser.process_header_only(nal)?
             {
                 ensure!(
                     sps.frame_mbs_only_flag
@@ -474,4 +474,39 @@ fn matrix(s: &Sps, p: &Pps) -> Vec<u8> {
         out.extend(scan8.iter().map(|j| m[*j] as u8));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use farwing_codec::syntax::h264::{headers::Headers, nal::AnnexBSplitter};
+
+    #[test]
+    fn avc_dxva_headers_match_full_parser_without_slice_payload() {
+        let mut full = Headers::new();
+        let mut hardware = Headers::new();
+        let mut long_slice = false;
+        let samples: [&[u8]; 2] = [
+            include_bytes!("../../../../media/decoder/fixtures/matrix/h264_3840x2160.annexb"),
+            include_bytes!("../../../../media/decoder/fixtures/matrix/h264_1280x720.annexb"),
+        ];
+        for sample in samples {
+            for nal in AnnexBSplitter::new(sample) {
+                let expected = full.process(nal).unwrap();
+                let parsed = hardware.process_header_only(nal).unwrap();
+                assert_eq!(parsed.is_some(), expected.is_some());
+                if let (Some(header), Some(slice)) = (parsed, expected) {
+                    long_slice |= nal.len() > 1025;
+                    assert_eq!(header.header, slice.header);
+                    assert_eq!(header.sps, slice.sps);
+                    assert_eq!(header.pps, slice.pps);
+                    assert_eq!(header.slice_data_cursor, slice.slice_data_cursor);
+                    assert_eq!(header.nal_unit_type, slice.nal_unit_type);
+                    assert_eq!(header.nal_ref_idc, slice.nal_ref_idc);
+                    assert!(header.rbsp.is_empty());
+                    assert!(!slice.rbsp.is_empty());
+                }
+            }
+        }
+        assert!(long_slice);
+    }
 }

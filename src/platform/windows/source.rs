@@ -44,6 +44,9 @@ impl crate::media::capture::FrameSource for Desktop {
     fn descriptor(&self) -> Source {
         Source::Screen(self.screen.clone())
     }
+    fn waits_for_present(&self) -> bool {
+        Desktop::waits_for_present(self)
+    }
     fn cursor(&self) -> Option<Snapshot> {
         self.cursor.clone()
     }
