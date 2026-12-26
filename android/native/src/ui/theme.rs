@@ -111,41 +111,6 @@ pub fn current_palette_index() -> usize {
     ACTIVE_PALETTE.with(Cell::get)
 }
 
-// -- legacy DARK snapshot aliases (kept so existing const comparisons compile) --
-
-#[allow(dead_code)]
-pub const BG: Color32 = c(crate::contrast::DARK.bg);
-#[allow(dead_code)]
-pub const SIDEBAR: Color32 = c(crate::contrast::DARK.sidebar);
-#[allow(dead_code)]
-pub const SURFACE: Color32 = c(crate::contrast::DARK.surface);
-#[allow(dead_code)]
-pub const LINE: Color32 = c(crate::contrast::DARK.line);
-#[allow(dead_code)]
-pub const TEXT: Color32 = c(crate::contrast::DARK.text);
-#[allow(dead_code)]
-pub const MUTED: Color32 = c(crate::contrast::DARK.muted);
-#[allow(dead_code)]
-pub const ACCENT: Color32 = c(crate::contrast::DARK.accent);
-#[allow(dead_code)]
-pub const ACCENT_LIGHT: Color32 = c(crate::contrast::DARK.accent_light);
-#[allow(dead_code)]
-pub const GREEN: Color32 = c(crate::contrast::DARK.green);
-#[allow(dead_code)]
-pub const AMBER: Color32 = c(crate::contrast::DARK.amber);
-#[allow(dead_code)]
-pub const RED: Color32 = c(crate::contrast::DARK.red);
-#[allow(dead_code)]
-pub const HOVER: Color32 = c(crate::contrast::DARK.hover);
-#[allow(dead_code)]
-pub const BORDER_FOCUS: Color32 = c(crate::contrast::DARK.border_focus);
-#[allow(dead_code)]
-pub const SELECTION: Color32 = c(crate::contrast::DARK.selection);
-#[allow(dead_code)]
-pub const ACTIVE: Color32 = c(crate::contrast::DARK.active);
-#[allow(dead_code)]
-pub const DISABLED: Color32 = c(crate::contrast::DARK.disabled);
-
 // -- type scale --------------------------------------------------------------
 
 pub const BODY: f32 = 16.0;
@@ -383,7 +348,12 @@ fn style_for_palette(dark: bool, font_scale: f32) -> egui::Style {
     active.bg_fill = p.primary_fill;
     active.weak_bg_fill = p.primary_fill;
     active.bg_stroke = Stroke::new(1.0, p.border_focus);
-    active.fg_stroke = Stroke::new(1.0, p.primary_button_text());
+    // egui's Visuals::strong_text_color() reads widgets.active.text_color(), so
+    // setting active.fg_stroke to white turned EVERY RichText::strong() label
+    // pure white on both themes (invisible on light backgrounds). Solid primary
+    // buttons paint their own white text via p.primary_button_text(), so keep
+    // active.fg_stroke aligned with p.text like the other widget states.
+    active.fg_stroke = Stroke::new(1.0, p.text);
     active.corner_radius = CONTROL_RADIUS.into();
     style
 }

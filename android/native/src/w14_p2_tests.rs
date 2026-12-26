@@ -444,6 +444,107 @@ fn light_theme_contrast_and_drawn_text_colors_pass_wcag() {
 }
 
 #[test]
+fn page_frame_fill_follows_active_palette() {
+    let _restore = PaletteRestore;
+    for (choice, expected, night) in [
+        (ThemeChoice::Light, LIGHT, false),
+        (ThemeChoice::Dark, DARK, true),
+    ] {
+        theme::apply(&egui::Context::default(), choice, 1.0, night);
+        assert_eq!(controls::page_frame(380.0).fill, expected.bg);
+        assert_eq!(controls::page_frame_wide(380.0).fill, expected.bg);
+    }
+}
+
+#[test]
+fn root_ui_reset_style_keeps_default_and_explicit_colors_on_same_palette() {
+    let _restore = PaletteRestore;
+    let ctx = egui::Context::default();
+    fonts::install_fonts(&ctx);
+
+    // Frame 1: dark theme active.
+    theme::apply(&ctx, ThemeChoice::Dark, 1.0, true);
+
+    // Frame 2: switch to Light inside run_ui after root Ui was constructed,
+    // mirroring eframe's per-frame run_ui callback order.
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(380.0, 640.0))),
+            ..Default::default()
+        },
+        |ui| {
+            theme::apply(ui.ctx(), ThemeChoice::Light, 1.0, false);
+            ui.reset_style();
+            ui.painter()
+                .rect_filled(ui.max_rect(), 0.0, theme::pal().bg);
+            egui::CentralPanel::default()
+                .frame(controls::page_frame(ui.available_width()))
+                .show(ui, |ui| {
+                    settings::header(ui, "浅色页标题");
+                    settings::menu_row(ui, "浅色菜单标签", "浅色菜单详情", None, true, false);
+                    ui.label(egui::RichText::new("裸标签无显式颜色").size(theme::BODY));
+                });
+        },
+    );
+    out.textures_delta.clear();
+    let mut texts = Vec::new();
+    collect_text_shapes(&out.shapes, &mut texts);
+    let find = |needle: &str| -> Color32 {
+        texts
+            .iter()
+            .find(|(t, _, _)| t == needle)
+            .map(|(_, c, _)| *c)
+            .unwrap_or_else(|| panic!("missing text {needle}"))
+    };
+    assert_eq!(find("浅色页标题"), LIGHT.text);
+    assert_eq!(find("裸标签无显式颜色"), LIGHT.text);
+    assert_eq!(find("浅色菜单标签"), LIGHT.text);
+    assert_eq!(find("浅色菜单详情"), LIGHT.muted);
+    assert_eq!(ctx.global_style().visuals.strong_text_color(), LIGHT.text);
+    for needle in [
+        "浅色页标题",
+        "裸标签无显式颜色",
+        "浅色菜单标签",
+        "浅色菜单详情",
+    ] {
+        assert!(
+            contrast_ratio(rgb(find(needle)), rgb(LIGHT.bg)) >= 4.5,
+            "{needle} contrast on light page bg"
+        );
+    }
+
+    // Switch back to Dark in the same mid-frame order: no light text on dark bg.
+    let mut out_dark = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(380.0, 640.0))),
+            ..Default::default()
+        },
+        |ui| {
+            theme::apply(ui.ctx(), ThemeChoice::Dark, 1.0, true);
+            ui.reset_style();
+            egui::CentralPanel::default()
+                .frame(controls::page_frame(ui.available_width()))
+                .show(ui, |ui| {
+                    settings::header(ui, "深色页标题");
+                    ui.label(egui::RichText::new("深色裸标签").size(theme::BODY));
+                });
+        },
+    );
+    out_dark.textures_delta.clear();
+    texts.clear();
+    collect_text_shapes(&out_dark.shapes, &mut texts);
+    for needle in ["深色页标题", "深色裸标签"] {
+        let got = texts
+            .iter()
+            .find(|(t, _, _)| t == needle)
+            .map(|(_, c, _)| *c)
+            .unwrap_or_else(|| panic!("missing text {needle}"));
+        assert_eq!(got, DARK.text);
+    }
+    theme::configure(&ctx);
+}
+
+#[test]
 fn appearance_choice_rows_48dp_and_8dp_gap_and_click_updates_draft() {
     let ctx = egui::Context::default();
     fonts::install_fonts(&ctx);

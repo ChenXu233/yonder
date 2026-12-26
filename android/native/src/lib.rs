@@ -3592,6 +3592,16 @@ impl ControllerApp {
     ) {
         let ctx = ui.ctx().clone();
         self.sync_appearance(&ctx);
+        // The root Ui from App::ui is built from ctx.global_style() before
+        // sync_appearance applies this frame's theme. Refresh its cached style
+        // and fill the full surface (including status/nav bar strips outside
+        // local_page_safe_rect) with pal().bg so style-driven text and explicit
+        // pal() colors always belong to the same palette. Viewer is left alone.
+        ui.reset_style();
+        if self.screen != Screen::Viewer {
+            ui.painter()
+                .rect_filled(ui.max_rect(), 0.0, ui::theme::pal().bg);
+        }
         self.sync_language(&ctx);
         self.sync_a11y(&ctx);
         crate::native_fields::begin_frame(&ctx);

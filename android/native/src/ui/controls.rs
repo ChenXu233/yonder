@@ -518,7 +518,7 @@ pub fn banner(ui: &mut egui::Ui, icon: Icon, text: &str, color: Color32) {
 pub fn page_frame(width: f32) -> egui::Frame {
     let side = column_margin(width);
     egui::Frame::new()
-        .fill(super::theme::BG)
+        .fill(pal().bg)
         .inner_margin(egui::Margin {
             left: side as i8,
             right: side as i8,
