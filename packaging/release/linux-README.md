@@ -1,6 +1,6 @@
-# Farwing Server 0.2.1（Linux）
+# Farwing Server 0.2.3（Linux）
 
-构建自 main 分支提交 `{commit}`。程序静态链接，不依赖发行版的系统库。
+构建自 next 分支提交 `{commit}`。程序静态链接，不依赖发行版的系统库。
 
 ```sh
 sudo sh install.sh            # 安装或升级，监听 TCP 443
