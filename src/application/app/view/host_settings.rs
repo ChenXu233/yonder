@@ -3,6 +3,7 @@ use crate::i18n::t;
 
 /// The session limit and forwarding mode dropdowns share one width.
 const LIMIT_COMBO_WIDTH: f32 = 200.0;
+const AUDIO_APP_MENU_HEIGHT: f32 = 320.0;
 
 fn audio_app_picker(
     ui: &mut egui::Ui,
@@ -34,7 +35,7 @@ fn audio_app_picker(
         ui.add_enabled_ui(enabled, |ui| {
             let popup = egui::ComboBox::from_id_salt("host-excluded-audio-app")
                 .width(238.0)
-                .height(320.0)
+                .height(AUDIO_APP_MENU_HEIGHT)
                 .truncate()
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .selected_text(selection.excluded_app.as_deref().unwrap_or(t().common.none))
@@ -49,6 +50,9 @@ fn audio_app_picker(
                     if !available {
                         return;
                     }
+                    // The popup's previous height limits the next scroll area.
+                    // Keep a short search from permanently shrinking the list.
+                    ui.set_min_height(AUDIO_APP_MENU_HEIGHT);
                     ui.add(
                         singleline_input(search)
                             .hint_text(text.exclude_app_search)
@@ -660,5 +664,75 @@ impl DeviceCenterApp {
                 error.as_deref(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Order, PointerButton, Pos2, RawInput, Rect};
+    use farwing_client_core::features::host::audio::{Application, Inventory, Selection};
+
+    #[test]
+    fn clearing_an_audio_app_search_keeps_the_full_popup_height() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let inventory = Inventory {
+            applications: Some(
+                (0..24)
+                    .map(|n| Application {
+                        name: format!("player{n}.exe"),
+                        playing: false,
+                        multiple: false,
+                    })
+                    .collect(),
+            ),
+            updated: Some(Instant::now()),
+            ..Default::default()
+        };
+        let mut selection = Selection::default();
+        let mut frame = |events, query: &str| {
+            let mut search = query.to_owned();
+            let mut row = Rect::NOTHING;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                audio_app_picker(ui, &mut selection, &inventory, &mut search);
+                row = ui.min_rect();
+            });
+            output.textures_delta.clear();
+            row
+        };
+        let height = || {
+            ctx.memory(|mem| {
+                let popup = mem
+                    .areas()
+                    .top_layer_id(Order::Foreground)
+                    .expect("open picker");
+                mem.area_rect(popup.id).unwrap().height()
+            })
+        };
+        let pos = frame(vec![], "").right_center() - vec2(32.0, 0.0);
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![Event::PointerMoved(pos), click(true)], "");
+        frame(vec![click(false)], "");
+        frame(vec![], "");
+        let initial = height();
+        assert!(initial >= AUDIO_APP_MENU_HEIGHT);
+        for query in ["player12.exe", "no-match"] {
+            frame(vec![], query);
+            frame(vec![], "");
+            frame(vec![], "");
+            assert_eq!(height(), initial);
+        }
+        assert_eq!(selection.excluded_app, None);
     }
 }
