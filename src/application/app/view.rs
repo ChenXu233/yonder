@@ -98,6 +98,7 @@ pub(super) struct CenterUi {
     host_assist_settings_open: bool,
     host_assist_show_code: bool,
     host_cameras: host_cameras::CameraSettingsUi,
+    audio_app_search: String,
     /// Using the device center without signing in (see `access`).
     pub(super) browsing: bool,
     /// The saved server's address and when it was read.

@@ -1,6 +1,8 @@
 //! Windows clipboard and private OLE file offers on the shared exchange.
 mod formats;
 mod native;
+#[cfg(test)]
+mod relay_test;
 pub(crate) mod system;
 
 use crate::i18n::t;

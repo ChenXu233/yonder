@@ -92,6 +92,74 @@ fn rebinding_the_same_channel_id_discards_stale_frames() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn backend_retries_replace_the_queue_but_keep_the_session_generation() -> Result<()> {
+    use super::super::lock;
+    use farwing_net::rtc::controller::ControllerPeer;
+
+    let peer = ControllerPeer::loopback().await?;
+    let replacement = ControllerPeer::loopback().await?;
+    let session = async |owner: &ControllerPeer| -> Result<Channel> {
+        Ok(owner
+            .core()
+            .open_channels()
+            .await?
+            .into_iter()
+            .find(|channel| channel.label() == peer::channel::SESSION)
+            .unwrap())
+    };
+    let channel = session(&peer).await?;
+    let next = session(&replacement).await?;
+    assert_eq!(channel.id(), next.id());
+    let receiver = Receiver::default();
+    let generation = receiver.bind(channel.id());
+    let attach = |channel: &Channel, now| lock(&receiver.0).attach(channel, now);
+    let mut now = Instant::now();
+    let (_, mut rx) = attach(&channel, now).unwrap();
+    let mut token = lock(&receiver.0).token;
+    let second = Duration::from_secs(1);
+    for attempt in 0..6 {
+        receiver.receive(generation, b"queued before failure")?;
+        drop(rx);
+        // A stable backend earns a fresh budget after its third retry.
+        let started = now;
+        if attempt == 3 {
+            now += Duration::from_secs(30);
+        }
+        assert!(lock(&receiver.0).failed(generation, started, now));
+        receiver.receive(generation, b"during backoff")?;
+        assert!(attach(&channel, now + Duration::from_millis(999)).is_none());
+        now += second;
+        assert!(attach(&next, now).is_none());
+        let (bound, fresh) = attach(&channel, now).unwrap();
+        assert_eq!(bound, generation);
+        rx = fresh;
+        assert_eq!(rx.capacity(), INBOX);
+        let fresh_token = lock(&receiver.0).token;
+        assert_ne!(fresh_token, token);
+        token = fresh_token;
+        receiver.receive(generation, b"fresh")?;
+        assert_eq!(rx.try_recv()?, b"fresh");
+        assert!(rx.try_recv().is_err());
+    }
+    drop(rx);
+    assert!(lock(&receiver.0).failed(generation, now, now));
+    assert!(attach(&channel, now + Duration::from_secs(60)).is_none());
+
+    // A late failure from the old backend must not discard the next queue,
+    // even before on_open has published the replacement channel.
+    let new_generation = receiver.bind(next.id());
+    assert!(!lock(&receiver.0).failed(generation, now, now));
+    receiver.receive(new_generation, b"replacement")?;
+    assert!(attach(&channel, now + second).is_none());
+    let (bound, mut rx) = attach(&next, now).unwrap();
+    assert_eq!(bound, new_generation);
+    assert_eq!(rx.try_recv()?, b"replacement");
+    peer.core().close().await?;
+    replacement.core().close().await?;
+    Ok(())
+}
+
 #[test]
 fn offline_clipboard_answers_a_pull_without_opening_the_native_backend() -> Result<()> {
     let policy = Policy::default();

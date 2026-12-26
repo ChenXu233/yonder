@@ -51,7 +51,7 @@ struct Ownership<W> {
     camera: settings::CameraSettings,
     exclude_calls: bool,
     port_revision: u64,
-    audio_device: watch::Sender<Option<audio::Device>>,
+    audio_selection: watch::Sender<audio::Selection>,
     audio_defaults: audio::DefaultDevices,
     audio_quality: crate::media::audio::encoder::Quality,
     audio_inventory: audio::Inventory,
@@ -77,10 +77,12 @@ impl<W> Ownership<W> {
     }
 
     fn settings(&self) -> settings::HostSettings {
+        let selection = self.audio_selection.borrow();
         settings::HostSettings {
             allow_control: self.access.allowed(),
             encoding: self.encoding,
-            audio_device: self.audio_device.borrow().clone(),
+            audio_device: selection.device.clone(),
+            excluded_audio_app: selection.excluded_app.clone(),
             audio_defaults: self.audio_defaults,
             audio_quality: self.audio_quality,
             clipboard: self.clipboard,
@@ -99,7 +101,10 @@ impl<W> Ownership<W> {
         self.access
             .restore(settings.allow_control, settings.max_participants);
         self.encoding = settings.encoding;
-        self.audio_device.send_replace(settings.audio_device);
+        self.audio_selection.send_replace(audio::Selection {
+            device: settings.audio_device,
+            excluded_app: settings.excluded_audio_app,
+        });
         self.audio_defaults = settings.audio_defaults;
         self.audio_quality = settings.audio_quality;
         self.clipboard = settings.clipboard;
@@ -177,7 +182,7 @@ impl<W: Clone + Default> Handle<W> {
                 camera: Default::default(),
                 exclude_calls: true,
                 port_revision: 0,
-                audio_device: watch::channel(None).0,
+                audio_selection: watch::channel(audio::Selection::default()).0,
                 audio_defaults: Default::default(),
                 audio_quality: Default::default(),
                 audio_inventory: Default::default(),
@@ -198,8 +203,8 @@ impl<W: Clone + Default> Handle<W> {
         }
     }
 
-    pub fn audio_device_changes(&self) -> watch::Receiver<Option<audio::Device>> {
-        lock(&self.ownership).audio_device.subscribe()
+    pub fn audio_selection_changes(&self) -> watch::Receiver<audio::Selection> {
+        lock(&self.ownership).audio_selection.subscribe()
     }
     pub async fn prepare_update(&self) -> anyhow::Result<()> {
         let notices: Vec<_> = {

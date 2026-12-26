@@ -559,6 +559,14 @@ impl Extensions {
         param.ExtParam = self.pointers.as_mut_ptr();
         param.NumExtParam = self.pointers.len() as u16;
     }
+
+    // Query may rewrite the output extensions. Keep the requested settings
+    // intact for a retry without LowPower.
+    fn query_output(&self, params: &mut v::mfxVideoParam) -> Self {
+        let mut output = self.clone();
+        output.bind(params);
+        output
+    }
 }
 struct Active {
     size: (u32, u32),
@@ -573,7 +581,6 @@ struct Active {
     maximum: (u32, u32),
     order: u32,
     initialized: bool,
-    timestamps: std::collections::VecDeque<(u64, i64)>,
     format: Format,
     /// Long-term reference slots (0 without; `FARWING_QSV_LTR=1` enables
     /// them for H.264 / HEVC until verified on Intel hardware).
@@ -705,6 +712,7 @@ impl Active {
             }
             extensions.bind(&mut params);
             let mut queried = params;
+            let mut queried_extensions = extensions.query_output(&mut queried);
             let mut status = v::MFXVideoENCODE_Query(session.session, &mut params, &mut queried);
             if (status < 0 || validate(&queried, size, format).is_err())
                 && format.codec == Codec::H265
@@ -712,11 +720,14 @@ impl Active {
                 params.__bindgen_anon_1.mfx.LowPower = 32;
                 extensions.three.LowDelayBRC = 32;
                 queried = params;
+                queried_extensions = extensions.query_output(&mut queried);
                 status = v::MFXVideoENCODE_Query(session.session, &mut params, &mut queried);
             }
             check(status, "Query")?;
             validate(&queried, size, format)?;
             params = queried;
+            extensions = queried_extensions;
+            extensions.bind(&mut params);
             let ltr = wants_ltr
                 && params.__bindgen_anon_1.mfx.__bindgen_anon_1.__bindgen_anon_1.NumRefFrame >= 3;
             if wants_ltr {
@@ -749,7 +760,6 @@ impl Active {
                 maximum: size,
                 order: 0,
                 initialized: false,
-                timestamps: Default::default(),
                 ltr_slots: if ltr { 2 } else { 0 },
                 long_term: [None, None],
                 format,
@@ -764,13 +774,17 @@ impl Active {
                 v::MFXVideoENCODE_Close(this.raw());
                 this.params.__bindgen_anon_1.mfx.LowPower = 32;
                 this.extensions.three.LowDelayBRC = 32;
+                this.extensions.bind(&mut this.params);
                 let mut queried = this.params;
+                let queried_extensions = this.extensions.query_output(&mut queried);
                 check(
                     v::MFXVideoENCODE_Query(this.raw(), &mut this.params, &mut queried),
                     "Query without LowPower",
                 )?;
                 validate(&queried, size, format)?;
                 this.params = queried;
+                this.extensions = queried_extensions;
+                this.extensions.bind(&mut this.params);
                 check(
                     v::MFXVideoENCODE_QueryIOSurf(this.raw(), &mut this.params, &mut request),
                     "QueryIOSurf without LowPower",
@@ -946,11 +960,6 @@ impl Active {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Vec<Encoded>> {
         self.surface.Data.TimeStamp = (timestamp.max(0) as u64) * 9 / 1000;
-        self.timestamps
-            .push_back((self.surface.Data.TimeStamp, timestamp));
-        while self.timestamps.len() > 128 {
-            self.timestamps.pop_front();
-        }
         let order = self.order;
         self.surface.Data.FrameOrder = order;
         self.order = self.order.wrapping_add(1);
@@ -1128,12 +1137,6 @@ impl Active {
             "{}",
             t().system.qsv_invalid_bitstream
         );
-        let output_time = self
-            .timestamps
-            .iter()
-            .position(|(clock, _)| *clock == stream.TimeStamp)
-            .and_then(|index| self.timestamps.remove(index))
-            .map_or(timestamp, |(_, original)| original);
         let idr = stream.FrameType & v::MFX_FRAMETYPE_IDR as u16 != 0
             || (self.format.codec == Codec::Av1
                 && crate::media::av1::parameters(&self.buffer[start..end]).is_some()
@@ -1167,7 +1170,9 @@ impl Active {
         Ok(vec![Encoded {
             data: self.buffer[start..end].to_vec(),
             keyframe: idr,
-            timestamp_100ns: output_time,
+            // AsyncDepth=1, GopRefDist=1 and a sync point per accepted input.
+            // A driver may omit PTS, but there is exactly one pending picture.
+            timestamp_100ns: timestamp,
             is_new: true,
             timing: None,
             meta: None,
@@ -1325,7 +1330,43 @@ impl Drop for Active {
 #[cfg(test)]
 mod tests {
     use super::super::format::{Codec, Color, Format, QualityTarget, Rate};
+    use super::{Extensions, SubmitAction, submit_action, v};
     use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
+
+    #[test]
+    fn qsv_query_keeps_input_extensions_independent() {
+        for codec in [Codec::H264, Codec::H265, Codec::Av1] {
+            let format = Format {
+                codec,
+                chroma: 1,
+                depth: 8,
+            };
+            let mut input = Extensions::new((2, 5), (1920, 1080), format, true, Color::Sdr);
+            let mut params = v::mfxVideoParam::default();
+            input.bind(&mut params);
+            let mut queried = params;
+            let mut output = input.query_output(&mut queried);
+            assert_eq!(params.NumExtParam, queried.NumExtParam);
+            assert_ne!(params.ExtParam, queried.ExtParam);
+            assert_eq!(queried.ExtParam, output.pointers.as_mut_ptr());
+            for pointer in &output.pointers {
+                assert!(!input.pointers.contains(pointer));
+            }
+        }
+    }
+
+    #[test]
+    fn qsv_submission_requires_synchronous_output() {
+        assert_eq!(submit_action(0, true), SubmitAction::Output);
+        assert_eq!(
+            submit_action(v::mfxStatus_MFX_WRN_DEVICE_BUSY, false),
+            SubmitAction::Retry
+        );
+        assert_eq!(
+            submit_action(v::mfxStatus_MFX_ERR_MORE_DATA, false),
+            SubmitAction::Failed
+        );
+    }
 
     /// Needs an Intel GPU: `cargo test --release --lib qsv -- --ignored`.
     /// Control changes the driver's Reset refuses (such as cinema mode's
@@ -1391,7 +1432,11 @@ mod tests {
             let mut keyframes = 0;
             for i in 0..8 {
                 timestamp += 166_666;
-                for frame in encoder.encode(&texture, timestamp, keyframe && i == 0).unwrap() {
+                for frame in encoder
+                    .encode(&texture, timestamp, keyframe && i == 0)
+                    .unwrap()
+                {
+                    assert_eq!(frame.timestamp_100ns, timestamp);
                     keyframes += usize::from(frame.keyframe);
                 }
             }

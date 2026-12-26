@@ -274,8 +274,8 @@ impl<W: Clone + Default> Lease<W> {
     pub fn audio_defaults(&self) -> audio::DefaultDevices {
         self.handle.audio_defaults()
     }
-    pub fn audio_device_changes(&self) -> watch::Receiver<Option<audio::Device>> {
-        self.handle.audio_device_changes()
+    pub fn audio_selection_changes(&self) -> watch::Receiver<audio::Selection> {
+        self.handle.audio_selection_changes()
     }
     pub fn with_cancellation(&self, stop: tokio_util::sync::CancellationToken) -> Self {
         let mut lease = self.clone();

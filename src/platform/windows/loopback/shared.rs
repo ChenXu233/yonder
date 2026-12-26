@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Leave {
     Nothing,
-    /// A process tree (the device center's, with its calls, §9.4).
-    Process(u32),
+    /// Windows excludes one tree. For a third-party app, Farwing calls
+    /// can still be removed using the call playback reference.
+    Process { pid: u32, cancel_calls: bool },
     /// The call this device plays, taken out of the endpoint's recording
     /// (where Windows cannot leave a process out, §9.3).
     Calls,
@@ -107,10 +108,10 @@ pub(crate) fn subscribe(endpoint: &Endpoint, leave: Leave, samples: Samples) -> 
         }
     });
     let capture = match leave {
-        Leave::Process(pid) => {
+        Leave::Process { pid, cancel_calls } => {
             use crate::platform::windows::process_loopback::{Capture as Processes, Target};
-            tracing::info!(pid, "desktop audio leaves out the device center");
-            Source::Processes(Processes::start(Target::AllBut(pid), move |block| {
+            tracing::info!(pid, cancel_calls, "desktop audio excludes a process tree");
+            Source::Processes(Processes::start(Target::AllBut(pid), cancel_calls, move |block| {
                 deliver(*block, std::time::Instant::now())
             })?)
         }

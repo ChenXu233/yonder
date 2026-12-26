@@ -81,12 +81,15 @@ impl StreamControlHandle {
             return;
         }
         if !open {
+            if label == peer::channel::SESSION {
+                state.clipboard_files_allowed = false;
+            }
             state.restore_input_pending = state.device_preferences.control_enabled
                 && state.viewing_enabled
                 && !state.annotation.enabled
                 && !state.annotation.toggling();
             self.endpoints.microphone.disconnect();
-            self.endpoints.clipboard.suspend();
+            self.endpoints.clipboard.policy(false, false, false);
             self.endpoints.files.capabilities(false);
             state.annotation.disconnect();
             for (id, waiting) in state.requests.drain() {

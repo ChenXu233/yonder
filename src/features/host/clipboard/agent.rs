@@ -187,10 +187,10 @@ impl Remote {
             wake: None,
         })
     }
-    fn exchange(&mut self, request: Request, _stop: &CancellationToken) -> Result<Reply> {
-        let permitted = || self.agent.alive();
+    fn exchange(&mut self, request: Request, stop: &CancellationToken) -> Result<Reply> {
+        let permitted = || !stop.is_cancelled() && self.agent.alive();
         super::frame::send(&self.pipe, request, permitted)?;
-        let reply: Reply = super::frame::receive(&self.pipe, Duration::from_secs(2), permitted)?;
+        let reply: Reply = super::frame::receive(&self.pipe, Duration::from_secs(10), permitted)?;
         if self.wake.is_none()
             && let Some(name) = &reply.wake
         {

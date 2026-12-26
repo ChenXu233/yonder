@@ -1333,7 +1333,90 @@ fn clipboard_checks(
     );
     exchange.memory_release(pulled);
     println!("  获取结果：{count} 种格式，文件内容一致");
+
+    let mixed = (|| -> Result<()> {
+        println!("6. 主控 → 被控：同一份剪贴板中的图像与文件");
+        let bmp = system::bitmap_file(&dib);
+        let file = FileItem {
+            path: "remote.bmp".into(),
+            attributes: 0x20,
+            mtime: 133_700_000_000_000_000,
+            size: bmp.len() as u64,
+        };
+        exchange.memory_offer(
+            vec![(
+                Format {
+                    id: 8,
+                    name: String::new(),
+                },
+                dib.clone(),
+            )],
+            vec![(file.clone(), bmp.clone())],
+        )?;
+        wait_format(8)?;
+        same("混合图像", &system::data(8)?, &dib)?;
+        let rendered = system::files()?;
+        anyhow::ensure!(
+            rendered.len() == 1 && rendered[0].0.path == file.path && rendered[0].1 == bmp,
+            "混合图像的文件内容不一致"
+        );
+
+        println!("7. 被控 → 主控：截图同时提供 DIB 与 CF_HDROP，自动同步及手动获取");
+        dib[40] ^= 0xff;
+        let bmp = system::bitmap_file(&dib);
+        let path = root.join("screenshot.bmp");
+        std::fs::write(&path, &bmp)?;
+        system::set(vec![(8, dib.clone())], vec![path])?;
+        let mut previous = pulled;
+        let mut screenshot = None;
+        for manual in [false, true] {
+            if manual {
+                exchange.pull()?;
+            }
+            let (offer, formats) = exchange.memory_wait_offer(previous, Duration::from_secs(10))?;
+            let image = formats
+                .iter()
+                .find(|f| f.id == 8)
+                .context("混合截图缺少 DIB")?;
+            same("混合截图", &exchange.memory_fetch(offer, image)?, &dib)?;
+            anyhow::ensure!(
+                formats.iter().any(|f| f.name == "FileGroupDescriptorW")
+                    && formats.iter().any(|f| f.name == "FileContents"),
+                "混合截图缺少文件格式"
+            );
+            let items = exchange.memory_list(offer)?;
+            anyhow::ensure!(
+                items.len() == 1
+                    && items[0].path == "screenshot.bmp"
+                    && items[0].size == bmp.len() as u64,
+                "混合截图的文件清单不一致"
+            );
+            anyhow::ensure!(
+                exchange.memory_read(offer, 0, items[0].size)? == bmp,
+                "混合截图的文件内容不一致"
+            );
+            screenshot = Some(items[0].clone());
+            exchange.memory_release(offer);
+            previous = offer;
+        }
+        println!("8. 对端仅回传同一截图的文件时保留本机位图，新文件仍可粘贴");
+        let mut returned = screenshot.context("未取得截图文件清单")?;
+        exchange.memory_offer(Vec::new(), vec![(returned.clone(), bmp.clone())])?;
+        std::thread::sleep(Duration::from_millis(1500));
+        same("原始本机图像", &system::data(8)?, &dib)?;
+        anyhow::ensure!(system::local_file_drop(), "本机截图已被远端文件列表替换");
+        returned.path = "different.bmp".into();
+        exchange.memory_offer(Vec::new(), vec![(returned, bmp.clone())])?;
+        wait_format(system::register("Farwing.Clipboard.Remote"))?;
+        let different = system::files()?;
+        anyhow::ensure!(
+            different.len() == 1 && different[0].0.path == "different.bmp" && different[0].1 == bmp,
+            "新复制的文件未送达"
+        );
+        Ok(())
+    })();
     let _ = std::fs::remove_dir_all(&root);
+    mixed?;
     println!("全部剪贴板检查通过");
     Ok(())
 }

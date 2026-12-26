@@ -134,10 +134,14 @@ impl Duplication {
         };
         let source = self.source.clone();
         let mut source = lock(&source);
+        let changed = self.request != Some(request) || self.cursor_capture != cursor_capture;
         // Another capture may already have acquired an image this one has
         // not converted yet.
         if source.presented == self.presented && source.pointer == self.pointer {
-            source.acquire(timeout_ms)?;
+            // A cursor or quality change can be applied to the owned image
+            // immediately. Still poll once for a newer desktop or source loss.
+            let wait = if changed && source.image.is_some() { 0 } else { timeout_ms };
+            source.acquire(wait)?;
         }
         let presented = source.presented != self.presented;
         let pointer_changed = cursor_capture && source.pointer != self.pointer;
@@ -145,11 +149,7 @@ impl Duplication {
         self.pointer = source.pointer;
         // Quality/cursor changes must also work on an otherwise static desktop.
         // Before the first real image, there is nothing safe to compose.
-        if !presented
-            && self.request == Some(request)
-            && self.cursor_capture == cursor_capture
-            && !pointer_changed
-        {
+        if !presented && !changed && !pointer_changed {
             return Ok(None);
         }
         let Some((image, desc)) = source.image.clone() else {

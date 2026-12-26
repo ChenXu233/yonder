@@ -27,6 +27,36 @@ fn allowed() -> (Handle<()>, Lease<()>) {
 }
 
 #[test]
+fn all_audio_owners_follow_the_saved_application_across_restarts() -> anyhow::Result<()> {
+    let (host, lease) = allowed();
+    let mut participant = lease.audio_selection_changes();
+    let mut uplink = host.audio_selection_changes();
+    let selected = audio::Selection {
+        device: None,
+        excluded_app: Some("voice.exe".to_owned()),
+    };
+    host.set_audio_selection(selected.clone())?;
+    for receiver in [&mut participant, &mut uplink] {
+        assert!(receiver.has_changed()?);
+        assert_eq!(*receiver.borrow_and_update(), selected);
+    }
+    let stored = serde_json::to_vec(&host.host_settings())?;
+    let settings = serde_json::from_slice::<settings::HostSettings>(&stored)?.restored()?;
+    let resident = handle(|| true);
+    resident.set_host_settings(settings)?;
+    assert_eq!(resident.audio_selection(), selected);
+    let restored = handle(|| false);
+    restored.restore(Ok((resident.host_settings(), Default::default())));
+    assert_eq!(restored.audio_selection(), selected);
+    host.set_audio_selection(selected)?;
+    assert!(!participant.has_changed()?);
+    host.set_audio_selection(audio::Selection::default())?;
+    assert!(participant.borrow().excluded_app.is_none());
+    assert!(uplink.borrow().excluded_app.is_none());
+    Ok(())
+}
+
+#[test]
 fn blocking_control_masks_the_capability_for_one_participant() {
     let (handle, lease) = allowed();
     let first = lease.peer_lease().unwrap();

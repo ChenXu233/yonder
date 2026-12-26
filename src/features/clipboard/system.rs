@@ -31,6 +31,24 @@ pub(crate) fn register(name: &str) -> u32 {
     super::formats::register(name)
 }
 
+/// Reading the advertised screenshot must leave the real CF_HDROP in place.
+#[cfg(feature = "controller")]
+pub(crate) fn local_file_drop() -> bool {
+    let remote = register(super::formats::REMOTE_MARKER);
+    unsafe { IsClipboardFormatAvailable(15).is_ok() && IsClipboardFormatAvailable(remote).is_err() }
+}
+
+/// The generated test DIBs are 32-bit with no palette.
+#[cfg(feature = "controller")]
+pub(crate) fn bitmap_file(image: &[u8]) -> Vec<u8> {
+    let mut bmp = b"BM".to_vec();
+    bmp.extend_from_slice(&(14 + image.len() as u32).to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(image);
+    bmp
+}
+
 fn format_etc(id: u32, index: i32, tymed: TYMED) -> FORMATETC {
     FORMATETC {
         cfFormat: id as u16,
@@ -56,8 +74,9 @@ fn global(handle: HGLOBAL) -> Result<Vec<u8>> {
 /// may be rounded up by the allocator.
 pub(crate) fn data(id: u32) -> Result<Vec<u8>> {
     on_ole_thread(move || unsafe {
-        let object = OleGetClipboard()?;
-        let mut medium = object.GetData(&format_etc(id, -1, TYMED_HGLOBAL))?;
+        let object = native::clipboard_retry(|| OleGetClipboard())?;
+        let mut medium =
+            native::clipboard_retry(|| object.GetData(&format_etc(id, -1, TYMED_HGLOBAL)))?;
         let bytes = global(medium.u.hGlobal);
         ReleaseStgMedium(&mut medium);
         bytes
@@ -68,12 +87,9 @@ pub(crate) fn data(id: u32) -> Result<Vec<u8>> {
 /// streams) of the current system clipboard.
 pub(crate) fn files() -> Result<Vec<(FileItem, Vec<u8>)>> {
     on_ole_thread(move || unsafe {
-        let object = OleGetClipboard()?;
-        let mut medium = object.GetData(&format_etc(
-            register("FileGroupDescriptorW"),
-            -1,
-            TYMED_HGLOBAL,
-        ))?;
+        let object = native::clipboard_retry(|| OleGetClipboard())?;
+        let descriptor = format_etc(register("FileGroupDescriptorW"), -1, TYMED_HGLOBAL);
+        let mut medium = native::clipboard_retry(|| object.GetData(&descriptor))?;
         let descriptor = global(medium.u.hGlobal);
         ReleaseStgMedium(&mut medium);
         let items = super::native::parse_descriptors(&descriptor?)?;
@@ -83,11 +99,12 @@ pub(crate) fn files() -> Result<Vec<(FileItem, Vec<u8>)>> {
                 out.push((item, Vec::new()));
                 continue;
             }
-            let mut medium = object.GetData(&format_etc(
+            let content = format_etc(
                 register("FileContents"),
                 index as i32,
                 TYMED(TYMED_ISTREAM.0 | TYMED_HGLOBAL.0),
-            ))?;
+            );
+            let mut medium = native::clipboard_retry(|| object.GetData(&content))?;
             let contents = if medium.tymed == TYMED_ISTREAM.0 as u32 {
                 let stream = (*medium.u.pstm).clone().ok_or_else(|| anyhow!("没有文件流"))?;
                 let mut contents = Vec::with_capacity(item.size as usize);

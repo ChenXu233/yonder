@@ -24,7 +24,7 @@ pub(crate) struct D3D11SurfaceWriter {
 }
 
 pub(crate) struct D3D11Surface {
-    _frame: Option<WindowsGpuVideoFrame>,
+    frame: Option<WindowsGpuVideoFrame>,
     visible_origin: (u32, u32),
     texture: ID3D11Texture2D,
     subresource: u32,
@@ -40,6 +40,27 @@ struct D3D11Shared {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     reported_format: Mutex<Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>>,
+    uploads: Mutex<SoftwareUploads>,
+}
+
+#[derive(Default)]
+struct SoftwareUploads {
+    key: (u32, u32, DXGI_FORMAT),
+    idle: Vec<ID3D11Texture2D>,
+    staging: [Option<ID3D11Texture2D>; 3],
+}
+
+impl Drop for D3D11Surface {
+    fn drop(&mut self) {
+        // Hardware decoder textures belong to the decoder's reference pool.
+        if self.frame.is_none()
+            && let Ok(mut uploads) = self.shared.uploads.try_lock()
+            && uploads.key == (self.desc.Width, self.desc.Height, self.desc.Format)
+            && uploads.idle.len() < 4
+        {
+            uploads.idle.push(self.texture.clone());
+        }
+    }
 }
 
 pub(crate) fn acquire_texture_sync(sync: &IDXGIKeyedMutex, timeout_ms: u32) -> Result<()> {
@@ -243,6 +264,7 @@ impl D3D11SurfaceWriter {
                 device,
                 context,
                 reported_format: Mutex::new(None),
+                uploads: Mutex::default(),
             }),
         })
     }
@@ -276,41 +298,32 @@ impl D3D11SurfaceWriter {
         .is_ok()
     }
 
-    pub(crate) fn upload_cpu(
-        &self,
-        frame: &farwing_codec::decoder::Frame,
-    ) -> Result<D3D11Surface> {
+    pub(crate) fn upload_cpu(&self, frame: &farwing_codec::decoder::Frame) -> Result<D3D11Surface> {
         use farwing_codec::PixelFormat;
         use windows::Win32::Graphics::Direct3D11::{
-            D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_USAGE_DEFAULT,
+            D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT,
         };
-        let (format, bytes, planar) = match frame.format {
-            PixelFormat::Nv12 => (DXGI_FORMAT_NV12, 1, true),
-            PixelFormat::P010 => (DXGI_FORMAT_P010, 2, true),
-            PixelFormat::Ayuv => (DXGI_FORMAT_AYUV, 4, false),
-            PixelFormat::Y410 => (DXGI_FORMAT_Y410, 4, false),
-            PixelFormat::Bgra => return Err(crate::media::decode_api::DecodeError::Unsupported.into()),
+        let (format, planar) = match frame.format {
+            PixelFormat::Nv12 => (DXGI_FORMAT_NV12, true),
+            PixelFormat::P010 => (DXGI_FORMAT_P010, true),
+            PixelFormat::Ayuv => (DXGI_FORMAT_AYUV, false),
+            PixelFormat::Y410 => (DXGI_FORMAT_Y410, false),
+            PixelFormat::Bgra => {
+                return Err(crate::media::decode_api::DecodeError::Unsupported.into());
+            }
         };
         let (w, h) = (frame.coded_width, frame.coded_height);
         anyhow::ensure!(
-            w > 0 && h > 0 && w >= frame.width && h >= frame.height,
+            w >= frame.width && h >= frame.height,
             "invalid software video dimensions"
         );
-        anyhow::ensure!(
-            !planar || w % 2 == 0 && h % 2 == 0,
-            "invalid planar upload alignment"
-        );
-        let pitch = w
-            .checked_mul(bytes)
-            .context("software video row overflow")?;
-        let rows = if planar {
-            h.checked_add(h / 2)
-                .context("software video height overflow")?
-        } else {
-            h
-        };
+        let (pitch, rows) = frame
+            .format
+            .layout(w as usize, h as usize)
+            .context("invalid software video layout")?;
+        let pitch: u32 = pitch.try_into().context("software video row overflow")?;
         let length = (pitch as usize)
-            .checked_mul(rows as usize)
+            .checked_mul(rows)
             .context("software video allocation overflow")?;
         anyhow::ensure!(
             frame.data.len() == length,
@@ -336,28 +349,114 @@ impl D3D11SurfaceWriter {
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             ..Default::default()
         };
-        let input = D3D11_SUBRESOURCE_DATA {
-            pSysMem: frame.data.as_ptr().cast(),
-            SysMemPitch: pitch,
-            SysMemSlicePitch: 0,
-        };
-        let mut texture = None;
-        unsafe {
-            self.shared
-                .device
-                .CreateTexture2D(&desc, Some(&input), Some(&mut texture))
+        let mut uploads = self
+            .shared
+            .uploads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (w, h, desc.Format);
+        if uploads.key != key {
+            *uploads = SoftwareUploads {
+                key,
+                ..Default::default()
+            };
         }
-        .context("upload software decoded video")?;
+        let texture = match uploads.idle.pop() {
+            Some(texture) => texture,
+            None => {
+                let mut texture = None;
+                unsafe {
+                    self.shared
+                        .device
+                        .CreateTexture2D(&desc, None, Some(&mut texture))
+                }
+                .context("create software decoded video texture")?;
+                texture.context("missing uploaded video texture")?
+            }
+        };
+        if planar {
+            // Some AMD iGPUs leave planar textures zeroed when created with
+            // initial data. Rotate staging copies so Map needn't wait on the
+            // previous frame's GPU read.
+            uploads.staging.rotate_left(1);
+            self.upload_planes(
+                &mut uploads.staging[0],
+                &texture,
+                &desc,
+                &frame.data,
+                pitch as usize,
+            )?;
+        } else {
+            unsafe {
+                self.shared.context.UpdateSubresource(
+                    &texture,
+                    0,
+                    None,
+                    frame.data.as_ptr().cast(),
+                    pitch,
+                    0,
+                )
+            };
+        }
         Ok(D3D11Surface {
-            texture: texture.context("missing uploaded video texture")?,
+            texture,
             subresource: 0,
             desc,
             pixel_format: format,
             shared_handle: None,
-            _frame: None,
+            frame: None,
             visible_origin: (0, 0),
             shared: Arc::clone(&self.shared),
         })
+    }
+
+    fn upload_planes(
+        &self,
+        slot: &mut Option<ID3D11Texture2D>,
+        texture: &ID3D11Texture2D,
+        desc: &D3D11_TEXTURE2D_DESC,
+        data: &[u8],
+        pitch: usize,
+    ) -> Result<()> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+        };
+        if slot.is_none() {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..*desc
+            };
+            unsafe {
+                self.shared
+                    .device
+                    .CreateTexture2D(&staging_desc, None, Some(slot))
+            }
+            .context("create software video staging texture")?;
+        }
+        let staging = slot
+            .as_ref()
+            .context("missing software video staging texture")?;
+        let context = &self.shared.context;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped)) }
+            .context("map software video staging texture")?;
+        let stride = mapped.RowPitch as usize;
+        let valid = !mapped.pData.is_null() && stride >= pitch;
+        if valid {
+            // Both Y and UV use the mapped row pitch, including any padding.
+            let target = mapped.pData.cast::<u8>();
+            for (row, source) in data.chunks_exact(pitch).enumerate() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(source.as_ptr(), target.add(row * stride), pitch)
+                };
+            }
+        }
+        unsafe { context.Unmap(staging, 0) };
+        anyhow::ensure!(valid, "invalid software video staging stride");
+        unsafe { context.CopyResource(texture, staging) };
+        Ok(())
     }
 
     pub(crate) fn wrap_decoded_surface(&self, frame: WindowsGpuVideoFrame) -> Result<D3D11Surface> {
@@ -417,7 +516,7 @@ impl D3D11SurfaceWriter {
             pixel_format: source_desc.Format,
             shared_handle,
             visible_origin: (frame.visible_x(), frame.visible_y()),
-            _frame: Some(frame),
+            frame: Some(frame),
             shared: Arc::clone(&self.shared),
         })
     }
@@ -567,5 +666,78 @@ impl D3D11Surface {
 
     pub(crate) fn format(&self) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
         self.pixel_format
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use farwing_codec::{PixelFormat, decoder::Frame};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+    };
+
+    fn readback(surface: &D3D11Surface, pitch: usize, rows: usize) -> Result<Vec<u8>> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..surface.desc
+        };
+        let mut output = Vec::with_capacity(rows * pitch);
+        let mut staging = None;
+        unsafe {
+            surface
+                .device()
+                .CreateTexture2D(&desc, None, Some(&mut staging))?;
+            let staging = staging.context("missing readback texture")?;
+            let context = surface.context();
+            context.CopyResource(&staging, surface.texture());
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            for row in 0..rows {
+                let ptr = mapped
+                    .pData
+                    .cast::<u8>()
+                    .add(row * mapped.RowPitch as usize);
+                output.extend_from_slice(std::slice::from_raw_parts(ptr, pitch));
+            }
+            context.Unmap(&staging, 0);
+        }
+        Ok(output)
+    }
+
+    #[test]
+    #[ignore = "requires D3D11 video adapters with NV12 and P010"]
+    fn software_upload_preserves_pixels_and_leased_frames() -> Result<()> {
+        use PixelFormat::{Ayuv, Nv12, P010, Y410};
+        for writer in D3D11SurfaceWriter::available()? {
+            for (format, width) in [(Nv12, 34), (Nv12, 66), (P010, 66), (Ayuv, 34), (Y410, 34)] {
+                let (pitch, rows) = format.layout(width as usize, 18).unwrap();
+                let frame = |seed: usize| Frame {
+                    pts: 0,
+                    width,
+                    height: 18,
+                    coded_width: width,
+                    coded_height: 18,
+                    format,
+                    data: (0..pitch * rows).map(|i| (i + seed) as u8).collect(),
+                };
+                let initial = frame(0);
+                let held = writer.upload_cpu(&initial)?;
+                let mut previous = None;
+                for seed in 1..=5 {
+                    let next = frame(seed);
+                    let surface = writer.upload_cpu(&next)?;
+                    assert_ne!(held.texture(), surface.texture());
+                    if let Some(texture) = previous.replace(surface.texture().clone()) {
+                        assert_eq!(&texture, surface.texture());
+                    }
+                    assert_eq!(readback(&surface, pitch, rows)?, next.data.as_ref());
+                }
+                assert_eq!(readback(&held, pitch, rows)?, initial.data.as_ref());
+            }
+        }
+        Ok(())
     }
 }

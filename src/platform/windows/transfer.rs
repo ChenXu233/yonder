@@ -44,16 +44,17 @@ impl Drop for Delivery {
         drop(self.local.take());
         if let Some((slot, value)) = self.retire.take() {
             unsafe {
-                slot.retired.store(value, Ordering::Release);
                 if slot
                     .destination
                     .context
                     .Signal(&slot.consumed, value)
-                    .is_err()
+                    .is_ok()
                 {
+                    slot.retired.store(value, Ordering::Release);
+                    slot.destination.context.Flush();
+                } else {
                     slot.failed.store(true, Ordering::Release);
                 }
-                slot.destination.context.Flush();
                 slot.leased.store(false, Ordering::Release);
             }
         }
@@ -282,10 +283,22 @@ impl Slot {
     fn idle(&self) -> bool {
         unsafe {
             let value = self.value.load(Ordering::Acquire);
-            value == 0
-                || (!self.failed.load(Ordering::Acquire)
-                    && self.retired.load(Ordering::Acquire) == value
-                    && self.consumed.GetCompletedValue() >= value)
+            if value == 0 {
+                return true;
+            }
+            let completed = self.consumed.GetCompletedValue();
+            !self.failed.load(Ordering::Acquire)
+                && self.retired.load(Ordering::Acquire) == value
+                && completed != u64::MAX
+                && completed >= value
+        }
+    }
+    fn device_removed(&self) -> bool {
+        unsafe {
+            self.source_fence.GetCompletedValue() == u64::MAX
+                || self.cross_fence.GetCompletedValue() == u64::MAX
+                || self.destination_fence.GetCompletedValue() == u64::MAX
+                || self.consumed.GetCompletedValue() == u64::MAX
         }
     }
     fn quiescent(&self) -> bool {
@@ -543,6 +556,11 @@ impl Gpu {
                 .map(|i| (self.next + i) % self.slots.len())
                 .find(|&i| self.slots[i].idle())
             else {
+                ensure!(
+                    !self.slots.iter().any(|s| s.device_removed()),
+                    "{}",
+                    t().system.transfer_fence_lost
+                );
                 return Ok(None);
             };
             self.next = (index + 1) % self.slots.len();
@@ -551,25 +569,26 @@ impl Gpu {
             slot.source
                 .context
                 .CopyResource(&slot.source_texture, &frame.texture);
-            slot.source_issued.store(value, Ordering::Release);
+            // Retirement must wait only on fence values actually queued.
             slot.source.context.Signal(&slot.source_fence11, value)?;
+            slot.source_issued.store(value, Ordering::Release);
             slot.source.context.Flush();
             slot.source.queue.Wait(&slot.source_fence, value)?;
-            slot.cross_issued.store(value, Ordering::Release);
             slot.source
                 .queue
                 .ExecuteCommandLists(&[Some(slot.source_commands.clone())]);
             slot.source.queue.Signal(&slot.cross_fence, value)?;
+            slot.cross_issued.store(value, Ordering::Release);
             slot.destination
                 .queue
                 .Wait(&slot.remote_cross_fence, value)?;
-            slot.destination_issued.store(value, Ordering::Release);
             slot.destination
                 .queue
                 .ExecuteCommandLists(&[Some(slot.destination_commands.clone())]);
             slot.destination
                 .queue
                 .Signal(&slot.destination_fence, value)?;
+            slot.destination_issued.store(value, Ordering::Release);
             slot.destination
                 .context
                 .Wait(&slot.destination_fence11, value)?;
@@ -689,5 +708,65 @@ unsafe fn commands(
         ManuallyDrop::drop(&mut dst.pResource);
         list.Close()?;
         Ok((list.cast()?, allocator))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "requires two D3D12 adapters supporting cross-adapter sharing"]
+    fn cross_adapter_slots_wait_for_delivery_release() -> Result<()> {
+        let adapters = super::super::graphics::encoding_adapters()?;
+        ensure!(adapters.len() >= 2, "two GPU adapters required");
+        let (source, _) = super::super::capture::create_device(adapters[0].luid)?;
+        let (destination, _) = super::super::capture::create_device(adapters[1].luid)?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 128,
+            Height: 64,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        unsafe { source.CreateTexture2D(&desc, None, Some(&mut texture))? };
+        let frame = Frame {
+            width: desc.Width,
+            height: desc.Height,
+            texture: texture.context("missing input texture")?,
+            captured: Instant::now(),
+            is_new: true,
+            hdr_metadata: None,
+            storage: None,
+        };
+        let mut transfer = Transfer::new(&source, &destination, &frame)?;
+        let Engine::Shared(gpu) = &mut transfer.engine else {
+            anyhow::bail!("cross-adapter bridge unavailable");
+        };
+        let first = gpu.copy(&frame)?.context("no first slot")?;
+        let held = gpu.copy(&frame)?.context("no second slot")?;
+        assert!(gpu.copy(&frame)?.is_none());
+        let released = first.frame.texture.clone();
+        drop(first);
+        let start = Instant::now();
+        let next = loop {
+            if let Some(next) = gpu.copy(&frame)? {
+                break next;
+            }
+            ensure!(start.elapsed() < Duration::from_secs(5), "fence timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(next.frame.texture, released);
+        assert_ne!(next.frame.texture, held.frame.texture);
+        Ok(())
     }
 }

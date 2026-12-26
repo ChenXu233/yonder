@@ -56,6 +56,7 @@ pub mod stream_control {
 pub mod clipboard {
     pub mod exchange;
     pub mod memory;
+    pub mod relay;
     mod transport;
     pub mod wire;
     pub use transport::{Backend, Clipboard, Session, Snapshot, is_bulk, reject_request};

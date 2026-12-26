@@ -1,9 +1,14 @@
 //! Windows desktop audio devices and their session permissions.
+#[cfg(test)]
+mod tests;
+
 use super::Lease;
 use crate::media::audio::sender::Transmitter;
 use crate::platform::windows::{loopback, process_loopback};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 pub(crate) use audio::{DefaultDevices, Device, Status};
+#[cfg(feature = "desktop")]
+pub(crate) use audio::{Inventory, Selection};
 use farwing_client_core::features::host::audio::{self, AudioOwner};
 
 pub(crate) type Audio = audio::Audio<Windows>;
@@ -43,14 +48,33 @@ impl audio::Backend for Windows {
     fn name(endpoint: &Self::Endpoint) -> String {
         endpoint.name()
     }
-    fn exclude_calls(follows_default: bool) -> Self::Exclusion {
-        if follows_default
+    fn exclusion(selection: &audio::Selection, exclude_calls: bool) -> Result<Self::Exclusion> {
+        if let Some(name) = selection.excluded_app.as_deref() {
+            ensure!(
+                selection.device.is_none() && process_loopback::supported(),
+                "{}",
+                crate::i18n::t().system.audio_app_unavailable
+            );
+            if let Some(pid) = loopback::applications::target(name)? {
+                return Ok(loopback::Leave::Process {
+                    pid,
+                    cancel_calls: exclude_calls,
+                });
+            }
+        }
+        if !exclude_calls {
+            return Ok(loopback::Leave::Nothing);
+        }
+        if selection.device.is_none()
             && process_loopback::supported()
             && let Some(pid) = process_loopback::control_center()
         {
-            return loopback::Leave::Process(pid);
+            return Ok(loopback::Leave::Process {
+                pid,
+                cancel_calls: false,
+            });
         }
-        loopback::Leave::Calls
+        Ok(loopback::Leave::Calls)
     }
     fn subscribe(
         endpoint: &Self::Endpoint,
@@ -75,8 +99,8 @@ impl AudioOwner for Lease {
     fn audio_quality(&self) -> crate::media::audio::encoder::Quality {
         self.shared().audio_quality()
     }
-    fn audio_device_changes(&self) -> tokio::sync::watch::Receiver<Option<Device>> {
-        self.shared().audio_device_changes()
+    fn audio_selection_changes(&self) -> tokio::sync::watch::Receiver<audio::Selection> {
+        self.shared().audio_selection_changes()
     }
     fn audio_status(&self, status: Status) {
         self.shared().audio_status(status);
@@ -99,8 +123,8 @@ impl AudioOwner for HostAudio {
     fn audio_quality(&self) -> crate::media::audio::encoder::Quality {
         self.0.audio_quality()
     }
-    fn audio_device_changes(&self) -> tokio::sync::watch::Receiver<Option<Device>> {
-        self.0.audio_device_changes()
+    fn audio_selection_changes(&self) -> tokio::sync::watch::Receiver<audio::Selection> {
+        self.0.audio_selection_changes()
     }
     fn audio_status(&self, _status: Status) {}
     fn exclude_calls(&self) -> bool {

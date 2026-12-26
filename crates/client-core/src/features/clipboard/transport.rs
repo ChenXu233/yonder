@@ -3,7 +3,7 @@
 use super::exchange::{
     self, Access, Expect, FILE_BLOCK, MAX_DATA, MAX_PENDING, Progress, Push, Value,
 };
-use super::wire;
+use super::{relay::Delivery, wire};
 use crate::i18n::t;
 use crate::protocol::peer::{self, FrameType};
 use crate::transport::transfer::{self, Chunk, Credit, Flow};
@@ -138,6 +138,7 @@ impl Drop for SendBudget {
 struct Queued {
     item: Outbound,
     budget: SendBudget,
+    relay: Option<Arc<Delivery>>,
 }
 enum Outbound {
     /// Frames of this epoch, dropped when the exchange is suspended.
@@ -447,6 +448,7 @@ struct SendStream {
     data: Bytes,
     offset: usize,
     _budget: SendBudget,
+    relay: Option<Arc<Delivery>>,
 }
 
 impl Session {
@@ -512,6 +514,14 @@ impl Session {
     pub fn file_allowed(&self) -> bool {
         self.allowed_files.load(Ordering::Acquire)
     }
+    /// A manual pull, a private drag or a host connection cannot bridge two machines.
+    pub(super) fn can_relay(&self, epoch: u64) -> bool {
+        self.kind == transfer::kind::CLIPBOARD
+            && !self.files_only()
+            && !self.host_role.load(Ordering::Acquire)
+            && self.auto()
+            && self.valid(epoch)
+    }
     pub fn fail(&self, text: String) {
         *lock(&self.error) = Some(text);
     }
@@ -532,6 +542,9 @@ impl Session {
         }))));
     }
     fn enqueue(&self, item: Outbound) -> Result<()> {
+        self.enqueue_with(item, None)
+    }
+    fn enqueue_with(&self, item: Outbound, relay: Option<Arc<Delivery>>) -> Result<()> {
         let size = match &item {
             Outbound::Frames(_, frames) => frames.iter().map(Vec::len).sum(),
             Outbound::Cleanup(frame) => frame.len(),
@@ -546,6 +559,7 @@ impl Session {
         let queued = Queued {
             item,
             budget: SendBudget(size),
+            relay,
         };
         lock(&self.sender)
             .as_ref()
@@ -554,8 +568,16 @@ impl Session {
             .map_err(|_| anyhow!("{}", t().features.clipboard_send_queue_full))
     }
     fn emit(&self, epoch: u64, frames: Vec<Vec<u8>>) -> Result<()> {
+        self.emit_with(epoch, frames, None)
+    }
+    pub(super) fn emit_with(
+        &self,
+        epoch: u64,
+        frames: Vec<Vec<u8>>,
+        relay: Option<Arc<Delivery>>,
+    ) -> Result<()> {
         ensure!(self.valid(epoch), "{}", t().features.clipboard_paused);
-        self.enqueue(Outbound::Frames(epoch, frames))
+        self.enqueue_with(Outbound::Frames(epoch, frames), relay)
     }
     /// Announce new local contents; returns the offer number.
     pub fn offer(&self, epoch: u64, formats: Vec<Format>) -> Result<u32> {
@@ -568,16 +590,33 @@ impl Session {
     }
     /// Answer `request` with `data`: inline, or as a stream.
     pub fn respond_data(&self, epoch: u64, request: u32, stream: u32, data: Vec<u8>) -> Result<()> {
+        self.respond_data_with(epoch, request, stream, data.into(), None)
+    }
+    pub(super) fn respond_data_with(
+        &self,
+        epoch: u64,
+        request: u32,
+        stream: u32,
+        data: Bytes,
+        relay: Option<Arc<Delivery>>,
+    ) -> Result<()> {
         let size = data.len() as u64;
         if data.len() <= wire::INLINE {
-            return self.emit(
+            return self.emit_with(
                 epoch,
-                wire::response(request, Body::Data(wire::Data { size, inline: data })),
+                wire::response(
+                    request,
+                    Body::Data(wire::Data {
+                        size,
+                        inline: data.into(),
+                    }),
+                ),
+                relay,
             );
         }
         ensure!(stream != 0, "{}", t().features.clipboard_no_stream);
         lock(&self.credit).insert(stream, Credit::new(transfer::INITIAL_WINDOW));
-        self.emit(
+        self.emit_with(
             epoch,
             wire::response(
                 request,
@@ -586,8 +625,12 @@ impl Session {
                     inline: Vec::new(),
                 }),
             ),
-        )?;
-        self.enqueue(Outbound::Stream(epoch, stream, Bytes::from(data)))
+            relay.clone(),
+        )
+        .and_then(|()| self.enqueue_with(Outbound::Stream(epoch, stream, data), relay))
+        .inspect_err(|_| {
+            lock(&self.credit).remove(&stream);
+        })
     }
     pub fn respond(&self, epoch: u64, request: u32, body: Body) -> Result<()> {
         self.emit(epoch, wire::response(request, body))
@@ -606,11 +649,16 @@ impl Session {
         F: FnMut(u64, Vec<u8>) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        let Queued { item, budget } = queued;
+        let Queued {
+            item,
+            budget,
+            relay,
+        } = queued;
         match item {
             Outbound::Frames(epoch, frames) => {
                 for frame in frames {
-                    if !self.valid(epoch) {
+                    if relay.as_ref().is_some_and(|grant| !grant.allow(self)) || !self.valid(epoch)
+                    {
                         break;
                     }
                     send(epoch, frame).await?;
@@ -618,13 +666,16 @@ impl Session {
             }
             Outbound::Cleanup(frame) => send(CLEANUP, frame).await?,
             Outbound::Stream(epoch, stream, data) => {
-                if self.valid(epoch) {
+                if relay.as_ref().is_some_and(|grant| !grant.allow(self)) {
+                    lock(&self.credit).remove(&stream);
+                } else if self.valid(epoch) {
                     streams.push_back(SendStream {
                         epoch,
                         stream,
                         data,
                         offset: 0,
                         _budget: budget,
+                        relay,
                     });
                 }
             }
@@ -645,13 +696,19 @@ impl Session {
     {
         let mut sent = 0;
         let mut checked = 0;
-        while sent < BURST && checked < streams.len() {
+        'streams: while sent < BURST && checked < streams.len() {
             let Some(mut stream) = streams.pop_front() else {
                 break;
             };
             // An aborted stream lost its credit entry.
             let registered = lock(&self.credit).contains_key(&stream.stream);
-            if !self.valid(stream.epoch) || !registered {
+            if stream
+                .relay
+                .as_ref()
+                .is_some_and(|grant| !grant.allow(self))
+                || !self.valid(stream.epoch)
+                || !registered
+            {
                 lock(&self.credit).remove(&stream.stream);
                 checked = 0;
                 continue;
@@ -663,6 +720,14 @@ impl Session {
             }
             checked = 0;
             while sent < BURST && self.can_send(&stream) {
+                if stream
+                    .relay
+                    .as_ref()
+                    .is_some_and(|grant| !grant.allow(self))
+                {
+                    lock(&self.credit).remove(&stream.stream);
+                    continue 'streams;
+                }
                 let end = (stream.offset + transfer::CHUNK).min(stream.data.len());
                 let chunk = Chunk {
                     stream: stream.stream,

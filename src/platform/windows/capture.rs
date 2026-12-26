@@ -351,6 +351,9 @@ impl Desktop {
             Backend::Remote(r) => r.backend_name(),
         }
     }
+    pub(super) fn waits_for_present(&self) -> bool {
+        matches!(self.backend, Backend::Dxgi(_))
+    }
     pub fn hdr_available(&self) -> bool {
         match &self.backend {
             Backend::Dxgi(d) => d.source_hdr.is_some(),

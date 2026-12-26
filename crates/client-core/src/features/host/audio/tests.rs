@@ -15,8 +15,8 @@ impl AudioOwner for Memory {
     fn audio_quality(&self) -> Quality {
         Quality::default()
     }
-    fn audio_device_changes(&self) -> tokio::sync::watch::Receiver<Option<Device>> {
-        tokio::sync::watch::channel(None).1
+    fn audio_selection_changes(&self) -> tokio::sync::watch::Receiver<Selection> {
+        tokio::sync::watch::channel(Selection::default()).1
     }
     fn audio_status(&self, _: Status) {}
     fn exclude_calls(&self) -> bool {
@@ -50,7 +50,9 @@ impl Backend for Memory {
     fn name(endpoint: &Self::Endpoint) -> String {
         endpoint.to_string()
     }
-    fn exclude_calls(_: bool) {}
+    fn exclusion(_: &Selection, _: bool) -> Result<()> {
+        Ok(())
+    }
     fn subscribe(_: &Self::Endpoint, _: (), samples: Samples) -> Result<Samples> {
         Ok(samples)
     }

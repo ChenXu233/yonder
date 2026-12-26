@@ -379,6 +379,142 @@ mod tests {
         }
     }
 
+    fn bitmap() -> (Format, Vec<u8>) {
+        let image = Format {
+            id: 8,
+            name: String::new(),
+        };
+        // BITMAPINFOHEADER and one 32-bit BGRA pixel.
+        let mut dib = vec![0u8; 44];
+        dib[0] = 40;
+        dib[4] = 1;
+        dib[8] = 1;
+        dib[12] = 1;
+        dib[14] = 32;
+        dib[40..].copy_from_slice(&[0x10, 0x20, 0x30, 0xff]);
+        (image, dib)
+    }
+
+    #[cfg(feature = "controller")]
+    #[test]
+    fn controller_waits_for_permissions_and_keeps_pull_when_control_is_revoked() -> Result<()> {
+        use crate::diagnostics::performance::PerformanceMonitor;
+        use crate::features::stream_control::{
+            controller::handle::{ControlEndpoints, MouseMode, StreamControlHandle},
+            wire::{self, ClipboardPermission, SessionBody},
+        };
+        use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+        use crate::protocol::{
+            host_event::encode_permissions,
+            peer::{channel, feature},
+        };
+        use farwing_protocol::caps::{CLIPBOARD, CONTROL, FILES};
+
+        let (_runtime, host, viewer) = pair(transfer::kind::CLIPBOARD);
+        host.host_role();
+        let hello = peer::hello(&[feature::CLIPBOARD, feature::CLIPBOARD_FILES]);
+        let (control, _outgoing, _replies) = StreamControlHandle::new(
+            ConnectionMediaOptions::default().resolve(LocalDisplayInfo::FALLBACK)?,
+            PerformanceMonitor::new(""),
+            ControlEndpoints {
+                clipboard: Arc::new(viewer.clipboard.clone()),
+                ..ControlEndpoints::watching()
+            },
+            hello.clone(),
+        );
+        let permit = |caps: &[&str]| {
+            control.handle_protocol_message(&encode_permissions(
+                caps.iter().map(|c| (*c).to_owned()).collect(),
+            ))
+        };
+        control.set_transport_connected(true);
+        control.set_data_channel_open(channel::CONTROL, true);
+        control.set_data_channel_open(channel::SESSION, true);
+        control.handle_protocol_message(&peer::hello_response(&hello, 1))?;
+        control.mouse().enable(MouseMode::Remote, true)?;
+        control.set_clipboard_enabled(true)?;
+        assert!(control.granted().is_none());
+        assert!(!viewer.snapshot().active && viewer.pull().is_err());
+
+        permit(&[CLIPBOARD, CONTROL, FILES])?;
+        assert!(viewer.snapshot().auto && !viewer.session().file_allowed());
+        control.handle_protocol_message(&wire::push(SessionBody::ClipboardFiles(
+            ClipboardPermission { enabled: true },
+        )))?;
+        assert!(viewer.session().file_allowed());
+        permit(&[CLIPBOARD, CONTROL])?;
+        assert!(viewer.snapshot().auto && !viewer.session().file_allowed());
+        let (image, dib) = bitmap();
+        let offer = host.memory_offer(vec![bitmap()], vec![])?;
+        assert_eq!(
+            viewer.memory_wait_offer(0, Duration::from_secs(3))?.0,
+            offer
+        );
+        assert_eq!(viewer.memory_fetch(offer, &image)?, dib);
+
+        permit(&[CLIPBOARD])?;
+        assert!(viewer.snapshot().active && !viewer.snapshot().auto);
+        assert_eq!(viewer.pull()?, 1);
+        assert_eq!(viewer.memory_fetch(offer, &image)?, dib);
+        permit(&[CONTROL, FILES])?;
+        assert!(control.granted().is_some());
+        assert!(!viewer.snapshot().active && viewer.pull().is_err());
+
+        permit(&[CLIPBOARD, CONTROL, FILES])?;
+        assert!(viewer.snapshot().auto && viewer.session().file_allowed());
+        control.set_data_channel_open(channel::SESSION, false);
+        control.set_data_channel_open(channel::SESSION, true);
+        control.handle_protocol_message(&peer::hello_response(&hello, 2))?;
+        assert!(control.granted().is_none() && !viewer.snapshot().active);
+        permit(&[CLIPBOARD, CONTROL, FILES])?;
+        assert!(viewer.snapshot().active && !viewer.session().file_allowed());
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_bitmap_and_file_share_one_offer_across_sync_and_pull() -> Result<()> {
+        let (_runtime, host, viewer) = pair(transfer::kind::CLIPBOARD);
+        host.host_role();
+        let (image, dib) = bitmap();
+        let mut bmp = b"BM\x3a\0\0\0\0\0\0\0\x36\0\0\0".to_vec();
+        bmp.extend_from_slice(&dib);
+        let file = FileItem {
+            path: "screenshot.bmp".into(),
+            attributes: 0x20,
+            mtime: 133_700_000_000_000_000,
+            size: bmp.len() as u64,
+        };
+        let publish = || {
+            host.memory_offer(
+                vec![(image.clone(), dib.clone())],
+                vec![(file.clone(), bmp.clone())],
+            )
+        };
+        let mut previous = 0;
+        for (automatic, files) in [(true, true), (true, false), (false, true), (false, false)] {
+            viewer.policy(true, automatic, files);
+            let offer = publish()?;
+            if !automatic {
+                viewer.pull()?;
+            }
+            let (seen, formats) = viewer.memory_wait_offer(previous, Duration::from_secs(5))?;
+            assert_eq!(seen, offer);
+            assert!(formats.contains(&image));
+            assert_eq!(viewer.memory_fetch(seen, &image)?, dib);
+            if files {
+                assert!(file_formats().iter().all(|f| formats.contains(f)));
+                assert_eq!(viewer.memory_list(seen)?, [file.clone()]);
+                assert_eq!(viewer.memory_read(seen, 0, file.size)?, bmp);
+                viewer.memory_release(seen);
+            } else {
+                assert!(viewer.memory_list(seen).is_err());
+                assert!(viewer.memory_read(seen, 0, file.size).is_err());
+            }
+            previous = seen;
+        }
+        Ok(())
+    }
+
     #[test]
     fn pull_copies_the_host_clipboard_without_automatic_sync() {
         let (_runtime, host, viewer) = pair(transfer::kind::CLIPBOARD);

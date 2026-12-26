@@ -1,10 +1,15 @@
 //! Source OLE objects stay on one STA; remote providers are thread-safe COM objects.
 //! COM callbacks may pump the calling thread's messages;
 //! no RefCell borrow or application mutex is held across a call into OLE/network.
-use super::formats::{self, Format};
+mod render;
+mod sync;
+
+use super::formats::{self, Format, REMOTE_MARKER, UU_MARKER};
 use super::*;
 use farwing_client_core::features::clipboard::exchange::safe_name;
+use farwing_client_core::features::clipboard::relay::{Relay, RelaySource};
 use farwing_client_core::features::drag_drop::{FileOfferStatus, file_summary};
+use render::{Reads, Rendered, Rendering};
 use std::{
     cell::{Cell, RefCell},
     io::{Read, Seek, SeekFrom},
@@ -18,6 +23,11 @@ use std::{
         OnceLock,
         mpsc::{Receiver, SyncSender, sync_channel},
     },
+};
+pub(super) use sync::clipboard_retry;
+use sync::{
+    DEBOUNCE_MS, ECHO_WINDOW, LOCAL_CHANGE, Pending, RETRY_OFFER, arm_timer, cancel_pending_offer,
+    disarm_timer, retry_offer, sta_hwnd,
 };
 use windows::{
     Win32::{
@@ -36,22 +46,6 @@ unsafe extern "system" {
 fn is_current(object: &IDataObject) -> bool {
     unsafe { ole_is_current(object.as_raw()) == S_OK }
 }
-fn clipboard_retry<T>(
-    mut action: impl FnMut() -> windows::core::Result<T>,
-) -> windows::core::Result<T> {
-    for attempt in 0..10 {
-        match action() {
-            Err(error) if error.code() == HRESULT(0x800401D0u32 as i32) && attempt < 9 => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            result => return result,
-        }
-    }
-    unreachable!()
-}
-
-// Shared by all profiles: no instance may echo another one's remote copy.
-const REMOTE_MARKER: &str = "Farwing.Clipboard.Remote";
 const WAKE: u32 = WM_APP + 73;
 pub(super) enum Command {
     Activate(Weak<Session>),
@@ -105,6 +99,9 @@ struct State {
     tasks: HashMap<(u64, u32), Arc<LocalFiles>>,
     owner: Option<(IDataObject, Arc<RemoteOffer>)>,
     sequence: u32,
+    mixed: Option<(u32, std::time::Instant)>,
+    pending: Option<Pending>,
+    relays: HashMap<u64, Relay>,
 }
 pub(super) fn start() -> Result<()> {
     WORKER
@@ -135,6 +132,9 @@ pub(super) fn start() -> Result<()> {
                                 tasks: HashMap::new(),
                                 owner: None,
                                 sequence: 0,
+                                mixed: None,
+                                pending: None,
+                                relays: HashMap::new(),
                             })
                         });
                         let hwnd = CreateWindowExW(
@@ -232,6 +232,8 @@ pub(super) fn shutdown() {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_CLOSE => {
+            disarm_timer(hwnd, LOCAL_CHANGE);
+            cancel_pending_offer();
             for s in sessions() {
                 s.shutdown();
             }
@@ -240,12 +242,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             true
         }
         WM_CLIPBOARDUPDATE => {
-            if let Err(e) = local_change() {
-                set_error_all(e.to_string());
+            if !WRITING.with(Cell::get) {
+                arm_timer(hwnd, LOCAL_CHANGE, DEBOUNCE_MS);
+            }
+            true
+        }
+        WM_TIMER if matches!(w.0, LOCAL_CHANGE | RETRY_OFFER) => {
+            if !Rendering::busy() {
+                disarm_timer(hwnd, w.0);
+                if w.0 == RETRY_OFFER {
+                    retry_offer();
+                } else if let Err(error) = local_change() {
+                    set_error_all(error.to_string());
+                }
             }
             true
         }
         WAKE => {
+            if Rendering::busy() {
+                Rendering::defer_wake();
+                return true;
+            }
             for _ in 0..64 {
                 let command =
                     STATE.with(|s| s.borrow().as_ref().and_then(|s| s.receiver.try_recv().ok()));
@@ -284,7 +301,12 @@ fn set_error_all(error: String) {
     }
 }
 fn retire_owner(clear: bool) {
-    let owner = STATE.with(|s| s.borrow_mut().as_mut().and_then(|s| s.owner.take()));
+    let owner = STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let state = state.as_mut()?;
+        state.relays.clear();
+        state.owner.take()
+    });
     if let Some((object, offer)) = owner {
         offer.cancel();
         offer.session.cancel_pending();
@@ -297,12 +319,9 @@ fn retire_owner(clear: bool) {
     }
 }
 fn retain_rendered(offer: &RemoteOffer) -> Result<()> {
-    let hwnd = WORKER
-        .get()
-        .and_then(|w| w.as_ref().ok())
-        .map(|w| HWND(w.hwnd as _))
-        .ok_or_else(|| anyhow!("{}", t().features.clipboard_window_closed))?;
+    let hwnd = sta_hwnd().ok_or_else(|| anyhow!("{}", t().features.clipboard_window_closed))?;
     let cache = lock(&offer.cached).clone();
+    let sequence = unsafe { GetClipboardSequenceNumber() };
     let mut opened = false;
     for _ in 0..10 {
         if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
@@ -313,26 +332,31 @@ fn retain_rendered(offer: &RemoteOffer) -> Result<()> {
     }
     ensure!(opened, "{}", t().features.clipboard_in_use);
     let result = (|| -> Result<()> {
+        if unsafe { GetClipboardSequenceNumber() } != sequence {
+            return Ok(());
+        }
         unsafe {
             EmptyClipboard()?;
         }
         // Preserve the local-only origin marker while retaining rendered data.
         // Another Farwing process must not rebroadcast this cleanup as a new local copy.
-        let marker = memory_medium(&[1])?;
-        if unsafe {
-            SetClipboardData(
-                formats::register(REMOTE_MARKER),
-                Some(HANDLE(marker.u.hGlobal.0)),
-            )
-        }
-        .is_err()
-        {
-            let mut marker = marker;
-            unsafe {
-                ReleaseStgMedium(&mut marker);
+        for (name, data) in [
+            (REMOTE_MARKER, &[1][..]),
+            (UU_MARKER, &b"uuyc-inbound-v1\0"[..]),
+        ] {
+            let mut marker = memory_medium(data)?;
+            if unsafe {
+                SetClipboardData(formats::register(name), Some(HANDLE(marker.u.hGlobal.0)))
+            }
+            .is_err()
+            {
+                unsafe {
+                    ReleaseStgMedium(&mut marker);
+                }
             }
         }
-        for (id, bytes) in cache {
+        for (id, entry) in cache {
+            let bytes = entry.bytes;
             if matches!(id, 14 | 0x8e) {
                 unsafe {
                     let h = SetEnhMetaFileBits(&bytes);
@@ -404,6 +428,14 @@ fn process(command: Command) {
                     return false;
                 };
                 v.sessions.remove(&id);
+                v.relays
+                    .retain(|target, link| *target != id && !link.from_session(id));
+                if v.pending
+                    .as_ref()
+                    .is_some_and(|p| p.offer.session.id() == id)
+                {
+                    v.pending = None;
+                }
                 v.published.remove(&id);
                 v.tasks.retain(|(s, _), _| *s != id);
                 v.owner.as_ref().is_some_and(|(_, o)| o.session.id() == id)
@@ -415,6 +447,13 @@ fn process(command: Command) {
         Command::Release(session, offer) => STATE.with(|v| {
             if let Some(v) = v.borrow_mut().as_mut() {
                 v.tasks.remove(&(session, offer));
+                if let Some(relay) = v
+                    .relays
+                    .get(&session)
+                    .filter(|relay| relay.offer() == offer)
+                {
+                    relay.release();
+                }
             }
         }),
         Command::Offer(weak, epoch, offer, formats, pulled, file_offers) => {
@@ -422,7 +461,7 @@ fn process(command: Command) {
                 .upgrade()
                 .filter(|s| s.valid(epoch) && (pulled || s.auto()))
             {
-                if let Err(e) = set_offer(s.clone(), epoch, offer, formats, file_offers) {
+                if let Err(e) = set_offer(s.clone(), epoch, offer, formats, pulled, file_offers) {
                     s.fail(e.to_string());
                 }
             }
@@ -455,6 +494,7 @@ fn set_offer(
     epoch: u64,
     offer: u32,
     formats: Vec<wire::Format>,
+    pulled: bool,
     file_offers: Option<mpsc::Sender<FileOffer>>,
 ) -> Result<()> {
     ensure!(
@@ -462,6 +502,9 @@ fn set_offer(
         "{}",
         t().features.clipboard_empty_file_offer
     );
+    if !s.files_only() {
+        cancel_pending_offer();
+    }
     if formats.is_empty() {
         retire_owner(false);
         let _writing = Writing::new();
@@ -506,8 +549,6 @@ fn set_offer(
             "{}",
             t().features.clipboard_files_only
         );
-    } else {
-        retire_owner(false);
     }
     let offer = Arc::new(RemoteOffer {
         file_operation: s.files_only(),
@@ -519,7 +560,7 @@ fn set_offer(
         formats: links,
         listed: AtomicBool::new(false),
         descriptors: Mutex::new(None),
-        reading: Mutex::new(()),
+        reading: Reads::default(),
         cached: Mutex::new(HashMap::new()),
         dragging: AtomicBool::new(false),
         objects: AtomicU32::new(0),
@@ -536,17 +577,7 @@ fn set_offer(
             .map_err(|_| anyhow!("{}", t().features.clipboard_offer_receiver_busy))?;
         return Ok(());
     }
-    let object = data_object(offer.clone());
-    let _writing = Writing::new();
-    clipboard_retry(|| unsafe { OleSetClipboard(&object) })?;
-    offer.session.clear_error();
-    STATE.with(|s| {
-        if let Some(s) = s.borrow_mut().as_mut() {
-            s.owner = Some((object, offer));
-            s.sequence = unsafe { GetClipboardSequenceNumber() };
-        }
-    });
-    Ok(())
+    Pending::start(offer, pulled, is_files)
 }
 fn local_change() -> Result<()> {
     if WRITING.with(Cell::get) {
@@ -571,55 +602,68 @@ fn local_change() -> Result<()> {
     let (owner, sequence) = STATE.with(|s| {
         let s = s.borrow();
         let s = s.as_ref().unwrap();
-        (s.owner.as_ref().map(|(o, _)| o.clone()), s.sequence)
+        (s.owner.clone(), s.sequence)
     });
     let now = unsafe { GetClipboardSequenceNumber() };
     if now == sequence {
         return Ok(());
     }
-    if owner.as_ref().is_some_and(is_current) {
+    if owner.as_ref().is_some_and(|(object, _)| is_current(object)) {
+        STATE.with(|slot| slot.borrow_mut().as_mut().unwrap().sequence = now);
         return Ok(());
     }
-    let object = clipboard_retry(|| unsafe { OleGetClipboard() })?;
-    let marker = format_etc(formats::register(REMOTE_MARKER), -1, TYMED_HGLOBAL.0 as u32);
-    if unsafe { object.QueryGetData(&marker) } == S_OK {
-        return Ok(());
-    }
-    if excluded(&object) {
-        // Password managers and similar sources ask monitors not to copy
-        // this content elsewhere; it stays on this device.
-        STATE.with(|v| {
-            if let Some(v) = v.borrow_mut().as_mut() {
-                v.sequence = now;
-            }
-        });
-        tracing::debug!("local clipboard content excluded from remote sync by its source");
-        return Ok(());
-    }
-    let (source, ids) = describe(object)?;
+    let copy = current_copy()?;
+    let echoed = owner
+        .as_ref()
+        .zip(copy.as_ref())
+        .is_some_and(|((_, offer), (source, ids))| offer.echoed(source, ids));
     if unsafe { GetClipboardSequenceNumber() } != now {
+        if let Some(hwnd) = sta_hwnd() {
+            arm_timer(hwnd, LOCAL_CHANGE, DEBOUNCE_MS);
+        }
+        return Ok(());
+    }
+    if echoed {
+        // The same pixels were re-published without the marker. Other peers
+        // may still need to fetch the original offer through this session.
+        STATE.with(|slot| slot.borrow_mut().as_mut().unwrap().sequence = now);
         return Ok(());
     }
     retire_owner(false);
-    STATE.with(|v| {
-        if let Some(v) = v.borrow_mut().as_mut() {
-            v.sequence = now;
+    STATE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let state = slot.as_mut().unwrap();
+        state.sequence = now;
+        state.mixed = copy
+            .as_ref()
+            .filter(|(source, ids)| {
+                source.files && ids.iter().any(|(id, n)| formats::image(*id, n))
+            })
+            .map(|_| (now, std::time::Instant::now()));
+        // Pull-only sessions keep their offer until the next explicit request.
+        // Completed manifests in tasks stay pinned to their original offer until Release.
+        for session in &sessions {
+            state.published.remove(&session.id());
         }
     });
+    let Some((source, ids)) = copy else {
+        return Ok(());
+    };
     for session in sessions {
         let links = formats::outgoing(&ids, session.file_allowed());
-        if links.is_empty() && !ids.is_empty() {
-            STATE.with(|v| {
-                if let Some(v) = v.borrow_mut().as_mut() {
-                    v.published.remove(&session.id());
-                }
-            });
+        if links.is_empty() {
             continue;
         }
-        let offer = session.offer(
+        let offer = match session.offer(
             session.epoch(),
             links.iter().map(|f| f.wire.clone()).collect(),
-        )?;
+        ) {
+            Ok(offer) => offer,
+            Err(error) => {
+                session.fail(error.to_string());
+                continue;
+            }
+        };
         STATE.with(|v| {
             if let Some(v) = v.borrow_mut().as_mut() {
                 v.published
@@ -630,12 +674,40 @@ fn local_change() -> Result<()> {
     }
     Ok(())
 }
-/// The offerable formats of a clipboard data object: a file list as
-/// `FileGroupDescriptorW` + `FileContents`, otherwise every supported format.
-fn describe(object: IDataObject) -> Result<(Arc<LocalSource>, Vec<(u32, String)>)> {
+type LocalCopy = (Arc<LocalSource>, Vec<(u32, String)>);
+
+fn current_copy() -> Result<Option<LocalCopy>> {
+    // EmptyClipboard can be a transient step in a single copy operation.
+    if unsafe { CountClipboardFormats() } == 0
+        || formats::REMOTE_MARKERS
+            .iter()
+            .any(|name| unsafe { IsClipboardFormatAvailable(formats::register(name)).is_ok() })
+    {
+        return Ok(None);
+    }
+    let object = clipboard_retry(|| unsafe { OleGetClipboard() })?;
+    if formats::REMOTE_MARKERS.iter().any(|name| {
+        let marker = format_etc(formats::register(name), -1, TYMED_HGLOBAL.0 as u32);
+        unsafe { object.QueryGetData(&marker) == S_OK }
+    }) {
+        return Ok(None);
+    }
+    if excluded(&object) {
+        tracing::debug!("local clipboard content excluded from remote sync by its source");
+        return Ok(None);
+    }
+    let (source, ids) = describe(object)?;
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((source, ids)))
+}
+
+fn describe(object: IDataObject) -> Result<LocalCopy> {
     let enumeration = clipboard_retry(|| unsafe { object.EnumFormatEtc(DATADIR_GET.0 as u32) })?;
     let mut ids = Vec::new();
     let mut has_files = false;
+    let mut bitmap = false;
     for _ in 0..256 {
         let mut f = [FORMATETC::default()];
         let mut got = 0;
@@ -647,6 +719,7 @@ fn describe(object: IDataObject) -> Result<(Arc<LocalSource>, Vec<(u32, String)>
         }
         let id = f[0].cfFormat as u32;
         let name = formats::name(id);
+        bitmap |= id == 2;
         if id == 15 || name == "FileGroupDescriptorW" {
             has_files = true;
         }
@@ -657,14 +730,15 @@ fn describe(object: IDataObject) -> Result<(Arc<LocalSource>, Vec<(u32, String)>
             ids.push((id, name));
         }
     }
+    if bitmap
+        && ids.len() < 256
+        && !ids.iter().any(|(id, _)| matches!(id, 8 | 17))
+        && unsafe { object.QueryGetData(&format_etc(8, -1, TYMED_HGLOBAL.0 as u32)) } == S_OK
+    {
+        ids.push((8, String::new()));
+    }
     if has_files {
-        ids = vec![
-            (
-                formats::register("FileGroupDescriptorW"),
-                "FileGroupDescriptorW".into(),
-            ),
-            (formats::register("FileContents"), "FileContents".into()),
-        ];
+        formats::with_files(&mut ids);
     }
     let source = Arc::new(LocalSource {
         object: Some(object),
@@ -776,6 +850,19 @@ fn memory_medium(bytes: &[u8]) -> windows::core::Result<STGMEDIUM> {
         })
     }
 }
+fn dropped_path(drop: HDROP, index: u32) -> Result<PathBuf> {
+    let size = unsafe { DragQueryFileW(drop, index, None) };
+    ensure!(
+        size > 0 && size < 32768,
+        "{}",
+        t().features.clipboard_invalid_path
+    );
+    let mut buf = vec![0u16; size as usize + 1];
+    unsafe {
+        DragQueryFileW(drop, index, Some(&mut buf));
+    }
+    Ok(PathBuf::from(String::from_utf16(&buf[..size as usize])?))
+}
 struct LocalSource {
     object: Option<IDataObject>,
     files: bool,
@@ -783,7 +870,11 @@ struct LocalSource {
 }
 impl LocalSource {
     fn data(&self, format: &Format) -> Result<Vec<u8>> {
-        ensure!(!self.files, "{}", t().features.clipboard_files_need_request);
+        ensure!(
+            !formats::file_format(format.local, &format.wire.name),
+            "{}",
+            t().features.clipboard_files_need_request
+        );
         let kind = if matches!(format.local, 14 | 0x8e) {
             TYMED_ENHMF
         } else {
@@ -829,13 +920,7 @@ impl LocalSource {
             ensure!(count as usize <= MAX_FILES, "{}", t().features.clipboard_too_many_files);
             let mut items = Vec::new();
             for i in 0..count {
-                let size = unsafe { DragQueryFileW(drop, i, None) };
-                ensure!(size > 0 && size < 32768, "{}", t().features.clipboard_invalid_path);
-                let mut buf = vec![0u16; size as usize + 1];
-                unsafe {
-                    DragQueryFileW(drop, i, Some(&mut buf));
-                }
-                let path = PathBuf::from(String::from_utf16(&buf[..size as usize])?);
+                let path = dropped_path(drop, i)?;
                 ensure!(
                     std::fs::symlink_metadata(&path)?.file_attributes() & 0x400 == 0,
                     "{}",
@@ -1079,6 +1164,16 @@ impl LocalFiles {
 /// Answer a peer request from our current offer (on the clipboard STA).
 fn serve(s: &Arc<Session>, epoch: u64, id: u32, body: Body) -> Result<()> {
     use farwing_protocol::peer::error_code;
+    let requested = match &body {
+        Body::Fetch(v) => Some(v.offer),
+        Body::ListFiles(v) => Some(v.offer),
+        Body::ReadFile(v) => Some(v.offer),
+        _ => None,
+    };
+    let relay = STATE.with(|slot| slot.borrow().as_ref()?.relays.get(&s.id()).cloned());
+    if let Some(relay) = relay.filter(|link| Some(link.offer()) == requested) {
+        return relay.serve(s, epoch, id, body);
+    }
     let published = STATE.with(|v| {
         v.borrow()
             .as_ref()
@@ -1247,8 +1342,8 @@ pub(super) struct RemoteOffer {
     /// The file list was requested; the peer keeps it until `Release`.
     listed: AtomicBool,
     descriptors: Mutex<Option<Vec<FileItem>>>,
-    reading: Mutex<()>,
-    cached: Mutex<HashMap<u32, Vec<u8>>>,
+    reading: Reads,
+    cached: Mutex<HashMap<u32, Rendered>>,
     dragging: AtomicBool,
     objects: AtomicU32,
     streams: AtomicU32,
@@ -1341,16 +1436,14 @@ impl RemoteOffer {
             return Ok(v);
         }
         let _busy = self.enter_read()?;
+        if let Some(list) = lock(&self.descriptors).clone() {
+            return Ok(list);
+        }
         self.listed.store(true, Ordering::Release);
         let list = self.session.descriptors(self.epoch, self.offer)?;
         self.valid()?;
         *lock(&self.descriptors) = Some(list.clone());
         Ok(list)
-    }
-    fn enter_read(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
-        let guard = lock(&self.reading);
-        self.valid()?;
-        Ok(guard)
     }
 }
 impl Drop for RemoteOffer {
@@ -1422,6 +1515,7 @@ impl IDataObjectAsyncCapability_Impl for RemoteData_Impl {
 }
 impl IDataObject_Impl for RemoteData_Impl {
     fn GetData(&self, p: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+        let _render = Rendering::begin();
         self.QueryGetData(p).ok()?;
         let f = unsafe { &*p };
         self.offer.valid().map_err(com_error)?;
@@ -1449,6 +1543,9 @@ impl IDataObject_Impl for RemoteData_Impl {
         }
         if id == formats::register(REMOTE_MARKER) {
             return memory_medium(&[1]);
+        }
+        if id == formats::register(UU_MARKER) {
+            return memory_medium(b"uuyc-inbound-v1\0");
         }
         if self.offer.file_operation {
             if id == formats::register("InShellDragLoop") {
@@ -1482,34 +1579,12 @@ impl IDataObject_Impl for RemoteData_Impl {
                 pUnkForRelease: ManuallyDrop::new(None),
             });
         }
-        let data = if id == formats::register("FileGroupDescriptorW") {
-            descriptor_bytes(&self.offer.list().map_err(com_error)?).map_err(com_error)?
-        } else {
-            let cache = lock(&self.offer.cached).get(&id).cloned();
-            if let Some(v) = cache {
-                v
-            } else {
-                let f = self
-                    .offer
-                    .formats
-                    .iter()
-                    .find(|f| f.local == id)
-                    .ok_or_else(|| windows::core::Error::from(DV_E_FORMATETC))?;
-                let data = self
-                    .offer
-                    .session
-                    .data(self.offer.epoch, self.offer.offer, &f.wire)
-                    .map_err(com_error)?;
-                self.offer.valid().map_err(com_error)?;
-                {
-                    let mut cache = lock(&self.offer.cached);
-                    if cache.values().map(Vec::len).sum::<usize>() + data.len() <= MAX_DATA {
-                        cache.insert(id, data.clone());
-                    }
-                }
-                data
-            }
-        };
+        if id == formats::register("FileGroupDescriptorW") {
+            let bytes =
+                descriptor_bytes(&self.offer.list().map_err(com_error)?).map_err(com_error)?;
+            return memory_medium(&bytes);
+        }
+        let data = self.offer.fetch(id).map_err(com_error)?;
         if matches!(id, 14 | 0x8e) {
             let metafile = unsafe { SetEnhMetaFileBits(&data) };
             if metafile.is_invalid() {
@@ -1542,6 +1617,7 @@ impl IDataObject_Impl for RemoteData_Impl {
                 || id == formats::register("Preferred DropEffect")
                 || lock(&self.shell).contains_key(&id));
         if id != formats::register(REMOTE_MARKER)
+            && id != formats::register(UU_MARKER)
             && !self.offer.formats.iter().any(|v| v.local == id)
             && !private
         {
@@ -1678,11 +1754,13 @@ impl IDataObject_Impl for RemoteData_Impl {
                 )
             })
             .collect();
-        formats.push(format_etc(
-            formats::register(REMOTE_MARKER),
-            -1,
-            TYMED_HGLOBAL.0 as u32,
-        ));
+        for name in [REMOTE_MARKER, UU_MARKER] {
+            formats.push(format_etc(
+                formats::register(name),
+                -1,
+                TYMED_HGLOBAL.0 as u32,
+            ));
+        }
         if self.offer.file_operation {
             for name in ["InShellDragLoop", "Preferred DropEffect"] {
                 formats.push(format_etc(
@@ -1755,6 +1833,7 @@ impl Drop for RemoteStream {
 }
 impl ISequentialStream_Impl for RemoteStream_Impl {
     fn Read(&self, p: *mut std::ffi::c_void, length: u32, read: *mut u32) -> HRESULT {
+        let _render = Rendering::begin();
         if !read.is_null() {
             unsafe {
                 *read = 0;

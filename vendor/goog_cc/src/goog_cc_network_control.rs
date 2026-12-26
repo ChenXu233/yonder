@@ -742,15 +742,15 @@ impl NetworkControllerInterface for GoogCcNetworkController {
         let max_recv_time = report
             .received_with_send_info()
             .map(|x| x.receive_time)
-            .max()
-            .unwrap();
-
-        for feedback in report.received_with_send_info() {
-            let feedback_rtt: TimeDelta = report.feedback_time - feedback.sent_packet.send_time;
-            let min_pending_time: TimeDelta = max_recv_time - feedback.receive_time;
-            let propagation_rtt: TimeDelta = feedback_rtt - min_pending_time;
-            max_feedback_rtt = std::cmp::max(max_feedback_rtt, feedback_rtt);
-            min_propagation_rtt = std::cmp::min(min_propagation_rtt, propagation_rtt);
+            .max();
+        if let Some(max_recv_time) = max_recv_time {
+            for feedback in report.received_with_send_info() {
+                let feedback_rtt: TimeDelta = report.feedback_time - feedback.sent_packet.send_time;
+                let min_pending_time: TimeDelta = max_recv_time - feedback.receive_time;
+                let propagation_rtt: TimeDelta = feedback_rtt - min_pending_time;
+                max_feedback_rtt = std::cmp::max(max_feedback_rtt, feedback_rtt);
+                min_propagation_rtt = std::cmp::min(min_propagation_rtt, propagation_rtt);
+            }
         }
 
         if max_feedback_rtt.is_finite() {
@@ -772,12 +772,14 @@ impl NetworkControllerInterface for GoogCcNetworkController {
             }
 
             let mut feedback_min_rtt: TimeDelta = TimeDelta::plus_infinity();
-            for packet_feedback in report.received_with_send_info() {
-                let pending_time: TimeDelta = max_recv_time - packet_feedback.receive_time;
-                let rtt: TimeDelta =
-                    report.feedback_time - packet_feedback.sent_packet.send_time - pending_time;
-                // Value used for predicting NACK round trip time in FEC controller.
-                feedback_min_rtt = std::cmp::min(rtt, feedback_min_rtt);
+            if let Some(max_recv_time) = max_recv_time {
+                for packet_feedback in report.received_with_send_info() {
+                    let pending_time: TimeDelta = max_recv_time - packet_feedback.receive_time;
+                    let rtt: TimeDelta =
+                        report.feedback_time - packet_feedback.sent_packet.send_time - pending_time;
+                    // Value used for predicting NACK round trip time in FEC controller.
+                    feedback_min_rtt = std::cmp::min(rtt, feedback_min_rtt);
+                }
             }
             if feedback_min_rtt.is_finite() {
                 self.bandwidth_estimation
