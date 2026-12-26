@@ -1398,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "farwing-android"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "android-keyring",
  "android_logger",
