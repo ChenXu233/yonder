@@ -102,7 +102,11 @@ impl Capture {
     /// Starts capturing `target` (where that is not supported, everything
     /// the default output plays); `samples` gets each 10 ms block,
     /// interleaved stereo.
-    pub(crate) fn start(target: Target, samples: impl FnMut(&[f32; BLOCK * 2]) + Send + 'static) -> Result<Self> {
+    pub(crate) fn start(
+        target: Target,
+        cancel_calls: bool,
+        samples: impl FnMut(&[f32; BLOCK * 2]) + Send + 'static,
+    ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready) = mpsc::channel();
         let flag = stop.clone();
@@ -113,7 +117,7 @@ impl Capture {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 }
-                let result = run(target, samples, &flag, &ready_tx);
+                let result = run(target, cancel_calls, samples, &flag, &ready_tx);
                 if let Err(e) = &result {
                     tracing::warn!(error = %format!("{e:#}"), ?target, "share sound capture stopped");
                     let _ = ready_tx.send(Err(format!("{e:#}")));
@@ -160,7 +164,8 @@ fn process_client(target: Target) -> Result<IAudioClient> {
             },
         },
     };
-    let mut variant = PROPVARIANT::default();
+    // The blob borrows stack storage, including on activation failure.
+    let mut variant = std::mem::ManuallyDrop::new(PROPVARIANT::default());
     // SAFETY: a blob variant pointing at `params`, which outlives the call.
     unsafe {
         let inner = &mut *variant.Anonymous.Anonymous;
@@ -175,7 +180,7 @@ fn process_client(target: Target) -> Result<IAudioClient> {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&variant),
+            Some(&*variant),
             &handler,
         )?
     };
@@ -186,8 +191,6 @@ fn process_client(target: Target) -> Result<IAudioClient> {
     unsafe { operation.GetActivateResult(&mut result, &mut unknown)? };
     result.ok()?;
     let client: IAudioClient = unknown.context("no audio client")?.cast()?;
-    // Keep the variant from being freed as a blob it does not own.
-    std::mem::forget(variant);
     Ok(client)
 }
 
@@ -206,6 +209,7 @@ fn endpoint_client() -> Result<(IAudioClient, String)> {
 
 fn run(
     target: Target,
+    cancel_calls: bool,
     mut samples: impl FnMut(&[f32; BLOCK * 2]),
     stop: &AtomicBool,
     ready: &mpsc::Sender<std::result::Result<(), String>>,
@@ -213,7 +217,7 @@ fn run(
     // Where only the whole output can be recorded, the call this device
     // plays is taken out of it (§9.3).
     let (client, mut calls) = if supported() {
-        (process_client(target)?, None)
+        (process_client(target)?, cancel_calls.then(super::call_sound::Reader::all_outputs))
     } else {
         let (client, endpoint) = endpoint_client()?;
         (client, Some(super::call_sound::Reader::new(&endpoint)))

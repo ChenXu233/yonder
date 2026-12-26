@@ -58,6 +58,8 @@ pub struct HostSettings {
     pub allow_control: bool,
     pub encoding: crate::media::publish::EncodingSettings,
     pub audio_device: Option<AudioDevice>,
+    /// Local application identifier, never a process ID or a peer preference.
+    pub excluded_audio_app: Option<String>,
     pub audio_defaults: DefaultDevices,
     pub audio_quality: crate::media::audio::encoder::Quality,
     pub clipboard: super::access::ClipboardSettings,
@@ -96,6 +98,7 @@ impl Default for HostSettings {
             allow_control: false,
             encoding: Default::default(),
             audio_device: None,
+            excluded_audio_app: None,
             audio_defaults: Default::default(),
             audio_quality: Default::default(),
             clipboard: Default::default(),
@@ -157,6 +160,7 @@ mod tests {
         );
         assert_eq!(settings.max_participants, 1);
         assert!(settings.allow_control);
+        assert_eq!(settings.excluded_audio_app, None);
         assert!(!settings.camera.allowed && !settings.camera.listen);
         assert!(HostSettings::initial(false).allow_control);
         assert!(!HostSettings::initial(true).allow_control);

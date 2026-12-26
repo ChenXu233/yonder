@@ -59,15 +59,18 @@ impl Handle {
     pub(crate) async fn refresh_audio_devices(&self) {
         self.shared
             .refresh_audio_devices(|| {
-                let devices = crate::platform::windows::loopback::Devices::new()?;
-                Ok(devices
-                    .list()?
+                use crate::platform::windows::loopback;
+                let devices = loopback::Devices::new()?;
+                let endpoints = devices.list()?;
+                let applications = loopback::applications::list(&endpoints)?;
+                let devices = endpoints
                     .into_iter()
                     .map(|device| super::super::audio::Device {
                         name: device.name(),
                         id: device.id,
                     })
-                    .collect())
+                    .collect();
+                Ok((devices, applications))
             })
             .await;
     }

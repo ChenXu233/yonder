@@ -17,6 +17,8 @@ use windows::{
     core::GUID,
 };
 pub(crate) type Samples = Arc<dyn Fn([f32; BLOCK * 2], Instant) + Send + Sync>;
+#[cfg(feature = "host")]
+pub(crate) mod applications;
 mod devices;
 mod shared;
 mod stream;

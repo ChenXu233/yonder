@@ -252,7 +252,7 @@ impl Writer {
 pub(crate) struct Reader {
     mapping: Option<Mapping>,
     tried: Option<Instant>,
-    endpoint: u64,
+    endpoint: Option<u64>,
     generation: u64,
     position: Option<u64>,
     canceller: Canceller,
@@ -274,10 +274,15 @@ pub(crate) struct Reader {
 impl Reader {
     /// For the loopback of `endpoint` (its ID).
     pub(crate) fn new(endpoint: &str) -> Self {
+        Self { endpoint: Some(endpoint_key(endpoint)), ..Self::all_outputs() }
+    }
+
+    /// A process loopback covers calls on any output device.
+    pub(crate) fn all_outputs() -> Self {
         Self {
             mapping: None,
             tried: None,
-            endpoint: endpoint_key(endpoint),
+            endpoint: None,
             generation: 0,
             position: None,
             canceller: Canceller::new(),
@@ -363,7 +368,7 @@ impl Reader {
             && self
                 .position
                 .is_some_and(|position| position + FRAMES as u64 <= written);
-        if endpoint != self.endpoint && !closing {
+        if (endpoint == 0 || self.endpoint.is_some_and(|selected| selected != endpoint)) && !closing {
             // No call, or it plays elsewhere.
             if self.position.take().is_some() {
                 self.canceller.reset();

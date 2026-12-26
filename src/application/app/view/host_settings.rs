@@ -4,6 +4,94 @@ use crate::i18n::t;
 /// The session limit and forwarding mode dropdowns share one width.
 const LIMIT_COMBO_WIDTH: f32 = 200.0;
 
+fn audio_app_picker(
+    ui: &mut egui::Ui,
+    selection: &mut crate::features::host::audio::Selection,
+    inventory: &crate::features::host::audio::Inventory,
+    search: &mut String,
+) {
+    let text = &t().settings;
+    let apps = inventory.applications.as_deref();
+    let selected = selection.excluded_app.as_deref();
+    let current =
+        selected.and_then(|name| apps?.iter().find(|app| app.name.eq_ignore_ascii_case(name)));
+    let hint = if selection.device.is_some() {
+        text.exclude_app_default
+    } else if inventory.updated.is_none() {
+        text.reading_devices
+    } else if apps.is_none() {
+        t().system.audio_app_unavailable
+    } else if current.is_some_and(|app| app.multiple) {
+        t().system.audio_app_multiple
+    } else if selected.is_some() && current.is_none() {
+        text.exclude_app_waiting
+    } else {
+        text.exclude_app_hint
+    };
+    let available = selection.device.is_none() && apps.is_some();
+    let enabled = available || selected.is_some();
+    form_row(ui, text.exclude_app_audio, hint, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            let popup = egui::ComboBox::from_id_salt("host-excluded-audio-app")
+                .width(238.0)
+                .height(320.0)
+                .truncate()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .selected_text(selection.excluded_app.as_deref().unwrap_or(t().common.none))
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(selection.excluded_app.is_none(), t().common.none)
+                        .clicked()
+                    {
+                        selection.excluded_app = None;
+                        ui.close();
+                    }
+                    if !available {
+                        return;
+                    }
+                    ui.add(
+                        singleline_input(search)
+                            .hint_text(text.exclude_app_search)
+                            .desired_width(222.0),
+                    );
+                    let query = search.trim().to_ascii_lowercase();
+                    let mut found = false;
+                    for app in apps.unwrap_or_default() {
+                        if !query.is_empty() && !app.name.to_ascii_lowercase().contains(&query) {
+                            continue;
+                        }
+                        found = true;
+                        let label = if app.multiple {
+                            format!("{} · {}", app.name, text.exclude_app_multiple)
+                        } else if app.playing {
+                            format!("{} · {}", app.name, text.exclude_app_playing)
+                        } else {
+                            app.name.clone()
+                        };
+                        let chosen = selection
+                            .excluded_app
+                            .as_ref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&app.name));
+                        if ui
+                            .add_enabled_ui(!app.multiple, |ui| ui.selectable_label(chosen, label))
+                            .inner
+                            .clicked()
+                        {
+                            selection.excluded_app = Some(app.name.clone());
+                            ui.close();
+                        }
+                    }
+                    if !found {
+                        ui.label(text.exclude_app_empty);
+                    }
+                });
+            if popup.inner.is_none() {
+                search.clear();
+            }
+        });
+    });
+}
+
 impl DeviceCenterApp {
     pub(super) fn notification_settings(&mut self, ui: &mut egui::Ui) {
         let text = &t().settings;
@@ -297,8 +385,10 @@ impl DeviceCenterApp {
             if let Some(error) = host.status().microphone.routing_error {
                 ui.colored_label(RED, error);
             }
-            let original_device = host.audio_device();
-            let mut selected_device = original_device.clone();
+            let original = host.audio_selection();
+            let original_device = &original.device;
+            let mut selection = original.clone();
+            let selected_device = &mut selection.device;
             let selected_name = match original_device.as_ref() {
                 None => text.system_default_device.to_owned(),
                 Some(device) => inventory
@@ -314,19 +404,23 @@ impl DeviceCenterApp {
                         }
                     }),
             };
-            form_row(ui, text.audio_capture_device, "", |ui| {
+            let device_hint = if original.excluded_app.is_some() { text.exclude_app_clear } else { "" };
+            form_row(ui, text.audio_capture_device, device_hint, |ui| {
+                if original.excluded_app.is_some() && original.device.is_none() {
+                    ui.disable();
+                }
                 egui::ComboBox::from_id_salt("host-audio-device")
                     .width(238.0)
                     .truncate()
                     .selected_text(&selected_name)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut selected_device, None, text.system_default_device);
+                        ui.selectable_value(selected_device, None, text.system_default_device);
                         for device in &inventory.devices {
                             ui.push_id(&device.id, |ui| {
                                 let chosen =
                                     selected_device.as_ref().is_some_and(|d| d.id == device.id);
                                 if ui.selectable_label(chosen, &device.name).clicked() {
-                                    selected_device = Some(device.clone());
+                                    *selected_device = Some(device.clone());
                                 }
                             });
                         }
@@ -344,8 +438,9 @@ impl DeviceCenterApp {
                         }
                     });
             });
-            if selected_device != original_device {
-                match host.set_audio_device(selected_device) {
+            audio_app_picker(ui, &mut selection, &inventory, &mut self.center_ui.audio_app_search);
+            if selection != original {
+                match host.set_audio_selection(selection) {
                     Ok(()) => self.save_host_settings(),
                     Err(error) => self.status = StatusMessage::error(error.to_string()),
                 }

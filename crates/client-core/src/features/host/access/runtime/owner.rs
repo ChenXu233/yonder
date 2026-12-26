@@ -104,8 +104,8 @@ impl<W: Clone + Default> Handle<W> {
         }
         Ok(())
     }
-    pub fn audio_device(&self) -> Option<audio::Device> {
-        lock(&self.ownership).audio_device.borrow().clone()
+    pub fn audio_selection(&self) -> audio::Selection {
+        lock(&self.ownership).audio_selection.borrow().clone()
     }
     pub fn audio_defaults(&self) -> audio::DefaultDevices {
         lock(&self.ownership).audio_defaults
@@ -290,8 +290,8 @@ impl<W: Clone + Default> Handle<W> {
         }
         Ok(())
     }
-    pub fn set_audio_device(&self, device: Option<audio::Device>) -> anyhow::Result<()> {
-        if let Some(device) = &device {
+    pub fn set_audio_selection(&self, selected: audio::Selection) -> anyhow::Result<()> {
+        if let Some(device) = &selected.device {
             device.validate()?;
         }
         let mut state = lock(&self.ownership);
@@ -300,9 +300,9 @@ impl<W: Clone + Default> Handle<W> {
             "{}",
             t().features.host_account_session_ended
         );
-        let changed = *state.audio_device.borrow() != device;
+        let changed = *state.audio_selection.borrow() != selected;
         if changed {
-            state.audio_device.send_replace(device);
+            state.audio_selection.send_replace(selected);
             state.changed();
         }
         Ok(())
@@ -331,12 +331,14 @@ impl<W: Clone + Default> Handle<W> {
     }
     pub async fn refresh_audio_devices(
         &self,
-        read: impl FnOnce() -> anyhow::Result<Vec<audio::Device>> + Send + 'static,
+        read: impl FnOnce() -> anyhow::Result<(Vec<audio::Device>, Option<Vec<audio::Application>>)>
+        + Send
+        + 'static,
     ) {
         let result = tokio::task::spawn_blocking(move || {
-            let mut devices = read()?;
+            let (mut devices, applications) = read()?;
             devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-            anyhow::Ok(devices)
+            anyhow::Ok((devices, applications))
         })
         .await;
         let mut state = lock(&self.ownership);
@@ -344,8 +346,9 @@ impl<W: Clone + Default> Handle<W> {
         list.pending = false;
         list.updated = Some(std::time::Instant::now());
         match result {
-            Ok(Ok(devices)) => {
+            Ok(Ok((devices, applications))) => {
                 list.devices = devices;
+                list.applications = applications.map(Into::into);
                 list.error = None;
             }
             Ok(Err(error)) => {
@@ -437,7 +440,10 @@ impl<W: Clone + Default> Handle<W> {
             device.validate()?;
         }
         self.set_encoding_settings(settings.encoding)?;
-        self.set_audio_device(settings.audio_device)?;
+        self.set_audio_selection(audio::Selection {
+            device: settings.audio_device,
+            excluded_app: settings.excluded_audio_app,
+        })?;
         self.set_audio_defaults(settings.audio_defaults)?;
         self.set_audio_quality(settings.audio_quality)?;
         self.set_clipboard_settings(settings.clipboard)?;

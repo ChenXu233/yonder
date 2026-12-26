@@ -24,9 +24,22 @@ use tokio_util::sync::CancellationToken;
 
 pub use super::settings::{AudioDevice as Device, DefaultDevices};
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub device: Option<Device>,
+    pub excluded_app: Option<String>,
+}
+
+pub struct Application {
+    pub name: String,
+    pub playing: bool,
+    pub multiple: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct Inventory {
     pub devices: Vec<Device>,
+    pub applications: Option<Arc<[Application]>>,
     pub error: Option<String>,
     pub pending: bool,
     pub updated: Option<Instant>,
@@ -48,7 +61,7 @@ pub trait AudioOwner: Send + Sync {
     fn requested(&self) -> bool;
     fn granted(&self) -> bool;
     fn audio_quality(&self) -> crate::media::audio::encoder::Quality;
-    fn audio_device_changes(&self) -> tokio::sync::watch::Receiver<Option<Device>>;
+    fn audio_selection_changes(&self) -> tokio::sync::watch::Receiver<Selection>;
     fn audio_status(&self, status: Status);
     /// The owner asks the desktop's sound to leave out this device's calls.
     fn exclude_calls(&self) -> bool;
@@ -71,7 +84,7 @@ pub trait Backend: 'static {
     fn endpoint(devices: &Self::Devices, selected: Option<&str>) -> Result<Option<Self::Endpoint>>;
     fn id(endpoint: &Self::Endpoint) -> &str;
     fn name(endpoint: &Self::Endpoint) -> String;
-    fn exclude_calls(follows_default: bool) -> Self::Exclusion;
+    fn exclusion(selection: &Selection, exclude_calls: bool) -> Result<Self::Exclusion>;
     fn subscribe(
         endpoint: &Self::Endpoint,
         leave: Self::Exclusion,
@@ -275,14 +288,6 @@ impl<B: Backend> Audio<B> {
     pub fn transmitter(&self) -> &B::Transmitter {
         &self.0.transmitter
     }
-    fn leave(&self, follows_default: bool) -> B::Exclusion {
-        if self.0.lease.exclude_calls() {
-            B::exclude_calls(follows_default)
-        } else {
-            B::INCLUDE_ALL
-        }
-    }
-
     fn open(
         &self,
         endpoint: &B::Endpoint,
@@ -334,8 +339,8 @@ impl<B: Backend> Audio<B> {
     }
     pub fn run(&self) {
         let origin = Instant::now();
-        let mut choice = self.0.lease.audio_device_changes();
-        let mut selected_device = choice.borrow_and_update().clone();
+        let mut choice = self.0.lease.audio_selection_changes();
+        let mut selection = choice.borrow_and_update().clone();
         let mut stream: Option<B::Capture> = None;
         // What the open stream leaves out.
         let mut leave = B::INCLUDE_ALL;
@@ -344,20 +349,22 @@ impl<B: Backend> Audio<B> {
         let mut generation = self.0.generation.load(Ordering::Acquire);
         let mut retry = Retry::new(origin);
         let mut next_device_check = origin;
+        let mut next_filter_check = origin;
         let mut next_status = origin;
         let mut started = None;
         while !self.0.cancel.is_cancelled() && self.0.lease.requested() {
             let now = Instant::now();
             if choice.has_changed().unwrap_or(false) {
                 let selected = choice.borrow_and_update().clone();
-                if selected.as_ref().map(|d| &d.id) != selected_device.as_ref().map(|d| &d.id) {
+                if selected != selection {
                     self.0.recover.store(false, Ordering::Release);
                     // Changing from default to the same physical endpoint only
                     // changes the selection policy; keep its live stream intact.
                     retry.reset(now);
                     next_device_check = now;
+                    next_filter_check = now;
                 }
-                selected_device = selected;
+                selection = selected;
             }
             let wanted = self.allowed() && self.0.connected.load(Ordering::Acquire);
             let next = self.0.generation.load(Ordering::Acquire);
@@ -393,7 +400,7 @@ impl<B: Backend> Audio<B> {
                     let changed = B::changes(monitor, endpoint.as_ref().map(B::id));
                     if changed.refresh || now >= next_device_check {
                         let selected =
-                            B::endpoint(monitor, selected_device.as_ref().map(|d| d.id.as_str()))?;
+                            B::endpoint(monitor, selection.device.as_ref().map(|d| d.id.as_str()))?;
                         let different =
                             endpoint.as_ref().map(B::id) != selected.as_ref().map(B::id);
                         if different || changed.rebuild {
@@ -410,20 +417,29 @@ impl<B: Backend> Audio<B> {
                         }
                         endpoint = selected;
                         next_device_check = now + Duration::from_secs(2);
-                        // The device center started or quit, or the owner
-                        // changed the setting: open again.
-                        if stream.is_some() && self.leave(selected_device.is_none()) != leave {
-                            self.invalidate();
-                            stream = None;
-                            started = None;
-                            generation = self.0.generation.load(Ordering::Acquire);
-                            retry.wake(now);
-                        }
                     }
+                }
+                // A relaunched app needs a fresh native target even if the
+                // playback device and saved application name did not change.
+                if endpoint.is_some() && (stream.is_none() || now >= next_filter_check) {
+                    let next = B::exclusion(&selection, self.0.lease.exclude_calls())?;
+                    if stream.is_some() && next != leave {
+                        self.invalidate();
+                        stream = None;
+                        started = None;
+                        generation = self.0.generation.load(Ordering::Acquire);
+                        retry.wake(now);
+                    }
+                    leave = next;
+                    next_filter_check = now
+                        + if selection.excluded_app.is_some() {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_secs(2)
+                        };
                 }
                 if stream.is_none() && retry.ready(now) {
                     if let Some(endpoint) = &endpoint {
-                        leave = self.leave(selected_device.is_none());
                         let capture = self.open(endpoint, leave, generation, origin)?;
                         if !self.current(generation) {
                             return Ok(());
@@ -437,7 +453,7 @@ impl<B: Backend> Audio<B> {
                         let mut status = lock(&self.0.status);
                         status.device.clear();
                         status.capturing = false;
-                        status.error = Some(selected_device.as_ref().map_or_else(
+                        status.error = Some(selection.device.as_ref().map_or_else(
                             || t().features.audio_no_default_device.into(),
                             |device| (t().features.audio_device_disconnected)(&device.name),
                         ));

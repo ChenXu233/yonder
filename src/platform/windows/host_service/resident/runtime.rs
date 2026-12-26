@@ -713,7 +713,9 @@ async fn run_authorized_account(
                                 Request::Settings { account: expected, settings, assistance } => {
                                     ensure!(expected == account, "{}", t().system.service_account_changed);
                                     current.host.set_assistance(assistance)?;
+                                    let exclude_calls = settings.exclude_calls;
                                     current.host.set_host_settings(settings)?;
+                                    current.host.set_exclude_calls(exclude_calls)?;
                                     current.host.persist_settings().await;
                                     if let Some(error) = current.host.status().settings_error {
                                         anyhow::bail!(error);
