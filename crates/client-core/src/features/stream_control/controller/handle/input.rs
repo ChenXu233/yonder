@@ -3,7 +3,9 @@ use super::{StreamControlHandle, StreamControlState, ensure_ready, lock};
 use crate::features::remote_cursor::RemoteCursor;
 use crate::features::remote_input::MouseMode;
 use crate::i18n::t;
+use crate::protocol::peer::feature;
 use anyhow::{Result, bail};
+use farwing_protocol::caps;
 
 impl StreamControlHandle {
     pub(super) fn apply_input_transport(&self, state: &mut StreamControlState) {
@@ -228,18 +230,26 @@ impl StreamControlHandle {
         if !state.viewing_enabled || self.endpoints.microphone.needs_cleanup() {
             self.disable_microphone_locked(state);
         }
-        // The exchange runs whenever the session is up (manual "获取被控剪贴板"
-        // works in view mode too); automatic sync needs control.
+        // HELLO describes the peer, not this participant. Wait for PERMISSIONS
+        // before sharing anything. Manual Pull does not require control.
+        let granted = |cap: &str| {
+            state.viewer.handshake.grants()
+                .is_some_and(|grants| grants.iter().any(|grant| grant == cap))
+        };
         let clipboard_ready = state.viewing_enabled
             && state.viewer.handshake.status().session_ready()
-            && state.peer_supports(crate::protocol::peer::feature::CLIPBOARD);
+            && state.peer_supports(feature::CLIPBOARD)
+            && granted(caps::CLIPBOARD);
         self.endpoints.clipboard.policy(
             clipboard_ready,
             clipboard_ready
+                && granted(caps::CONTROL)
                 && state.viewer.handshake.status().control_open
                 && state.viewer.transport_connected()
                 && mode != MouseMode::View,
-            state.peer_supports(crate::protocol::peer::feature::CLIPBOARD_FILES)
+            clipboard_ready
+                && granted(caps::FILES)
+                && state.peer_supports(feature::CLIPBOARD_FILES)
                 && state.clipboard_files_allowed,
         );
         self.endpoints.drag_drop.enable(

@@ -9,7 +9,7 @@ mod worker;
 use crate::features::drag_drop::HostPolicy;
 use crate::i18n::t;
 use crate::session::host::peer::ReportRoutes;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use farwing_net::channel::{Channel, WeakChannel};
 pub use local::Local;
 pub use policy::{Outbound, Policy};
@@ -18,7 +18,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 pub use worker::{Queue, Wait, Worker};
@@ -60,6 +60,9 @@ pub struct Receiver(Arc<Mutex<Inbox>>);
 struct Inbox {
     generation: u64,
     channel: Option<u16>,
+    attached: WeakChannel,
+    retries: u8,
+    retry_at: Option<Instant>,
     sender: Option<mpsc::Sender<Vec<u8>>>,
     receiver: Option<mpsc::Receiver<Vec<u8>>>,
     token: u64,
@@ -68,6 +71,58 @@ struct Inbox {
 /// Frames queued towards the clipboard backend. A stream's sender stays
 /// within the credit it was granted, so a full window of chunks fits.
 pub const INBOX: usize = 2048;
+
+impl Inbox {
+    fn new_queue(&mut self) {
+        let (sender, receiver) = mpsc::channel(INBOX);
+        self.token = (uuid::Uuid::new_v4().as_u128() as u64).max(1);
+        self.sender = Some(sender);
+        self.receiver = Some(receiver);
+    }
+
+    fn attach(
+        &mut self,
+        channel: &Channel,
+        now: Instant,
+    ) -> Option<(u64, mpsc::Receiver<Vec<u8>>)> {
+        if self.channel != Some(channel.id()) {
+            return None;
+        }
+        let same = self.attached.ptr_eq(&channel.downgrade());
+        if let Some(deadline) = self.retry_at {
+            if !same || now < deadline {
+                return None;
+            }
+            // Ingress retains the binding generation. Discard all pre-failure
+            // operations and issue a fresh drag token for the new backend.
+            self.retry_at = None;
+            self.new_queue();
+            tracing::info!(attempt = self.retries, "restarting host clipboard backend");
+        } else if same {
+            // bind() prepares the next queue before on_open replaces the route.
+            return None;
+        }
+        let rx = self.receiver.take()?;
+        self.attached = channel.downgrade();
+        Some((self.generation, rx))
+    }
+
+    fn failed(&mut self, generation: u64, started: Instant, now: Instant) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.sender = None;
+        if now.duration_since(started) >= Duration::from_secs(30) {
+            self.retries = 0;
+        }
+        if self.retries < 3 {
+            self.retries += 1;
+            self.retry_at = Some(now + Duration::from_secs(1));
+        }
+        true
+    }
+}
+
 impl Receiver {
     /// Negotiated capability, independent of the initial audio/file/view purpose.
     pub fn bind_file(&self, channel: &Channel) {
@@ -92,13 +147,12 @@ impl Receiver {
         Ok(())
     }
     pub fn bind(&self, channel: u16) -> u64 {
-        let (sender, receiver) = mpsc::channel(INBOX);
         let mut state = super::lock(&self.0);
         state.generation = state.generation.wrapping_add(1);
-        state.token = (uuid::Uuid::new_v4().as_u128() as u64).max(1);
         state.channel = Some(channel);
-        state.sender = Some(sender);
-        state.receiver = Some(receiver);
+        state.retries = 0;
+        state.retry_at = None;
+        state.new_queue();
         state.generation
     }
     /// Session channel: `CLIPBOARD` and `DRAG` frames.
@@ -129,40 +183,42 @@ pub async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !cancel.is_cancelled() && lease.requested() {
+        let started = Instant::now();
         let channel = routes.borrow().text.as_ref().and_then(WeakChannel::upgrade);
-        if let Some(channel) = channel {
-            if let Err(error) = binding(
-                &receiver,
-                &mut routes,
-                &lease,
-                &connected,
-                &cancel,
-                channel.clone(),
-                &input,
-                &screens,
-            )
-            .await
-            {
-                tracing::warn!(%error, "host clipboard binding stopped");
-                lease.clipboard_status(Status {
-                    error: Some(error.to_string()),
-                    ..Default::default()
-                });
-                // Do not replay an uncertain clipboard operation after a backend failure.
-                loop {
-                    let same = routes
-                        .borrow()
-                        .text
-                        .as_ref()
-                        .is_some_and(|c| c.ptr_eq(&channel.downgrade()));
-                    if !same || cancel.is_cancelled() || !lease.requested() {
-                        break;
-                    }
-                    tokio::select! { _=cancel.cancelled()=>break, _=routes.changed()=>{}, _=tick.tick()=>{} }
-                }
+        let next = channel.and_then(|channel| {
+            let inbox = super::lock(&receiver.0).attach(&channel, started)?;
+            Some((channel, inbox))
+        });
+        let Some((channel, inbox)) = next else {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                changed = routes.changed() => if changed.is_err() { break; },
+                _ = tick.tick() => {}
             }
-        } else {
-            tokio::select! { _=cancel.cancelled()=>break, _=routes.changed()=>{}, _=tick.tick()=>{} }
+            continue;
+        };
+        let generation = inbox.0;
+        if let Err(error) = binding(
+            &receiver,
+            &mut routes,
+            &lease,
+            &connected,
+            &cancel,
+            channel,
+            inbox,
+            &input,
+            &screens,
+        )
+        .await
+        {
+            if !super::lock(&receiver.0).failed(generation, started, Instant::now()) {
+                continue;
+            }
+            tracing::warn!(%error, "host clipboard binding stopped");
+            lease.clipboard_status(Status {
+                error: Some(error.to_string()),
+                ..Default::default()
+            });
         }
     }
     super::lock(&receiver.0).sender.take();
@@ -177,24 +233,10 @@ async fn binding<L: Access>(
     connected: &Arc<AtomicBool>,
     cancel: &CancellationToken,
     channel: Channel,
+    (generation, mut rx): (u64, mpsc::Receiver<Vec<u8>>),
     input: &super::input::Receiver,
     screens: &impl Fn() -> (Vec<crate::media::capture::Screen>, bool),
 ) -> Result<()> {
-    let (generation, mut rx) = {
-        let mut state = super::lock(&receiver.0);
-        ensure!(
-            state.channel == Some(channel.id()),
-            "{}",
-            t().features.clipboard_channel_replaced
-        );
-        (
-            state.generation,
-            state
-                .receiver
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("{}", t().features.clipboard_channel_closed))?,
-        )
-    };
     let stop = cancel.child_token();
     let _stop_guard = stop.clone().drop_guard();
     let backend = L::Backend::new(stop.clone()).await?;
@@ -232,6 +274,7 @@ async fn binding<L: Access>(
             let (current_screens, viewing) = screens();
             let native = {
                 let s = super::lock(&receiver.0);
+                if s.generation != generation { break; }
                 crate::features::drag_drop::HostPolicy {
                     token: s.token,
                     enabled: viewing && !native_failed && lease.file_access() && connected.load(Ordering::Acquire)
@@ -254,7 +297,7 @@ async fn binding<L: Access>(
             lease.clipboard_status(status);
             tokio::select! {
                 _=cancel.cancelled()=>break,
-                _=routes.changed()=>{},
+                changed=routes.changed()=>if changed.is_err() {break;},
                 _=tick.tick()=>{},
                 error=faults.recv(), if !native_failed=>{
                     if let Some(error)=error {tracing::warn!(%error,"native drag FILE output failed");}

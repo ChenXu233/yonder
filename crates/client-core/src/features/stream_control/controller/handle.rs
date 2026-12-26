@@ -228,7 +228,7 @@ impl StreamControlHandle {
         let settings = default_settings(profile);
         let cursor = crate::features::remote_cursor::RemoteCursorState::default();
         let state = StreamControlState {
-            clipboard_files_allowed: true,
+            clipboard_files_allowed: false,
             annotation: Default::default(),
             upgrade: None,
             features: None,
