@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod backend;
+mod cadence;
 mod metrics;
 #[cfg(test)]
 mod tests;
@@ -72,8 +73,7 @@ fn run<B: Backend>(group: &Group, start: Start) -> Result<Option<End>> {
     let mut decider = Decider::new(0);
     let mut current = None::<((u32, u32), Color)>;
     let mut encoder_info = None::<(i32, (u32, u32))>;
-    let mut next = Instant::now();
-    let mut paced_fps = 0;
+    let mut cadence = cadence::Cadence::default();
     let mut cached = None::<capture::Frame<B::Texture>>;
     let mut last_frame = None::<Instant>;
     let mut encode_errors = 0u32;
@@ -86,9 +86,9 @@ fn run<B: Backend>(group: &Group, start: Start) -> Result<Option<End>> {
     // A new duplication can first report only the pointer; until its first
     // image, wait for the next present rather than the next frame time.
     let mut quick_retries = 0u8;
-    // The cached image was captured before anyone took frames and is still
-    // unsent: the first frame, not a repeat.
-    let mut unsent_cache = false;
+    // Keep the latest unsubmitted image until another replaces it or it
+    // reaches the encoder, even across a busy transfer or a quiet desktop.
+    let mut pending = false;
     let mut keyframe = true;
     // The pipeline's own clock; members get frames on theirs.
     let clock = Instant::now();
@@ -116,12 +116,6 @@ fn run<B: Backend>(group: &Group, start: Start) -> Result<Option<End>> {
             bitrate: bounds.maximum,
             fps,
         };
-        let period = Duration::from_secs_f64(1.0 / f64::from(fps));
-        if paced_fps != fps {
-            paced_fps = fps;
-            next = Instant::now();
-        }
-
         if frames.is_none() {
             // Prepared while the members' connections are still being made;
             // nothing is encoded or sent before one of them takes frames.
@@ -130,6 +124,7 @@ fn run<B: Backend>(group: &Group, start: Start) -> Result<Option<End>> {
             generation = opened.generation();
             frames = Some(opened);
             quick_retries = 3;
+            cadence.reset();
             tracing::info!(
                 elapsed_ms = opened_at.elapsed().as_millis(),
                 "host capture preparation completed"
@@ -140,20 +135,23 @@ fn run<B: Backend>(group: &Group, start: Start) -> Result<Option<End>> {
         // so the first frame only has to be encoded.
         let preroll = !wanted && encoder.is_none();
         if !wanted && !preroll {
-            if !unsent_cache {
+            if last_frame.is_some() || !pending {
                 cached = None;
+                pending = false;
             }
             last_frame = None;
             keyframe = true;
-            next = Instant::now();
+            cadence.reset();
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
-        if Instant::now() < next {
-            std::thread::sleep(
-                next.saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(20)),
-            );
+        let capture_state = frames
+            .as_mut()
+            .context(t().features.peer_capture_source_missing)?;
+        let waits_for_present = capture_state.waits_for_present();
+        cadence.configure(fps, waits_for_present.then(|| described.fps()));
+        if let Some(delay) = cadence.delay(Instant::now()) {
+            std::thread::sleep(delay);
             continue;
         }
         if wanted && group.backpressure(Instant::now(), PATIENCE) {
@@ -174,33 +172,30 @@ fn run<B: Backend>(group: &Group, start: Start) -> Result<Option<End>> {
         } else {
             paused_capture_at = None;
         }
-        let hdr =
-            key.hdr && format.depth == 10 && frames.as_ref().is_some_and(|f| f.hdr_available());
-        let wait_ms = ((1000.0 / f64::from(fps)).round() as u32).max(1);
+        let hdr = key.hdr && format.depth == 10 && capture_state.hdr_available();
         let capture_started = Instant::now();
-        // Advance the planned deadline, not the (usually late) wake-up time.
-        // Otherwise sleep/dispatch overhead is added to every frame period.
-        // A whole missed period resets the clock instead of replaying a backlog.
-        next = if capture_started.saturating_duration_since(next) >= period {
-            capture_started + period
+        let keyframe_due = keyframe || group.keyframe_due(capture_started);
+        let repeat_at =
+            last_frame.map(|at| at + Duration::from_secs_f64(1.0 / f64::from(fps.min(30))));
+        let cached_due = if cached.is_some() && (pending || keyframe_due) {
+            Some(capture_started)
+        } else if waits_for_present {
+            repeat_at
         } else {
-            next + period
+            None
         };
-        let captured = frames
-            .as_mut()
-            .context(t().features.peer_capture_source_missing)?
-            .next(wait_ms, tier, key.cursor, hdr, key.maximum);
+        let wait_ms = cadence.timeout(capture_started, cached_due);
+        let captured = capture_state.next(wait_ms, tier, key.cursor, hdr, key.maximum);
         metrics.capture.record(capture_started.elapsed());
         let captured = captured?;
-        let capture_state = frames
-            .as_ref()
-            .context(t().features.peer_capture_source_missing)?;
         group.set_cursor(capture_state.cursor());
         if generation != capture_state.generation() {
             generation = capture_state.generation();
             encoder = None;
             encoder_info = None;
             cached = None;
+            pending = false;
+            cadence.reset();
             current = None;
             last_frame = None;
             transfer = None;
@@ -211,40 +206,42 @@ fn run<B: Backend>(group: &Group, start: Start) -> Result<Option<End>> {
             // Capture recovery or source refresh changed the effective
             // format: rebuild preprocessing and encoder before this frame.
             cached = None;
+            pending = false;
+            last_frame = None;
+            cadence.reset();
             continue;
         }
         if !capture_state.available() {
             cached = None;
+            pending = false;
+            last_frame = None;
+            cadence.reset();
             group.set_visible(false);
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
-        let frame = match captured {
-            Some(frame) => {
-                metrics.new_frames += u64::from(frame.is_new);
-                cached = Some(frame.clone());
-                unsent_cache = false;
-                frame
+        let fresh = captured.is_some();
+        if let Some(frame) = captured {
+            metrics.new_frames += u64::from(frame.is_new);
+            cached = Some(frame);
+            pending = true;
+        } else {
+            metrics.empty_captures += 1;
+        }
+        let Some(image) = cached.as_ref() else {
+            if quick_retries > 0 {
+                quick_retries -= 1;
+                cadence.reset();
             }
-            None => {
-                metrics.empty_captures += 1;
-                let Some(mut frame) = cached.clone() else {
-                    if quick_retries > 0 {
-                        quick_retries -= 1;
-                        next = capture_started;
-                    }
-                    continue;
-                };
-                if last_frame.is_some_and(|at| {
-                    at.elapsed() < Duration::from_secs_f64(1.0 / f64::from(fps.min(30)))
-                }) {
-                    continue;
-                }
-                frame.captured = Instant::now();
-                frame.is_new = std::mem::take(&mut unsent_cache);
-                frame
-            }
+            continue;
         };
+        let now = Instant::now();
+        if !pending && !keyframe_due && repeat_at.is_some_and(|at| now < at) {
+            continue;
+        }
+        if !cadence.admit(now) {
+            continue;
+        }
         // A zero/tiny allowance is a transport pause, not an encoder
         // failure. Do not fabricate bandwidth by clamping it to a floor.
         if peak < MIN_ENCODER_RATE && !preroll {
@@ -258,6 +255,13 @@ fn run<B: Backend>(group: &Group, start: Start) -> Result<Option<End>> {
         if discard_frame {
             metrics.admission_drops += 1;
             continue;
+        }
+        let mut frame = image.clone();
+        // A preroll image may predate the viewer's clock. Timestamp it on
+        // first delivery, just as repeats get a fresh presentation time.
+        if !fresh && (!pending || last_frame.is_none()) {
+            frame.captured = now;
+            frame.is_new = pending;
         }
         let size = output_size(frame.width, frame.height, tier);
         let color = if key.target == parameters::Target::Lossless {
@@ -338,7 +342,7 @@ fn run<B: Backend>(group: &Group, start: Start) -> Result<Option<End>> {
             keyframe = true;
         }
         if preroll {
-            unsent_cache = true;
+            cadence.reset();
             tracing::debug!(?size, "host encoder prepared while connecting");
             continue;
         }
@@ -359,6 +363,7 @@ fn run<B: Backend>(group: &Group, start: Start) -> Result<Option<End>> {
             metrics.transfer_busy += 1;
             continue;
         }
+        pending = false;
         // Any member's keyframe need (a newcomer, PLI/FIR, lost frames).
         let shared_keyframe = group.take_keyframe(Instant::now());
         let encoded = (|| -> Result<_> {
@@ -476,7 +481,7 @@ fn run<B: Backend>(group: &Group, start: Start) -> Result<Option<End>> {
                 }
                 encode_errors += 1;
                 tracing::warn!(%error, hardware, consecutive = encode_errors, "host encoding failed");
-                next = Instant::now() + period;
+                cadence.retry_later(Instant::now());
                 if encode_errors >= 10
                     || error.downcast_ref::<encoder::SwitchCandidate>().is_some()
                     || B::device_lost(&device)
@@ -492,7 +497,7 @@ fn run<B: Backend>(group: &Group, start: Start) -> Result<Option<End>> {
         if plan.control.keyframe && !encoded.iter().any(|frame| frame.keyframe) {
             keyframe = true;
         }
-        last_frame = Some(frame.captured);
+        last_frame = Some(now);
         if !encoded.is_empty()
             && let Some((implementation, maximum_size)) = encoder_info
         {

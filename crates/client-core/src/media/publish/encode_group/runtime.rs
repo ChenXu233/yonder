@@ -88,6 +88,14 @@ impl Member {
     fn active(&self) -> bool {
         self.vote.is_some_and(|vote| vote.peak >= MIN_ENCODER_RATE)
     }
+
+    fn retry_due(&self, now: Instant) -> bool {
+        self.active()
+            && self.awaiting
+            && self
+                .asked
+                .is_none_or(|at| now.saturating_duration_since(at) >= KEYFRAME_RETRY)
+    }
 }
 
 struct Inner {
@@ -142,18 +150,20 @@ impl Group {
             MIN_ENCODER_RATE,
         )
     }
+    /// A busy transfer must not consume the request just to choose a capture timeout.
+    pub(crate) fn keyframe_due(&self, now: Instant) -> bool {
+        self.lock()
+            .members
+            .values()
+            .any(|m| m.keyframe || m.retry_due(now))
+    }
     /// Whether a keyframe is due: a member asked, or one waits to start.
     pub fn take_keyframe(&self, now: Instant) -> bool {
         let mut inner = self.lock();
         let mut wanted = false;
         for member in inner.members.values_mut() {
             wanted |= std::mem::take(&mut member.keyframe);
-            if member.active()
-                && member.awaiting
-                && member
-                    .asked
-                    .is_none_or(|at| now.saturating_duration_since(at) >= KEYFRAME_RETRY)
-            {
+            if member.retry_due(now) {
                 member.asked = Some(now);
                 wanted = true;
             }

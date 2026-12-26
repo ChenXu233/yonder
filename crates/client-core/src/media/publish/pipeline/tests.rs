@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 struct Pictures {
     source: Source,
     sequence: u8,
+    still: bool,
 }
 
 impl FrameSource for Pictures {
@@ -36,7 +37,7 @@ impl FrameSource for Pictures {
 
     fn next(
         &mut self,
-        _: u32,
+        timeout: u32,
         _: Tier,
         _: bool,
         _: bool,
@@ -45,6 +46,10 @@ impl FrameSource for Pictures {
         self.sequence += 1;
         match self.sequence {
             1 => Ok(None),
+            3 if self.still => {
+                assert_eq!(timeout, 0, "the pending image must not wait for a new one");
+                Ok(None)
+            }
             2..=4 => Ok(Some(Frame {
                 width: 1280,
                 height: 720,
@@ -63,15 +68,15 @@ const NORMAL: u64 = 2;
 const BUSY_ONCE: u64 = 3;
 const REJECT: u64 = 4;
 
-struct Memory {
+struct Memory<const STILL: bool = false> {
     opened: u8,
     adapter: u64,
 }
 
-impl Backend for Memory {
+impl<const STILL: bool> Backend for Memory<STILL> {
     type Device = u64;
     type Texture = u8;
-    type Encoder = Memory;
+    type Encoder = Self;
     type Transfer = ();
     type Delivery = Box<Frame<u8>>;
 
@@ -85,6 +90,7 @@ impl Backend for Memory {
         Ok(Box::new(Pictures {
             source: source.clone(),
             sequence: 0,
+            still: STILL,
         }))
     }
     fn encoding_device(&mut self, _: &u64, _: &Source, key: &Key) -> Result<u64> {
@@ -103,7 +109,7 @@ impl Backend for Memory {
         _: (u32, u32),
         _: Rate,
         _: Color,
-    ) -> Result<Memory> {
+    ) -> Result<Self> {
         self.opened += 1;
         Ok(Self {
             opened: self.opened,
@@ -117,12 +123,13 @@ impl Backend for Memory {
         frame: &Frame<u8>,
         _: &AtomicBool,
     ) -> Result<Option<Self::Delivery>> {
-        assert_eq!(
-            state.replace(()).is_some(),
-            frame.texture == 3,
-            "reuse transfer only within one generation"
-        );
-        if *destination == BUSY_ONCE && frame.texture == 2 {
+        let reused = state.replace(()).is_some();
+        if frame.texture == 4 {
+            assert!(!reused, "never transfer across generations");
+        } else if frame.texture == 3 {
+            assert!(reused);
+        }
+        if *destination == BUSY_ONCE && frame.texture == 2 && !reused {
             return Ok(None);
         }
         let mut copy = frame.clone();
@@ -131,7 +138,7 @@ impl Backend for Memory {
     }
 }
 
-impl Encoder<Memory> for Memory {
+impl<const STILL: bool> Encoder<Memory<STILL>> for Memory<STILL> {
     fn implementation(&self) -> i32 {
         5
     }
@@ -277,6 +284,37 @@ fn a_busy_transfer_skips_the_frame_and_both_viewers_start_on_the_next_keyframe()
         assert_eq!(rx.try_recv()?.data, [2, 14]);
         assert!(rx.try_recv().is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn a_quiet_screen_keeps_its_first_picture_when_the_transfer_was_busy() -> Result<()> {
+    let (group, start, (_first, a), (_second, b)) = two_viewers(BUSY_ONCE)?;
+    assert!(
+        run::<Memory<true>>(&group, start)
+            .unwrap_err()
+            .is::<SourceGone>()
+    );
+    for mut rx in [a, b] {
+        let first = rx.try_recv()?;
+        assert!(first.keyframe && first.is_new);
+        assert_eq!(first.data, [1, 12]);
+        assert_eq!(rx.try_recv()?.data, [2, 14]);
+        assert!(rx.try_recv().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_waiting_viewer_can_trigger_a_poll_without_consuming_the_keyframe() -> Result<()> {
+    let (group, _, (first, _a), (_second, _b)) = two_viewers(NORMAL)?;
+    let now = Instant::now();
+    assert!(group.take_keyframe(now));
+    assert!(!group.keyframe_due(now));
+    first.request_keyframe();
+    assert!(group.keyframe_due(now));
+    assert!(group.take_keyframe(now));
+    assert!(!group.keyframe_due(now));
     Ok(())
 }
 

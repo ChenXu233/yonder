@@ -146,6 +146,11 @@ pub trait FrameSource {
     fn backend_name(&self) -> &'static str;
     /// What it is now; may change while open (a display mode change).
     fn descriptor(&self) -> Source;
+    /// True when waiting in `next` itself follows desktop presents. Polling
+    /// sources and intermediaries keep the pipeline's fixed capture clock.
+    fn waits_for_present(&self) -> bool {
+        false
+    }
     /// The pointer, for sources that have one.
     fn cursor(&self) -> Option<Snapshot> {
         None
