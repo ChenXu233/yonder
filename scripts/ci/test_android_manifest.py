@@ -47,6 +47,7 @@ class ManifestPolicyPureTests(unittest.TestCase):
         reparsed = ET.fromstring(out)
         app = reparsed.find("application")
         self.assertEqual(app.get(f"{{{am.ANDROID_NS}}}allowBackup"), "false")
+        self.assertEqual(app.get(f"{{{am.ANDROID_NS}}}enableOnBackInvokedCallback"), "true")
         self.assertEqual(app.get(f"{{{am.ANDROID_NS}}}theme"), "@style/YonderTheme")
         act = app.find("activity")
         self.assertEqual(act.get(f"{{{am.ANDROID_NS}}}launchMode"), "singleTask")

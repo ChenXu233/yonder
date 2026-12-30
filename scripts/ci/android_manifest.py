@@ -294,6 +294,9 @@ def apply_manifest_policy(
     if app is None:
         raise RuntimeError("AndroidManifest has no <application> element")
     app.set(_android_attr("allowBackup"), "false")
+    # W-03 BackBridge relies on OnBackInvokedDispatcher: explicitly opt in so
+    # Android 13+/OEM builds never fall back to legacy KEYCODE_BACK-only dispatch.
+    app.set(_android_attr("enableOnBackInvokedCallback"), "true")
     if theme is not None:
         app.set(_android_attr("theme"), theme)
     if has_code is not None:
@@ -734,6 +737,11 @@ def assert_manifest_policy(
         raise RuntimeError("compiled manifest has no <application>")
     if app.attr("allowBackup") != "false":
         raise RuntimeError(f"expected android:allowBackup=false, got {app.attr('allowBackup')!r}")
+    if app.attr("enableOnBackInvokedCallback") != "true":
+        raise RuntimeError(
+            "expected android:enableOnBackInvokedCallback=true, "
+            f"got {app.attr('enableOnBackInvokedCallback')!r}"
+        )
     if expected_theme_present and not (app.attr("theme") or "").startswith("@"):
         raise RuntimeError(f"expected custom android:theme resource reference, got {app.attr('theme')!r}")
     if expected_has_code is not None and (app.attr("hasCode") == "true") != expected_has_code:

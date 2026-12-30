@@ -1128,6 +1128,26 @@ pub fn field_overlay_native_wake<'local>(
     wake_from_java();
 }
 
+static LOCAL_PANEL_WIN_FOCUS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// True while a FieldOverlay child panel window currently holds window focus.
+#[allow(dead_code)]
+pub fn is_local_panel_window_focused() -> bool {
+    LOCAL_PANEL_WIN_FOCUS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(target_os = "android")]
+#[jni::jni_mangle("cool.cnb.yonder.FieldOverlay", "nativePanelWindowFocusChanged")]
+pub fn field_overlay_native_panel_window_focus_changed<'local>(
+    _env: jni::EnvUnowned<'local>,
+    _this: jni::objects::JObject<'local>,
+    focused: bool,
+) {
+    LOCAL_PANEL_WIN_FOCUS.store(focused, std::sync::atomic::Ordering::SeqCst);
+    wake_from_java();
+}
+
 #[cfg(target_os = "android")]
 #[jni::jni_mangle("cool.cnb.yonder.InsetsBridge", "nativeInsetsWake")]
 pub fn insets_bridge_native_wake<'local>(
@@ -1167,58 +1187,95 @@ impl AndroidOverlay {
             vm.attach_current_thread(|env| -> jni::errors::Result<_> {
                 let activity =
                     unsafe { jni::objects::JObject::from_raw(env, native.activity.cast()) };
-                // cargo-apk NativeActivity APKs ship no root classes.dex: load all
-                // overlay/insets classes from embedded `OUT_DIR/classes.dex` through
-                // ONE shared InMemoryDexClassLoader (same as BackBridge/audio).
-                let dex = env.byte_array_from_slice(include_bytes!(concat!(
-                    env!("OUT_DIR"),
-                    "/classes.dex"
-                )))?;
-                let bytes = env
-                    .call_static_method(
-                        jni_str!("java/nio/ByteBuffer"),
-                        jni_str!("wrap"),
-                        jni_sig!("([B)Ljava/nio/ByteBuffer;"),
-                        &[JValue::Object(&dex)],
-                    )?
-                    .l()?;
-                let parent = env
-                    .call_method(
-                        &activity,
-                        jni_str!("getClassLoader"),
-                        jni_sig!("()Ljava/lang/ClassLoader;"),
-                        &[],
-                    )?
-                    .l()?;
-                let loader = env.new_object(
-                    jni_str!("dalvik/system/InMemoryDexClassLoader"),
-                    jni_sig!("(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
-                    &[JValue::Object(&bytes), JValue::Object(&parent)],
-                )?;
+                // Prefer the app PathClassLoader (root classes.dex is packaged into
+                // the APK): FieldOverlay.nativeWake / InsetsBridge.nativeInsetsWake
+                // must resolve against libfarwing_android.so, which is loaded under
+                // this loader. Fall back to ONE shared InMemoryDexClassLoader only
+                // for raw cargo-apk builds without root classes.dex.
+                let fq_field = concat!(env!("ANDROID_PACKAGE"), ".FieldOverlay");
+                let fq_insets = concat!(env!("ANDROID_PACKAGE"), ".InsetsBridge");
+                let from_app =
+                    crate::intent::load_app_class(env, &activity, fq_field).and_then(|(fc, _)| {
+                        crate::intent::load_app_class(env, &activity, fq_insets)
+                            .map(|(ic, _)| (fc, ic))
+                    });
+                let (field_cls, insets_cls_local, loader_g) = if let Some((fc, ic)) = from_app {
+                    let parent_loader = env
+                        .call_method(
+                            &activity,
+                            jni_str!("getClassLoader"),
+                            jni_sig!("()Ljava/lang/ClassLoader;"),
+                            &[],
+                        )?
+                        .l()?;
+                    let lg = env.new_global_ref(&parent_loader)?;
+                    (fc, ic, lg)
+                } else {
+                    let dex = env.byte_array_from_slice(include_bytes!(concat!(
+                        env!("OUT_DIR"),
+                        "/classes.dex"
+                    )))?;
+                    let bytes = env
+                        .call_static_method(
+                            jni_str!("java/nio/ByteBuffer"),
+                            jni_str!("wrap"),
+                            jni_sig!("([B)Ljava/nio/ByteBuffer;"),
+                            &[JValue::Object(&dex)],
+                        )?
+                        .l()?;
+                    let parent = env
+                        .call_method(
+                            &activity,
+                            jni_str!("getClassLoader"),
+                            jni_sig!("()Ljava/lang/ClassLoader;"),
+                            &[],
+                        )?
+                        .l()?;
+                    let loader = env.new_object(
+                        jni_str!("dalvik/system/InMemoryDexClassLoader"),
+                        jni_sig!("(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
+                        &[JValue::Object(&bytes), JValue::Object(&parent)],
+                    )?;
+                    let field_cls = crate::intent::load_class_via(env, &loader, fq_field)
+                        .ok_or(jni::errors::Error::JavaException)?;
+                    let insets_cls_local = crate::intent::load_class_via(env, &loader, fq_insets)
+                        .ok_or(jni::errors::Error::JavaException)?;
+                    let lg = env.new_global_ref(&loader)?;
+                    (field_cls, insets_cls_local, lg)
+                };
 
-                let field_cls_name =
-                    env.new_string(concat!(env!("ANDROID_PACKAGE"), ".FieldOverlay"))?;
-                let field_cls_obj = env
-                    .call_method(
-                        &loader,
-                        jni_str!("loadClass"),
-                        jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
-                        &[JValue::Object(&field_cls_name)],
-                    )?
-                    .l()?;
-                let field_cls = env.cast_local::<jni::objects::JClass>(field_cls_obj)?;
-
-                let insets_cls_name =
-                    env.new_string(concat!(env!("ANDROID_PACKAGE"), ".InsetsBridge"))?;
-                let insets_cls_obj = env
-                    .call_method(
-                        &loader,
-                        jni_str!("loadClass"),
-                        jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
-                        &[JValue::Object(&insets_cls_name)],
-                    )?
-                    .l()?;
-                let insets_cls_local = env.cast_local::<jni::objects::JClass>(insets_cls_obj)?;
+                // libfarwing_android.so is dlopen'd by NativeActivity's native glue
+                // (not Java System.loadLibrary), so ART never finds Java_* symbols by
+                // name. Bind JNI native methods explicitly via RegisterNatives on
+                // the exact JClass objects used by these bridge instances.
+                let _ = unsafe {
+                    env.register_native_methods(
+                        &field_cls,
+                        &[
+                            jni::NativeMethod::from_raw_parts(
+                                jni_str!("nativeWake"),
+                                jni_str!("()V"),
+                                field_overlay_native_wake as *mut std::ffi::c_void,
+                            ),
+                            jni::NativeMethod::from_raw_parts(
+                                jni_str!("nativePanelWindowFocusChanged"),
+                                jni_str!("(Z)V"),
+                                field_overlay_native_panel_window_focus_changed
+                                    as *mut std::ffi::c_void,
+                            ),
+                        ],
+                    )
+                };
+                let _ = unsafe {
+                    env.register_native_methods(
+                        &insets_cls_local,
+                        &[jni::NativeMethod::from_raw_parts(
+                            jni_str!("nativeInsetsWake"),
+                            jni_str!("()V"),
+                            insets_bridge_native_wake as *mut std::ffi::c_void,
+                        )],
+                    )
+                };
 
                 let overlay = env.new_object(
                     &field_cls,
@@ -1236,8 +1293,6 @@ impl AndroidOverlay {
                 let activity_g = env.new_global_ref(&activity)?;
                 let insets_cls_g: jni::objects::Global<jni::objects::JClass<'static>> =
                     env.new_global_ref(insets_cls_local)?;
-                let loader_g: jni::objects::Global<jni::objects::JObject<'static>> =
-                    env.new_global_ref(loader)?;
                 Ok((overlay_g, activity_g, insets_cls_g, loader_g))
             })?;
         Ok(Self {

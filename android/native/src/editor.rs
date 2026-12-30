@@ -32,43 +32,68 @@ fn ensure_remote_class(
     activity: &JObject<'_>,
 ) -> jni::errors::Result<&'static Global<JClass<'static>>> {
     if REMOTE_CLASS.get().is_none() {
-        let dex =
-            env.byte_array_from_slice(include_bytes!(concat!(env!("OUT_DIR"), "/classes.dex")))?;
-        let bytes = env
-            .call_static_method(
-                jni_str!("java/nio/ByteBuffer"),
-                jni_str!("wrap"),
-                jni_sig!("([B)Ljava/nio/ByteBuffer;"),
-                &[JValue::Object(&dex)],
-            )?
-            .l()?;
-        let parent = env
-            .call_method(
-                activity,
-                jni_str!("getClassLoader"),
-                jni_sig!("()Ljava/lang/ClassLoader;"),
-                &[],
-            )?
-            .l()?;
-        let loader = env.new_object(
-            jni_str!("dalvik/system/InMemoryDexClassLoader"),
-            jni_sig!("(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
-            &[JValue::Object(&bytes), JValue::Object(&parent)],
-        )?;
-        let name = env.new_string(concat!(env!("ANDROID_PACKAGE"), ".RemoteEditor"))?;
-        let class_obj = env
-            .call_method(
-                &loader,
-                jni_str!("loadClass"),
-                jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
-                &[JValue::Object(&name)],
-            )?
-            .l()?;
-        let class = env.cast_local::<JClass>(class_obj)?;
-        let class_g = env.new_global_ref(class)?;
-        let _ = REMOTE_CLASS.set(class_g);
+        // Prefer the app PathClassLoader (APK root classes.dex) so
+        // RemoteEditor.nativeEditorWake resolves and RemoteEditor and every other
+        // bridge share the exact same UiStrings Class object. Fall back to an
+        // InMemoryDexClassLoader only when root classes.dex is absent.
+        let fqcn = concat!(env!("ANDROID_PACKAGE"), ".RemoteEditor");
+        if let Some((app_cls, _loader)) = crate::intent::load_app_class(env, activity, fqcn) {
+            let class_g = env.new_global_ref(app_cls)?;
+            let _ = REMOTE_CLASS.set(class_g);
+        } else {
+            let dex = env
+                .byte_array_from_slice(include_bytes!(concat!(env!("OUT_DIR"), "/classes.dex")))?;
+            let bytes = env
+                .call_static_method(
+                    jni_str!("java/nio/ByteBuffer"),
+                    jni_str!("wrap"),
+                    jni_sig!("([B)Ljava/nio/ByteBuffer;"),
+                    &[JValue::Object(&dex)],
+                )?
+                .l()?;
+            let parent = env
+                .call_method(
+                    activity,
+                    jni_str!("getClassLoader"),
+                    jni_sig!("()Ljava/lang/ClassLoader;"),
+                    &[],
+                )?
+                .l()?;
+            let loader = env.new_object(
+                jni_str!("dalvik/system/InMemoryDexClassLoader"),
+                jni_sig!("(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
+                &[JValue::Object(&bytes), JValue::Object(&parent)],
+            )?;
+            let name = env.new_string(concat!(env!("ANDROID_PACKAGE"), ".RemoteEditor"))?;
+            let class_obj = env
+                .call_method(
+                    &loader,
+                    jni_str!("loadClass"),
+                    jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                    &[JValue::Object(&name)],
+                )?
+                .l()?;
+            let class = env.cast_local::<JClass>(class_obj)?;
+            let class_g = env.new_global_ref(class)?;
+            let _ = REMOTE_CLASS.set(class_g);
+        }
     }
-    Ok(REMOTE_CLASS.get().expect("remote class cached"))
+    let cls_ref = REMOTE_CLASS.get().expect("remote class cached");
+    static REMOTE_NATIVES_REGISTERED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if !REMOTE_NATIVES_REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let _ = unsafe {
+            env.register_native_methods(
+                cls_ref,
+                &[jni::NativeMethod::from_raw_parts(
+                    jni_str!("nativeEditorWake"),
+                    jni_str!("()V"),
+                    crate::overlay_bridge::remote_editor_native_wake as *mut std::ffi::c_void,
+                )],
+            )
+        };
+    }
+    Ok(cls_ref)
 }
 
 /// Apply `tag` to `UiStrings` loaded by `REMOTE_CLASS`'s own `ClassLoader`, then

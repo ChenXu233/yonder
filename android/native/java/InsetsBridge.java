@@ -177,7 +177,7 @@ public final class InsetsBridge {
         }
     }
 
-    public static void attach(Activity activity) {
+    public static void attach(final Activity activity) {
         if (activity == null || activity.getWindow() == null) {
             return;
         }
@@ -196,6 +196,29 @@ public final class InsetsBridge {
             return;
         }
         animating = false;
+        Runnable work = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    attachOnUi(activity, decor);
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            work.run();
+        } else {
+            try {
+                activity.runOnUiThread(work);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void attachOnUi(Activity activity, final View decor) {
+        if (decor == null) {
+            return;
+        }
         decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override
             public WindowInsets onApplyWindowInsets(View v, WindowInsets in) {
@@ -248,24 +271,57 @@ public final class InsetsBridge {
         return out;
     }
 
-    public static void requestApplyInsets(Activity activity) {
+    public static void requestApplyInsets(final Activity activity) {
         if (activity == null || activity.getWindow() == null) {
             return;
         }
-        View decor = activity.getWindow().getDecorView();
-        if (decor != null) {
-            decor.requestApplyInsets();
+        final View decor = activity.getWindow().getDecorView();
+        if (decor == null) {
+            return;
+        }
+        Runnable work = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    decor.requestApplyInsets();
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            work.run();
+        } else {
+            try {
+                activity.runOnUiThread(work);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
     public static void detach(Activity activity) {
         if (activity != null && activity.getWindow() != null) {
-            View decor = activity.getWindow().getDecorView();
+            final View decor = activity.getWindow().getDecorView();
             if (decor != null) {
-                if (Build.VERSION.SDK_INT >= 30) {
-                    Api30.detachAnim(decor);
+                Runnable work = new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            if (Build.VERSION.SDK_INT >= 30) {
+                                Api30.detachAnim(decor);
+                            }
+                            decor.setOnApplyWindowInsetsListener(null);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                };
+                try {
+                    if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                        work.run();
+                    } else {
+                        activity.runOnUiThread(work);
+                    }
+                } catch (Throwable ignored) {
                 }
-                decor.setOnApplyWindowInsetsListener(null);
             }
         }
         animating = false;

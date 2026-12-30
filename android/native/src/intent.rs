@@ -256,6 +256,71 @@ pub fn poll_deep_links(vm_ptr: *mut std::ffi::c_void) -> Vec<String> {
     }
 }
 
+/// Load a Java bridge class through `activity.getClassLoader()` (the app's
+/// `PathClassLoader` over the APK root `classes.dex`). `libfarwing_android.so` is
+/// loaded under this loader, so JNI `native*` wake symbols resolve directly and
+/// every bridge shares one copy of static fields (`UiStrings`, etc.). Returns
+/// `None` and clears any Java exception when root `classes.dex` is absent (raw
+/// `cargo apk` output before manifest post-processing).
+#[cfg(target_os = "android")]
+pub(crate) fn load_app_class<'local>(
+    env: &mut jni::Env<'local>,
+    activity: &jni::objects::JObject<'_>,
+    fqcn: &str,
+) -> Option<(jni::objects::JClass<'local>, jni::objects::JObject<'local>)> {
+    let loader = env
+        .call_method(
+            activity,
+            jni::jni_str!("getClassLoader"),
+            jni::jni_sig!("()Ljava/lang/ClassLoader;"),
+            &[],
+        )
+        .ok()?
+        .l()
+        .ok()?;
+    if loader.is_null() {
+        return None;
+    }
+    let cls = load_class_via(env, &loader, fqcn)?;
+    Some((cls, loader))
+}
+
+/// Call `ClassLoader.loadClass(fqcn)` on an explicit `ClassLoader` object.
+#[cfg(target_os = "android")]
+pub(crate) fn load_class_via<'local>(
+    env: &mut jni::Env<'local>,
+    loader: &jni::objects::JObject<'_>,
+    fqcn: &str,
+) -> Option<jni::objects::JClass<'local>> {
+    let name_j = env.new_string(fqcn).ok()?;
+    let cls_obj = match env.call_method(
+        loader,
+        jni::jni_str!("loadClass"),
+        jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+        &[jni::objects::JValue::Object(&name_j)],
+    ) {
+        Ok(v) => match v.l() {
+            Ok(o) => o,
+            Err(_) => {
+                if env.exception_check() {
+                    let _ = env.exception_clear();
+                }
+                return None;
+            }
+        },
+        Err(_) => {
+            if env.exception_check() {
+                let _ = env.exception_clear();
+            }
+            return None;
+        }
+    };
+    if cls_obj.is_null() {
+        return None;
+    }
+    env.cast_local::<jni::objects::JClass>(cls_obj).ok()
+}
+
 #[cfg(target_os = "android")]
 fn drain_deep_links(
     env: &mut jni::Env<'_>,

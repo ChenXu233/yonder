@@ -103,6 +103,11 @@ pub struct Events<'a> {
     pub pen_buttons: u32,
     pub touches: TouchRouter,
     pub sources: SourceGate,
+    /// Deferred `WindowEvent::Focused(false)` for the main window while native
+    /// `FieldOverlay` child panel windows may own window focus. Only a child
+    /// panel gaining focus moves `mCurrentFocus`; backgrounding also drops panel
+    /// window focus, which then flushes this deferred event on `about_to_wait`.
+    pub pending_focus_lost: Option<WindowId>,
 }
 
 fn raw_action(action: MotionAction) -> RawTouchAction {
@@ -609,12 +614,15 @@ impl ApplicationHandler<UserEvent> for Events<'_> {
     }
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if matches!(event, WindowEvent::Focused(false)) {
-            self.release();
+            self.pending_focus_lost = Some(id);
+            return;
         } else if matches!(
             event,
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
         ) {
             self.viewer.borrow_mut().touch_params_need_load = true;
+        } else if matches!(event, WindowEvent::Focused(true)) {
+            self.pending_focus_lost = None;
         }
         self.app.window_event(el, id, event);
     }
@@ -634,6 +642,13 @@ impl ApplicationHandler<UserEvent> for Events<'_> {
         self.app.exiting(el);
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let Some(id) = self.pending_focus_lost {
+            if !crate::overlay_bridge::is_local_panel_window_focused() {
+                self.pending_focus_lost = None;
+                self.release();
+                self.app.window_event(el, id, WindowEvent::Focused(false));
+            }
+        }
         self.app.about_to_wait(el);
     }
     fn memory_warning(&mut self, el: &ActiveEventLoop) {

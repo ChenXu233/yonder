@@ -4139,6 +4139,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
             pen_buttons: 0,
             touches: Default::default(),
             sources: Default::default(),
+            pending_focus_lost: None,
         })
         .expect("eframe Android event loop");
 }

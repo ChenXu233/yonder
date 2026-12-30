@@ -65,7 +65,7 @@ public class A11yOverlayView extends View implements
         return sTouchExplorationEnabled;
     }
 
-    private Activity activity;
+    private volatile Activity activity;
     private AccessibilityManager accessibilityManager;
     private final Provider provider;
     private final ConcurrentLinkedQueue<String> actionQueue =
@@ -74,9 +74,9 @@ public class A11yOverlayView extends View implements
     private volatile A11ySnapshotCodec.Node[] nodes = new A11ySnapshotCodec.Node[0];
     private volatile Map<Integer, String> customLabels = new HashMap<Integer, String>();
 
-    private int hoveredVirtualId = HOST_VIRTUAL_ID;
+    private volatile int hoveredVirtualId = HOST_VIRTUAL_ID;
     private volatile int accessibilityFocusedId = -1;
-    private boolean listenersRegistered = false;
+    private volatile boolean listenersRegistered = false;
 
     public A11yOverlayView(Activity activity) {
         super(activity);
@@ -97,51 +97,111 @@ public class A11yOverlayView extends View implements
         return provider;
     }
 
+    private volatile boolean attachCompleted;
+
     public boolean attachToContent() {
-        if (activity == null) {
+        final Activity a = activity;
+        if (a == null) {
             return false;
         }
-        View root = activity.getWindow().getDecorView();
-        ViewGroup content = root.findViewById(android.R.id.content);
-        if (content == null) {
-            return false;
+        if (attachCompleted) {
+            return true;
         }
-        if (getParent() == null) {
-            content.addView(this, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return attachToContentUi(a);
         }
-        if (!listenersRegistered && accessibilityManager != null) {
-            try {
-                accessibilityManager.addAccessibilityStateChangeListener(this);
-                accessibilityManager.addTouchExplorationStateChangeListener(this);
-                listenersRegistered = true;
-            } catch (Exception ignored) {
-                listenersRegistered = false;
+        // Never block android_main waiting on main (NativeActivity lock inversion).
+        // Post asynchronously; Rust retries on its normal cadence until attachCompleted.
+        try {
+            a.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    attachToContentUi(a);
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+        return attachCompleted;
+    }
+
+    private boolean attachToContentUi(Activity a) {
+        try {
+            if (a.getWindow() == null) {
+                return false;
             }
+            View root = a.getWindow().getDecorView();
+            if (root == null) {
+                return false;
+            }
+            ViewGroup content = root.findViewById(android.R.id.content);
+            if (content == null) {
+                return false;
+            }
+            if (getParent() == null) {
+                content.addView(this, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+            if (!listenersRegistered && accessibilityManager != null) {
+                try {
+                    accessibilityManager.addAccessibilityStateChangeListener(this);
+                    accessibilityManager.addTouchExplorationStateChangeListener(this);
+                    listenersRegistered = true;
+                } catch (Exception ignored) {
+                    listenersRegistered = false;
+                }
+            }
+            refreshAccessibilityFlags();
+            attachCompleted = true;
+            return true;
+        } catch (Throwable t) {
+            return false;
         }
-        refreshAccessibilityFlags();
-        return true;
     }
 
     public void detach() {
-        if (listenersRegistered && accessibilityManager != null) {
-            try {
-                accessibilityManager.removeAccessibilityStateChangeListener(this);
-                accessibilityManager.removeTouchExplorationStateChangeListener(this);
-            } catch (Exception ignored) {
-                // Ignore best-effort cleanup failures.
-            }
-            listenersRegistered = false;
-        }
-        if (getParent() instanceof ViewGroup) {
-            ((ViewGroup) getParent()).removeView(this);
-        }
+        final Activity a = activity;
+        final AccessibilityManager am = accessibilityManager;
+        final boolean hadListeners = listenersRegistered;
+        listenersRegistered = false;
         actionQueue.clear();
         nodes = new A11ySnapshotCodec.Node[0];
         customLabels = new HashMap<Integer, String>();
         hoveredVirtualId = HOST_VIRTUAL_ID;
         accessibilityFocusedId = -1;
         this.activity = null;
+        attachCompleted = false;
+        if (a == null) {
+            return;
+        }
+        Runnable r = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (hadListeners && am != null) {
+                        try {
+                            am.removeAccessibilityStateChangeListener(A11yOverlayView.this);
+                        } catch (Exception ignored) {
+                        }
+                        try {
+                            am.removeTouchExplorationStateChangeListener(A11yOverlayView.this);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (getParent() instanceof ViewGroup) {
+                        ((ViewGroup) getParent()).removeView(A11yOverlayView.this);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        try {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                r.run();
+            } else {
+                a.runOnUiThread(r);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     /** Decode and publish on the caller (Rust main) thread. Malformed JSON is ignored. */
@@ -150,8 +210,26 @@ public class A11yOverlayView extends View implements
             A11ySnapshotCodec.Node[] parsed = A11ySnapshotCodec.parse(json);
             boolean emptyBoth = parsed.length == 0 && nodes.length == 0;
             this.nodes = parsed;
-            if (!emptyBoth && getParent() != null && sAccessibilityEnabled) {
-                sendContainerChange();
+            if (!emptyBoth && sAccessibilityEnabled) {
+                Activity a = activity;
+                if (a != null) {
+                    try {
+                        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                            sendContainerChange();
+                        } else {
+                            a.runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        sendContainerChange();
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            });
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
         } catch (IllegalArgumentException ignored) {
             // Keep previous valid snapshot on bad input.
@@ -194,8 +272,29 @@ public class A11yOverlayView extends View implements
     }
 
     public void announce(String text) {
-        if (text != null && text.length() > 0) {
-            announceForAccessibility(text);
+        if (text == null || text.length() == 0) {
+            return;
+        }
+        final Activity a = activity;
+        if (a == null || android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            try {
+                announceForAccessibility(text);
+            } catch (Throwable ignored) {
+            }
+            return;
+        }
+        final String value = text;
+        try {
+            a.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        announceForAccessibility(value);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
         }
     }
 

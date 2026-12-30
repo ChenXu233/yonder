@@ -872,41 +872,63 @@ pub(crate) mod bridge {
             let (loader, instance) = vm
                 .attach_current_thread(|env| -> jni::errors::Result<_> {
                     let activity = unsafe { JObject::from_raw(env, native.activity.cast()) };
-                    let dex = env.byte_array_from_slice(include_bytes!(concat!(
-                        env!("OUT_DIR"),
-                        "/classes.dex"
-                    )))?;
-                    let bytes = env
-                        .call_static_method(
-                            jni_str!("java/nio/ByteBuffer"),
-                            jni_str!("wrap"),
-                            jni_sig!("([B)Ljava/nio/ByteBuffer;"),
-                            &[JValue::Object(&dex)],
-                        )?
-                        .l()?;
-                    let parent = env
-                        .call_method(
-                            &activity,
-                            jni_str!("getClassLoader"),
-                            jni_sig!("()Ljava/lang/ClassLoader;"),
-                            &[],
-                        )?
-                        .l()?;
-                    let loader = env.new_object(
-                        jni_str!("dalvik/system/InMemoryDexClassLoader"),
-                        jni_sig!("(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
-                        &[JValue::Object(&bytes), JValue::Object(&parent)],
-                    )?;
-                    let name = env.new_string(concat!(env!("ANDROID_PACKAGE"), ".BackBridge"))?;
-                    let class_obj = env
-                        .call_method(
-                            &loader,
-                            jni_str!("loadClass"),
-                            jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
-                            &[JValue::Object(&name)],
-                        )?
-                        .l()?;
-                    let class = env.cast_local::<JClass>(class_obj)?;
+                    let fqcn = concat!(env!("ANDROID_PACKAGE"), ".BackBridge");
+                    // Prefer the app PathClassLoader so BackBridge.nativeWake resolves
+                    // against libfarwing_android.so and Back wakes Rust immediately.
+                    let (loader, class) = match crate::intent::load_app_class(env, &activity, fqcn)
+                    {
+                        Some((cls, loader)) => (loader, cls),
+                        None => {
+                            let dex = env.byte_array_from_slice(include_bytes!(concat!(
+                                env!("OUT_DIR"),
+                                "/classes.dex"
+                            )))?;
+                            let bytes = env
+                                .call_static_method(
+                                    jni_str!("java/nio/ByteBuffer"),
+                                    jni_str!("wrap"),
+                                    jni_sig!("([B)Ljava/nio/ByteBuffer;"),
+                                    &[JValue::Object(&dex)],
+                                )?
+                                .l()?;
+                            let parent = env
+                                .call_method(
+                                    &activity,
+                                    jni_str!("getClassLoader"),
+                                    jni_sig!("()Ljava/lang/ClassLoader;"),
+                                    &[],
+                                )?
+                                .l()?;
+                            let loader = env.new_object(
+                                jni_str!("dalvik/system/InMemoryDexClassLoader"),
+                                jni_sig!("(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
+                                &[JValue::Object(&bytes), JValue::Object(&parent)],
+                            )?;
+                            let name = env.new_string(fqcn)?;
+                            let class_obj = env
+                                .call_method(
+                                    &loader,
+                                    jni_str!("loadClass"),
+                                    jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                                    &[JValue::Object(&name)],
+                                )?
+                                .l()?;
+                            let class = env.cast_local::<JClass>(class_obj)?;
+                            (loader, class)
+                        }
+                    };
+                    // Bind nativeWake explicitly (libfarwing_android.so is dlopen'd
+                    // by android-activity, so Java_* name lookup never finds it).
+                    let _ = unsafe {
+                        env.register_native_methods(
+                            &class,
+                            &[jni::NativeMethod::from_raw_parts(
+                                jni_str!("nativeWake"),
+                                jni_str!("()V"),
+                                super::native_wake as *mut std::ffi::c_void,
+                            )],
+                        )
+                    };
                     let instance = env.new_object(
                         &class,
                         jni_sig!("(Landroid/app/Activity;)V"),
