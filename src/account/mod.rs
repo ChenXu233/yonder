@@ -6,7 +6,6 @@ pub(crate) use farwing_client_core::account::{power, session_restore};
 pub use crate::desktop::account::{auth, client, login, server};
 pub(crate) use crate::desktop::account::reporting;
 
-pub(crate) mod hardware;
 mod publication;
 pub(crate) const PUBLISH: Option<client::Publish> = Some(publication::schedule);
 

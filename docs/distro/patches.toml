@@ -11,24 +11,6 @@ version = 1
 # split_from 指向拆出本项的原编号。依赖关系另用 depends_on，未确认的链接留空或省略。
 
 [[patch]]
-id = "FW-001"
-title = "集中读取本机平台、硬件和局域网信息"
-layer = "upstream"
-status = "prepared"
-source_commits = ["f4e5fa3817d644db781ed95672d05fcc0c319abd"]
-topic = "upstream/platform-seam"
-base = "3e8bcc7f16599f1be308b0ea05e388ef3045641c"
-topic_commits = ["8aedb66f7e0ff9c5d3884f3ef71be572573943b6"]
-paths = [
-  "src/platform/mod.rs",
-  "src/platform/network.rs",
-  "src/account/hardware.rs",
-]
-include = "提取平台身份、硬件类型和本机地址查询，保留上游原有注册和直连行为。"
-exclude = "各端专属后端、Android 应用及 Yonder 打包配置。"
-verify = "对照上游目标分支复核平台字段、设备信息与地址选择。主题分支变基后重新验证。"
-
-[[patch]]
 id = "FW-002"
 title = "共享 H.264 分包解析和 RTX 恢复"
 downstream_pr = "https://cnb.cool/ChenXu233/yonder/-/pulls/21"
