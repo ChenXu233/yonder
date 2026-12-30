@@ -21,9 +21,16 @@ pub(crate) use windows::{
     input::pointer::available as pointer_input_available, transfer,
 };
 
-#[cfg(target_os = "linux")]
-pub(crate) mod linux;
-#[cfg(target_os = "linux")]
-pub(crate) use linux::{credentials, device_profile, display, display_hdr, network, network as wol};
-
 pub(crate) use farwing_client_core::account::DeviceProfile;
+
+pub(crate) fn system_language() -> crate::i18n::Language {
+    use crate::i18n::Language;
+    // SAFETY: no arguments; returns the user's UI language ID.
+    let id = unsafe { ::windows::Win32::Globalization::GetUserDefaultUILanguage() };
+    const LANG_CHINESE: u16 = 0x04;
+    if id & 0x3ff == LANG_CHINESE {
+        Language::ZhCn
+    } else {
+        Language::En
+    }
+}

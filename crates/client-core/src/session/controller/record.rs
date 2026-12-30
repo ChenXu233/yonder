@@ -171,37 +171,26 @@ impl<C: ViewerClient> VisitRecord<C> {
     }
 
     /// The session now playing.
-    pub(crate) fn connected(&self, control: &StreamControlHandle) {
+    pub(super) fn connected(&self, control: &StreamControlHandle) {
         *lock(&self.control) = Some(control.clone());
     }
 
     /// The connection was lost and is being rebuilt.
-    pub(crate) fn reconnecting(&self) {
+    pub(super) fn reconnecting(&self) {
         lock(&self.tally).reconnects += 1;
     }
 
     /// Who the summary is sent as and about: the visit, both devices, and
     /// for a connection without the server, what the record needs.
-    pub(crate) fn bind(
+    pub(super) fn bind(
         &self,
         client: Option<Arc<C>>,
         visit: &str,
         host_device_id: &str,
         controller_device_id: &str,
-        mut direct: Option<DirectRecord>,
+        direct: Option<DirectRecord>,
     ) {
-        let mut bound = lock(&self.bound);
-        if let Some(next) = &mut direct
-            && let Some(previous) = bound.as_ref().filter(|previous| {
-                previous.report.visit == visit
-                    && previous.report.host_device_id == host_device_id
-                    && previous.report.controller_device_id == controller_device_id
-            })
-            && let Some(previous) = &previous.report.direct
-        {
-            next.started_at = previous.started_at;
-        }
-        *bound = Some(Bound {
+        *lock(&self.bound) = Some(Bound {
             client,
             report: RecordReport {
                 visit: visit.to_owned(),
@@ -214,7 +203,7 @@ impl<C: ViewerClient> VisitRecord<C> {
     }
 
     /// Send the summary (a window that showed nothing sends none).
-    pub(crate) async fn finish(&self) {
+    pub(super) async fn finish(self) {
         self.task.abort();
         let viewer = lock(&self.tally).report();
         let Some(Bound { client, mut report }) = lock(&self.bound).take() else {

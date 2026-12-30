@@ -4,15 +4,17 @@
 #[cfg(feature = "host")]
 pub(crate) mod host;
 pub(crate) use farwing_client_core::features::file_transfer::{model, wire};
+mod native;
+#[path = "../../../apps/desktop/file_transfer/storage.rs"]
 mod storage;
-#[cfg(any(feature = "controller", feature = "host"))]
-mod local;
+#[cfg(feature = "host")]
+use storage::local;
 #[cfg(feature = "controller")]
-pub(crate) mod service;
+pub(crate) use storage::local::service;
+#[cfg(feature = "desktop")]
+use crate::desktop::file_transfer::window;
 #[cfg(feature = "desktop")]
 pub(crate) mod ui;
 
-#[cfg(feature = "controller")]
-pub(crate) use farwing_client_core::features::file_transfer::controller::Transport;
 #[cfg(feature = "host")]
 pub(crate) use farwing_client_core::features::file_transfer::lock;

@@ -348,7 +348,7 @@ impl DeviceCenterApp {
                         status: None,
                         chips: if paired { &paired_chip[..] } else { &[] },
                         extra_badges: Some(&|ui| {
-                            cards::caps_icons(ui, &device.grants, text.no_permissions);
+                            cards::caps_icons(ui, &device.grants, t().center.no_permissions);
                         }),
                         detail: &detail,
                         selected: Some(false),

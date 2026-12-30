@@ -17,7 +17,8 @@ Yonder（彼方）是基于 [Farwing](https://github.com/djkcyl/farwing) 的独�
 
 | 组件 | 位置 | 说明 |
 | --- | --- | --- |
-| Yonder Client | 仓库根目录 | Windows 主控、被控及远程协助；Linux 主控预览 |
+| Yonder Client | 仓库根目录 | Windows 主控、被控及远程协助 |
+| Yonder Linux | [`apps/linux/`](apps/linux/) | Linux 主控预览 |
 | Yonder Android | [`android/`](android/README.md) | Android 主控，支持触摸、键鼠与输入法 |
 | Yonder Server | [`server/`](server/README.md) | Rust 服务端：HTTPS 管理面、WSS 在线与会话协调、SQLite、TURN 凭据与可选内置 STUN/TURN；自带网页端（用户中心、管理后台、浏览器里的远程桌面） |
 | Farwing Protocol | [`docs/protocol/`](docs/protocol/farwing-protocol.md)、[`crates/protocol`](crates/protocol) | 客户端与服务端共享的协议规范与线上类型 |
@@ -57,7 +58,7 @@ Yonder（彼方）是基于 [Farwing](https://github.com/djkcyl/farwing) 的独�
 - 端口转发（TCP/UDP）、远程电源操作与网络唤醒、无人值守、后台服务、安装与更新
 - 服务端网页端：用户中心、管理后台（账号、邀请码、设备、会话、更新公告、在线设置、审计日志、管理员二次验证），以及浏览器远程桌面（账号设备、好友共享设备、短号 + 访问码的访客；观看，按授权的键鼠、剪贴板、文件与麦克风），见 [docs/web-console.md](docs/web-console.md)
 
-虚拟显示、输入和音频驱动为可选组件，沿用 Farwing 的设备名称和硬件标识。驱动包和签名说明见下文“驱动”。
+虚拟显示、输入和音频驱动为可选组件，沿用 Farwing 的设备名称和硬件标识。Windows 客户端内嵌签名驱动包，安装时需要单独授权，详见下文“驱动”。
 
 ## 构建客户端
 
@@ -77,10 +78,13 @@ cargo fast-test --lib          # 本地迭代的单元测试
 
 ### Linux 主控预览
 
+在 [Package Yonder](https://github.com/ChenXu233/yonder/actions/workflows/package.yml) 中选 `linux-client` 可直接下载 Linux x86_64 主控压缩包（`Yonder-v<版本>-linux-x86_64.tar.gz`）。解压后进入目录，运行 `sha256sum -c SHA256SUMS.txt` 校验文件，再运行 `./Yonder`。发布包在 Ubuntu 24.04 构建。
+
 在 x86-64 Linux 上使用 Rust stable、C/C++ 工具链、CMake、NASM、`pkg-config` 和 ALSA 开发库构建：
 
 ```sh
-cargo build --locked --release --no-default-features --features controller --bin Yonder
+cd apps/linux
+cargo build --locked --release --bin Yonder
 ./target/release/Yonder
 ```
 
@@ -88,7 +92,9 @@ cargo build --locked --release --no-default-features --features controller --bin
 
 命令行用 `./target/release/Yonder --help` 查看。`server probe <地址>` 查看服务器证书，`server set <地址> --pin <指纹>` 保存自签服务器，`login --username <用户名>` 登录，`devices` 列出设备，`connect --device-id <设备ID>` 打开观看窗口。
 
-Linux 主控支持桌面和声音、键鼠、串流设置及多屏观看。x86-64 提供 H.264 / AV1 的 8-bit 4:2:0 或 4:4:4 软件解码，最高协商到 1080p。Linux 被控、硬解、HDR 和远程文件传输待移植。
+Linux 主控支持桌面和声音、键鼠、串流设置及多屏观看。登录后可在设备详情打开「文件传输」，浏览本机和被控端目录，上传、下载并管理传输队列。支持通过 VA-API 硬解 H.264 8-bit 4:2:0；需要可访问的 DRM render node 和对应显卡驱动。x86-64 仍提供 H.264 / AV1 的 8-bit 4:2:0 或 4:4:4 软件解码，软解协商上限为 1080p。Linux 被控、H.265 和 HDR 待移植。
+
+设备中心会同步在线状态、设备分组和详情。全屏工具栏悬浮在画面上方，移到顶部手柄可展开。切换设备时，原窗口保留到新窗口开始显示画面；切换失败或取消时可以继续使用原设备。
 
 开启键鼠控制后，将鼠标放在远端画面内，`Ctrl+C`、`Ctrl+X` 和 `Ctrl+V` 使用远端设备的剪贴板。本地输入框仍使用 Linux 剪贴板。
 
@@ -128,9 +134,28 @@ CNB 在主线推送和 PR 上用 `--check` 离线核对登记、提交与来源�
 
 `--head` 默认 `HEAD`，`--upstream` 默认 `upstream/next`。`--since` 应是目标的祖先，用于缩小待审提交范围和追踪迁移路径。同步分支落后于主线时，先在独立工作树试合，再把 `--head` 指向试合提交。`--cnb` 需要已登录的 CNB CLI 和 Git 仓库读取权限；省略后可离线运行。`--json` 输出完整报告，`--limit` 只限制文本中的提交条数。登记错误或查询失败会返回非零；[评审提示及合并判断](docs/distro/ownership.md#同步评审)由维护者复核。
 
+## 用 GitHub Actions 打包
+
+正式发行由 CNB 在 `v*` 标签上构建并发布到 [Yonder 发布页](https://cnb.cool/ChenXu233/yonder/-/releases)；下面的 GitHub Actions 工作流用于在镜像仓库按需构建和下载产物，不创建标签或发布 Release。
+
+打开 [Package Yonder](https://github.com/ChenXu233/yonder/actions/workflows/package.yml)，点击 **Run workflow**，选择 `main` 分支，再从 **打包内容 / Package** 下拉框选择目标。
+
+| 选项 | 下载内容 |
+| --- | --- |
+| `all`（默认） | 以下全部五项产物 |
+| `bundle` | 沿用原目录结构的完整 ZIP，内含 Windows 客户端、Windows 服务端、双架构 Linux 服务端包、文档和校验清单 |
+| `windows-client` | Windows x64 单文件客户端 |
+| `linux-client` | Linux x86_64 主控预览包，含程序、使用说明、许可证和 SHA-256 清单 |
+| `windows-server` | 内嵌 Web 控制台的 Windows x64 服务端 |
+| `linux-server` | Linux x86_64 与 ARM64 静态服务端、内嵌 Web 控制台和安装脚本 |
+
+选择单项只构建该项所需的组件。Linux 主控独立下载，完整 ZIP 保持原布局。需要服务端时，所有服务端共用同一次 Web 构建。下载任务摘要中的文件，产物保留 14 天。`build-` 开头的中间文件保留 1 天。工作流不创建标签或发布 Release。
+
+本地已有编译产物时可运行 `python packaging/release/build.py` 生成完整 ZIP 和 Linux 服务端包。加 `--target linux-client` 或 `--target linux-server` 可单独生成对应的压缩包。五种产物都可以用 `python packaging/release/verify.py <文件路径>` 单独校验。完整 ZIP 会校验内含的 Linux 服务端包。同目录下还有同版本的 Linux 服务端包时，脚本也会检查两份文件是否完全一致。
+
 ## 驱动
 
-虚拟显示、输入与虚拟声卡驱动的源码在 [`drivers/`](drivers/README.md)，其硬件 ID、设备名与接口 GUID 见 [docs/dev/identity.md](docs/dev/identity.md)。驱动需要 WDK 构建，并使用你自己的代码签名证书签名；把签名后的驱动包放入 `assets/drivers/` 后重新构建客户端即可嵌入。未嵌入驱动包的构建中，相关安装入口会提示该构建未包含驱动，其余功能不受影响。
+虚拟显示、输入与虚拟声卡驱动的源码在 [`drivers/`](drivers/README.md)，其硬件 ID、设备名与接口 GUID 见 [docs/dev/identity.md](docs/dev/identity.md)。仓库的 [assets/drivers/](assets/drivers/) 提供项目自签名驱动包和公钥证书。Windows 客户端构建会嵌入这些文件。自行修改驱动时，按驱动说明用 WDK 构建并重新签名。未嵌入驱动包的构建中，相关安装入口会提示该构建未包含驱动，其余功能不受影响。
 
 ## 文档
 

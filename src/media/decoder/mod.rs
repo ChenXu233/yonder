@@ -1,81 +1,20 @@
-#[cfg(windows)]
 use crate::media::decode_api::{DecodeError, DecoderMode, VideoDecoderConfig};
-#[cfg(windows)]
 use crate::media::{ConnectionMediaProfile, VideoCodec};
-#[cfg(windows)]
 use crate::platform::decoder::WindowsVideoDecoder;
-#[cfg(windows)]
 use crate::platform::decoder::playback::{probe_hardware_decoders, probe_software_av1};
-#[cfg(windows)]
 pub(crate) use crate::platform::decoder::playback::{PROBE_SIZES, PlaybackTarget, RenderSurface};
-#[cfg(windows)]
 pub(crate) use crate::platform::decoder::software_slot;
-#[cfg(windows)]
 use anyhow::{Context, Result, anyhow};
-#[cfg(windows)]
-use farwing_client_core::media::decoder::{DecoderCandidate, advertised};
-#[cfg(any(windows, test))]
-use bytes::Bytes;
-#[cfg(windows)]
+use farwing_client_core::media::decoder::{
+    DecoderCandidate, advertised,
+    pool::{DecoderBackend, OpenRequest},
+};
 use farwing_protocol::session::Decoder;
 
-#[cfg(windows)]
 pub(crate) mod diagnostics;
 
-pub(crate) enum Picture {
-    Surface(RenderSurface),
-    Cpu(farwing_codec::decoder::Frame),
-}
+pub(crate) use crate::desktop::media::decoder_output::{DecodedBatch, DecodedFrame, DecoderOutputIssue, Picture};
 
-impl Picture {
-    /// Match the presenter's readback: hash visible rows only, excluding padding and planar chroma.
-    pub(crate) fn luma_hash(&self, width: u32, height: u32) -> Option<u64> {
-        use std::hash::Hasher;
-        let frame = match self {
-            Self::Surface(surface) => return surface.luma_hash(width, height).ok(),
-            Self::Cpu(frame) => frame,
-        };
-        let (stride, _) = frame.format.layout(frame.coded_width as usize, frame.coded_height as usize)?;
-        let visible = width as usize * (stride / frame.coded_width as usize);
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        for line in frame.data.chunks_exact(stride).take(height as usize) {
-            hash.write(&line[..visible]);
-        }
-        Some(hash.finish())
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-pub(crate) use linux::*;
-#[cfg(target_os = "linux")]
-pub(crate) use linux::CpuVideoFrame as RenderSurface;
-
-pub(crate) struct DecodedFrame {
-    pub pts: i64,
-    pub width: u32,
-    pub height: u32,
-    pub picture: Picture,
-    pub ready_at: std::time::Instant,
-}
-
-#[derive(Default)]
-pub(crate) struct DecodedBatch {
-    pub frames: Vec<DecodedFrame>,
-    pub input_error: Option<anyhow::Error>,
-    pub output_issues: Vec<DecoderOutputIssue>,
-}
-
-pub(crate) enum DecoderOutputIssue {
-    Dropped(i64),
-    Failed {
-        token: Option<i64>,
-        error: anyhow::Error,
-    },
-}
-
-#[cfg(windows)]
 pub(crate) struct NativeVideoDecoder {
     decoder: Box<WindowsVideoDecoder>,
     target: PlaybackTarget,
@@ -84,72 +23,42 @@ pub(crate) struct NativeVideoDecoder {
     software_slot: Option<std::rc::Rc<software_slot::SoftwareSlot>>,
 }
 
-#[cfg(windows)]
-pub(super) fn preferred_candidates(
-    codec: VideoCodec,
-    preference: crate::media::selection::DecoderPreference,
-    target: &PlaybackTarget,
-) -> Vec<DecoderCandidate> {
-    let mut adapters = Vec::new();
-    let mut preferred = None;
-    if preference.mode.hardware() {
-        adapters.extend(target.adapter());
-        match PlaybackTarget::adapters() {
-            Ok(others) => adapters.extend(others),
-            Err(error) => tracing::warn!(%error, "decoder adapter enumeration failed"),
-        }
-        preferred = crate::media::selection::resolve_gpu(preference.gpu);
-    }
-    DecoderCandidate::preferred(codec, preference.mode, adapters, preferred)
-}
+impl DecoderBackend for NativeVideoDecoder {
+    type Candidate = DecoderCandidate;
+    type Target = PlaybackTarget;
+    type Lease = std::rc::Rc<software_slot::SoftwareSlot>;
 
-#[cfg(windows)]
-impl NativeVideoDecoder {
-    pub(crate) fn open(
+    fn preferred_candidates(
         codec: VideoCodec,
-        width: u32,
-        height: u32,
-        frame_rate: u32,
         preference: crate::media::selection::DecoderPreference,
-        extra_data: Bytes,
         target: &PlaybackTarget,
-    ) -> Result<Self> {
-        let mut last_error = None;
-        for candidate in preferred_candidates(codec, preference, target) {
-            match Self::open_candidate(
-                candidate,
-                codec,
-                width,
-                height,
-                frame_rate,
-                extra_data.clone(),
-                target.clone(),
-                None,
-            ) {
-                Ok(mut decoder) => {
-                    decoder.describe_selection(preference, last_error.is_some());
-                    return Ok(decoder);
-                }
-                Err(error) => {
-                    tracing::debug!(?candidate, %error, "native decoder candidate unavailable");
-                    last_error = Some(error);
-                }
+    ) -> Vec<DecoderCandidate> {
+        let mut adapters = Vec::new();
+        let mut preferred = None;
+        if preference.mode.hardware() {
+            adapters.extend(target.adapter());
+            match PlaybackTarget::adapters() {
+                Ok(others) => adapters.extend(others),
+                Err(error) => tracing::warn!(%error, "decoder adapter enumeration failed"),
             }
+            preferred = crate::media::selection::resolve_gpu(preference.gpu);
         }
-        Err(last_error.unwrap_or_else(|| DecodeError::NoBackend.into()))
+        DecoderCandidate::preferred(codec, preference.mode, adapters, preferred)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_candidate(
+    fn supports(
         candidate: DecoderCandidate,
         codec: VideoCodec,
-        width: u32,
-        height: u32,
-        frame_rate: u32,
-        extra_data: Bytes,
-        mut target: PlaybackTarget,
-        software_slot: Option<std::rc::Rc<software_slot::SoftwareSlot>>,
-    ) -> Result<Self> {
+        format: crate::media::video_format::VideoFormatSignature,
+    ) -> bool {
+        farwing_client_core::media::decoder::supports(candidate, codec, format)
+    }
+
+    fn open_candidate(request: OpenRequest<'_, Self>) -> Result<Self> {
+        let OpenRequest {
+            candidate, codec, width, height, frame_rate, extra_data, mut target,
+            lease, preference, recovered,
+        } = request;
         if width == 0 || height == 0 || frame_rate == 0 {
             return Err(DecodeError::InvalidInput.into());
         }
@@ -180,24 +89,56 @@ impl NativeVideoDecoder {
                 if !(farwing_codec::Format { codec, chroma, depth }).can_decode() {
                     return Err(DecodeError::Unsupported.into());
                 }
-                let slot = software_slot.map_or_else(software_slot::SoftwareSlot::acquire, Ok)?;
+                let slot = lease.cloned().map_or_else(software_slot::SoftwareSlot::acquire, Ok)?;
                 let decoder = target.open_software(&config)?;
                 (decoder, crate::i18n::t().session.decoder_software.to_owned(), Some(slot))
             }
         };
-        Ok(Self {
+        let mut opened = Self {
             decoder: Box::new(decoder),
             target,
             candidate,
             label,
             software_slot,
-        })
+        };
+        opened.describe_selection(preference, recovered);
+        Ok(opened)
     }
 
-    pub(crate) const fn candidate(&self) -> DecoderCandidate {
+    fn candidate(&self) -> DecoderCandidate {
         self.candidate
     }
-    pub(crate) fn describe_selection(
+
+    fn blocked_reason(error: &anyhow::Error) -> Option<String> {
+        error.is::<software_slot::SoftwarePlaybackBusy>().then(|| error.to_string())
+    }
+
+    fn is_software(&self) -> bool {
+        self.software_slot.is_some()
+    }
+
+    fn lease(&self) -> Option<Self::Lease> {
+        self.software_slot.clone()
+    }
+
+    fn target(&self) -> &PlaybackTarget {
+        &self.target
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn set_notification(
+        &mut self,
+        notification: crate::media::decode_api::DecoderNotification,
+    ) {
+        self.decoder.set_notification(notification);
+    }
+}
+
+impl NativeVideoDecoder {
+    fn describe_selection(
         &mut self,
         preference: crate::media::selection::DecoderPreference,
         recovered: bool,
@@ -222,29 +163,6 @@ impl NativeVideoDecoder {
             self.label.push_str(&(crate::i18n::t().session.decoder_note)(note));
         }
         tracing::info!(preference=?preference, actual=?self.candidate, reason=note.unwrap_or("selected"), "decoder preference resolved");
-    }
-
-    pub(crate) fn is_software(&self) -> bool {
-        self.software_slot.is_some()
-    }
-
-    pub(crate) fn software_slot(&self) -> Option<std::rc::Rc<software_slot::SoftwareSlot>> {
-        self.software_slot.clone()
-    }
-
-    pub(crate) fn target(&self) -> &PlaybackTarget {
-        &self.target
-    }
-
-    pub(crate) fn label(&self) -> &str {
-        &self.label
-    }
-
-    pub(crate) fn set_notification(
-        &mut self,
-        notification: crate::media::decode_api::DecoderNotification,
-    ) {
-        self.decoder.set_notification(notification);
     }
 
     pub(crate) fn reset_for_keyframe(&mut self) -> Result<()> {
@@ -275,7 +193,6 @@ impl NativeVideoDecoder {
 /// of adapters (a driver update restarts an adapter under a new LUID) and is
 /// started before a connection needs it.
 #[derive(Default)]
-#[cfg(windows)]
 struct DecoderInventory {
     adapters: Vec<u64>,
     /// Every codec, in advertising order.
@@ -283,14 +200,12 @@ struct DecoderInventory {
     software_av1: Option<Vec<Decoder>>,
 }
 
-#[cfg(windows)]
 static DECODER_INVENTORY: std::sync::Mutex<Option<DecoderInventory>> =
     std::sync::Mutex::new(None);
 
 /// Probe in the background the hardware decoders a connection with this
 /// decoding mode will advertise. (Software AV1 support is only probed when a
 /// connection accepts AV1, as before.)
-#[cfg(windows)]
 pub(crate) fn prepare_native_decoder_support(
     mode: crate::media::selection::ProcessingMode,
     delay: std::time::Duration,
@@ -314,7 +229,6 @@ pub(crate) fn prepare_native_decoder_support(
     }
 }
 
-#[cfg(windows)]
 fn decoder_inventory<T>(
     hardware: bool,
     software_av1: bool,
@@ -353,7 +267,6 @@ fn decoder_inventory<T>(
 }
 
 /// The formats this controller decodes, as the session offers them.
-#[cfg(windows)]
 pub(crate) fn detect_native_decoder_support(
     profile: ConnectionMediaProfile,
 ) -> Result<Vec<Decoder>> {
@@ -374,29 +287,3 @@ pub(crate) fn detect_native_decoder_support(
     .join()
     .map_err(|_| anyhow!("native capability probe thread panicked"))?
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cpu_picture_hash_ignores_padding_and_planar_chroma() {
-        let hash = |data: [u8; 12]| {
-            Picture::Cpu(farwing_codec::decoder::Frame {
-                pts: 0,
-                width: 2,
-                height: 2,
-                coded_width: 4,
-                coded_height: 2,
-                format: farwing_codec::PixelFormat::Nv12,
-                data: Bytes::copy_from_slice(&data),
-            })
-            .luma_hash(2, 2)
-            .unwrap()
-        };
-        let first = hash([1, 2, 0, 0, 3, 4, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(first, hash([1, 2, 7, 7, 3, 4, 7, 7, 5, 6, 7, 8]));
-        assert_ne!(first, hash([1, 2, 0, 0, 3, 9, 0, 0, 0, 0, 0, 0]));
-    }
-}
-

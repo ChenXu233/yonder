@@ -461,7 +461,9 @@ impl DeviceCenterApp {
             Vec::new()
         };
         let detail = super::devices::detail_line(device);
-        let grants = |ui: &mut egui::Ui| cards::caps_icons(ui, &device.granted, t().center.no_permissions);
+        let permissions = |ui: &mut egui::Ui| {
+            cards::caps_icons(ui, &device.granted, t().center.no_permissions);
+        };
         let row = device_list::Row {
             title: display_alias(device),
             tile: Tile::Wallpaper {
@@ -470,7 +472,7 @@ impl DeviceCenterApp {
             },
             status: Some((status.label(), status.color())),
             chips: &chips,
-            extra_badges: Some(&grants),
+            extra_badges: Some(&permissions),
             detail: &detail,
             selected: Some(selected),
         };

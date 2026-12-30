@@ -8,6 +8,4 @@ mod windows_entry;
 fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     return windows_entry::main();
-    #[cfg(target_os = "linux")]
-    return farwing::application::run();
 }

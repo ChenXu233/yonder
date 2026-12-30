@@ -88,8 +88,8 @@ impl ThreadedWindowsApp {
             window,
             &session.stream_control,
         )?);
-        self.annotation.bind(session.stream_control.clone());
-        self.stream_control_ui = StreamControlUi::default();
+        self.annotation.bind(&session.stream_control);
+        self.stream_control_ui.reset_for_screen();
         self.mouse.release(window);
         self.mouse = crate::application::viewer::windows_mouse::WindowMouse::new(
             window,
@@ -154,9 +154,9 @@ impl ThreadedWindowsApp {
                 window,
                 &stream_control,
             )?),
-            _shortcuts: crate::application::viewer_shortcuts::Watcher::new()?,
+            _shortcuts: crate::application::viewer_shortcuts::Watcher::new(&viewer_shortcuts::RUNTIME)?,
             annotation: crate::application::viewer::annotation::AnnotationUi::new(
-                stream_control.clone(),
+                &stream_control,
                 window_hwnd(window)?.0 as u64,
             ),
             mouse: crate::application::viewer::windows_mouse::WindowMouse::new(
@@ -235,7 +235,7 @@ impl ThreadedWindowsApp {
             _ => return Dispatch::Pass,
         };
         self.input
-            .event(input, viewer_shortcuts::runtime(), || match event {
+            .event(input, &viewer_shortcuts::RUNTIME, || match event {
                 WindowEvent::KeyboardInput { event, .. } => {
                     viewer_shortcuts::physical_key(event.physical_key)
                 }
@@ -610,7 +610,7 @@ impl ThreadedWindowsApp {
             self.room_notices
                 .show(&ctx, &self.stream_control, &self.performance, picture_area);
             let menu_inset = self.fullscreen_chrome.menu_inset(&ctx);
-            show_stream_control_window(
+            show_stream_control_window::<crate::application::viewer::stream_options::Options>(
                 &ctx,
                 &self.stream_control,
                 &mut self.stream_control_ui,

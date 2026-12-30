@@ -1,18 +1,12 @@
 fn main() {
-    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("windows") => {
-            windows_resources();
-            #[cfg(feature = "desktop")]
-            bundle_drivers();
-        }
-        Ok("linux") => assert!(
-            cfg!(feature = "controller") && !cfg!(any(feature = "publish", feature = "plugins")),
-            "Linux supports the controller role: use --no-default-features --features controller"
-        ),
-        _ => panic!("Yonder supports Windows and Linux"),
-    }
-    #[cfg(feature = "controller")]
-    build_fonts();
+    assert_eq!(
+        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("windows"),
+        "The root Yonder application targets Windows. Build the Linux controller with apps/linux/Cargo.toml"
+    );
+    windows_resources();
+    #[cfg(feature = "desktop")]
+    bundle_drivers();
 }
 
 fn windows_resources() {
@@ -129,27 +123,4 @@ fn bundle_drivers() {
         "pub(super) const CERTIFICATE: Option<(&str, &[u8])> = None;\n".into()
     };
     std::fs::write(output.join("driver_certificate.rs"), generated).unwrap();
-}
-
-#[cfg(feature = "controller")]
-fn build_fonts() {
-    use std::io::Write;
-    let directory = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    for (name, bytes) in [
-        ("Hack", epaint_default_fonts::HACK_REGULAR),
-        (
-            "NotoEmoji-Regular",
-            epaint_default_fonts::NOTO_EMOJI_REGULAR,
-        ),
-        ("Ubuntu-Light", epaint_default_fonts::UBUNTU_LIGHT),
-        ("emoji-icon-font", epaint_default_fonts::EMOJI_ICON),
-    ] {
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
-        encoder.write_all(bytes).expect("compress bundled font");
-        std::fs::write(
-            directory.join(format!("{name}.zlib")),
-            encoder.finish().unwrap(),
-        )
-        .expect("write bundled font");
-    }
 }

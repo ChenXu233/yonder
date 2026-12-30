@@ -3,9 +3,9 @@
 pub(crate) mod host;
 #[cfg(feature = "desktop")]
 pub(crate) mod ui;
-
 #[cfg(feature = "desktop")]
-pub(crate) use farwing_client_core::features::port_mapping::rules::ProbeStatus;
+use crate::desktop::port_mapping::window;
+
 #[cfg(feature = "controller")]
 pub(crate) use farwing_client_core::features::port_mapping::{
     rules::{Protocol, Rule},

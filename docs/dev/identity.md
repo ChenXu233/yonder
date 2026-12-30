@@ -2,7 +2,8 @@
 
 Yonder is an independent distribution based on Farwing. Application identities are isolated so desktop installs can coexist. Existing Farwing data and credentials are left intact. Upstream driver and plugin identities in the table remain unchanged.
 
-Per-profile names come from `src/product.rs`; the default profile uses the
+Per-profile names and product identity come from `apps/desktop/product.rs`,
+with platform entry points in `src/product.rs` and `apps/linux/src/product.rs`; the default profile uses the
 plain names shown here.
 
 | Item | Yonder value |

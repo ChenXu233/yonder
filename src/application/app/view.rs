@@ -3,8 +3,8 @@ use super::*;
 use crate::ui::center_icon::{Icon, paint_icon};
 use crate::ui::{device_list, device_visuals};
 use crate::ui::theme::{
-    self, ACCENT, ACCENT_TEXT, AMBER, BG, GREEN, LINE, LOGO_LOADING, LOGO_LOGIN, LOGO_SIDEBAR,
-    MUTED, RED, SIDEBAR, SURFACE, TEXT,
+    self, ACCENT, ACCENT_TEXT, AMBER, BG, GREEN, LINE, LOGO_LOADING, LOGO_SIDEBAR, MUTED,
+    RED, SIDEBAR, SURFACE, TEXT,
 };
 use crate::i18n::t;
 use egui::{Align, Color32, FontId, RichText, Sense, Stroke, vec2};
@@ -98,7 +98,7 @@ pub(super) struct CenterUi {
     host_assist_settings_open: bool,
     host_assist_show_code: bool,
     host_cameras: host_cameras::CameraSettingsUi,
-    audio_app_search: String,
+    audio_app_menu: host_settings::AudioAppMenu,
     /// Using the device center without signing in (see `access`).
     pub(super) browsing: bool,
     /// The saved server's address and when it was read.
@@ -287,74 +287,6 @@ fn section(ui: &mut egui::Ui, title: &str) {
             .size(crate::ui::theme::SECTION)
             .strong(),
     );
-}
-
-/// The sign-in card: the brand on top, the current step below.
-fn login_card(
-    root: &mut egui::Ui,
-    height: f32,
-    content: impl FnOnce(&mut egui::Ui),
-) {
-    egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(BG).inner_margin(24))
-        .show(root, |ui| {
-            let bounds = ui.available_rect_before_wrap();
-            // The card ends where its content does, measured on the last
-            // frame; `height` is the first guess.
-            let measured = egui::Id::new("sign-in-content-height");
-            let content_height = ui.ctx().data(|d| d.get_temp::<f32>(measured));
-            let height = content_height.map_or(height, |h| 98.0 + h + 40.0);
-            let card = egui::Rect::from_center_size(
-                bounds.center(),
-                vec2(
-                    460.0_f32.min(bounds.width()),
-                    height.min(bounds.height()),
-                ),
-            );
-            let painter = ui.painter();
-            painter.rect_filled(
-                card.translate(vec2(0.0, 8.0)),
-                theme::PANEL_RADIUS,
-                Color32::from_black_alpha(28),
-            );
-            painter.rect_filled(card, theme::PANEL_RADIUS, crate::ui::theme::SURFACE);
-            painter.rect_stroke(
-                card,
-                theme::PANEL_RADIUS,
-                Stroke::new(1.0, LINE),
-                egui::StrokeKind::Inside,
-            );
-            let logo = crate::ui::branding::logo_size(LOGO_LOGIN);
-            crate::ui::branding::paint_logo(
-                painter,
-                card.center().x - logo.x * 0.5,
-                card.top() + 50.0,
-                LOGO_LOGIN,
-                TEXT,
-            );
-            let column = egui::Rect::from_min_max(
-                egui::pos2(card.left() + 40.0, card.top() + 98.0),
-                egui::pos2(card.right() - 40.0, card.bottom() - 24.0),
-            );
-            let used = ui
-                .scope_builder(
-                    egui::UiBuilder::new()
-                        .id_salt("sign-in")
-                        .max_rect(column)
-                        .layout(egui::Layout::top_down(Align::Min)),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        content(ui);
-                    },
-                )
-                .response
-                .rect
-                .height();
-            if content_height.is_none_or(|h| (h - used).abs() > 0.5) {
-                ui.ctx().data_mut(|d| d.insert_temp(measured, used));
-                ui.ctx().request_repaint();
-            }
-        });
 }
 
 /// Signed out, the device center opens on its pages rather than the sign-in
@@ -1203,7 +1135,7 @@ impl DeviceCenterApp {
             LoginStep::Server => 465.0,
             LoginStep::Account => 525.0,
         };
-        login_card(root, height, |ui| match step {
+        crate::ui::login::card(root, height, |ui| match step {
             LoginStep::Server => server_step(ui, &mut self.login_form, busy, &mut action),
             LoginStep::Account => {
                 account_step(ui, &mut self.login_form, busy, can_cancel, &mut action)

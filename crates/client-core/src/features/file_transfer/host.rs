@@ -202,7 +202,6 @@ pub trait Store: Sized + Send + Sync + 'static {
 
     fn failure(error: &anyhow::Error) -> Failure;
     fn directory(path: &str) -> Result<PathBuf>;
-    fn receiving_root(destination: &Path, folder: &str, policy: i32) -> Result<PathBuf>;
     fn scan(path: &str, stop: &CancellationToken) -> Result<(PathBuf, String, Vec<FileInfo>)>;
     fn reserve_record(self: &Arc<Self>, key: &str) -> Result<Self::Reservation>;
     fn reserve(self: &Arc<Self>, target: &Path) -> Result<Self::Reservation>;

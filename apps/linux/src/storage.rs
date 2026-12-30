@@ -1,0 +1,8 @@
+//! Resolve the active profile here. Record formats and atomic I/O are shared.
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+/// `relative` inside this profile's data directory.
+pub(crate) fn path(relative: impl AsRef<Path>) -> Result<PathBuf> {
+    Ok(crate::product::local_data_dir()?.join(relative))
+}

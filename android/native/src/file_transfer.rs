@@ -7,7 +7,7 @@ use farwing_client_core::features::file_transfer::model::{
 };
 use farwing_client_core::features::file_transfer::plan::{self, Conflict, Existing, Holding};
 use farwing_client_core::features::file_transfer::state::{Direction, Record, TaskState};
-use farwing_client_core::features::file_transfer::storage::{Change, LocalFiles};
+use farwing_client_core::features::file_transfer::storage::{Change, LocalFiles, resume_child};
 use farwing_client_core::features::file_transfer::wire::{self, Body, code, conflict};
 use farwing_client_core::transport::transfer::{CHUNK, Chunk, kind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -265,14 +265,7 @@ fn safe_relative(name: &str) -> Result<PathBuf> {
 }
 
 fn validate_manifest_local(files: &[FileInfo]) -> Result<u64> {
-    plan::validate_manifest(files, |name| {
-        safe_relative(name)?;
-        if cfg!(windows) {
-            Ok(name.to_lowercase())
-        } else {
-            Ok(name.to_owned())
-        }
-    })
+    plan::validate_manifest(files)
 }
 
 fn list_local_dir(dir: &Path) -> Result<Vec<FileEntry>> {
@@ -507,6 +500,7 @@ pub struct LocalReceiving {
 }
 
 impl LocalFiles for LocalBackend {
+    type DownloadRoot = PathBuf;
     type Receiving = LocalReceiving;
 
     fn list(path: &str) -> Result<Vec<FileEntry>> {
@@ -517,20 +511,16 @@ impl LocalFiles for LocalBackend {
         change_local(path, action, stop)
     }
 
-    fn safe_relative(name: &str) -> Result<PathBuf> {
-        safe_relative(name)
-    }
-
-    fn validate_manifest(files: &[FileInfo]) -> Result<u64> {
-        validate_manifest_local(files)
-    }
-
     fn destination_key(path: &str) -> String {
         if cfg!(windows) {
             path.to_lowercase()
         } else {
             path.to_owned()
         }
+    }
+
+    fn download_exists(dest: &Path, relative: &Path) -> Result<bool> {
+        Ok(dest.join(relative).exists())
     }
 
     fn scan(source: &Path, stop: &CancellationToken) -> Result<(PathBuf, String, Vec<FileInfo>)> {
@@ -598,8 +588,29 @@ impl LocalFiles for LocalBackend {
         Ok(canon)
     }
 
+    fn resume_root(dest: &Path, selected: &Path) -> Result<Option<Self::DownloadRoot>> {
+        if !dest.exists() {
+            return Ok(None);
+        }
+        let root = canonical_dir(dest)?;
+        if !selected.exists() {
+            return Ok(None);
+        }
+        let selected = canonical_dir(selected)?;
+        match resume_child(&root, &selected)? {
+            None => Ok(Some(root)),
+            Some(name) => {
+                let child = root.join(name);
+                if !child.exists() {
+                    return Ok(None);
+                }
+                Ok(Some(canonical_dir(&child)?))
+            }
+        }
+    }
+
     fn plan(
-        root: &Path,
+        root: &Self::DownloadRoot,
         key: &str,
         item: &FileInfo,
         policy: i32,
@@ -614,12 +625,12 @@ impl LocalFiles for LocalBackend {
             item,
             policy,
             old,
-            || root.join(&relative).exists(),
+            || Ok(root.join(&relative).exists()),
             |name| inspect_partial(root, key, name, item.size),
         )
     }
 
-    fn make_directory(root: &Path, item: &FileInfo) -> Result<()> {
+    fn make_directory(root: &Self::DownloadRoot, item: &FileInfo) -> Result<()> {
         let relative = safe_relative(&item.rel_path)?;
         ensure_parents(root, &relative, true)?;
         let path = root.join(&relative);
@@ -635,7 +646,12 @@ impl LocalFiles for LocalBackend {
         Ok(())
     }
 
-    fn open(root: &Path, key: &str, partial: &PartialFile, offset: u64) -> Result<Self::Receiving> {
+    fn open(
+        root: &Self::DownloadRoot,
+        key: &str,
+        partial: &PartialFile,
+        offset: u64,
+    ) -> Result<Self::Receiving> {
         ensure!(
             uuid::Uuid::parse_str(key).is_ok(),
             crate::i18n::files::t(crate::i18n::lang()).err_invalid_task_key
@@ -683,7 +699,7 @@ impl LocalFiles for LocalBackend {
 
     async fn finish(
         receiving: Self::Receiving,
-        root: &Path,
+        root: &Self::DownloadRoot,
         key: &str,
         policy: i32,
     ) -> Result<PartialFile> {
@@ -746,7 +762,7 @@ impl LocalFiles for LocalBackend {
         .await?
     }
 
-    fn cleanup(root: &Path, key: &str, items: &[PartialFile]) -> Result<()> {
+    fn cleanup(root: &Self::DownloadRoot, key: &str, items: &[PartialFile]) -> Result<()> {
         ensure!(
             uuid::Uuid::parse_str(key).is_ok(),
             crate::i18n::files::t(crate::i18n::lang()).err_invalid_task_key
@@ -1193,7 +1209,7 @@ async fn upload_task(
         let scan_stop = stop.clone();
         let (root, folder, files, total) = tokio::task::spawn_blocking(move || -> Result<_> {
             let (root, folder, files) = LocalBackend::scan(&source, &scan_stop)?;
-            let total = LocalBackend::validate_manifest(&files)?;
+            let total = validate_manifest_local(&files)?;
             Ok((root, folder, files, total))
         })
         .await??;
@@ -1442,10 +1458,13 @@ async fn download_task(
             .next()
             .filter(|n| !n.is_empty())
             .context(crate::i18n::files::t(crate::i18n::lang()).err_remote_source_invalid)?;
-        let relative = LocalBackend::safe_relative(name)?;
-        if r.policy == conflict::SKIP && PathBuf::from(&r.destination).join(relative).exists() {
-            r.state = TaskState::Skipped;
-            return Ok(());
+        let relative = safe_relative(name)?;
+        if r.policy == conflict::SKIP {
+            let dest = PathBuf::from(&r.destination);
+            if LocalBackend::download_exists(&dest, &relative)? {
+                r.state = TaskState::Skipped;
+                return Ok(());
+            }
         }
     }
     let mut transfer = wire.register(stop.clone())?;
@@ -1484,7 +1503,7 @@ async fn receive_items(
         .iter()
         .map(FileInfo::from)
         .collect::<Vec<_>>();
-    let total = LocalBackend::validate_manifest(&files)?;
+    let total = validate_manifest_local(&files)?;
     if r.initialized {
         ensure!(
             r.folder == manifest.folder
@@ -1501,21 +1520,23 @@ async fn receive_items(
         r.total = total;
         r.initialized = true;
     }
-    if r.local_root.is_none() {
-        let dest = PathBuf::from(&r.destination);
+    let dest = PathBuf::from(&r.destination);
+    let root = if let Some(selected) = r.local_root.clone() {
+        let resume_dest = dest.clone();
+        tokio::task::spawn_blocking(move || LocalBackend::resume_root(&resume_dest, &selected))
+            .await??
+            .context(crate::i18n::files::t(crate::i18n::lang()).err_download_dir_invalid)?
+    } else {
         let folder = r.folder.clone();
         let policy = r.policy;
-        r.local_root = Some(
-            tokio::task::spawn_blocking(move || {
-                LocalBackend::download_root(&dest, &folder, policy)
-            })
-            .await??,
-        );
-    }
-    let root = r
-        .local_root
-        .clone()
-        .context(crate::i18n::files::t(crate::i18n::lang()).err_download_dir_invalid)?;
+        let root_dest = dest.clone();
+        let root = tokio::task::spawn_blocking(move || {
+            LocalBackend::download_root(&root_dest, &folder, policy)
+        })
+        .await??;
+        r.local_root = Some(root.clone());
+        root
+    };
     r.started = true;
     sync_record(state, key, attempt, r);
     let holdings = {
@@ -1646,7 +1667,7 @@ async fn receiving_done(
     attempt: u64,
     r: &mut Record,
     mut receiving: LocalReceiving,
-    root: &Path,
+    root: &PathBuf,
 ) -> Result<()> {
     LocalBackend::output(&mut receiving).0.flush().await?;
     let partial = LocalBackend::finish(receiving, root, &r.key, r.policy).await?;

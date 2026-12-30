@@ -151,6 +151,11 @@ export async function call<T>(method: string, path: string, body?: unknown, opti
   return value as T;
 }
 
+/// A signed upload of raw bytes (an avatar or a group icon).
+export async function uploadSigned(path: string, file: File) {
+  await signedRaw('PUT', path, new Uint8Array(await file.arrayBuffer()));
+}
+
 /// A signed request whose body is raw bytes (an avatar, a group icon).
 export async function signedRaw<T>(method: string, path: string, bytes: Uint8Array): Promise<T> {
   const headers = await signedHeaders(method, sitePath(path), bytes, true);
@@ -220,7 +225,7 @@ export async function registerDevice(): Promise<{ device_id: string; alias: stri
       name: browserName(),
       platform: 'web',
       os: navigator.platform || '',
-      version: '0.2.4',
+      version: '0.2.7',
       public_key: key.publicKey,
       timestamp,
       proof,

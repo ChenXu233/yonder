@@ -24,7 +24,7 @@ mod assist;
 mod direct;
 pub(crate) mod friends;
 mod notices;
-mod recents;
+use farwing_client_core::account::recents;
 mod records;
 mod controlled_caption;
 mod device_status;
@@ -36,7 +36,7 @@ pub mod instance;
 pub(crate) mod maintenance;
 mod login_form;
 mod power;
-mod updates;
+use crate::desktop::updates;
 mod view;
 
 const WORKER_TICK: Duration = Duration::from_millis(250);
@@ -49,7 +49,9 @@ pub struct GuiOptions {
 
 pub fn run(options: GuiOptions) -> Result<()> {
     let _user_backend = crate::platform::windows::host_service::user_backend::Server::start()?;
-    let _shortcuts = crate::application::viewer_shortcuts::Watcher::new()?;
+    let _shortcuts = crate::application::viewer_shortcuts::Watcher::new(
+        &crate::application::viewer_shortcuts::RUNTIME,
+    )?;
     crate::features::host::displays::fallback::start_background();
     let (local_display, display_warning) = match detect_local_display() {
         Ok(display) => (display, None),
@@ -206,7 +208,7 @@ impl DeviceCenterApp {
         display_warning: Option<String>,
     ) -> Self {
         Self {
-            updates: updates::UpdateCheck::start(ctx),
+            updates: updates::UpdateCheck::start(ctx, updates::ReleaseSource::Profile),
             center_ui: CenterUi::new(),
             viewers: Default::default(),
             assist: AssistUi::default(),

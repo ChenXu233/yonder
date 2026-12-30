@@ -36,6 +36,7 @@ def main() -> int:
 
     versions = {
         "Cargo.toml": cargo_version(ROOT / "Cargo.toml"),
+        "apps/linux/Cargo.toml": cargo_version(ROOT / "apps/linux/Cargo.toml"),
         "packaging/Cargo.toml": cargo_version(ROOT / "packaging/Cargo.toml"),
         "server/Cargo.toml": cargo_version(ROOT / "server/Cargo.toml"),
         "android/native/Cargo.toml": cargo_version(ROOT / "android/native/Cargo.toml"),

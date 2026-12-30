@@ -1,20 +1,14 @@
 //! Native client assembly for signalling. Socket and request state live in the core.
 use crate::account::api::RealtimeTicket;
 use anyhow::Result;
-use farwing_client_core::session::presence::Profile;
 pub use farwing_client_core::session::signal::SignalRole;
 pub(crate) use farwing_client_core::session::signal::SignalSession as Session;
 #[cfg(feature = "host")]
 pub(crate) use farwing_client_core::session::signal::router;
-pub(crate) const PROFILE: Profile = Profile {
-    server: crate::account::server::UPDATES,
-    start_network: crate::transport::nat::start,
-};
+pub(crate) use crate::desktop::transport::signal::PROFILE;
 #[cfg(feature = "controller")]
 pub use farwing_client_core::session::signal::ControlSessionInfo;
 
-#[cfg(feature = "controller")]
-mod controller;
 #[cfg(feature = "desktop")]
 pub(crate) use farwing_client_core::session::signal::SignalFailure;
 
@@ -41,20 +35,8 @@ impl std::ops::DerefMut for SignalSession {
 }
 
 impl SignalSession {
-    #[cfg(feature = "controller")]
-    pub(crate) fn into_shared(self) -> Session {
-        self.0
-    }
-
     pub async fn connect(ticket: RealtimeTicket, role: SignalRole) -> Result<Self> {
-        Self::connect_cancellable(ticket, role, &tokio_util::sync::CancellationToken::new()).await
-    }
-
-    pub(crate) async fn connect_cancellable(
-        ticket: RealtimeTicket,
-        role: SignalRole,
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<Self> {
-        PROFILE.connect(ticket, role, cancel, None).await.map(Self)
+        let cancel = tokio_util::sync::CancellationToken::new();
+        PROFILE.connect(ticket, role, &cancel, None).await.map(Self)
     }
 }

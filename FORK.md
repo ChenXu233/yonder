@@ -32,6 +32,7 @@ plugins. Corresponding source: https://cnb.cool/ChenXu233/yonder
 | 2026-12-03 | 合并上游 PR #33（Linux 主控预览）；加入发行版文档 |
 | 2026-12-16 | 采用 Yonder（彼方）品牌与单翼毕方标志，统一多端展示、应用身份和发行产物 |
 | 2026-12-17 | 主仓与 GitHub 镜像更名为 yonder；发布标签独立维护，不镜像上游标签 |
+| 2026-12-30 | 同步上游 `next`（Farwing 0.2.5–0.2.7）：采用 `apps/desktop` / `apps/linux` 共享结构；旧 Linux 预览补丁 YD-003 与画质补丁 FW-010 已由上游实现并标记 sunset |
 
 上游版权声明、LICENSE 与 THIRD_PARTY_NOTICES 保持原样。
 

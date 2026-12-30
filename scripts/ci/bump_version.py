@@ -56,10 +56,12 @@ def main() -> int:
     changed: list[str] = []
     for relative, package in (
         ("Cargo.toml", None),
+        ("apps/linux/Cargo.toml", None),
         ("packaging/Cargo.toml", None),
         ("server/Cargo.toml", None),
         ("android/native/Cargo.toml", None),
         ("Cargo.lock", "farwing"),
+        ("apps/linux/Cargo.lock", "farwing"),
         ("packaging/Cargo.lock", "farwing-launcher"),
         ("server/Cargo.lock", "farwing-server"),
         ("android/native/Cargo.lock", "farwing-android"),

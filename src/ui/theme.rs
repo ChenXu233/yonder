@@ -1,10 +1,8 @@
 //! Additional styles for the Windows device center and plugin editor.
 pub(crate) use farwing_ui::theme::*;
 
-#[cfg(feature = "desktop")]
-mod device_center;
-#[cfg(feature = "desktop")]
-pub(crate) use device_center::*;
+#[cfg(feature = "device-center")]
+pub(crate) use farwing_ui::theme::device_center::*;
 
 #[cfg(all(feature = "desktop", feature = "plugins"))]
 /// Graph colors communicate different node/port meanings within the same theme.

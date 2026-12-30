@@ -28,8 +28,8 @@
 ## 3. 目录归属
 
 - **上游 Farwing（默认）**：`src/`、`server/`、`crates/`、`drivers/`、`plugins/`、`docs/`。这些目录里的改动仍按 §1 判断；只有下面列出的部分归 Yonder。
-- **核心代码**：Linux 平台适配和 `android/` 中的主控实现（应用身份除外）。`crates/client-core` 与 `crates/net` 归上游；各端通过[公共库接口](../dev/client-core-plan.md)接入。共享实现中 Yonder 必需的额外改动按 §1 单独判定，不因跨端复用改变归属。
-- **发行内容**：`src/product.rs` 中的品牌与身份、界面品牌与本地安装身份、`assets/`、`scripts/brand/`、打包与 CI、服务端网页展示与部署命名、Android 应用身份、用户与发行文档。这些改动只影响 Yonder 的展示、身份和发布配置，不改变 Farwing 协议、驱动和插件 ABI。具体标识见 [系统组件身份](../dev/identity.md)，品牌规则见 [品牌素材](../brand-assets.md)，产品出处见 [FORK.md](../../FORK.md)。
+- **核心代码**：`android/` 中的主控实现（应用身份除外）与上游尚未维护的平台适配。`crates/client-core` 与 `crates/net` 归上游；各端通过[公共库接口](../dev/client-core-plan.md)接入。共享实现中 Yonder 必需的额外改动按 §1 单独判定，不因跨端复用改变归属。
+- **发行内容**：`apps/desktop/product.rs`、`src/product.rs` 与 `apps/linux/src/product.rs` 中的品牌与身份、界面品牌与本地安装身份、`assets/`、`scripts/brand/`、打包与 CI、服务端网页展示与部署命名、Android 应用身份、用户与发行文档。这些改动只影响 Yonder 的展示、身份和发布配置，不改变 Farwing 协议、驱动和插件 ABI。具体标识见 [系统组件身份](../dev/identity.md)，品牌规则见 [品牌素材](../brand-assets.md)，产品出处见 [FORK.md](../../FORK.md)。
 - **Yonder 自有文档（归发行内容）**：`FORK.md`、`AGENTS.md`、`docs/distro/` 以及 Yonder 新增的规则、方案和品牌文档不向上游维护；其中本文是改动归属规则的唯一出处。
 
 ## 4. 插件

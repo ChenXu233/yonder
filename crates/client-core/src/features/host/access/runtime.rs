@@ -43,6 +43,7 @@ struct Ownership<W> {
     encoding: EncodingSettings,
     clipboard: clipboard::Settings,
     file_transfer: bool,
+    annotation_images: bool,
     port_mapping: bool,
     remote_power: bool,
     wol: bool,
@@ -82,11 +83,12 @@ impl<W> Ownership<W> {
             allow_control: self.access.allowed(),
             encoding: self.encoding,
             audio_device: selection.device.clone(),
-            excluded_audio_app: selection.excluded_app.clone(),
+            audio_apps: selection.apps.clone(),
             audio_defaults: self.audio_defaults,
             audio_quality: self.audio_quality,
             clipboard: self.clipboard,
             file_transfer: self.file_transfer,
+            annotation_images: self.annotation_images,
             port_mapping: self.port_mapping,
             remote_power: self.remote_power,
             wol: self.wol,
@@ -103,12 +105,13 @@ impl<W> Ownership<W> {
         self.encoding = settings.encoding;
         self.audio_selection.send_replace(audio::Selection {
             device: settings.audio_device,
-            excluded_app: settings.excluded_audio_app,
+            apps: settings.audio_apps,
         });
         self.audio_defaults = settings.audio_defaults;
         self.audio_quality = settings.audio_quality;
         self.clipboard = settings.clipboard;
         self.file_transfer = settings.file_transfer;
+        self.annotation_images = settings.annotation_images;
         self.port_mapping = settings.port_mapping;
         self.remote_power = settings.remote_power;
         self.wol = settings.wol;
@@ -175,6 +178,7 @@ impl<W: Clone + Default> Handle<W> {
                 encoding: Default::default(),
                 clipboard: Default::default(),
                 file_transfer: true,
+                annotation_images: false,
                 port_mapping: false,
                 remote_power: false,
                 wol: false,

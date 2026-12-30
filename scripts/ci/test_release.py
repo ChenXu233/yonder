@@ -245,7 +245,7 @@ class ReleaseTests(unittest.TestCase):
             dispatch_mock.assert_called_once()
             wait_mock.assert_called_once()
     def test_version_bump_includes_launcher(self):
-        for directory in ("", "server/", "packaging/", "android/native/"):
+        for directory in ("", "apps/linux/", "server/", "packaging/", "android/native/"):
             for name in ("Cargo.toml", "Cargo.lock"):
                 self.copy_source(directory + name)
         for name in ("package.json", "package-lock.json"):
@@ -261,6 +261,10 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn('name = "farwing-launcher"\nversion = "9.8.7"', lock)
             android = (self.root / "android/native/Cargo.toml").read_text(encoding="utf-8")
             self.assertIn('version = "9.8.7"', android)
+            linux = (self.root / "apps/linux/Cargo.toml").read_text(encoding="utf-8")
+            self.assertIn('version = "9.8.7"', linux)
+            linux_lock = (self.root / "apps/linux/Cargo.lock").read_text(encoding="utf-8")
+            self.assertIn('name = "farwing"\nversion = "9.8.7"', linux_lock)
             android_lock = (self.root / "android/native/Cargo.lock").read_text(encoding="utf-8")
             self.assertIn('name = "farwing-android"\nversion = "9.8.7"', android_lock)
             with patch.object(sys, "argv", ["check_version.py", "--tag", "v9.8.7"]):

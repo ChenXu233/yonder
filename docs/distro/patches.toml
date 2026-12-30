@@ -163,7 +163,8 @@ verify = "独立工作区使用锁文件完成构建和单测，不修改锁文�
 id = "FW-010"
 title = "连接画质默认值与主控特性解耦"
 layer = "upstream"
-status = "prepared"
+status = "sunset"
+upstream_commit = "7e080c49e8e3f76ea10d6c4970ae9c4079647967"
 topic = "upstream/quality-core"
 base = "075e8f4dd070a190fcd4986ab9bad9f4e8579a7d"
 topic_commits = ["8b6679c4a57b1975ab0ee4cfb655d3c007059a27"]
@@ -180,6 +181,7 @@ paths = [
 downstream_pr = "https://cnb.cool/ChenXu233/yonder/-/pulls/24"
 include = "画质类型不依赖 controller，主控创建会话时从媒体配置传递选定画质。"
 exclude = "Android 观看页、桌面控件和共享 RTX 修复。"
+retirement = "上游 7e080c49 已提供 controller 门控的 StreamQuality、默认画质与首启设置传递；本轮同步将 controller/profile 对齐上游并删除本地重复 quality.rs 与模块声明。"
 verify = "默认和全特性都能构建；新连接默认自动画质，自定义档位不被重置。"
 
 [[patch]]
@@ -225,7 +227,8 @@ verify = "两种方式下相同的编辑动作含义一致，连续输入按各�
 id = "YD-003"
 title = "Linux 主控预览接入共享会话和媒体接口"
 layer = "fork-core"
-status = "downstream-only"
+status = "sunset"
+upstream_commit = "872e81d2964594395a24f90703333b07d33441c2"
 downstream_pr = "https://cnb.cool/ChenXu233/yonder/-/pulls/24"
 cnb_issue = "https://cnb.cool/ChenXu233/yonder/-/issues/25"
 source_commits = ["0e48d05d82c59bd7abe9a847dd11866361fb671b"]
@@ -241,7 +244,7 @@ paths = [
 ]
 include = "Linux 窗口与观看管线、Secret Service、软件解码、音频和剪贴板的主控适配。"
 exclude = "Windows 被控、Android UI、FW-008 的通用重组入口。"
-reason = "Linux 桌面、XDG 和平台原生依赖由本仓库适配，上游未提供 Linux 客户端。"
+retirement = "上游 PR #33 已合并 Linux 主控并重构到 apps/linux 与共享 apps/desktop；本轮同步合入后删除 src/ 下旧预览实现，后续随上游维护。"
 verify = "controller-only 构建、主控测试与命令入口通过，Windows 默认客户端仍可链接；独立桌面验收输入、解码和剪贴板。"
 
 [[patch]]
