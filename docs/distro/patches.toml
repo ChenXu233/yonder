@@ -142,31 +142,6 @@ exclude = "Android 依赖、媒体行为和应用配置。"
 verify = "独立工作区使用锁文件完成构建和单测，不修改锁文件。"
 
 [[patch]]
-id = "FW-010"
-title = "连接画质默认值与主控特性解耦"
-layer = "upstream"
-status = "sunset"
-upstream_commit = "7e080c49e8e3f76ea10d6c4970ae9c4079647967"
-topic = "upstream/quality-core"
-base = "075e8f4dd070a190fcd4986ab9bad9f4e8579a7d"
-topic_commits = ["8b6679c4a57b1975ab0ee4cfb655d3c007059a27"]
-source_commits = [
-  "11d7e3b68649e897872e7951ee3becd8f2d5613e",
-  "8999b9e3129c3df4e9214840d649391a2fef2326",
-  "34b4de0567bd2e94a9ede90e7a22d870f0226cc2",
-]
-paths = [
-  "crates/client-core/src/media/profile.rs",
-  "crates/client-core/src/features/stream_control/quality.rs",
-  "crates/client-core/src/features/stream_control/controller.rs",
-]
-downstream_pr = "https://cnb.cool/ChenXu233/yonder/-/pulls/24"
-include = "画质类型不依赖 controller，主控创建会话时从媒体配置传递选定画质。"
-exclude = "Android 观看页、桌面控件和共享 RTX 修复。"
-retirement = "上游 7e080c49 已提供 controller 门控的 StreamQuality、默认画质与首启设置传递；本轮同步将 controller/profile 对齐上游并删除本地重复 quality.rs 与模块声明。"
-verify = "默认和全特性都能构建；新连接默认自动画质，自定义档位不被重置。"
-
-[[patch]]
 id = "YD-001"
 title = "Yonder 品牌、应用身份与发布渠道"
 layer = "distro"
