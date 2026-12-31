@@ -160,29 +160,46 @@ fn exists_error(e: &anyhow::Error) -> bool {
 fn open_at(parent: &File, name: &OsStr, flags: libc::c_int, mode: libc::mode_t, confined: bool) -> Result<File> {
     let name = c_name(name)?;
     let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let fd = if confined {
-        // SAFETY: open_how is a C struct of three integers; all zero bits are valid.
-        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-        how.flags = flags as u64;
-        how.mode = mode as u64;
-        // Bind mounts also redirect path resolution. Users can select a mount
-        // as their destination, but remote entries cannot cross into one.
-        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
-        // SAFETY: the directory fd is live and both pointers are valid for the syscall.
-        unsafe {
-            libc::syscall(
-                libc::SYS_openat2,
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                &raw const how,
-                std::mem::size_of_val(&how),
-            ) as libc::c_int
-        }
-    } else {
+    if !confined {
         // SAFETY: the directory fd is live and the name is NUL-terminated.
-        unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags, mode) }
+        return opened(unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags, mode) });
+    }
+    // SAFETY: open_how is a C struct of three integers; all zero bits are valid.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = flags as u64;
+    how.mode = mode as u64;
+    // Bind mounts also redirect path resolution. Users can select a mount
+    // as their destination, but remote entries cannot cross into one.
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
+    // SAFETY: the directory fd is live and both pointers are valid for the syscall.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &raw const how,
+            std::mem::size_of_val(&how),
+        ) as libc::c_int
     };
-    opened(fd)
+    if fd >= 0 {
+        return opened(fd);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::ENOSYS) {
+        return Err(error.into());
+    }
+    // Kernels before 5.6 and restricted container syscall filters do not implement
+    // openat2. Each call resolves one validated, slash-free component, so openat
+    // plus descriptor checks preserves the no-symlink and no-mount-crossing rules.
+    let file = opened(unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags, mode) })?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP).into());
+    }
+    if meta.dev() != parent.metadata()?.dev() {
+        return Err(io::Error::from_raw_os_error(libc::EXDEV).into());
+    }
+    Ok(file)
 }
 
 #[derive(Clone)]
