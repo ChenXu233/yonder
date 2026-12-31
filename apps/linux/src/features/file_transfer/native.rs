@@ -190,13 +190,11 @@ fn open_at(parent: &File, name: &OsStr, flags: libc::c_int, mode: libc::mode_t, 
     }
     // Kernels before 5.6 and restricted container syscall filters do not implement
     // openat2. Each call resolves one validated, slash-free component, so openat
-    // plus descriptor checks preserves the no-symlink and no-mount-crossing rules.
+    // with O_NOFOLLOW preserves the no-following rule: O_PATH may still describe a
+    // symlink itself (later only unlinked), while other opens fail with ELOOP.
+    // fstat on the opened descriptor rejects crossing into another mount.
     let file = opened(unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags, mode) })?;
-    let meta = file.metadata()?;
-    if meta.file_type().is_symlink() {
-        return Err(io::Error::from_raw_os_error(libc::ELOOP).into());
-    }
-    if meta.dev() != parent.metadata()?.dev() {
+    if file.metadata()?.dev() != parent.metadata()?.dev() {
         return Err(io::Error::from_raw_os_error(libc::EXDEV).into());
     }
     Ok(file)
