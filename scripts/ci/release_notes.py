@@ -33,6 +33,32 @@ def resolve(ref: str) -> str:
         return os.environ.get("CNB_COMMIT") or "HEAD"
 
 
+def previous_tag(tag: str) -> str | None:
+    """Return the newest tag reachable from the release commit's parent.
+
+    CNB creates annotated tags whose header stores ``refs/tags/<name>``, so
+    ``git describe`` emits an unusable ref name; list merged tag refs instead.
+    Tag-push checkouts may also omit previous tags, so fetch them once when
+    the local tag list is empty.
+    """
+
+    def merged_tags() -> list[str]:
+        try:
+            output = git("tag", "--merged", f"{tag}^{{commit}}^", "--sort=-creatordate")
+        except subprocess.CalledProcessError:
+            return []
+        return [line.strip() for line in output.splitlines() if line.strip()]
+
+    tags = merged_tags()
+    if not tags:
+        try:
+            git("fetch", "--no-tags", "origin", "+refs/tags/*:refs/tags/*")
+        except subprocess.CalledProcessError:
+            return None
+        tags = merged_tags()
+    return tags[0] if tags else None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True)
@@ -43,10 +69,7 @@ def main() -> int:
 
     previous = args.previous
     if not previous:
-        try:
-            previous = git("describe", "--tags", "--abbrev=0", f"{args.tag}^").strip()
-        except subprocess.CalledProcessError:
-            previous = None
+        previous = previous_tag(args.tag)
     previous = resolve(previous) if previous else None
     target = resolve(args.tag)
     revision = f"{previous}..{target}" if previous else target
