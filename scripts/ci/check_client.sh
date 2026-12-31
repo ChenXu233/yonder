@@ -22,8 +22,10 @@ case "$1" in
     cargo test --locked --manifest-path crates/client-core/Cargo.toml --all-features
     ;;
   linux)
-    cargo build --locked --no-default-features --features controller --bin Yonder
-    cargo test --locked --no-default-features --features controller --lib --bins
+    # The Linux controller is a separate manifest after the shared-core split;
+    # the root crate's build script now asserts that it targets Windows.
+    cargo build --locked --manifest-path apps/linux/Cargo.toml --bin Yonder
+    cargo test --locked --manifest-path apps/linux/Cargo.toml --lib
     ;;
   android)
     # Host tests cover the screen and controller logic, not JNI or the APK.

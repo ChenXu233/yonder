@@ -26,6 +26,7 @@ main:
             fi
             python3 scripts/ci/patches.py --check
             python3 scripts/ci/check_version.py
+            python3 -m pip install --disable-pip-version-check --no-cache-dir fonttools
             python3 -m unittest discover -s scripts/ci
 
     - name: linux-rust-checks
@@ -158,6 +159,7 @@ main:
             fi
             python3 scripts/ci/patches.py --check
             python3 scripts/ci/check_version.py
+            python3 -m pip install --disable-pip-version-check --no-cache-dir fonttools
             python3 -m unittest discover -s scripts/ci
 
     - name: linux-rust-checks
@@ -347,6 +349,7 @@ $:
           script: |
             set -e
             python3 scripts/ci/check_version.py --tag "$CNB_BRANCH"
+            python3 -m pip install --disable-pip-version-check --no-cache-dir fonttools
             python3 -m unittest discover -s scripts/ci
         # 提前分派 GitHub Windows 构建，与后面的 Linux 服务端、安卓包编译并行跑，
         # 末尾 fetch windows artifact 只等剩余部分，避免 8 核构建机末尾空等白烧核时。
